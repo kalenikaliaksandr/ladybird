@@ -167,6 +167,7 @@ pub unsafe extern "C" fn web_rust_service_worker_registration_lookup_finished(
 /// The worker must be lent for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_service_worker_registration_state_changed(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     registration_id: u64,
     target: u8,
     worker: *const FfiServiceWorkerDescriptor<'_>,
@@ -175,7 +176,13 @@ pub unsafe extern "C" fn web_rust_service_worker_registration_state_changed(
     // SAFETY: The caller lends the worker.
     let worker = unsafe { descriptor_from_abi(&*worker) };
     let target = ServiceWorkerRegistrationSlot::from_u8(target).expect("C++ passes a ServiceWorkerRegistrationSlot");
-    service_worker_registration_state_changed(vm, registration_id, target, worker);
+    service_worker_registration_state_changed(
+        vm,
+        settings_object_argument(settings).1,
+        registration_id,
+        target,
+        worker,
+    );
 }
 
 /// The Hub set the state of a service worker.
@@ -184,30 +191,46 @@ pub unsafe extern "C" fn web_rust_service_worker_registration_state_changed(
 ///
 /// The worker must be lent for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_service_worker_state_changed(worker: *const FfiServiceWorkerDescriptor<'_>) {
+pub unsafe extern "C" fn web_rust_service_worker_state_changed(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    worker: *const FfiServiceWorkerDescriptor<'_>,
+) {
     let vm = Vm::of_this_thread();
     // SAFETY: The caller lends the worker.
     let worker = unsafe { descriptor_from_abi(&*worker) };
-    service_worker_state_changed(vm, &worker.expect("C++ passes a worker"));
+    service_worker_state_changed(
+        vm,
+        settings_object_argument(settings).1,
+        &worker.expect("C++ passes a worker"),
+    );
 }
 
 /// The Hub found an update of a registration, which it is installing.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_service_worker_update_found(registration_id: u64) {
+pub extern "C" fn web_rust_service_worker_update_found(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    registration_id: u64,
+) {
     let vm = Vm::of_this_thread();
-    service_worker_update_found(vm, registration_id);
+    service_worker_update_found(vm, settings_object_argument(settings).1, registration_id);
 }
 
 /// The Hub changed the update via cache mode of a registration.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_service_worker_registration_update_via_cache_changed(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     registration_id: u64,
     update_via_cache: u8,
 ) {
     let vm = Vm::of_this_thread();
     let update_via_cache =
         ServiceWorkerUpdateViaCache::from_u8(update_via_cache).expect("C++ passes a ServiceWorkerUpdateViaCache");
-    service_worker_registration_update_via_cache_changed(vm, registration_id, update_via_cache);
+    service_worker_registration_update_via_cache_changed(
+        vm,
+        settings_object_argument(settings).1,
+        registration_id,
+        update_via_cache,
+    );
 }
 
 /// The Hub found the registration that resolves a ready promise of this process.

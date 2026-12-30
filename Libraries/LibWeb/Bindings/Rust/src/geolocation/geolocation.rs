@@ -19,7 +19,7 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context};
-use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_task};
+use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::{CppDocument, WeakCppDocument};
 use crate::geolocation::geolocation_coordinates::{CoordinatesData, GeolocationCoordinates};
@@ -168,8 +168,9 @@ impl Geolocation {
     }
 
     fn queue_success_callback(&self, vm: &Vm, callback: CallbackFunction, position: Ref<GeolocationPosition>) {
-        queue_a_task(
+        queue_a_global_task(
             vm,
+            self.window.realm().global_object(),
             TaskSource::Geolocation,
             (callback, position),
             |vm, (callback, position)| invoke_position_callback(vm, &callback, position),
@@ -725,8 +726,9 @@ impl Geolocation {
         let error = GeolocationPositionError::create(vm, code);
 
         // 3. Queue a task on the geolocation task source with a step that invokes callback with « error » and "report".
-        queue_a_task(
+        queue_a_global_task(
             vm,
+            self.window.realm().global_object(),
             TaskSource::Geolocation,
             (callback, error),
             |vm, (callback, error)| invoke_position_error_callback(vm, &callback, error),

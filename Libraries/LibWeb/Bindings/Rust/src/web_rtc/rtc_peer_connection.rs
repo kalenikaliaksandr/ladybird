@@ -45,7 +45,7 @@ use crate::bindings::environment_settings_object::{
 };
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::promise::{TaskSource, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::{BrandedCallContext, Promise, StoredPromise, StoredValue, ToWorldValue, Value};
 use crate::bindings::{Exception, WebIdlResult, world};
 use crate::dom::event::{AnyEvent, Event};
@@ -1095,11 +1095,17 @@ impl RTCPeerConnection {
 
     // FIXME: https://w3c.github.io/webrtc-pc/#dfn-update-the-negotiation-needed-flag
     pub(super) fn update_negotiation_needed_flag(this: &Ref<Self>) {
-        queue_a_task(Vm::of_this_thread(), TaskSource::Networking, *this, |_, connection| {
-            if connection.signaling_state.get() == RTCSignalingState::Stable {
-                connection.on_negotiation_needed();
-            }
-        });
+        queue_a_global_task(
+            Vm::of_this_thread(),
+            this.realm.global_object(),
+            TaskSource::Networking,
+            *this,
+            |_, connection| {
+                if connection.signaling_state.get() == RTCSignalingState::Stable {
+                    connection.on_negotiation_needed();
+                }
+            },
+        );
     }
 
     /// https://w3c.github.io/webrtc-pc/#dfn-collecttransceivers

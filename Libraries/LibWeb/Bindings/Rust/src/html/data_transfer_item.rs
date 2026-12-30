@@ -18,7 +18,7 @@ use super::drag_data_store::{DragDataStore, Mode};
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::promise::{TaskSource, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::entries_api::file_system_entry::AnyFileSystemEntry;
 use crate::file_api::file::File;
@@ -109,8 +109,9 @@ impl DataTransferItem {
 
         // 4. Otherwise, queue a task to invoke callback, passing the actual data of the item represented by the
         //    DataTransferItem object as the argument.
-        queue_a_task(
+        queue_a_global_task(
             cx.vm(),
+            cx.realm().global_object(),
             TaskSource::Unspecified,
             (callback, data),
             |vm, (callback, data)| {

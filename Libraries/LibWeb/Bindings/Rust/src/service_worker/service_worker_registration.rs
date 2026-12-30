@@ -14,6 +14,7 @@ use core::ptr::NonNull;
 use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::conversions::UsvString;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::service_worker_global_scope_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
@@ -256,6 +257,7 @@ impl ServiceWorkerRegistration {
 // https://w3c.github.io/ServiceWorker/#update-registration-state-algorithm
 pub(crate) fn service_worker_registration_state_changed(
     vm: &Vm,
+    realm: Gc<Realm>,
     registration_id: u64,
     target: ServiceWorkerRegistrationSlot,
     source: Option<ServiceWorkerDescriptor>,
@@ -264,10 +266,12 @@ pub(crate) fn service_worker_registration_state_changed(
     //    1. Queue a task to set the installing attribute of registrationObject to null if registration's installing
     //       worker is null, or the result of getting the service worker object that represents registration's
     //       installing worker in registrationObject's relevant settings object.
-    // NB: The waiting and active attributes are set in the same way. The task is the one of the message from the
-    //     Hub.
-    let objects =
-        REGISTRATION_OBJECTS.with_borrow(|objects| objects.matching(vm, |object| object.id == registration_id));
+    // NB: The waiting and active attributes are set in the same way.
+    let objects = REGISTRATION_OBJECTS.with_borrow(|objects| {
+        objects.matching(vm, |object| {
+            settings_object_of_realm(vm, object.realm).realm() == realm && object.id == registration_id
+        })
+    });
     for registration_object in objects.values().iter() {
         let worker = source
             .as_ref()
@@ -283,25 +287,32 @@ pub(crate) fn service_worker_registration_state_changed(
 
 pub(crate) fn service_worker_registration_update_via_cache_changed(
     vm: &Vm,
+    realm: Gc<Realm>,
     registration_id: u64,
     update_via_cache: ServiceWorkerUpdateViaCache,
 ) {
-    let objects =
-        REGISTRATION_OBJECTS.with_borrow(|objects| objects.matching(vm, |object| object.id == registration_id));
+    let objects = REGISTRATION_OBJECTS.with_borrow(|objects| {
+        objects.matching(vm, |object| {
+            settings_object_of_realm(vm, object.realm).realm() == realm && object.id == registration_id
+        })
+    });
     for registration_object in objects.values().iter() {
         registration_object.update_via_cache.set(update_via_cache);
     }
 }
 
 // https://w3c.github.io/ServiceWorker/#installation-algorithm
-pub(crate) fn service_worker_update_found(vm: &Vm, registration_id: u64) {
+pub(crate) fn service_worker_update_found(vm: &Vm, realm: Gc<Realm>, registration_id: u64) {
     // 9. For each settingsObject of settingsObjects, queue a task on settingsObject's responsible event loop in the DOM
     //    manipulation task source to run the following steps:
     // NB: The task is the one of the message from the Hub.
     // 1. Let registrationObjects be every ServiceWorkerRegistration object in settingsObject's realm, whose service
     //    worker registration is registration.
-    let objects =
-        REGISTRATION_OBJECTS.with_borrow(|objects| objects.matching(vm, |object| object.id == registration_id));
+    let objects = REGISTRATION_OBJECTS.with_borrow(|objects| {
+        objects.matching(vm, |object| {
+            settings_object_of_realm(vm, object.realm).realm() == realm && object.id == registration_id
+        })
+    });
 
     // 2. For each registrationObject of registrationObjects, fire an event on registrationObject named updatefound.
     for registration_object in objects.values().iter() {

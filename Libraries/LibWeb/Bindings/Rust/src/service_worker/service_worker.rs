@@ -214,12 +214,14 @@ pub(crate) fn get_the_service_worker_object(
 }
 
 // https://w3c.github.io/ServiceWorker/#update-state-algorithm
-pub(crate) fn service_worker_state_changed(vm: &Vm, worker: &ServiceWorkerDescriptor) {
+pub(crate) fn service_worker_state_changed(vm: &Vm, realm: Gc<Realm>, worker: &ServiceWorkerDescriptor) {
     // 4. For each settingsObject of settingsObjects, queue a task on settingsObject's responsible event loop in the DOM
     //    manipulation task source to run the following steps:
-    // NB: The task that runs these steps is the one of the message from the Hub, which runs them for each
-    //     realm of this process.
-    let objects = SERVICE_WORKER_OBJECTS.with_borrow(|objects| objects.matching(vm, |object| object.id == worker.id));
+    let objects = SERVICE_WORKER_OBJECTS.with_borrow(|objects| {
+        objects.matching(vm, |object| {
+            settings_object_of_realm(vm, object.realm).realm() == realm && object.id == worker.id
+        })
+    });
 
     // 1. Let objectMap be settingsObject's service worker object map.
     // 2. If objectMap[worker] does not exist, then abort these steps.

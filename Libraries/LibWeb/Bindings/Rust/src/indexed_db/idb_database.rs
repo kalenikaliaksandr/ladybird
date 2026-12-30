@@ -481,7 +481,7 @@ impl IDBDatabase {
         let all_finished = transactions.iter().all(|entry| entry.is_finished());
 
         if all_finished {
-            queue_a_database_task(vm, on_complete);
+            queue_a_database_task(vm, self.realm, on_complete);
             return;
         }
 

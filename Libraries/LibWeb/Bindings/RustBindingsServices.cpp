@@ -37,7 +37,7 @@ extern "C" {
 
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
 void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
-u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, int task_source, u8 priority, void* cell, void (*steps)(void*));
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, int task_source, u8 priority, void* cell, void* discard_cell, void (*steps)(void*));
 void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*));
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
 u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject*);
@@ -280,13 +280,19 @@ void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*))
     }));
 }
 
-u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, int task_source, u8 priority, void* cell, void (*steps)(void*))
+// NB: The discard cell is null unless something has to happen when the document is destroyed before the task runs.
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, int task_source, u8 priority, void* cell, void* discard_cell, void (*steps)(void*))
 {
-    // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
-    auto task_id = HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
-        steps(cell.ptr());
-    }),
-        static_cast<HTML::Task::Priority>(priority));
+    // NB: The task's captures, which the collector traces, keep the cells alive until the steps run.
+    auto function_to_run = [&](void* cell) {
+        return GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+            steps(cell.ptr());
+        });
+    };
+    GC::Ptr<GC::Function<void()>> discard_steps;
+    if (discard_cell)
+        discard_steps = function_to_run(discard_cell);
+    auto task_id = HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), global_settings_object, function_to_run(cell), static_cast<HTML::Task::Priority>(priority), discard_steps);
     return task_id.value();
 }
 

@@ -54,6 +54,7 @@ unsafe extern "C" {
         task_source: i32,
         priority: TaskPriority,
         cell: *mut c_void,
+        discard_cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     ) -> u64;
 
@@ -981,6 +982,7 @@ pub(crate) fn queue_a_global_task_with_priority<C: Trace + Clone + 'static>(
             task_source as i32,
             priority,
             cell,
+            core::ptr::null_mut(),
             run_pending_steps,
         )
     })
@@ -1003,6 +1005,33 @@ pub(crate) fn queue_a_global_task_on_unique_task_source<C: Trace + Clone + 'stat
             task_source.id(),
             TaskPriority::Normal,
             cell,
+            core::ptr::null_mut(),
+            run_pending_steps,
+        )
+    };
+}
+
+/// Queues a global task as queue_a_global_task() does. If the document of the global object is destroyed before the task
+/// runs, the discard steps are performed with the captures instead.
+pub(crate) fn queue_a_global_task_with_discard_steps<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    global: Gc<Object>,
+    task_source: TaskSource,
+    captures: C,
+    steps: fn(&Vm, C),
+    discard_steps: fn(&Vm, C),
+) {
+    let cell = pending_steps(vm, captures.clone(), steps);
+    let discard_cell = pending_steps(vm, captures, discard_steps);
+    let global_settings_object = relevant_settings_object(global);
+    // SAFETY: The settings object and the cells are live.
+    unsafe {
+        web_bindings_queue_a_global_task(
+            global_settings_object.as_ptr(),
+            task_source as i32,
+            TaskPriority::Normal,
+            cell,
+            discard_cell,
             run_pending_steps,
         )
     };
@@ -1032,6 +1061,7 @@ pub(crate) fn queue_an_element_task<C: Trace + Clone + 'static>(
             task_source as i32,
             TaskPriority::Normal,
             cell,
+            core::ptr::null_mut(),
             run_pending_steps,
         )
     };

@@ -25,7 +25,7 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, window_from_global_object, worker_global_scope_from_global_object};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::promise::{TaskSource, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::content_security_policy::policy::{Policy, directive_name};
 use crate::content_security_policy::security_policy_violation_event::{
     SecurityPolicyViolationEvent, SecurityPolicyViolationEventDisposition, SecurityPolicyViolationEventInit,
@@ -366,8 +366,9 @@ impl Violation {
         // 3. Queue a task to run the following steps:
         // Spec Note: We "queue a task" here to ensure that the event targeting and dispatch happens after JavaScript
         //            completes execution of the task responsible for a given violation (which might manipulate the DOM).
-        queue_a_task(
+        queue_a_global_task(
             Vm::of_this_thread(),
+            settings_object.global_object(),
             TaskSource::Unspecified,
             (self, settings_object.clone()),
             |vm, (violation, settings_object)| {

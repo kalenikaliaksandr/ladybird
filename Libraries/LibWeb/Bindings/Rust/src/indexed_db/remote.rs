@@ -83,6 +83,7 @@ struct PendingOpen {
 
 #[derive(Trace)]
 struct PendingDelete {
+    realm: Gc<Realm>,
     request: AnyIDBRequest,
     on_complete: FunctionWith<DeleteResult>,
 }
@@ -451,17 +452,21 @@ pub(crate) fn open_a_database_connection(
 // https://w3c.github.io/IndexedDB/#delete-a-database
 pub(crate) fn delete_a_database(
     vm: &Vm,
+    realm: Gc<Realm>,
     client_id: u64,
     name: &Utf16String,
     request: AnyIDBRequest,
     on_complete: FunctionWith<DeleteResult>,
 ) {
     let request_id = next_id(vm);
-    remote(vm)
-        .remote()
-        .deletes
-        .borrow_mut(vm)
-        .insert((client_id, request_id), PendingDelete { request, on_complete });
+    remote(vm).remote().deletes.borrow_mut(vm).insert(
+        (client_id, request_id),
+        PendingDelete {
+            realm,
+            request,
+            on_complete,
+        },
+    );
     // NB: The backend queues and deletes the database; the agent fires versionchange and blocked.
     send(
         client_id,
@@ -689,19 +694,20 @@ pub(crate) fn handle_event(vm: &Vm, client_id: u64, event: Event) {
                 .opens
                 .borrow()
                 .get(&(client_id, request))
-                .map(|pending| pending.request)
+                .map(|pending| (pending.realm, pending.request))
                 .or_else(|| {
                     remote
                         .deletes
                         .borrow()
                         .get(&(client_id, request))
-                        .map(|pending| pending.request)
+                        .map(|pending| (pending.realm, pending.request))
                 });
-            let Some(request) = target else {
+            let Some((realm, request)) = target else {
                 return;
             };
             queue_a_database_task(
                 vm,
+                realm,
                 create_function(
                     vm,
                     (request, NoCells((old_version, new_version))),
@@ -735,6 +741,7 @@ pub(crate) fn handle_event(vm: &Vm, client_id: u64, event: Event) {
             };
             queue_a_database_task(
                 vm,
+                entry.realm(),
                 create_function(
                     vm,
                     (entry, NoCells((client_id, connection, old_version, new_version))),
@@ -815,6 +822,7 @@ pub(crate) fn handle_event(vm: &Vm, client_id: u64, event: Event) {
             // NB: The backend closed the connection already, so the agent only runs the steps for script.
             queue_a_database_task(
                 vm,
+                entry.realm(),
                 create_function(vm, entry, |vm, &entry, ()| {
                     crate::indexed_db::internal::algorithms::close_a_database_connection(vm, entry, None, true);
                 }),

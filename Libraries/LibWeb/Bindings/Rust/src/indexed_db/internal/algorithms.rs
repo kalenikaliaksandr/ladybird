@@ -25,7 +25,7 @@ use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{
     Interface, Ref, implementation_if, implementation_of, with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::TaskSource;
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
@@ -44,7 +44,7 @@ use crate::indexed_db::idb_request::{AnyIDBRequest, IDBRequest, IDBRequestSource
 use crate::indexed_db::idb_transaction::{IDBTransaction, IDBTransactionMode, TransactionState};
 use crate::indexed_db::idb_version_change_event::{IDBVersionChangeEvent, IDBVersionChangeEventInit};
 use crate::indexed_db::internal::function::{
-    Conversion, Function, FunctionWith, NoCells, convert_result, create_function, create_function_with,
+    Conversion, Function, FunctionWith, NoCells, call_function, convert_result, create_function, create_function_with,
 };
 use crate::indexed_db::internal::index::IndexRef;
 use crate::indexed_db::internal::key::{Key, KeyType};
@@ -361,7 +361,7 @@ pub(crate) fn close_a_database_connection(
                 }
 
                 if let Some(on_complete) = on_complete {
-                    queue_a_database_task(vm, on_complete);
+                    queue_a_database_task(vm, connection.realm(), on_complete);
                 }
             },
         ),
@@ -419,6 +419,7 @@ pub(crate) fn upgrade_a_database(
     // 10. Queue a database task to run these steps:
     queue_a_database_task(
         vm,
+        realm,
         create_function(
             vm,
             (
@@ -527,7 +528,7 @@ pub(crate) fn delete_a_database(
         return;
     };
     // NB: The backend queues and deletes the database; the agent fires the events in steps 6 and 8.
-    remote::delete_a_database(vm, client_id, &name, request, on_complete);
+    remote::delete_a_database(vm, realm, client_id, &name, request, on_complete);
 }
 
 // https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
@@ -623,6 +624,7 @@ pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, err
         request.set_processed(true);
         queue_a_database_task(
             vm,
+            transaction.realm(),
             create_function(vm, request, |vm, &request, ()| {
                 // 6.1. Set request’s done flag to true.
                 request.set_done(true);
@@ -651,6 +653,7 @@ pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, err
     // 7. Queue a database task to run these steps:
     queue_a_database_task(
         vm,
+        transaction.realm(),
         create_function(vm, transaction, |vm, &transaction, ()| {
             // 7.1. If transaction is an upgrade transaction, then set transaction’s connection’s associated database’s
             //      upgrade transaction to null.
@@ -903,6 +906,7 @@ pub(crate) fn commit_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>) {
                     // 2.5. Queue a database task to run these steps:
                     queue_a_database_task(
                         vm,
+                        transaction.realm(),
                         create_function(vm, transaction, |vm, &transaction, ()| {
                             // NB: An abort that came after the backend committed already finished the transaction and
                             //     fired its abort event, so it gets no complete event too.
@@ -1437,6 +1441,7 @@ pub(crate) fn asynchronously_execute_a_remote_request(
                 // 5.6. Queue a database task to run these steps:
                 queue_a_database_task(
                     vm,
+                    transaction.realm(),
                     create_function(
                         vm,
                         (request, result, transaction),
@@ -1682,6 +1687,7 @@ pub(crate) fn queue_the_creation_of_an_index(vm: &Vm, handle: Ref<IDBObjectStore
 
                             queue_a_database_task(
                                 vm,
+                                transaction.realm(),
                                 create_function(vm, (transaction, request), |vm, &(transaction, request), ()| {
                                     if request.aborted() {
                                         return;
@@ -1718,6 +1724,7 @@ fn abort_after_queued_events(
     transaction.request_list().clear_on_all_processed();
     queue_a_database_task(
         vm,
+        transaction.realm(),
         create_function(
             vm,
             (transaction, request, error),
@@ -1801,9 +1808,15 @@ pub(crate) enum RecordKind {
 }
 
 // https://w3c.github.io/IndexedDB/#queue-a-database-task
-pub(crate) fn queue_a_database_task(_: &Vm, steps: Function) {
+pub(crate) fn queue_a_database_task(vm: &Vm, realm: Gc<Realm>, steps: Function) {
     // To queue a database task, perform queue a task on the database access task source.
-    steps.queue_a_task(TaskSource::DatabaseAccess);
+    queue_a_global_task(
+        vm,
+        realm.global_object(),
+        TaskSource::DatabaseAccess,
+        steps,
+        call_function,
+    );
 }
 
 // https://w3c.github.io/IndexedDB/#cleanup-indexed-database-transactions

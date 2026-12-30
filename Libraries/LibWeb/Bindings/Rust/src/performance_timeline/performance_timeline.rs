@@ -22,7 +22,7 @@ use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{
     Ref, realm_is_window, report_an_exception_to_global_object, with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::{TaskSource, queue_a_global_task, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::Event;
@@ -453,11 +453,17 @@ impl PerformanceTimeline {
             self.resource_timing_buffer_full_event_pending.set(true);
 
             // b. Queue a task on the performance timeline task source to run fire a buffer full event.
-            queue_a_task(vm, TaskSource::PerformanceTimeline, self.realm, |vm, realm| {
-                with_temporary_execution_context_and_callbacks(realm, || {
-                    Self::of(vm, realm).fire_resource_timing_buffer_full_event(vm);
-                });
-            });
+            queue_a_global_task(
+                vm,
+                self.realm.global_object(),
+                TaskSource::PerformanceTimeline,
+                self.realm,
+                |vm, realm| {
+                    with_temporary_execution_context_and_callbacks(realm, || {
+                        Self::of(vm, realm).fire_resource_timing_buffer_full_event(vm);
+                    });
+                },
+            );
         }
 
         // 3. Add new entry to the resource timing secondary buffer.

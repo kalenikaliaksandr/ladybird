@@ -98,6 +98,7 @@ impl IDBFactory {
                 // 3. Queue a database task to run these steps:
                 queue_a_database_task(
                     vm,
+                    realm,
                     create_function(vm, (realm, request, result), |vm, &(realm, request, ref result), ()| {
                         match result {
                             // 1. If result is an error, then:
@@ -200,7 +201,7 @@ impl IDBFactory {
             storage_key,
             name,
             AnyIDBRequest::IDBOpenDBRequest(request),
-            create_function_with(vm, request, |vm, &request, result: DeleteResult| {
+            create_function_with(vm, (realm, request), |vm, &(realm, request), result: DeleteResult| {
                 // 2. Set request’s processed flag to true.
                 let request = AnyIDBRequest::IDBOpenDBRequest(request);
                 request.set_processed(true);
@@ -208,6 +209,7 @@ impl IDBFactory {
                 // 3. Queue a database task to run these steps:
                 queue_a_database_task(
                     vm,
+                    realm,
                     create_function(vm, (request, result), |vm, &(request, ref result), ()| {
                         match result {
                             // 1. If result is an error, set request’s error to result, set request’s done flag to true, and fire an event
@@ -276,6 +278,7 @@ impl IDBFactory {
                     // 4.4. Queue a database task to resolve p with result.
                     queue_a_database_task(
                         vm,
+                        realm,
                         create_function(
                             vm,
                             (realm, promise, NoCells(databases)),

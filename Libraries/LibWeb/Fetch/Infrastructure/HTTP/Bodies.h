@@ -71,7 +71,7 @@ public:
 
     [[nodiscard]] Optional<SniffBytes> sniff_bytes_if_available() const;
     // A waiter runs at once if the resource header is available, and otherwise once, from a networking task.
-    void wait_for_sniff_bytes(SniffBytesCallback on_ready);
+    void wait_for_sniff_bytes(DOM::Document& document, SniffBytesCallback on_ready);
 
     [[nodiscard]] GC::Ref<Body> clone(HTML::EnvironmentSettingsObject&);
 
@@ -95,7 +95,7 @@ private:
 
     Body(GC::Ref<Streams::ReadableStream>, FetchBody, ResourceHeader);
 
-    void did_read_resource_header(Core::ImmutableBytes, SniffOutcome);
+    void did_read_resource_header(DOM::Document& document, Core::ImmutableBytes, SniffOutcome);
 
     // https://fetch.spec.whatwg.org/#concept-body-stream
     // A stream (a ReadableStream object).

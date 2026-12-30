@@ -22,7 +22,7 @@ use super::rtc_rtp_script_transform::{RTCRtpScriptTransform, RTCRtpSenderTransfo
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
 };
-use crate::bindings::promise::{TaskSource, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::{BrandedCallContext, StoredPromise, Value};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::media_capture::media_stream::MediaStream;
@@ -300,30 +300,36 @@ impl RTCRtpSender {
             promise,
             encodings: parameters.encodings,
         };
-        queue_a_task(cx.vm(), TaskSource::Networking, steps, |vm, steps| {
-            let sender = steps.sender;
-            // NB: Resolving the promise needs a running execution context, which tasks do not come with.
-            with_temporary_execution_context(sender.connection.realm(), || {
-                // 8.1. If the media stack is successfully configured with parameters, queue a task to run the following steps:
-                //   8.1.1. Set sender.[[LastReturnedParameters]] to null.
-                sender.last_returned_parameters.replace(None);
+        queue_a_global_task(
+            cx.vm(),
+            this.connection.realm().global_object(),
+            TaskSource::Networking,
+            steps,
+            |vm, steps| {
+                let sender = steps.sender;
+                // NB: Resolving the promise needs a running execution context, which tasks do not come with.
+                with_temporary_execution_context(sender.connection.realm(), || {
+                    // 8.1. If the media stack is successfully configured with parameters, queue a task to run the following steps:
+                    //   8.1.1. Set sender.[[LastReturnedParameters]] to null.
+                    sender.last_returned_parameters.replace(None);
 
-                //   8.1.2. Set sender.[[SendEncodings]] to parameters.encodings.
-                sender.send_encodings.replace(steps.encodings);
+                    //   8.1.2. Set sender.[[SendEncodings]] to parameters.encodings.
+                    sender.send_encodings.replace(steps.encodings);
 
-                //   8.1.3. Resolve p with undefined.
-                steps.promise.resolve(vm, Value::UNDEFINED);
+                    //   8.1.3. Resolve p with undefined.
+                    steps.promise.resolve(vm, Value::UNDEFINED);
 
-                // 8.2. If any error occurred while configuring the media stack, queue a task to run the following steps:
-                //   8.2.1. If an error occurred due to hardware resources not being available, reject p with a newly
-                //          created RTCError whose errorDetail is set to "hardware-encoder-not-available" and abort
-                //          these steps.
-                //   8.2.2. If an error occurred due to a hardware encoder not supporting parameters, reject p with a
-                //          newly created RTCError whose errorDetail is set to "hardware-encoder-error" and abort these
-                //          steps.
-                //   8.2.3. For all other errors, reject p with a newly created OperationError.
-            });
-        });
+                    // 8.2. If any error occurred while configuring the media stack, queue a task to run the following steps:
+                    //   8.2.1. If an error occurred due to hardware resources not being available, reject p with a newly
+                    //          created RTCError whose errorDetail is set to "hardware-encoder-not-available" and abort
+                    //          these steps.
+                    //   8.2.2. If an error occurred due to a hardware encoder not supporting parameters, reject p with a
+                    //          newly created RTCError whose errorDetail is set to "hardware-encoder-error" and abort these
+                    //          steps.
+                    //   8.2.3. For all other errors, reject p with a newly created OperationError.
+                });
+            },
+        );
 
         // 9. Return p.
         Ok(())
@@ -373,9 +379,15 @@ impl RTCRtpSender {
         this.last_returned_parameters.replace(Some(result.clone()));
 
         // 5. Queue a task that sets sender.[[LastReturnedParameters]] to null.
-        queue_a_task(cx.vm(), TaskSource::Networking, *this, |_, sender| {
-            sender.last_returned_parameters.replace(None);
-        });
+        queue_a_global_task(
+            cx.vm(),
+            this.connection.realm().global_object(),
+            TaskSource::Networking,
+            *this,
+            |_, sender| {
+                sender.last_returned_parameters.replace(None);
+            },
+        );
 
         // 6. Return result.
         Ok(result)

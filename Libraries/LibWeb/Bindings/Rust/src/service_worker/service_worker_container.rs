@@ -30,7 +30,7 @@ use crate::bindings::interface::{
     Interface, Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
 };
-use crate::bindings::promise::{TaskSource, queue_a_global_task, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task, queue_a_global_task_with_discard_steps, queue_a_task};
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
@@ -699,38 +699,48 @@ pub(crate) fn service_worker_job_settled(vm: &Vm, request: PendingRequestRef, re
 
     // 1. If job's client is not null, queue a task, on job's client's responsible event loop using the DOM
     //    manipulation task source, to run the following substeps:
-    queue_a_task(vm, TaskSource::DOMManipulation, settlement, |vm, settlement| {
-        let realm = settlement.promise.realm();
-        with_temporary_execution_context_and_callbacks(realm, || match &settlement.result {
-            ServiceWorkerJobResult::Registration(registration) => {
-                // 1. Let convertedValue be null.
-                // 2. If job's job type is either register or update, set convertedValue to the result of getting
-                //    the service worker registration object that represents value in job's client.
-                let converted_value = get_the_service_worker_registration_object(vm, realm, registration);
+    // NB: The promise of a window that is closed settles as well, as script of another window may wait for it.
+    queue_a_global_task_with_discard_steps(
+        vm,
+        promise.realm().global_object(),
+        TaskSource::DOMManipulation,
+        settlement,
+        settle_job_promise,
+        |vm, settlement| queue_a_task(vm, TaskSource::DOMManipulation, settlement, settle_job_promise),
+    );
+}
 
-                // 4. Resolve job's job promise with convertedValue.
-                with_call_context(vm, realm, |cx| {
-                    settlement
-                        .promise
-                        .resolve(vm, Value::from_object(wrap(cx, converted_value)));
-                });
-            }
-            ServiceWorkerJobResult::Boolean(value) => {
-                // 3. Else, set convertedValue to value, in job's client's Realm.
-                // 4. Resolve job's job promise with convertedValue.
-                settlement.promise.resolve(vm, Value::from_bool(*value));
-            }
-            // 1. If job's client is not null, queue a task, on job's client's responsible event loop using the DOM
-            //    manipulation task source, to reject job's job promise with a new exception with errorData, in job's
-            //    client's Realm.
-            ServiceWorkerJobResult::TypeError => settlement
-                .promise
-                .reject_with_exception(vm, Exception::type_error("Service worker registration failed")),
-            ServiceWorkerJobResult::SecurityError => settlement.promise.reject_with_exception(
-                vm,
-                Exception::dom("SecurityError", "Service worker registration is not allowed"),
-            ),
-        });
+fn settle_job_promise(vm: &Vm, settlement: Gc<EmbedderCell<JobSettlement>>) {
+    let realm = settlement.promise.realm();
+    with_temporary_execution_context_and_callbacks(realm, || match &settlement.result {
+        ServiceWorkerJobResult::Registration(registration) => {
+            // 1. Let convertedValue be null.
+            // 2. If job's job type is either register or update, set convertedValue to the result of getting
+            //    the service worker registration object that represents value in job's client.
+            let converted_value = get_the_service_worker_registration_object(vm, realm, registration);
+
+            // 4. Resolve job's job promise with convertedValue.
+            with_call_context(vm, realm, |cx| {
+                settlement
+                    .promise
+                    .resolve(vm, Value::from_object(wrap(cx, converted_value)));
+            });
+        }
+        ServiceWorkerJobResult::Boolean(value) => {
+            // 3. Else, set convertedValue to value, in job's client's Realm.
+            // 4. Resolve job's job promise with convertedValue.
+            settlement.promise.resolve(vm, Value::from_bool(*value));
+        }
+        // 1. If job's client is not null, queue a task, on job's client's responsible event loop using the DOM
+        //    manipulation task source, to reject job's job promise with a new exception with errorData, in job's
+        //    client's Realm.
+        ServiceWorkerJobResult::TypeError => settlement
+            .promise
+            .reject_with_exception(vm, Exception::type_error("Service worker registration failed")),
+        ServiceWorkerJobResult::SecurityError => settlement.promise.reject_with_exception(
+            vm,
+            Exception::dom("SecurityError", "Service worker registration is not allowed"),
+        ),
     });
 }
 

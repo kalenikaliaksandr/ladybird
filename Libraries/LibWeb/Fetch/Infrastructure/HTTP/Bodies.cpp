@@ -6,6 +6,7 @@
  */
 
 #include <LibGC/Heap.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/IncrementalReadLoopReadRequest.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
@@ -22,7 +23,7 @@ extern "C" {
 // Called by Bindings/Rust/src/fetch/infrastructure/http/bodies.rs.
 bool web_fetch_body_length(Body*, u64* out_length);
 void web_fetch_body_sniff_bytes(Body const*, ReadonlyBytes& out_bytes);
-void web_fetch_body_wait_for_sniff_bytes(Body*, GC::Cell&, void (*steps)(GC::Cell*));
+void web_fetch_body_wait_for_sniff_bytes(Body*, DOM::Document&, GC::Cell&, void (*steps)(GC::Cell*));
 Streams::ReadableStream* web_fetch_body_stream(Body*);
 Body* web_fetch_body_create(Streams::ReadableStream*, FileAPI::Blob* blob_source, ReadonlyBytes const* byte_sequence_source, bool has_length, u64 length);
 
@@ -77,7 +78,7 @@ Optional<Body::SniffBytes> Body::sniff_bytes_if_available() const
     return {};
 }
 
-void Body::wait_for_sniff_bytes(SniffBytesCallback on_ready)
+void Body::wait_for_sniff_bytes(DOM::Document& document, SniffBytesCallback on_ready)
 {
     if (auto sniff_bytes = sniff_bytes_if_available(); sniff_bytes.has_value()) {
         on_ready->function()(sniff_bytes.value());
@@ -92,12 +93,12 @@ void Body::wait_for_sniff_bytes(SniffBytesCallback on_ready)
         return;
     auto reader = unread->reader;
     m_resource_header = ReadingResourceHeader {};
-    reader->function()(GC::create_function(heap(), GC::captures(*this), [](Body& body, Core::ImmutableBytes bytes, SniffOutcome outcome) {
-        body.did_read_resource_header(move(bytes), outcome);
+    reader->function()(GC::create_function(heap(), GC::captures(*this, document), [](Body& body, DOM::Document& document, Core::ImmutableBytes bytes, SniffOutcome outcome) {
+        body.did_read_resource_header(document, move(bytes), outcome);
     }));
 }
 
-void Body::did_read_resource_header(Core::ImmutableBytes bytes, SniffOutcome outcome)
+void Body::did_read_resource_header(DOM::Document& document, Core::ImmutableBytes bytes, SniffOutcome outcome)
 {
     VERIFY(m_resource_header.has<ReadingResourceHeader>());
     m_resource_header = ReadResourceHeader { move(bytes), outcome };
@@ -106,7 +107,7 @@ void Body::did_read_resource_header(Core::ImmutableBytes bytes, SniffOutcome out
         auto callback = exchange(body.m_sniff_bytes_callback, nullptr);
         callback->function()(*body.sniff_bytes_if_available());
     });
-    HTML::queue_a_task(HTML::Task::Source::Networking, HTML::current_event_loop(), nullptr, steps);
+    HTML::queue_a_task(HTML::Task::Source::Networking, HTML::current_event_loop(), &document, steps);
 }
 
 // https://fetch.spec.whatwg.org/#concept-body-clone

@@ -13,7 +13,7 @@ use super::file_system_entry::{EntryType, FileSystemEntry};
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
-use crate::bindings::promise::{TaskSource, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::file_api::blob::{BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
@@ -61,8 +61,9 @@ impl FileSystemFileEntry {
         let file = self.file;
 
         //    4. Queue a task to invoke successCallback with « a new File object representing item » and "report".
-        queue_a_task(
+        queue_a_global_task(
             cx.vm(),
+            self.relevant_realm().expect("a file entry has a realm").global_object(),
             TaskSource::Unspecified,
             (success_callback, file),
             |vm, (success_callback, file)| {

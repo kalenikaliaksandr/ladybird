@@ -30,7 +30,7 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, Wrapped, allocate, cell_into_abi, wrap};
-use crate::bindings::promise::{TaskSource, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task, queue_a_global_task_with_discard_steps};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
@@ -493,28 +493,35 @@ impl WebSocket {
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     fn on_open(this: Ref<Self>, vm: &Vm) {
         // When the WebSocket connection is established, the user agent must queue a task to run these steps:
-        queue_a_task(vm, TaskSource::WebSocket, this, |_, this| {
-            // AD-HOC: Matching other engines, do not fire an open event if close() was called before this task ran.
-            if this.ready_state.get() != ReadyState::Connecting {
-                return;
-            }
+        queue_a_global_task(
+            vm,
+            this.realm.global_object(),
+            TaskSource::WebSocket,
+            this,
+            |_, this| {
+                // AD-HOC: Matching other engines, do not fire an open event if close() was called before this task ran.
+                if this.ready_state.get() != ReadyState::Connecting {
+                    return;
+                }
 
-            // 1. Change the ready state to OPEN (1).
-            this.set_ready_state(ReadyState::Open);
+                // 1. Change the ready state to OPEN (1).
+                this.set_ready_state(ReadyState::Open);
 
-            // 2. Change the extensions attribute's value to the extensions in use, if it is not the null value. [WSP]
-            // 3. Change the protocol attribute's value to the subprotocol in use, if it is not the null value. [WSP]
-            // 4. Fire an event named open at the WebSocket object.
-            this.dispatch_simple_event("open");
-        });
+                // 2. Change the extensions attribute's value to the extensions in use, if it is not the null value. [WSP]
+                // 3. Change the protocol attribute's value to the subprotocol in use, if it is not the null value. [WSP]
+                // 4. Fire an event named open at the WebSocket object.
+                this.dispatch_simple_event("open");
+            },
+        );
     }
 
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     fn on_message(this: Ref<Self>, vm: &Vm, message: Vec<u8>, is_text: bool) {
         // When a WebSocket message has been received with type type and data data, the user agent must queue a task
         // to follow these steps:
-        queue_a_task(
+        queue_a_global_task(
             vm,
+            this.realm.global_object(),
             TaskSource::WebSocket,
             (
                 this,
@@ -567,8 +574,9 @@ impl WebSocket {
 
     fn on_message_bytes_transmitted(this: Ref<Self>, vm: &Vm, byte_count: u64) {
         // Applied in a task of its own, so that bufferedAmount never changes while a task runs.
-        queue_a_task(
+        queue_a_global_task(
             vm,
+            this.realm.global_object(),
             TaskSource::WebSocket,
             (this, TransmittedBytes(byte_count)),
             |_, (this, TransmittedBytes(byte_count))| {
@@ -584,35 +592,50 @@ impl WebSocket {
         // When the WebSocket closing handshake is started, the user agent must queue a task to change the ready state
         // to CLOSING (2). (If the close() method was called, the ready state will already be set to CLOSING (2) when
         // this task runs.) [WSP]
-        queue_a_task(vm, TaskSource::WebSocket, this, |_, this| {
-            // AD-HOC: Matching other engines, a WebSocket that an error event has already closed stays CLOSED.
-            if this.ready_state.get() == ReadyState::Closed {
-                return;
-            }
-            this.set_ready_state(ReadyState::Closing);
-        });
+        queue_a_global_task(
+            vm,
+            this.realm.global_object(),
+            TaskSource::WebSocket,
+            this,
+            |_, this| {
+                // AD-HOC: Matching other engines, a WebSocket that an error event has already closed stays CLOSED.
+                if this.ready_state.get() == ReadyState::Closed {
+                    return;
+                }
+                this.set_ready_state(ReadyState::Closing);
+            },
+        );
     }
 
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     fn on_error(this: Ref<Self>, vm: &Vm) {
         // When the WebSocket connection is closed, possibly cleanly, the user agent must queue a task to run the
         // following substeps:
-        queue_a_task(vm, TaskSource::WebSocket, this, |_, this| {
-            // 1. Change the ready state to CLOSED (3).
-            this.set_ready_state(ReadyState::Closed);
+        // NB: Another document may still hold the WebSocket of a document that is destroyed.
+        queue_a_global_task_with_discard_steps(
+            vm,
+            this.realm.global_object(),
+            TaskSource::WebSocket,
+            this,
+            |_, this| {
+                // 1. Change the ready state to CLOSED (3).
+                this.set_ready_state(ReadyState::Closed);
 
-            // 2. If the user agent was required to fail the WebSocket connection, or if the WebSocket connection was
-            //    closed after being flagged as full, fire an event named error at the WebSocket object. [WSP]
-            this.dispatch_simple_event("error");
-        });
+                // 2. If the user agent was required to fail the WebSocket connection, or if the WebSocket connection was
+                //    closed after being flagged as full, fire an event named error at the WebSocket object. [WSP]
+                this.dispatch_simple_event("error");
+            },
+            |_, this| this.set_ready_state(ReadyState::Closed),
+        );
     }
 
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     fn on_close(this: Ref<Self>, vm: &Vm, code: u16, reason: Utf16String, was_clean: bool) {
         // When the WebSocket connection is closed, possibly cleanly, the user agent must queue a task to run the
         // following substeps:
-        queue_a_task(
+        queue_a_global_task_with_discard_steps(
             vm,
+            this.realm.global_object(),
             TaskSource::WebSocket,
             (
                 this,
@@ -648,6 +671,7 @@ impl WebSocket {
                 );
                 this.event_target.dispatch_event(event);
             },
+            |_, (this, _)| this.set_ready_state(ReadyState::Closed),
         );
     }
 

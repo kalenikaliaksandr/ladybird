@@ -31,7 +31,7 @@ use crate::bindings::interface::{
     Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::{TaskSource, get_promise_for_wait_for_all, queue_a_task};
+use crate::bindings::promise::{TaskSource, get_promise_for_wait_for_all, queue_a_global_task};
 use crate::bindings::setlike::with_context_of_set;
 use crate::bindings::setlike::{Setlike, WorldEntries};
 use crate::bindings::world::with_call_context;
@@ -664,11 +664,17 @@ impl FontFaceSet {
         }
 
         // 4. Queue a task to fire a font load event named loading at font face set.
-        queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
-            with_temporary_execution_context_and_callbacks(this.realm, || {
-                this.fire_a_font_load_event(vm, "loading", &MarkedVec::new(vm));
-            });
-        });
+        queue_a_global_task(
+            vm,
+            self.realm.global_object(),
+            TaskSource::FontLoading,
+            self.this(),
+            |vm, this| {
+                with_temporary_execution_context_and_callbacks(this.realm, || {
+                    this.fire_a_font_load_event(vm, "loading", &MarkedVec::new(vm));
+                });
+            },
+        );
     }
 
     /// Called when the document may have stopped being pending, other than in a rendering update.
@@ -683,11 +689,17 @@ impl FontFaceSet {
     }
 
     fn queue_a_task_to_switch_to_loaded(&self, vm: &Vm) {
-        queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
-            if this.is_waiting_to_switch_to_loaded() {
-                this.switch_to_loaded(vm);
-            }
-        });
+        queue_a_global_task(
+            vm,
+            self.realm.global_object(),
+            TaskSource::FontLoading,
+            self.this(),
+            |vm, this| {
+                if this.is_waiting_to_switch_to_loaded() {
+                    this.switch_to_loaded(vm);
+                }
+            },
+        );
     }
 
     // https://drafts.csswg.org/css-font-loading/#switch-the-fontfaceset-to-loaded
@@ -723,24 +735,30 @@ impl FontFaceSet {
             }
 
             // 5. Queue a task to perform the following steps synchronously:
-            queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
-                with_temporary_execution_context_and_callbacks(this.realm, || {
-                    // 1. Let loaded fonts be the (possibly empty) contents of font face set’s [[LoadedFonts]] slot.
-                    // 2. Let failed fonts be the (possibly empty) contents of font face set’s [[FailedFonts]] slot.
-                    // 3. Reset the [[LoadedFonts]] and [[FailedFonts]] slots to empty lists.
-                    let loaded_fonts = take_font_faces(vm, &this.loaded_fonts);
-                    let failed_fonts = take_font_faces(vm, &this.failed_fonts);
+            queue_a_global_task(
+                vm,
+                self.realm.global_object(),
+                TaskSource::FontLoading,
+                self.this(),
+                |vm, this| {
+                    with_temporary_execution_context_and_callbacks(this.realm, || {
+                        // 1. Let loaded fonts be the (possibly empty) contents of font face set’s [[LoadedFonts]] slot.
+                        // 2. Let failed fonts be the (possibly empty) contents of font face set’s [[FailedFonts]] slot.
+                        // 3. Reset the [[LoadedFonts]] and [[FailedFonts]] slots to empty lists.
+                        let loaded_fonts = take_font_faces(vm, &this.loaded_fonts);
+                        let failed_fonts = take_font_faces(vm, &this.failed_fonts);
 
-                    // 4. Fire a font load event named loadingdone at font face set with loaded fonts.
-                    this.fire_a_font_load_event(vm, "loadingdone", &loaded_fonts);
+                        // 4. Fire a font load event named loadingdone at font face set with loaded fonts.
+                        this.fire_a_font_load_event(vm, "loadingdone", &loaded_fonts);
 
-                    // 5. If font face set’s failed fonts is non-empty, fire a font load event named loadingerror at font
-                    //    face set with failed fonts.
-                    if !failed_fonts.is_empty() {
-                        this.fire_a_font_load_event(vm, "loadingerror", &failed_fonts);
-                    }
-                });
-            });
+                        // 5. If font face set’s failed fonts is non-empty, fire a font load event named loadingerror at font
+                        //    face set with failed fonts.
+                        if !failed_fonts.is_empty() {
+                            this.fire_a_font_load_event(vm, "loadingerror", &failed_fonts);
+                        }
+                    });
+                },
+            );
         });
     }
 }

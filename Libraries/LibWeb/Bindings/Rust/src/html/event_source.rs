@@ -25,7 +25,7 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
-use crate::bindings::promise::{TaskSource, queue_a_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::Event;
@@ -487,12 +487,18 @@ impl EventSource {
         // When a user agent is to announce the connection, the user agent must queue a task which, if the readyState attribute
         // is set to a value other than CLOSED, sets the readyState attribute to OPEN and fires an event named open at the
         // EventSource object.
-        queue_a_task(vm, TaskSource::RemoteEvent, this, |_, this| {
-            if this.ready_state.get() != ReadyState::Closed {
-                this.set_ready_state(ReadyState::Open);
-                this.event_target.dispatch_event(this.create_associated_event("open"));
-            }
-        });
+        queue_a_global_task(
+            vm,
+            this.realm.global_object(),
+            TaskSource::RemoteEvent,
+            this,
+            |_, this| {
+                if this.ready_state.get() != ReadyState::Closed {
+                    this.set_ready_state(ReadyState::Open);
+                    this.event_target.dispatch_event(this.create_associated_event("open"));
+                }
+            },
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#reestablish-the-connection
@@ -506,24 +512,30 @@ impl EventSource {
             .set(Some(Instant::now() + this.reconnection_time.get()));
 
         // 1. Queue a task to run the following steps:
-        queue_a_task(vm, TaskSource::RemoteEvent, this, |vm, this| {
-            // 1. If the readyState attribute is set to CLOSED, abort the task.
-            if this.ready_state.get() == ReadyState::Closed {
-                return;
-            }
+        queue_a_global_task(
+            vm,
+            this.realm.global_object(),
+            TaskSource::RemoteEvent,
+            this,
+            |vm, this| {
+                // 1. If the readyState attribute is set to CLOSED, abort the task.
+                if this.ready_state.get() == ReadyState::Closed {
+                    return;
+                }
 
-            // 2. Set the readyState attribute to CONNECTING.
-            this.set_ready_state(ReadyState::Connecting);
+                // 2. Set the readyState attribute to CONNECTING.
+                this.set_ready_state(ReadyState::Connecting);
 
-            // 3. Fire an event named error at the EventSource object.
-            this.event_target.dispatch_event(this.create_associated_event("error"));
+                // 3. Fire an event named error at the EventSource object.
+                this.event_target.dispatch_event(this.create_associated_event("error"));
 
-            // NB: Step 4 waits for this task to finish, and an error event handler can spin a nested event loop. So the
-            //     timer for the rest of the delay of step 2 starts only once this task has finished.
-            if this.ready_state.get() != ReadyState::Closed {
-                Self::start_the_reconnection_timer(this, vm);
-            }
-        });
+                // NB: Step 4 waits for this task to finish, and an error event handler can spin a nested event loop. So the
+                //     timer for the rest of the delay of step 2 starts only once this task has finished.
+                if this.ready_state.get() != ReadyState::Closed {
+                    Self::start_the_reconnection_timer(this, vm);
+                }
+            },
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#reestablish-the-connection
@@ -548,12 +560,18 @@ impl EventSource {
         // When a user agent is to fail the connection, the user agent must queue a task which, if the readyState attribute
         // is set to a value other than CLOSED, sets the readyState attribute to CLOSED and fires an event named error at the
         // EventSource object. Once the user agent has failed the connection, it does not attempt to reconnect.
-        queue_a_task(vm, TaskSource::RemoteEvent, this, |_, this| {
-            if this.ready_state.get() != ReadyState::Closed {
-                this.set_ready_state(ReadyState::Closed);
-                this.event_target.dispatch_event(this.create_associated_event("error"));
-            }
-        });
+        queue_a_global_task(
+            vm,
+            this.realm.global_object(),
+            TaskSource::RemoteEvent,
+            this,
+            |_, this| {
+                if this.ready_state.get() != ReadyState::Closed {
+                    this.set_ready_state(ReadyState::Closed);
+                    this.event_target.dispatch_event(this.create_associated_event("error"));
+                }
+            },
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
@@ -688,11 +706,17 @@ impl EventSource {
 
         // 8. Queue a task which, if the readyState attribute is set to a value other than CLOSED, dispatches the newly created
         //    event at the EventSource object.
-        queue_a_task(vm, TaskSource::RemoteEvent, (this, event), |_, (this, event)| {
-            if this.ready_state.get() != ReadyState::Closed {
-                this.event_target.dispatch_event(event);
-            }
-        });
+        queue_a_global_task(
+            vm,
+            this.realm.global_object(),
+            TaskSource::RemoteEvent,
+            (this, event),
+            |_, (this, event)| {
+                if this.ready_state.get() != ReadyState::Closed {
+                    this.event_target.dispatch_event(event);
+                }
+            },
+        );
     }
 
     fn create_associated_event(&self, event_name: &str) -> Ref<Event> {
@@ -718,32 +742,38 @@ impl libjs_rust::api::native_steps::OnceSteps for ReconnectEventSource {
         // NB: The timer starts only once that task has run. See step 1.
 
         // 5. Queue a task to run the following steps:
-        queue_a_task(vm, TaskSource::RemoteEvent, this, |_, this| {
-            // 1. If the EventSource object's readyState attribute is not set to CONNECTING, then return.
-            if this.ready_state.get() != ReadyState::Connecting {
-                return;
-            }
+        queue_a_global_task(
+            vm,
+            this.realm.global_object(),
+            TaskSource::RemoteEvent,
+            this,
+            |_, this| {
+                // 1. If the EventSource object's readyState attribute is not set to CONNECTING, then return.
+                if this.ready_state.get() != ReadyState::Connecting {
+                    return;
+                }
 
-            // 2. Let request be the EventSource object's request.
-            let request = this.request.get().expect("The constructor sets the request");
+                // 2. Let request be the EventSource object's request.
+                let request = this.request.get().expect("The constructor sets the request");
 
-            // 3. If the EventSource object's last event ID string is not the empty string, then:
-            let last_event_id = this.last_event_id.borrow();
-            if !last_event_id.is_empty() {
-                // 1. Let lastEventIDValue be the EventSource object's last event ID string, encoded as UTF-8.
-                let last_event_id_value = last_event_id.as_bytes();
-                // 2. Set (`Last-Event-ID`, lastEventIDValue) in request's header list.
-                request.set_header(b"Last-Event-ID", last_event_id_value);
-            }
-            // AD-HOC: Delete the header an earlier reconnection set, as other engines do.
-            else {
-                request.delete_header(b"Last-Event-ID");
-            }
-            drop(last_event_id);
+                // 3. If the EventSource object's last event ID string is not the empty string, then:
+                let last_event_id = this.last_event_id.borrow();
+                if !last_event_id.is_empty() {
+                    // 1. Let lastEventIDValue be the EventSource object's last event ID string, encoded as UTF-8.
+                    let last_event_id_value = last_event_id.as_bytes();
+                    // 2. Set (`Last-Event-ID`, lastEventIDValue) in request's header list.
+                    request.set_header(b"Last-Event-ID", last_event_id_value);
+                }
+                // AD-HOC: Delete the header an earlier reconnection set, as other engines do.
+                else {
+                    request.delete_header(b"Last-Event-ID");
+                }
+                drop(last_event_id);
 
-            // 4. Fetch request and process the response obtained in this fashion, if any, as described earlier in this
-            //    section.
-            EventSource::fetch(this, request);
-        });
+                // 4. Fetch request and process the response obtained in this fashion, if any, as described earlier in this
+                //    section.
+                EventSource::fetch(this, request);
+            },
+        );
     }
 }

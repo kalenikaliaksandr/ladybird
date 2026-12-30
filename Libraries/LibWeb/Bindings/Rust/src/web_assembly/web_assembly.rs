@@ -25,7 +25,7 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::conversions::{BufferSource, UsvString};
 use crate::bindings::interface::{Ref, allocate, to_interface, with_temporary_execution_context_and_callbacks};
-use crate::bindings::promise::{TaskSource, in_parallel, queue_a_task};
+use crate::bindings::promise::{TaskSource, in_parallel, queue_a_global_task_with_discard_steps, queue_a_task};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
@@ -34,7 +34,9 @@ use crate::fetch::response::{Response, is_ok_status};
 use crate::web_assembly::builtins::validate_builtins_and_imported_strings;
 use crate::web_assembly::errors::{WebAssemblyError, error_constructor, throw_webassembly_error};
 use crate::web_assembly::exported_function::exported_function_address;
-use crate::web_assembly::instance::{Instance, instantiate_the_core_of_a_webassembly_module, read_the_imports};
+use crate::web_assembly::instance::{
+    Imports, Instance, instantiate_the_core_of_a_webassembly_module, read_the_imports,
+};
 use crate::web_assembly::module::Module;
 use crate::web_assembly::promise_integration::create_promising_function;
 use crate::web_assembly::tag::Tag;
@@ -130,59 +132,63 @@ fn asynchronously_compile_a_webassembly_module(
             *job.result.borrow_mut() = Some(result);
 
             // 2. Queue a task on taskSource, if provided, to perform the following steps:
-            queue_a_task(vm, task_source, (promise, job), |vm, (promise, job)| {
-                let realm = promise.realm();
-                with_temporary_execution_context_and_callbacks(realm, || {
-                    // 1. If module is error, reject promise with a CompileError exception and return.
-                    let module = match job.result.take().expect("the module is compiled before the task runs") {
-                        Ok(module) => module,
-                        Err(exception) => {
-                            promise.reject(vm, exception);
-                            return;
-                        }
-                    };
-
-                    let options = job.options.take();
-
-                    // 2. Let builtinSetNames be options["builtins"].
-                    let builtin_set_names = options.builtins;
-
-                    // 3. Let importedStringModule be options["importedStringConstants"].
-                    let imported_string_module = options.imported_string_constants;
-
-                    // 4. If validating builtins and imported strings for module with builtinSetNames and importedStringModule is
-                    //    false, reject promise with a CompileError exception.
-                    if !validate_builtins_and_imported_strings(
-                        vm,
-                        &module,
-                        &builtin_set_names,
-                        imported_string_module.as_ref(),
-                    ) {
-                        let throw = throw_webassembly_error(
-                            vm,
-                            realm,
-                            WebAssemblyError::Compile,
-                            "Invalid builtin or imported string",
-                        );
-                        promise.reject(vm, throw.value());
-                    }
-                    // 5. Otherwise,
-                    else {
-                        // 1. Construct a WebAssembly module object from module, bytes, builtinSetNames, importedStringModule, and
-                        //    let moduleObject be the result.
-                        let module_object =
-                            allocate(vm, |_| Module::new(module, builtin_set_names, imported_string_module));
-
-                        // 2. Resolve promise with moduleObject.
-                        promise.resolve(vm, module_object);
-                    }
-                });
-            });
+            // NB: The promise of a frame that is removed settles as well, as script of another frame may wait for it.
+            queue_a_global_task_with_discard_steps(
+                vm,
+                promise.realm().global_object(),
+                task_source,
+                (promise, job),
+                settle_compilation,
+                |vm, compilation| queue_a_task(vm, TaskSource::Unspecified, compilation, settle_compilation),
+            );
         },
     );
 
     // 3. Return promise.
     promise
+}
+
+fn settle_compilation(vm: &Vm, (promise, job): (StoredPromise, Gc<EmbedderCell<CompileJob>>)) {
+    let realm = promise.realm();
+    with_temporary_execution_context_and_callbacks(realm, || {
+        // 1. If module is error, reject promise with a CompileError exception and return.
+        let module = match job.result.take().expect("the module is compiled before the task runs") {
+            Ok(module) => module,
+            Err(exception) => {
+                promise.reject(vm, exception);
+                return;
+            }
+        };
+
+        let options = job.options.take();
+
+        // 2. Let builtinSetNames be options["builtins"].
+        let builtin_set_names = options.builtins;
+
+        // 3. Let importedStringModule be options["importedStringConstants"].
+        let imported_string_module = options.imported_string_constants;
+
+        // 4. If validating builtins and imported strings for module with builtinSetNames and importedStringModule is
+        //    false, reject promise with a CompileError exception.
+        if !validate_builtins_and_imported_strings(vm, &module, &builtin_set_names, imported_string_module.as_ref()) {
+            let throw = throw_webassembly_error(
+                vm,
+                realm,
+                WebAssemblyError::Compile,
+                "Invalid builtin or imported string",
+            );
+            promise.reject(vm, throw.value());
+        }
+        // 5. Otherwise,
+        else {
+            // 1. Construct a WebAssembly module object from module, bytes, builtinSetNames, importedStringModule, and
+            //    let moduleObject be the result.
+            let module_object = allocate(vm, |_| Module::new(module, builtin_set_names, imported_string_module));
+
+            // 2. Resolve promise with moduleObject.
+            promise.resolve(vm, module_object);
+        }
+    });
 }
 
 /// https://webassembly.github.io/spec/js-api/#asynchronously-instantiate-a-webassembly-module
@@ -217,37 +223,45 @@ fn asynchronously_instantiate_a_webassembly_module(
 
     // 6. Run the following steps in parallel:
     //   1. Queue a task to perform the following steps: Note: Implementation-specific work may be performed here.
-    queue_a_task(
+    // NB: As in asynchronously_compile_a_webassembly_module(), the promise of a frame that is removed settles as well.
+    queue_a_global_task_with_discard_steps(
         vm,
+        promise.realm().global_object(),
         TaskSource::Unspecified,
         (promise, module_object, imports),
-        |vm, (promise, module_object, imports)| {
-            let realm = promise.realm();
-            with_temporary_execution_context_and_callbacks(realm, || {
-                let module = module_object.compiled_module().clone();
-
-                // 1. Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
-                //    If this throws an exception, catch it, reject promise with the exception, and terminate these substeps.
-                let instance = match instantiate_the_core_of_a_webassembly_module(vm, &module, &imports) {
-                    Ok(instance) => instance,
-                    Err(throw) => {
-                        promise.reject(vm, throw.value());
-                        return;
-                    }
-                };
-
-                // 2. Let instanceObject be a new Instance.
-                // 3. Initialize instanceObject from module and instance. If this throws an exception, catch it, reject promise with the exception, and terminate these substeps.
-                let instance_object = allocate(vm, |_| Instance::initialize(vm, realm, instance));
-
-                // 4. Resolve promise with instanceObject.
-                promise.resolve(vm, instance_object);
-            });
-        },
+        settle_instantiation,
+        |vm, instantiation| queue_a_task(vm, TaskSource::Unspecified, instantiation, settle_instantiation),
     );
 
     // 7. Return promise.
     promise
+}
+
+fn settle_instantiation(
+    vm: &Vm,
+    (promise, module_object, imports): (StoredPromise, Ref<Module>, Gc<EmbedderCell<Imports>>),
+) {
+    let realm = promise.realm();
+    with_temporary_execution_context_and_callbacks(realm, || {
+        let module = module_object.compiled_module().clone();
+
+        // 1. Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
+        //    If this throws an exception, catch it, reject promise with the exception, and terminate these substeps.
+        let instance = match instantiate_the_core_of_a_webassembly_module(vm, &module, &imports) {
+            Ok(instance) => instance,
+            Err(throw) => {
+                promise.reject(vm, throw.value());
+                return;
+            }
+        };
+
+        // 2. Let instanceObject be a new Instance.
+        // 3. Initialize instanceObject from module and instance. If this throws an exception, catch it, reject promise with the exception, and terminate these substeps.
+        let instance_object = allocate(vm, |_| Instance::initialize(vm, realm, instance));
+
+        // 4. Resolve promise with instanceObject.
+        promise.resolve(vm, instance_object);
+    });
 }
 
 /// https://webassembly.github.io/spec/js-api/#instantiate-a-promise-of-a-module

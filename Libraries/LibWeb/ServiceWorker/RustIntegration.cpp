@@ -57,10 +57,10 @@ void web_service_worker_navigate_client(HTML::EnvironmentSettingsObject* setting
 // Defined on the Rust side.
 void web_rust_service_worker_job_settled(GC::Cell& callback, u8 kind, FfiServiceWorkerRegistrationSnapshot const*, bool boolean);
 void web_rust_service_worker_registration_lookup_finished(GC::Cell& callback, ReadonlySpan<FfiServiceWorkerRegistrationSnapshot>);
-void web_rust_service_worker_registration_state_changed(u64 registration_id, u8 target, FfiServiceWorkerDescriptor const*);
-void web_rust_service_worker_state_changed(FfiServiceWorkerDescriptor const*);
-void web_rust_service_worker_update_found(u64 registration_id);
-void web_rust_service_worker_registration_update_via_cache_changed(u64 registration_id, u8 update_via_cache);
+void web_rust_service_worker_registration_state_changed(HTML::EnvironmentSettingsObject&, u64 registration_id, u8 target, FfiServiceWorkerDescriptor const*);
+void web_rust_service_worker_state_changed(HTML::EnvironmentSettingsObject&, FfiServiceWorkerDescriptor const*);
+void web_rust_service_worker_update_found(HTML::EnvironmentSettingsObject&, u64 registration_id);
+void web_rust_service_worker_registration_update_via_cache_changed(HTML::EnvironmentSettingsObject&, u64 registration_id, u8 update_via_cache);
 void web_rust_service_worker_ready(GC::Cell& callback, FfiServiceWorkerRegistrationSnapshot const*);
 void web_rust_service_worker_message_to_client(HTML::EnvironmentSettingsObject&, FfiServiceWorkerDescriptor const* source, ReadonlyBytes origin, HTML::SerializedTransferRecord* record);
 void web_rust_service_worker_enable_client_message_queue(HTML::EnvironmentSettingsObject&);
@@ -303,47 +303,49 @@ FfiServiceWorkerRegistrationSnapshot snapshot_to_ffi(ServiceWorkerRegistrationSn
     };
 }
 
-// The steps that the Hub asks a process to queue a task for run in the order the process is told of them.
-static void queue_a_task_for_state_change(GC::Ref<GC::Function<void()>> steps)
+// A preceding job settlement can still create an object before the state change reaches its environment.
+static void queue_a_task_for_state_change(GC::Ref<GC::Function<void(HTML::EnvironmentSettingsObject&)>> steps)
 {
-    HTML::queue_a_task(HTML::Task::Source::DOMManipulation, HTML::current_event_loop(), nullptr, steps);
+    HTML::current_event_loop().for_each_related_environment_settings_object([&](auto& settings) {
+        HTML::queue_global_task(HTML::Task::Source::DOMManipulation, settings, GC::create_function(settings.heap(), GC::captures(settings, steps), [](auto& settings, auto& steps) {
+            steps->function()(settings);
+        }));
+    });
 }
 
 void service_worker_registration_state_changed(ServiceWorkerRegistrationId registration_id, ServiceWorkerRegistrationSlot target, Optional<ServiceWorkerDescriptor> source)
 {
-    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id, target, move(source)), [](auto registration_id, auto target, auto const& source) {
+    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id, target, move(source)), [](auto registration_id, auto target, auto const& source, HTML::EnvironmentSettingsObject& settings) {
         String script_url;
         auto worker = descriptor_to_ffi(source, script_url);
-        web_rust_service_worker_registration_state_changed(registration_id, to_underlying(target), &worker);
+        web_rust_service_worker_registration_state_changed(settings, registration_id, to_underlying(target), &worker);
     }));
 }
 
 void service_worker_state_changed(ServiceWorkerDescriptor worker)
 {
-    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(move(worker)), [](auto const& worker) {
+    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(move(worker)), [](auto const& worker, HTML::EnvironmentSettingsObject& settings) {
         // NB: A client's active service worker is the worker, whose state this process only knows from these messages.
-        HTML::current_event_loop().for_each_related_environment_settings_object([&](auto& settings) {
-            if (settings.active_service_worker.has_value() && settings.active_service_worker->id == worker.id)
-                settings.active_service_worker->state = worker.state;
-        });
+        if (settings.active_service_worker.has_value() && settings.active_service_worker->id == worker.id)
+            settings.active_service_worker->state = worker.state;
 
         String script_url;
         auto ffi_worker = descriptor_to_ffi(worker, script_url);
-        web_rust_service_worker_state_changed(&ffi_worker);
+        web_rust_service_worker_state_changed(settings, &ffi_worker);
     }));
 }
 
 void service_worker_update_found(ServiceWorkerRegistrationId registration_id)
 {
-    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id), [](auto registration_id) {
-        web_rust_service_worker_update_found(registration_id);
+    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id), [](auto registration_id, HTML::EnvironmentSettingsObject& settings) {
+        web_rust_service_worker_update_found(settings, registration_id);
     }));
 }
 
 void service_worker_registration_update_via_cache_changed(ServiceWorkerRegistrationId registration_id, ServiceWorkerUpdateViaCache update_via_cache)
 {
-    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id, update_via_cache), [](auto registration_id, auto update_via_cache) {
-        web_rust_service_worker_registration_update_via_cache_changed(registration_id, to_underlying(update_via_cache));
+    queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id, update_via_cache), [](auto registration_id, auto update_via_cache, HTML::EnvironmentSettingsObject& settings) {
+        web_rust_service_worker_registration_update_via_cache_changed(settings, registration_id, to_underlying(update_via_cache));
     }));
 }
 
