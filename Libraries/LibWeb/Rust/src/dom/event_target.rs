@@ -299,11 +299,16 @@ impl RustEventTargetCore {
     }
 
     pub fn has_owner(&self) -> bool {
-        self.owner.get().is_some()
+        self.owner_if_any().is_some()
+    }
+
+    /// None as long as the object that makes the event target has not said that it is its own.
+    pub(super) fn owner_if_any(&self) -> Option<NonNull<c_void>> {
+        self.owner.get()
     }
 
     pub fn owner(&self) -> NonNull<c_void> {
-        self.owner.get().expect("the event target has an owner")
+        self.owner_if_any().expect("the event target has an owner")
     }
 
     pub fn owner_steps(&self) -> &'static EventTargetOwnerSteps {

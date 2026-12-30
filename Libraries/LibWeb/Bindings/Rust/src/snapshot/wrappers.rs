@@ -329,7 +329,8 @@ impl KindByHand for WrapperKind {
         }
         writer.enter_field("event target");
         let event_target = match &subject {
-            Subject::WayFromWindow(_) | Subject::Attribute(_) => event_target_of_object(&object),
+            // NB: The record of the window has those of its objects.
+            Subject::Attribute(_) => event_target_of_object(&object),
             _ => None,
         };
         // SAFETY: The object keeps its event target alive.

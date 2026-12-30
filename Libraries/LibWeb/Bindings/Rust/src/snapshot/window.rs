@@ -13,7 +13,7 @@ use super::groups::GROUPS;
 use super::parts::EventTargetState;
 use super::wrappers::{cell_behind, follow};
 use super::{Field, JsLoader, JsWriter, KindByHand, SnapshotField, Stage, Wire, Writer, after_insertion};
-use super::{Loader, Refusal, Snapshot, leftovers, new_realm_for, nodes, views};
+use super::{Loader, Refusal, Snapshot, leftovers, new_realm_for, page_writer, views};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
@@ -299,8 +299,8 @@ struct OwnedEventTarget {
 fn event_targets_by_owner(vm: &Vm, _: &DeferGc<'_>) -> Vec<(Gc<CellHeader>, *const EventTargetCell)> {
     let mut targets = Vec::new();
     leftovers::for_each_cell(&mut |cell| {
-        if super::is_cpp_cell(cell) || nodes::as_node(cell).is_some() || super::name_of_cell(cell) != "RustEventTarget"
-        {
+        // NB: The class of these cells is one of C++.
+        if !super::is_cpp_cell(cell) || super::name_of_cell(cell) != "RustEventTarget" {
             return;
         }
         let target: *const EventTargetCell = cell.as_ptr().cast();
@@ -326,6 +326,7 @@ fn event_targets_of_window(writer: &mut Writer<'_>) -> Vec<OwnedEventTarget> {
         };
         // SAFETY: The target is live.
         if let Some(state) = EventTargetState::of_target(writer, unsafe { &*target }) {
+            page_writer(writer).event_targets_of_windows.insert(target);
             saved.push(OwnedEventTarget {
                 way: way.iter().map(|attribute| Utf16String::from_utf8(attribute)).collect(),
                 state,

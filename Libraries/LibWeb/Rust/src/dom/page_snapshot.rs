@@ -822,7 +822,7 @@ pub fn owner_of_event_target(cx: impl OnMainThread, target: &EventTargetCell) ->
         return None;
     }
     // SAFETY: The flag says that the event target is one that an object of Rust owns.
-    Some(unsafe { RustEventTargetCore::of(NonNull::from(target.cell()).cast()) }.owner())
+    unsafe { RustEventTargetCore::of(NonNull::from(target.cell()).cast()) }.owner_if_any()
 }
 
 /// The start and the end of a range.

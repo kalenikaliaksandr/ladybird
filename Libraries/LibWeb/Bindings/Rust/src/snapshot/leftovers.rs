@@ -18,7 +18,7 @@ use libjs_rust::api::snapshot::{Class, ClassId, class_of};
 
 use super::groups::GROUPS;
 use super::prelude::*;
-use super::{name_of_cell, new_realm_for, nodes, views};
+use super::{PageWriter, name_of_cell, new_realm_for, nodes, views};
 use crate::bindings::world::on_main_thread;
 use crate::dom::dom_event_listener::DomEventListener;
 use libweb_rust::dom::page_snapshot::SavedEventTarget;
@@ -106,9 +106,12 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
             if owner.is_some_and(|owner| writer.met(owner).is_some()) {
                 return None;
             }
-            // NB: The record of the window has those of its objects.
-            let is_of_window = |owner: &String| views::WAYS_FROM_WINDOW.iter().any(|(class, _)| class == owner);
-            if owner.map(name_of_cell).as_ref().is_some_and(is_of_window) {
+            let page = writer
+                .js()
+                .embedder_state
+                .get::<PageWriter<'static>>()
+                .expect("a page is being written");
+            if page.event_targets_of_windows.contains(&core::ptr::from_ref(target)) {
                 return None;
             }
             let owner = owner.map(name_of_cell);

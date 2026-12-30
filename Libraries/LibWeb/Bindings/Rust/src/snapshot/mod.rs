@@ -46,7 +46,7 @@ mod wrappers;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use libjs_rust::api::snapshot::{self, Context, Embedder, EmbedderDecision, Kept, kind_by_hand};
 pub(crate) use libjs_rust::api::snapshot::{
@@ -54,7 +54,7 @@ pub(crate) use libjs_rust::api::snapshot::{
 };
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, Object, Realm, Vm, wrappable_of};
 use libsnapshot_rust::container;
-use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
@@ -95,6 +95,17 @@ struct PageWindow {
 /// What this module keeps while a page is written.
 pub(crate) struct PageWriter<'a> {
     windows: Deferred<'a, Vec<PageWindow>>,
+    /// Those of objects that a window has one of, which the record of the window has.
+    event_targets_of_windows: HashSet<*const EventTargetCell>,
+}
+
+impl<'a> PageWriter<'a> {
+    fn new(defer_gc: &'a DeferGc<'a>, window: PageWindow) -> Self {
+        Self {
+            windows: defer_gc.cover(vec![window]),
+            event_targets_of_windows: HashSet::new(),
+        }
+    }
 }
 
 impl Context for PageWriter<'static> {
@@ -541,12 +552,13 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
             &|_| new_realm,
             |writer| {
                 let defer_gc = writer.defer_gc();
-                let windows = defer_gc.cover(vec![PageWindow {
+                let window = PageWindow {
                     realm,
                     new_realm,
                     document: Some(document.clone()),
-                }]);
-                writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, PageWriter { windows });
+                };
+                let state = PageWriter::new(defer_gc, window);
+                writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);
                 add_roots_of_window(writer, realm);
                 writer.enter_field("kept alive by a standard");
                 for cell in leftovers::objects_kept_by_standards(defer_gc) {

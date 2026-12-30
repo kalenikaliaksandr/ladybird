@@ -598,12 +598,13 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
             &|_| new_realm,
             |writer| {
                 let defer_gc = writer.defer_gc();
-                let windows = defer_gc.cover(vec![PageWindow {
+                let window = PageWindow {
                     realm,
                     new_realm,
                     document: None,
-                }]);
-                writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, PageWriter { windows });
+                };
+                let state = PageWriter::new(defer_gc, window);
+                writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);
                 writer.enter_field("kept alive by a standard");
                 for cell in leftovers::objects_kept_by_standards(defer_gc) {
                     writer.reference(cell);
