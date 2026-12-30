@@ -30,7 +30,7 @@ mod shorthand;
 use crate::css::css_enums::{keyword, keyword_from_ascii_case_insensitive};
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::display::FfiDisplay;
-pub use declarations::{serialize_a_css_declaration_block, while_keeping_pending_shorthands, written_shorthand_of};
+pub use declarations::{serialize_a_css_declaration_block, while_serializing_without_loss, written_shorthand_of};
 pub use declarations::{shorthand_value, shorthand_value_of_longhands};
 
 use crate::css::style_value::{
@@ -66,6 +66,7 @@ impl SerializationMode {
 
     fn preserves_numeric_value(self) -> bool {
         matches!(self, Self::ResolvedValueForReparse | Self::NormalForReparse)
+            || declarations::is_serializing_without_loss()
     }
 }
 
@@ -73,6 +74,17 @@ pub fn serialize_style_value_to_utf16(value: &StyleValueData) -> Vec<u16> {
     let mut sink = TextSink::new();
     serialize_style_value(&mut sink, value, SerializationMode::Normal);
     sink.into_utf16()
+}
+
+/// The text of the value without loss, if it says more than `text`, the text of the value in the mode.
+pub fn text_without_loss_beyond(
+    text: &ak::Utf16String,
+    value: &StyleValueData,
+    mode: SerializationMode,
+) -> Option<ak::Utf16String> {
+    let mut sink = TextSink::new();
+    while_serializing_without_loss(|| serialize_style_value(&mut sink, value, mode));
+    Some(sink.into_utf16_string()).filter(|text_without_loss| text_without_loss != text)
 }
 
 pub fn serialize_resolved_style_value_to_utf16(value: &StyleValueData) -> Vec<u16> {
@@ -217,6 +229,10 @@ pub fn serialize_a_number(sink: &mut TextSink, value: f64, mode: SerializationMo
 
 /// A number serialized with six fraction digits, for text that is parsed back into the value it came from.
 pub fn serialize_a_number_with_six_fraction_digits(sink: &mut TextSink, value: f64) {
+    if declarations::is_serializing_without_loss() {
+        serialize_a_number(sink, value, SerializationMode::NormalForReparse);
+        return;
+    }
     if value.abs() < 0.000_000_5 {
         sink.push_ascii("0");
         return;
@@ -1834,6 +1850,11 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 return;
             }
 
+            if declarations::is_serializing_without_loss() {
+                serialize_color_as_it_is_held(sink, color_function_payload, descriptor);
+                return;
+            }
+
             if matches!(
                 descriptor.behavior,
                 SerializationBehavior::SrgbLegacy | SerializationBehavior::SrgbModern
@@ -2429,6 +2450,37 @@ fn serialize_srgb_value_with_missing_components(
         serialize_component(sink, channel.data(), 100.0, range, 1.0, "%");
     }
     serialize_alpha(sink);
+    sink.push_ascii(")");
+}
+
+fn serialize_color_as_it_is_held(
+    sink: &mut TextSink,
+    color: &ColorFunctionPayload,
+    descriptor: &crate::css::color_resolution::ColorFunctionDescriptor,
+) {
+    use crate::css::color_resolution::SerializationBehavior;
+    if color.has_name {
+        with_fly_string_units(&color.name, |units| push_units_ascii_lowercased(sink, &units));
+        return;
+    }
+    let is_legacy = color.color_base.color_syntax == crate::css::value_codes::COLOR_SYNTAX_LEGACY;
+    let (opening, separator, alpha_separator) = match descriptor.behavior {
+        SerializationBehavior::ColorFunction => ("color(", " ", " / "),
+        _ if is_legacy => ("", ", ", ", "),
+        _ => ("", " ", " / "),
+    };
+    let mode = SerializationMode::NormalForReparse;
+    sink.push_ascii(opening);
+    sink.push_ascii(descriptor.name);
+    sink.push_ascii(if opening.is_empty() { "(" } else { " " });
+    let channels = [&color.channel_0, &color.channel_1, &color.channel_2];
+    sink.push_separated(channels, separator, |sink, channel| {
+        serialize_style_value(sink, channel.data(), mode);
+    });
+    if let Some(alpha) = color.alpha.optional_data() {
+        sink.push_ascii(alpha_separator);
+        serialize_style_value(sink, alpha, mode);
+    }
     sink.push_ascii(")");
 }
 

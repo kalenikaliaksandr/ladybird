@@ -35,7 +35,9 @@ use crate::css::parser::value_parser::{
     parse_property_value_in_special_context,
 };
 use crate::css::property_metadata::property_id;
-use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
+use crate::css::serialize::{
+    SerializationMode, TextSink, serialize_style_value, text_without_loss_beyond, while_serializing_without_loss,
+};
 use crate::css::style::bridge::{
     FONT_RESOLUTION_FEATURE_INPUT_COUNT, FfiHostHandle, FontResolutionFeatureInput, FontResolutionRequest,
     FontSizeAdjustKind,
@@ -113,6 +115,13 @@ pub fn parse_length(text: &ak::Utf16String) -> Option<(CanvasStyleValue, ak::Utf
     let mut sink = TextSink::new();
     serialize_style_value(&mut sink, length.data(), SerializationMode::Normal);
     Some((length, sink.into_utf16_string()))
+}
+
+/// A text that parse_length() reads the same length from. That of the length alone has rounded numbers.
+pub fn length_text_without_loss(length: &CanvasStyleValue) -> ak::Utf16String {
+    let mut sink = TextSink::new();
+    while_serializing_without_loss(|| serialize_style_value(&mut sink, length.data(), SerializationMode::Normal));
+    sink.into_utf16_string()
 }
 
 /// The metrics of the font of a canvas context, which font-relative lengths resolve against.
@@ -421,6 +430,8 @@ pub struct CanvasFont {
     pub font_size: f64,
     /// What the font attribute returns.
     pub serialized: ak::Utf16String,
+    /// What describes the font, for page snapshots, if the font attribute returns rounded numbers.
+    pub text_without_loss: Option<ak::Utf16String>,
 }
 
 /// The value of the longhand of the shorthand value.
@@ -764,10 +775,12 @@ pub fn resolve_font(
     // 'line-height' component).
     let mut serialized = TextSink::new();
     serialize_style_value(&mut serialized, &resolved_font, SerializationMode::ResolvedValue);
+    let serialized = serialized.into_utf16_string();
     Some(CanvasFont {
         cascade: resolved.cascade,
         font_size: font_size_px,
-        serialized: serialized.into_utf16_string(),
+        text_without_loss: text_without_loss_beyond(&serialized, &resolved_font, SerializationMode::ResolvedValue),
+        serialized,
     })
 }
 

@@ -16,7 +16,7 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use libweb_rust::NativeMediaQueries;
 use libweb_rust::dom::cssom_view::update_layout_for_media_queries_of_a_frame;
-use libweb_rust::media_queries_match_document;
+use libweb_rust::{media_queries_match_document, while_serializing_without_loss};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackInterface;
@@ -206,7 +206,7 @@ impl SavedInterface for MediaQueryList {
         } = self;
         SavedMediaQueryList {
             event_target: event_target.clone(),
-            media: media.media_text(),
+            media: while_serializing_without_loss(|| media.media_text()),
             matches: matches.get(),
             has_changed_state: has_changed_state.get(),
         }

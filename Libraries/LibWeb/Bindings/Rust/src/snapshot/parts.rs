@@ -850,6 +850,8 @@ struct SmallThings {
     /// Because a policy blocked it, or because nothing in it is valid.
     #[snapshot("style attribute has no declarations")]
     has_style_attribute_without_effect: bool,
+    #[snapshot("style attribute is exempt from policies when the element is inserted")]
+    is_detached_with_exempt_style_attribute: bool,
 }
 
 impl NodePart for SmallThings {
@@ -881,6 +883,10 @@ impl NodePart for SmallThings {
                 // SAFETY: The element keeps its ElementInternals alive.
                 .map(|internals| unsafe { Gc::from_non_null(internals.cast()) }),
             has_style_attribute_without_effect: dom_snapshot::has_style_attribute_without_effect(cx, node.cell()),
+            is_detached_with_exempt_style_attribute: dom_snapshot::is_detached_with_exempt_style_attribute(
+                cx,
+                node.cell(),
+            ),
         };
         let has_any = this.nonce.is_some()
             || this.custom_validity_message.is_some()
@@ -888,7 +894,8 @@ impl NodePart for SmallThings {
             || this.form_owner.is_some()
             || !this.custom_states.is_empty()
             || this.attached_internals.is_some()
-            || this.has_style_attribute_without_effect;
+            || this.has_style_attribute_without_effect
+            || this.is_detached_with_exempt_style_attribute;
         has_any.then_some(this)
     }
 
@@ -899,6 +906,9 @@ impl NodePart for SmallThings {
         }
         if self.has_style_attribute_without_effect {
             dom_snapshot::drop_declarations_of_style_attribute(cx, node.cell());
+        }
+        if self.is_detached_with_exempt_style_attribute {
+            dom_snapshot::exempt_style_attribute_from_policies(cx, node.cell());
         }
         after_insertion(loader, Stage::Elements, move |loader| {
             let cx = on_main_thread(loader.vm());

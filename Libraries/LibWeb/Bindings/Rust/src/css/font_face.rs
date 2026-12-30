@@ -1246,18 +1246,15 @@ impl FontFace {
     }
 }
 
-/// The texts of the descriptors that are set, other than the family, by their names.
+/// The texts of the descriptors that are set, other than the family, by their names. They parse to the same values.
 fn texts_of_descriptors(values: &FontFaceValues) -> Vec<(Utf16String, Utf16String)> {
     let others = FontFaceDescriptor::ALL
         .into_iter()
         .filter(|descriptor| *descriptor != FontFaceDescriptor::Family);
     others
-        .filter(|descriptor| !values.text(*descriptor).is_empty())
-        .map(|descriptor| {
-            (
-                Utf16String::from_utf8(descriptor.name()),
-                values.text(descriptor).clone(),
-            )
+        .filter_map(|descriptor| {
+            let text = values.text_without_loss(descriptor);
+            (!text.is_empty()).then(|| (Utf16String::from_utf8(descriptor.name()), text.clone()))
         })
         .collect()
 }

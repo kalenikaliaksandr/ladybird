@@ -12,7 +12,7 @@ use crate::css::css_enums::{font_style_keyword, keyword};
 use crate::css::descriptor_block::DescriptorBlockData;
 use crate::css::descriptor_metadata::at_rule_id;
 use crate::css::parser::descriptor_parser::parse_descriptor_text;
-use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
+use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value, text_without_loss_beyond};
 use crate::css::style_compute::{
     ComputedNumber, FfiLengthResolutionContext, compute_font_style, compute_font_weight, compute_font_width,
 };
@@ -117,6 +117,8 @@ pub struct FontFaceValues {
     family: Utf16FlyString,
     /// The serialization of the descriptor that each attribute reflects.
     texts: [Utf16String; FontFaceDescriptor::ALL.len()],
+    /// The descriptors whose serialization has rounded numbers, with a text that has all of their digits.
+    texts_without_loss: Vec<(FontFaceDescriptor, Utf16String)>,
     /// The computed values, each empty for one that is not set.
     pub(super) unicode_range: RetainedStyleValueData,
     pub(super) feature_settings: RetainedStyleValueData,
@@ -139,6 +141,7 @@ impl Default for FontFaceValues {
         Self {
             family: Utf16FlyString::from_utf16(&[]),
             texts: std::array::from_fn(|_| Utf16String::default()),
+            texts_without_loss: Vec::new(),
             unicode_range: RetainedStyleValueData::none(),
             feature_settings: RetainedStyleValueData::none(),
             variation_settings: RetainedStyleValueData::none(),
@@ -169,6 +172,14 @@ impl FontFaceValues {
 
     pub fn text(&self, descriptor: FontFaceDescriptor) -> &Utf16String {
         &self.texts[descriptor as usize]
+    }
+
+    /// A text that says the whole value of the descriptor, for page snapshots.
+    pub fn text_without_loss(&self, descriptor: FontFaceDescriptor) -> &Utf16String {
+        let mut texts = self.texts_without_loss.iter();
+        texts
+            .find(|(of, _)| *of == descriptor)
+            .map_or_else(|| self.text(descriptor), |(_, text)| text)
     }
 
     pub fn matching_key(&self) -> FontFaceKey {
@@ -289,16 +300,18 @@ impl FontFaceValues {
                 };
             }
         }
+        self.texts_without_loss.retain(|(of, _)| *of != descriptor);
         self.texts[descriptor as usize] = if descriptor == FontFaceDescriptor::Family {
             Utf16String::from(&self.family)
         } else {
+            let value = computed_value.as_ref().unwrap_or(value).data();
             let mut text = TextSink::new();
-            serialize_style_value(
-                &mut text,
-                computed_value.as_ref().unwrap_or(value).data(),
-                SerializationMode::Normal,
-            );
-            text.into_utf16_string()
+            serialize_style_value(&mut text, value, SerializationMode::Normal);
+            let text = text.into_utf16_string();
+            let text_without_loss = text_without_loss_beyond(&text, value, SerializationMode::Normal);
+            self.texts_without_loss
+                .extend(text_without_loss.map(|text| (descriptor, text)));
+            text
         };
     }
 }

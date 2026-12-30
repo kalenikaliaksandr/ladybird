@@ -284,7 +284,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/dom/page_snapshot.rs:FRAMES_THAT_LOAD_AGAIN": "the frames of a saved page that navigate once it is loaded, which only the main thread, which loads pages, reads and writes",
     f"{RENDER_STATE_CRATE}/src/dom/page_snapshot.rs:MEDIA_THAT_LOADS_AGAIN": "the media elements of a saved page that fetch once it is loaded, which only the main thread, which loads pages, reads and writes",
     f"{RENDER_STATE_CRATE}/src/dom/page_snapshot.rs:TYPES_OF_NODES": "the types that LibGC tells the cells of nodes from others by, behind a lock and registered before their first node exists",
-    f"{CSS_PARSER_CRATE}/src/css/serialize/declarations.rs:KEEPS_PENDING_SHORTHANDS": "per-thread switch that is on while the thread serializes the declarations of a page that is saved",
+    f"{CSS_PARSER_CRATE}/src/css/serialize/declarations.rs:SERIALIZES_WITHOUT_LOSS": "per-thread switch that is on while the thread serializes CSS of a page that is saved",
     f"{RENDER_STATE_CRATE}/src/dom/node_directory.rs:DIRECTORY": "the node directory, which only the main thread, which owns the DOM, reads and writes, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_STAMP": "the last stamp of the DOM's tree versions, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_GARBAGE_COLLECTION_STAMP": "the stamp of the last garbage collection of the main thread's heap, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",

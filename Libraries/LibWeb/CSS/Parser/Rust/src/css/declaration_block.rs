@@ -541,6 +541,25 @@ impl SharedDeclarationBlock {
         self.references.load(Ordering::Relaxed) as usize
     }
 
+    /// Whether the other block has the same declarations in the same order.
+    pub fn declares_the_same_as(&self, other: &Self) -> bool {
+        let is_same = |a: DeclarationRef<'_>, b: DeclarationRef<'_>| {
+            a.property_id == b.property_id
+                && a.important == b.important
+                && a.operator == b.operator
+                && a.value == b.value
+        };
+        let (properties, other_properties) = (self.properties().iter(), other.properties().iter());
+        let (custom_properties, other_custom_properties) =
+            (self.custom_properties().iter(), other.custom_properties().iter());
+        properties.len() == other_properties.len()
+            && custom_properties.len() == other_custom_properties.len()
+            && properties.zip(other_properties).all(|(a, b)| is_same(a, b))
+            && custom_properties
+                .zip(other_custom_properties)
+                .all(|(a, b)| a.name == b.name && is_same(a.declaration, b.declaration))
+    }
+
     /// Whether any declaration of the block can define a transition.
     pub fn declares_transitions(&self) -> bool {
         self.declares_transitions

@@ -21,7 +21,9 @@ use super::attributes::{ParserAttribute, append_initial_attributes, release_qual
 use super::bindings::OnMainThreadByContract;
 use super::bindings::{OnMainThread, event_target, main_thread, main_thread_and_node, node};
 use super::cssom_view;
-use super::element::{CustomElementState, custom_element_state, inline_style_declarations, set_custom_element_state};
+use super::element::{
+    CustomElementState, as_element, custom_element_state, inline_style_declarations, set_custom_element_state,
+};
 use super::element_core::{OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
@@ -46,10 +48,11 @@ use super::slots::{
     SHADOW_ROOT_DELEGATES_FOCUS, SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, SHADOW_ROOT_SERIALIZABLE,
     SLOT_ASSIGNMENT_MANUAL, SLOT_ASSIGNMENT_NAMED, ShadowRootFlags,
 };
+use super::strings::StringField;
 use crate::css::declaration_block::DeclarationRef;
 use crate::css::property_metadata::{expanded_longhands_for_shorthand, property_name};
 use crate::css::serialize::{
-    SerializationMode, TextSink, serialize_style_value, while_keeping_pending_shorthands, written_shorthand_of,
+    SerializationMode, TextSink, serialize_style_value, while_serializing_without_loss, written_shorthand_of,
 };
 use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_input;
@@ -61,6 +64,7 @@ use crate::html::custom_element_registry::{
 };
 use crate::html::focus;
 use crate::html::link::LinkFlags;
+use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::style_element::is_style_element_class;
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
 use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
@@ -68,7 +72,7 @@ use crate::namespace;
 use crate::selection::core::{SelectionCore, SelectionDirection};
 use crate::stage::MainThread;
 use crate::svg::svg_image_element;
-use crate::{CssomDeclarationContext, NativeDeclarationBlock};
+use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
 use liburl_rust::RustUrl;
 
@@ -759,7 +763,7 @@ pub fn saved_sheet(sheet: &NativeStyleSheet) -> Result<SavedSheet, &'static str>
     Ok(SavedSheet {
         location,
         base_url,
-        media_text: sheet.media().media_text(),
+        media_text: while_serializing_without_loss(|| sheet.media().media_text()),
         flags: FlagsOf::new(sheet.flags()),
     })
 }
@@ -1308,6 +1312,14 @@ pub fn has_style_attribute_without_effect(cx: impl OnMainThread, element: &NodeC
     super::element::has_style_attribute_without_effect(&main_thread, node)
 }
 
+pub fn is_detached_with_exempt_style_attribute(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    super::element::is_detached_with_exempt_style_attribute(node(cx, element))
+}
+
+pub fn exempt_style_attribute_from_policies(cx: impl OnMainThread, element: &NodeCell) {
+    super::element::exempt_style_attribute_from_policies(node(cx, element));
+}
+
 pub fn drop_declarations_of_style_attribute(cx: impl OnMainThread, element: &NodeCell) {
     super::element::drop_declarations_of_style_attribute(node(cx, element));
 }
@@ -1416,7 +1428,9 @@ impl SavedInlineStyle {
             let property = Utf16String::from_utf8(property_name(declaration.property_id));
             rest.cssom_remove(declaration.property_id, &property);
             let mut value = TextSink::new();
-            serialize_style_value(&mut value, declaration.value, SerializationMode::Normal);
+            while_serializing_without_loss(|| {
+                serialize_style_value(&mut value, declaration.value, SerializationMode::Normal);
+            });
             overrides.push(SavedOverride {
                 property,
                 value: value.into_utf16_string(),
@@ -1424,7 +1438,7 @@ impl SavedInlineStyle {
             });
         }
         Self {
-            text: while_keeping_pending_shorthands(|| rest.cssom_serialized()),
+            text: while_serializing_without_loss(|| rest.cssom_serialized()),
             overrides,
         }
     }
@@ -1448,35 +1462,38 @@ pub fn is_in_quirks_mode(cx: impl OnMainThread, element: &NodeCell) -> bool {
     node(cx, element).document().document_core().in_quirks_mode()
 }
 
-/// The inline style of an element, if its style attribute does not say all of it, because script overrode a part of a
-/// shorthand with variables. Fails if what would be saved does not make the same block again.
+/// The inline style of an element, if its style attribute does not say all of it: the attribute has what script set
+/// with rounded numbers, and without what a shorthand with variables has left where script overrode a part of it. Fails
+/// if what would be saved does not make the same block again.
 pub fn inline_style_beyond_attribute(
     cx: impl OnMainThread,
     element: &NodeCell,
 ) -> Result<Option<SavedInlineStyle>, &'static str> {
-    let (main_thread, node) = main_thread_and_node(cx, element);
+    let (mut main_thread, node) = main_thread_and_node(cx, element);
+    synchronize_attribute(&mut main_thread, node, || true);
     let Some(block) = inline_style_declarations(&main_thread, node) else {
         return Ok(None);
     };
-    if !block
-        .properties()
-        .iter()
-        .any(|declaration| written_shorthand_of(declaration.value).is_some())
-    {
+    let in_quirks_mode = node.document().document_core().in_quirks_mode();
+    let copy = NativeDeclarationBlock::new(SharedDeclarationBlock::default());
+    let attribute = attribute_in_no_namespace(as_element(&main_thread, node), ak::fly_string_raw!("style"))
+        .map(StringField::to_utf16_string)
+        .unwrap_or_default();
+    copy.cssom_set_text(&attribute, CssomDeclarationContext::Style, in_quirks_mode);
+    if copy.data().declares_the_same_as(&block) {
         return Ok(None);
     }
     let block = NativeDeclarationBlock::new(block);
     let texts_of = |block: &NativeDeclarationBlock| {
         let text = block.cssom_serialized();
-        (while_keeping_pending_shorthands(|| block.cssom_serialized()), text)
+        (while_serializing_without_loss(|| block.cssom_serialized()), text)
     };
     let texts = texts_of(&block);
-    if texts.0 == texts.1 {
+    if texts_of(&copy) == texts {
         return Ok(None);
     }
     let saved = SavedInlineStyle::of(&block);
-    let copy = NativeDeclarationBlock::new(block.data());
-    let is_same = saved.put_into(&copy, is_in_quirks_mode(cx, element)) && texts_of(&copy) == texts;
+    let is_same = saved.put_into(&copy, in_quirks_mode) && texts_of(&copy) == texts;
     is_same
         .then_some(Some(saved))
         .ok_or("an inline style that its text does not make again")

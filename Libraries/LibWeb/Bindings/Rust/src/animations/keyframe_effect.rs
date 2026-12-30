@@ -24,11 +24,12 @@ pub(crate) use libweb_rust::web_animations::{CompositeOperation, IterationCompos
 use libweb_rust::web_animations::{
     CompositeOperationOrAuto, CssKeyframeValues, EffectRecordRef, KeyframePropertyName, KeyframeSetInput,
     KeyframeSetRef, PROPERTY_ID_CUSTOM, PROPERTY_ID_FLOAT, PROPERTY_ID_OFFSET, ParsedEasing, ParsedPseudoElement,
-    StyleValue, camel_case_property_name, clone_property_value, is_animatable_property, parse_easing_function,
-    parse_property_value, parse_pseudo_element_selector, property_id_from_camel_case, property_values_are_equal,
-    serialize_property_value, split_named_range_keyframe_selector, timeline_range_name_from_string,
-    timeline_range_name_to_string,
+    StyleValue, TextsOfEasing, camel_case_property_name, clone_property_value, is_animatable_property,
+    parse_easing_function, parse_property_value, parse_pseudo_element_selector, property_id_from_camel_case,
+    property_values_are_equal, serialize_property_value, split_named_range_keyframe_selector,
+    timeline_range_name_from_string, timeline_range_name_to_string,
 };
+use libweb_rust::while_serializing_without_loss;
 
 use super::animation_effect::{
     AnimationEffect, EffectTiming, UnrestrictedDoubleOrCSSNumericValueOrDOMString, to_optional_effect_timing,
@@ -1591,7 +1592,7 @@ struct SavedKeyframe {
     #[snapshot("computed keyframe offset")]
     computed_offset: f64,
     #[snapshot("easing")]
-    easing: Utf16String,
+    easing: SavedEasing,
     #[snapshot("composite")]
     composite: Utf16String,
     /// The IDL attribute names of the properties, with the text of their values.
@@ -1622,7 +1623,7 @@ pub(crate) struct SavedKeyframeEffect {
     #[snapshot("playback direction")]
     playback_direction: Utf16String,
     #[snapshot("easing function")]
-    easing: Utf16String,
+    easing: SavedEasing,
     #[snapshot("composite operation")]
     composite: Utf16String,
     #[snapshot("iteration composite operation")]
@@ -1645,7 +1646,7 @@ impl SavedKeyframe {
         let properties = properties.iter().enumerate().map(|(index, (property, value))| {
             let name = idl_attribute_name(property);
             let text = texts.get(index).cloned();
-            let text = text.unwrap_or_else(|| serialize_property_value(value));
+            let text = text.unwrap_or_else(|| while_serializing_without_loss(|| serialize_property_value(value)));
             let is_the_same = keyframe_property_of_name(&name)
                 .and_then(|(_, property_id)| parse_property_value(property_id, &text))
                 .is_some_and(|parsed| property_values_are_equal(&parsed, value));
@@ -1666,7 +1667,7 @@ impl SavedKeyframe {
                 (Utf16String::from_utf8(name), percentage)
             }),
             computed_offset: *computed_offset,
-            easing: easing.serialization().clone(),
+            easing: SavedEasing::of(easing.texts_for_snapshot(), writer),
             composite: COMPOSITE_OPERATIONS.name(*composite),
             properties,
         }
@@ -1694,7 +1695,7 @@ impl SavedKeyframe {
             offset: self.offset,
             named_range_offset: named_range_offset.transpose()?,
             computed_offset: self.computed_offset,
-            easing: parsed_easing(&self.easing)?,
+            easing: self.easing.into_easing()?,
             composite: COMPOSITE_OPERATIONS.value(&self.composite)?,
             properties: properties.collect::<Result<_, _>>()?,
             texts: self.properties.iter().map(|(_, text)| text.clone()).collect(),
@@ -1702,8 +1703,38 @@ impl SavedKeyframe {
     }
 }
 
-fn parsed_easing(text: &Utf16String) -> Result<ParsedEasing, Refusal> {
-    parse_easing_function(text).ok_or_else(|| Refusal::unknown_choice("easing function", &display(text)))
+/// An <easing-function>, https://drafts.csswg.org/css-easing/#typedef-easing-function
+#[derive(Snapshot)]
+struct SavedEasing {
+    #[snapshot("text")]
+    serialization: Utf16String,
+    #[snapshot("text without loss")]
+    without_loss: Option<Utf16String>,
+}
+
+impl SavedEasing {
+    fn of(texts: Option<TextsOfEasing>, writer: &mut Writer<'_>) -> Self {
+        let (serialization, without_loss) = match texts {
+            Some(texts) => (texts.serialization, texts.without_loss),
+            None => {
+                writer.refuse("an easing that no text says");
+                Default::default()
+            }
+        };
+        Self {
+            serialization,
+            without_loss,
+        }
+    }
+
+    fn into_easing(self) -> Result<ParsedEasing, Refusal> {
+        let refusal = Refusal::unknown_choice("easing function", &display(&self.serialization));
+        ParsedEasing::from_texts_of_snapshot(TextsOfEasing {
+            serialization: self.serialization,
+            without_loss: self.without_loss,
+        })
+        .ok_or(refusal)
+    }
 }
 
 impl KeyframeEffect {
@@ -1742,7 +1773,7 @@ impl SavedInterface for KeyframeEffect {
             iteration_count,
             fill_mode: FILL_MODES.name(fill_mode),
             playback_direction: PLAYBACK_DIRECTIONS.name(playback_direction),
-            easing: record.timing_function_serialization(),
+            easing: SavedEasing::of(record.texts_of_timing_function_for_snapshot(), writer),
             composite: COMPOSITE_OPERATIONS_OF_EFFECTS.name(record.composite()),
             iteration_composite: ITERATION_COMPOSITE_OPERATIONS.name(record.iteration_composite()),
             keyframes: keyframes
@@ -1772,7 +1803,7 @@ impl SavedInterface for KeyframeEffect {
             fill_mode: FILL_MODES.value(&saved.fill_mode)?,
             playback_direction: PLAYBACK_DIRECTIONS.value(&saved.playback_direction)?,
         });
-        record.set_timing_function(&parsed_easing(&saved.easing)?);
+        record.set_timing_function(&saved.easing.into_easing()?);
         record.normalize_specified_timing();
         record.set_composite(COMPOSITE_OPERATIONS_OF_EFFECTS.value(&saved.composite)?);
         record.set_iteration_composite(ITERATION_COMPOSITE_OPERATIONS.value(&saved.iteration_composite)?);

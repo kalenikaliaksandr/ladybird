@@ -85,6 +85,18 @@ impl ParsedEasing {
         &self.serialization
     }
 
+    pub fn texts_for_snapshot(&self) -> Option<TextsOfEasing> {
+        texts_of_easing(&self.easing, self.serialization.clone())
+    }
+
+    pub fn from_texts_of_snapshot(texts: TextsOfEasing) -> Option<Self> {
+        let parsed = parse_easing_function(texts.without_loss.as_ref().unwrap_or(&texts.serialization))?;
+        Some(Self {
+            easing: parsed.easing,
+            serialization: texts.serialization,
+        })
+    }
+
     pub(crate) fn into_parts(self) -> (Easing, ak::Utf16String) {
         (self.easing, self.serialization)
     }
@@ -145,6 +157,56 @@ pub fn parse_easing_function(text: &ak::Utf16String) -> Option<ParsedEasing> {
     };
     // FIXME: We should absolutize the style value to resolve relative lengths within calcs
     ParsedEasing::of_timing_function_data(item.data(), |mode| item.serialize(mode))
+}
+
+/// The texts that a page snapshot has of an easing.
+pub struct TextsOfEasing {
+    pub serialization: ak::Utf16String,
+    /// A text that parses as the easing, if the serialization does not because its numbers are rounded or it leaves out
+    /// which of two equal step positions it was given.
+    pub without_loss: Option<ak::Utf16String>,
+}
+
+/// The keywords of <step-position> by their numbers in an easing.
+const STEP_POSITION_KEYWORDS: [&str; 6] = ["jump-start", "jump-end", "jump-none", "jump-both", "start", "end"];
+
+/// None if no text parses as the easing.
+fn texts_of_easing(easing: &Easing, serialization: ak::Utf16String) -> Option<TextsOfEasing> {
+    let is_the_same =
+        |text: &ak::Utf16String| parse_easing_function(text).is_some_and(|parsed| parsed.easing == *easing);
+    if is_the_same(&serialization) {
+        return Some(TextsOfEasing {
+            serialization,
+            without_loss: None,
+        });
+    }
+    let text = match easing {
+        Easing::CubicBezier { x1, y1, x2, y2 } => format!("cubic-bezier({x1}, {y1}, {x2}, {y2})"),
+        Easing::Linear(points) => {
+            // NB: The percentage was divided by 100, which the multiplication does not always undo.
+            let percentage_of = |input: f64| {
+                let product = input * 100.0;
+                let candidates = [product, product.next_up(), product.next_down()];
+                candidates.into_iter().find(|percentage| percentage / 100.0 == input)
+            };
+            let points = points
+                .iter()
+                .map(|point| Some(format!("{} {}%", point.output, percentage_of(point.input)?)));
+            format!("linear({})", points.collect::<Option<Vec<_>>>()?.join(", "))
+        }
+        Easing::Steps {
+            interval_count,
+            position,
+        } => {
+            let position = STEP_POSITION_KEYWORDS.get(usize::from(*position))?;
+            format!("steps({interval_count}, {position})")
+        }
+    };
+    let without_loss = Some(ak::Utf16String::from_utf8(&text)).filter(is_the_same)?;
+    Some(TextsOfEasing {
+        serialization,
+        without_loss: Some(without_loss),
+    })
 }
 
 /// A pseudo-element selector parsed from script: the host's `CSS::PseudoElement`, and its serialization.
@@ -496,6 +558,13 @@ impl EffectRecordRef {
     #[must_use]
     pub fn timing_function_serialization(&self) -> ak::Utf16String {
         ak::Utf16String::from_utf16(&self.0.borrow().timing_function_serialization().to_utf16())
+    }
+
+    pub fn texts_of_timing_function_for_snapshot(&self) -> Option<TextsOfEasing> {
+        texts_of_easing(
+            self.0.borrow().timing_function().as_easing(),
+            self.timing_function_serialization(),
+        )
     }
 
     pub fn set_timing_function(&self, timing_function: &ParsedEasing) {

@@ -14,7 +14,7 @@ use libcompositing_rust::filter_bytes::{FfiFilterFunction, FfiFilterFunctionKind
 use libgfx_rust::path::Path;
 use libgfx_rust::{AffineTransform, Color, ColorFilterType, WindingRule};
 use libjs_rust::api::{DeferGc, Trace};
-use libweb_rust::canvas_values::{CanvasFilterEntry, parse_length};
+use libweb_rust::canvas_values::{CanvasFilterEntry, length_text_without_loss, parse_length};
 
 use super::{BackingStorage, CanvasKind, Content, ContextParameters, ContextState, RenderingContext2D};
 use crate::bindings::interface::{Interface, Ref};
@@ -422,15 +422,14 @@ struct SavedDrawingState {
     text_rendering: CanvasTextRendering,
 }
 
-fn spacing_of(serialized: Option<Utf16String>) -> Result<Option<Spacing>, Refusal> {
-    serialized
-        .map(|serialized| match parse_length(&serialized) {
-            Some((length, again)) if again == serialized => Ok(Spacing { length, serialized }),
-            _ => Err(Refusal::new(
-                "this build does not read the spacing of the text of a canvas",
-            )),
-        })
-        .transpose()
+fn spacing_of(text: Option<Utf16String>) -> Result<Option<Spacing>, Refusal> {
+    text.map(|text| match parse_length(&text) {
+        Some((length, serialized)) if length_text_without_loss(&length) == text => Ok(Spacing { length, serialized }),
+        _ => Err(Refusal::new(
+            "this build does not read the spacing of the text of a canvas",
+        )),
+    })
+    .transpose()
 }
 
 impl SavedDrawingState {
@@ -469,7 +468,10 @@ impl SavedDrawingState {
             font_variant_caps,
             text_rendering,
         } = state;
-        let serialized = |spacing: &Option<Spacing>| spacing.as_ref().map(|spacing| spacing.serialized.clone());
+        let text_of = |spacing: &Option<Spacing>| {
+            let spacing = spacing.as_ref();
+            spacing.map(|spacing| length_text_without_loss(&spacing.length))
+        };
         Self {
             transform: (*transform).into(),
             clips,
@@ -492,13 +494,15 @@ impl SavedDrawingState {
             global_composite_operation: Utf16String::from_utf8(composite_operation_name(
                 *current_compositing_and_blending_operator,
             )),
-            font: font.as_ref().map(|font| font.serialized.clone()),
+            font: font
+                .as_ref()
+                .map(|font| font.text_without_loss.as_ref().unwrap_or(&font.serialized).clone()),
             text_align: *text_align,
             text_baseline: *text_baseline,
             direction: *direction,
             language: language.clone(),
-            letter_spacing: serialized(letter_spacing),
-            word_spacing: serialized(word_spacing),
+            letter_spacing: text_of(letter_spacing),
+            word_spacing: text_of(word_spacing),
             font_kerning: *font_kerning,
             font_stretch: *font_stretch,
             font_variant_caps: *font_variant_caps,
@@ -634,7 +638,7 @@ impl ContextState {
         }
     }
 
-    /// The fonts of the drawing states, which are found again by their serializations once the document has its style.
+    /// The fonts of the drawing states, which are found again by their descriptions once the document has its style.
     fn restore_fonts(&self, loader: &mut Loader<'_>, fonts: Vec<Option<Utf16String>>) -> Result<(), Refusal> {
         for (index, font) in fonts.into_iter().enumerate() {
             let Some(font) = font else {
@@ -646,7 +650,7 @@ impl ContextState {
                 .canvas
                 .parse_font(&font)
                 .and_then(|parsed| self.canvas.resolve_font(&parsed, selection))
-                .filter(|resolved| resolved.serialized == font)
+                .filter(|resolved| *resolved.text_without_loss.as_ref().unwrap_or(&resolved.serialized) == font)
                 .ok_or_else(|| Refusal::new(format!("this build reads another font in \"{}\"", to_utf8(&font))))?;
             self.states.borrow_mut(loader.vm())[index].font = Some(resolved);
         }

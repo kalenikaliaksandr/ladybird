@@ -234,17 +234,21 @@ pub(crate) fn required_webkit_box_alias(property: u16, value: &StyleValueData) -
 }
 
 thread_local! {
-    static KEEPS_PENDING_SHORTHANDS: Cell<bool> = const { Cell::new(false) };
+    static SERIALIZES_WITHOUT_LOSS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `steps`, for which declaration blocks serialize to what parses as the same block, for a page that is saved. The
-/// text of CSSOM has nothing for the longhands that wait for the variables of a shorthand which a later declaration
-/// overrides in part.
-pub fn while_keeping_pending_shorthands<R>(steps: impl FnOnce() -> R) -> R {
-    let before = KEEPS_PENDING_SHORTHANDS.replace(true);
+/// Runs `steps`, for which CSS serializes to what parses as the same again, for a page that is saved. The text of CSSOM
+/// rounds numbers and colors, and has nothing for the longhands that wait for the variables of a shorthand which a later
+/// declaration overrides in part.
+pub fn while_serializing_without_loss<R>(steps: impl FnOnce() -> R) -> R {
+    let before = SERIALIZES_WITHOUT_LOSS.replace(true);
     let result = steps();
-    KEEPS_PENDING_SHORTHANDS.set(before);
+    SERIALIZES_WITHOUT_LOSS.set(before);
     result
+}
+
+pub(super) fn is_serializing_without_loss() -> bool {
+    SERIALIZES_WITHOUT_LOSS.get()
 }
 
 /// The shorthands that longhands of the block wait for, with their values as written and whether they are important.
@@ -288,7 +292,7 @@ pub fn serialize_a_css_declaration_block(block: &DeclarationBlockHeader) -> Text
     }
 
     let declarations: Vec<DeclarationRef> = block.properties().iter().collect();
-    let mut pending_shorthands = if KEEPS_PENDING_SHORTHANDS.get() {
+    let mut pending_shorthands = if is_serializing_without_loss() {
         pending_shorthands(&declarations)
     } else {
         Vec::new()

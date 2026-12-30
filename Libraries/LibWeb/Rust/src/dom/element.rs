@@ -1201,6 +1201,24 @@ pub(crate) fn has_style_attribute_without_effect(main_thread: &MainThread<'_>, e
     has_text && inline_style_declarations(main_thread, element).is_none_or(|block| block.is_empty())
 }
 
+/// Whether the element is in no document, and no policy is asked about its style attribute once it is.
+pub(crate) fn is_detached_with_exempt_style_attribute(element: NodeRef) -> bool {
+    let core = element.element_core().expect("only an element has a style attribute");
+    !element.is_connected()
+        && core.has_inline_style()
+        && !core.has_state_flag(ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK)
+}
+
+pub(crate) fn exempt_style_attribute_from_policies(element: NodeRef) {
+    element
+        .element_core()
+        .expect("only an element has a style attribute")
+        .set_state_flag(
+            ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK,
+            false,
+        );
+}
+
 pub(crate) fn drop_declarations_of_style_attribute(element: NodeRef) {
     let core = element.element_core().expect("only an element has a style attribute");
     core.set_state_flag(
