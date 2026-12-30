@@ -7,8 +7,9 @@
 //! How the types of the bindings are written and read as parts of a record.
 
 use core::ptr::NonNull;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::snapshot::header;
-use libjs_rust::api::{CellHeader, Gc, Object, PromiseCapability};
+use libjs_rust::api::{CellHeader, Gc, Object, PromiseCapability, Trace, Visitor};
 use libweb_rust::dom::node_ref::NodeRef;
 
 use super::parts::EventTargetState;
@@ -220,6 +221,19 @@ impl SnapshotField for StoredPromise {
 #[derive(Clone, Copy)]
 pub(crate) struct SavedNodeRef(pub(crate) NodeRef);
 
+// SAFETY: Visits the node.
+unsafe impl Trace for SavedNodeRef {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: A record refers to live nodes.
+        unsafe { visitor.visit_foreign_cell(NonNull::from(self.0.cell()).cast()) };
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Nothing changes the node of a record.
+        unsafe { EdgeStores::assume_immutable() }
+    }
+}
+
 impl SavedNodeRef {
     /// # Safety
     ///
@@ -347,5 +361,22 @@ impl SnapshotField for CppWindow {
         let realm = CppEnvironmentSettingsObject::read(loader, wire)?.realm();
         window_from_global_object(realm.global_object())
             .ok_or_else(|| Refusal::damaged("a realm is not that of a window"))
+    }
+}
+
+/// Bytes that are no list of numbers to a reader.
+pub(crate) struct SavedBytes(pub(crate) Vec<u8>);
+
+impl SnapshotField for SavedBytes {
+    fn wire() -> Wire {
+        Wire::Bytes
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_bytes(&self.0);
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Ok(Self(loader.read_bytes()?.to_vec()))
     }
 }

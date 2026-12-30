@@ -52,3 +52,8 @@ impl WebGLSync {
         Ok(self.object.handle_for_deletion(context)?.map(|_| self.sync_handle))
     }
 }
+
+super::web_gl_object::save_webgl_object!(WebGLSync { sync_handle }, |object, _defer_gc| Self {
+    object,
+    sync_handle: 0,
+});

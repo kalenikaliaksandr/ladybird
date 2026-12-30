@@ -55,9 +55,13 @@ use crate::canvas_2d::canvas::{Canvas, CanvasImageSourceKind, capture_video_fram
 use crate::canvas_2d::compositor_memory::CompositorMemory;
 use crate::html::canvas_bitmap::ReadIn;
 use crate::html::html_canvas_element::{self, canvas_element};
+use crate::snapshot::prelude::*;
 use libcompositing_rust::display_list::canvas_2d_recorder::ColorSpace;
 use libcompositing_rust::webgl::texture_upload::texture_export_format;
 use libgfx_rust::IntSize;
+
+#[path = "saved_context.rs"]
+mod saved_context;
 
 pub(crate) const MAX_WEBGL_DRAWING_BUFFER_DIMENSION: i32 = 16384;
 
@@ -75,6 +79,8 @@ pub(crate) enum WebGLVersion {
 }
 
 pub(crate) trait Version: Sized + 'static {
+    const VERSION: WebGLVersion;
+
     fn context_ref(context: Ref<RenderingContext<Self>>) -> ContextRef;
 }
 
@@ -82,11 +88,16 @@ pub(crate) struct WebGL1;
 pub(crate) struct WebGL2;
 
 impl Version for WebGL1 {
+    const VERSION: WebGLVersion = WebGLVersion::WebGL1;
+
     fn context_ref(context: Ref<RenderingContext<Self>>) -> ContextRef {
         ContextRef::WebGL1(context)
     }
 }
+
 impl Version for WebGL2 {
+    const VERSION: WebGLVersion = WebGLVersion::WebGL2;
+
     fn context_ref(context: Ref<RenderingContext<Self>>) -> ContextRef {
         ContextRef::WebGL2(context)
     }
@@ -147,9 +158,11 @@ impl<V: Version> Wrappable for RenderingContext<V> {
     }
 }
 
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) enum ContextRef {
+    #[snapshot("webgl")]
     WebGL1(Ref<RenderingContext<WebGL1>>),
+    #[snapshot("webgl2")]
     WebGL2(Ref<RenderingContext<WebGL2>>),
 }
 
@@ -194,10 +207,13 @@ pub(crate) enum TextureTargets {
 }
 
 /// Whether the page lost the context with WEBGL_lose_context, which keeps it lost until the page calls restoreContext().
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Snapshot)]
 enum LossByPage {
+    #[snapshot("no")]
     None,
+    #[snapshot("until restoreContext() is called")]
     UntilRestoreContext,
+    #[snapshot("restoreContext() was called")]
     RestoreContextCalled,
 }
 

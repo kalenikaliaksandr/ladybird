@@ -14,11 +14,12 @@
 use crate::snapshot::{Field, JsLoader, JsWriter};
 use core::ops::ControlFlow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use foldhash::fast::RandomState;
 
 use super::Wire;
-use super::kinds::{Kind, Part, header};
+use super::kinds::{Kind, Part, header, hidden_objects_of_embedder};
 use super::writer::describe_key;
 use super::{Loader, Refusal, Writer};
 use crate::console::Console;
@@ -208,7 +209,7 @@ struct Node {
     /// The number of the realm.
     realm: u32,
     parent: Option<(u32, Step)>,
-    root: Option<&'static str>,
+    root: Option<Rc<str>>,
     page: Option<Gc<Object>>,
 }
 
@@ -260,8 +261,17 @@ impl<'a> Builtins<'a> {
             if builtins.of_new.contains_key(&address(new)) {
                 continue;
             }
-            builtins.add(new, realm, Some(page), None, Some(name));
+            builtins.add(new, realm, Some(page), None, Some((*name).into()));
             queue.push_back((page, new));
+        }
+        for hidden in hidden_objects_of_embedder() {
+            if let Some(page) = (hidden.find)(vm, page_realm, false)
+                && let Some(new) = (hidden.find)(vm, new_realm, true)
+                && !builtins.of_new.contains_key(&address(new))
+            {
+                builtins.add(new, realm, Some(page), None, Some(hidden.name.into()));
+                queue.push_back((page, new));
+            }
         }
         loop {
             while let Some((page, new)) = queue.pop_front() {
@@ -307,7 +317,7 @@ impl<'a> Builtins<'a> {
         realm: u32,
         page: Option<Gc<Object>>,
         parent: Option<(u32, Step)>,
-        root: Option<&'static str>,
+        root: Option<Rc<str>>,
     ) -> u32 {
         let index = self.nodes.len() as u32;
         self.nodes.push(Node {
@@ -542,14 +552,14 @@ impl<'a> Builtins<'a> {
     }
 
     /// The root and the steps that lead to a node.
-    fn way_to(&self, _: &DeferGc<'_>, mut node: u32) -> (&'static str, Vec<Step>) {
+    fn way_to(&self, _: &DeferGc<'_>, mut node: u32) -> (Rc<str>, Vec<Step>) {
         let mut steps = Vec::new();
         loop {
             let at = &self.nodes[node as usize];
-            match (&at.parent, at.root) {
+            match (&at.parent, &at.root) {
                 (_, Some(root)) => {
                     steps.reverse();
-                    return (root, steps);
+                    return (Rc::clone(root), steps);
                 }
                 (Some((parent, step)), None) => {
                     steps.push(step.clone());
@@ -563,7 +573,7 @@ impl<'a> Builtins<'a> {
     pub fn name_of(&self, defer_gc: &DeferGc<'_>, cell: Gc<CellHeader>) -> Option<String> {
         let node = *self.of_page.get(&address(cell))?;
         let (root, steps) = self.way_to(defer_gc, node);
-        let name = name_of_way(root, &steps);
+        let name = name_of_way(&root, &steps);
         Some(match self.nodes[node as usize].realm {
             0 => name,
             realm => format!("realm {realm}: {name}"),
@@ -882,10 +892,15 @@ pub fn finish_patches(loader: &mut Loader<'_>) -> Result<(), Refusal> {
 fn find_builtin(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
     let (vm, defer_gc) = (loader.vm(), loader.defer_gc());
     let root_name = core::str::from_utf8(loader.read_bytes()?).map_err(|_| Refusal::damaged("a name is not UTF-8"))?;
-    let Some((_, find)) = ROOTS.iter().find(|(name, _)| *name == root_name) else {
-        return Err(Refusal::new(format!("this build has no built-in object {root_name}")));
+    let root = match ROOTS.iter().find(|(name, _)| *name == root_name) {
+        Some((_, find)) => Some(find(vm, loader.realm())),
+        None => {
+            let mut hidden = hidden_objects_of_embedder().into_iter();
+            let hidden = hidden.find(|hidden| hidden.name == root_name);
+            hidden.and_then(|hidden| (hidden.find)(vm, loader.realm(), true))
+        }
     };
-    let mut object = find(vm, loader.realm());
+    let mut object = root.ok_or_else(|| Refusal::new(format!("this build has no built-in object {root_name}")))?;
     let mut steps = Vec::new();
     for _ in 0..loader.read_count()? {
         let step = match loader.read_byte()? {

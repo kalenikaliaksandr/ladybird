@@ -73,3 +73,17 @@ impl WebGLShader {
         self.flush_with_last_compile.set(flush_publishing_it);
     }
 }
+
+super::web_gl_object::save_webgl_object!(
+    WebGLShader {
+        r#type,
+        source,
+        flush_with_last_compile,
+    },
+    |object, _defer_gc| Self {
+        object,
+        r#type: 0,
+        source: RefCell::new(Utf16String::from_ascii(b"")),
+        flush_with_last_compile: Cell::new(0),
+    }
+);

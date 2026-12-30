@@ -9,6 +9,7 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
+use libjs_rust::api::Trace;
 use libweb_rust::dom::bindings::OnMainThread;
 
 use libweb_rust::dom::bindings::{TreeLink, tree_link};
@@ -129,10 +130,11 @@ impl ResizeObservation {
 }
 
 /// https://drafts.csswg.org/resize-observer-1/#resize-observation-interface
-#[derive(Snapshot)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct SavedResizeObservation {
     #[snapshot("target")]
     pub(super) target: SavedNodeRef,
+    #[gc(untraced)]
     #[snapshot("observedBox")]
     observed_box: ResizeObserverBoxOptions,
     #[snapshot("lastReportedSizes")]

@@ -37,8 +37,11 @@ use crate::html::image_bitmap::ImageBitmap;
 use crate::html::image_bitmap_rendering_context::ImageBitmapRenderingContext;
 use crate::html::offscreen_canvas_base::OffscreenRenderingContext;
 use crate::html::offscreen_canvas_rendering_context2d::OffscreenCanvasRenderingContext2D;
+use crate::snapshot::prelude::*;
 use crate::web_gl::exports::create_context;
 use crate::web_gl::state::{ContextRef, WebGLVersion};
+use crate::web_gl::web_gl_rendering_context::WebGLRenderingContext;
+use crate::web_gl::web_gl2_rendering_context::WebGL2RenderingContext;
 
 unsafe extern "C" {
     /// Has the page of the settings object commit the frame of the OffscreenCanvas to its placeholder canvas element
@@ -414,9 +417,16 @@ impl OffscreenCanvas {
     }
 
     /// The 2D context of the OffscreenCanvas, if its context mode is 2d.
-    fn context_2d(&self) -> Option<Ref<OffscreenCanvasRenderingContext2D>> {
+    pub(crate) fn context_2d(&self) -> Option<Ref<OffscreenCanvasRenderingContext2D>> {
         match self.context.get() {
             Some(Context::TwoD(context)) => Some(context),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn webgl_context(&self) -> Option<ContextRef> {
+        match self.context.get() {
+            Some(Context::WebGL(context)) => Some(context),
             _ => None,
         }
     }
@@ -800,4 +810,109 @@ impl Transferable for OffscreenCanvas {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_offscreen_canvas_commit_to_placeholder(offscreen_canvas: &InterfaceCell) {
     offscreen_canvas.object::<OffscreenCanvas>().commit_to_placeholder();
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#offscreencanvas-context-mode
+#[derive(Snapshot)]
+enum SavedContextMode {
+    #[snapshot("none")]
+    None,
+    #[snapshot("2d")]
+    TwoD {
+        context: Ref<OffscreenCanvasRenderingContext2D>,
+    },
+    #[snapshot("bitmaprenderer")]
+    BitmapRenderer { context: Ref<ImageBitmapRenderingContext> },
+    #[snapshot("webgl")]
+    WebGL { context: Ref<WebGLRenderingContext> },
+    #[snapshot("webgl2")]
+    WebGL2 { context: Ref<WebGL2RenderingContext> },
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#offscreencanvas
+#[derive(Snapshot)]
+pub(crate) struct SavedOffscreenCanvas {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("width")]
+    width: u64,
+    #[snapshot("height")]
+    height: u64,
+    #[snapshot("context mode")]
+    context: SavedContextMode,
+    #[snapshot("[[Detached]]")]
+    detached: bool,
+}
+
+impl SavedInterface for OffscreenCanvas {
+    type Saved = SavedOffscreenCanvas;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            realm,
+            environment_realm,
+            context,
+            width,
+            height,
+            placeholder_link,
+            // NB: Only one with a placeholder has a frame to commit.
+            placeholder_commit_is_pending: _,
+            detached,
+        } = self;
+        if placeholder_link.get().is_some() {
+            writer.refuse("OffscreenCanvas: one that draws for a canvas element (transferControlToOffscreen())");
+        }
+        if *realm != writer.realm() || *environment_realm != writer.realm() {
+            writer.refuse("OffscreenCanvas: one of another document");
+        }
+        SavedOffscreenCanvas {
+            event_target: event_target.clone(),
+            width: width.get(),
+            height: height.get(),
+            context: match context.get() {
+                None => SavedContextMode::None,
+                Some(Context::TwoD(context)) => SavedContextMode::TwoD { context },
+                Some(Context::BitmapRenderer(context)) => SavedContextMode::BitmapRenderer { context },
+                Some(Context::WebGL(ContextRef::WebGL1(context))) => SavedContextMode::WebGL { context },
+                Some(Context::WebGL(ContextRef::WebGL2(context))) => SavedContextMode::WebGL2 { context },
+            },
+            detached: detached.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let context = match saved.context {
+            SavedContextMode::None => None,
+            SavedContextMode::TwoD { context } => Some(Context::TwoD(context)),
+            SavedContextMode::BitmapRenderer { context } => Some(Context::BitmapRenderer(context)),
+            SavedContextMode::WebGL { context } => Some(Context::WebGL(ContextRef::WebGL1(context))),
+            SavedContextMode::WebGL2 { context } => Some(Context::WebGL(ContextRef::WebGL2(context))),
+        };
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            environment_realm: loader.realm(),
+            context: RecordedCell::new(context),
+            width: Cell::new(saved.width),
+            height: Cell::new(saved.height),
+            placeholder_link: Cell::new(None),
+            placeholder_commit_is_pending: Cell::new(false),
+            detached: Cell::new(saved.detached),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let canvas_of_context = this.context.get().map(|context| match context {
+            Context::TwoD(context) => context.canvas_handle(),
+            Context::BitmapRenderer(context) => context.canvas_handle(),
+            Context::WebGL(context) => context.state().canvas(),
+        });
+        let is_of_this =
+            |canvas: Canvas| matches!(canvas, Canvas::Offscreen(canvas) if canvas.as_ptr() == this.as_ptr());
+        if canvas_of_context.is_some_and(|canvas| !is_of_this(canvas)) {
+            return Err(Refusal::damaged("an OffscreenCanvas has the context of another canvas"));
+        }
+        Ok(())
+    }
 }

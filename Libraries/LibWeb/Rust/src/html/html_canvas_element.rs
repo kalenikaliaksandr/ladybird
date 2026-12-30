@@ -138,6 +138,13 @@ pub(crate) fn context(canvas: NodeRef) -> (CanvasContextMode, Option<NonNull<c_v
         })
 }
 
+/// Whether a stream was made that captures the canvas element.
+pub(crate) fn is_captured(canvas: NodeRef) -> bool {
+    rare_extras(canvas)
+        .and_then(|extras| extras.rarer())
+        .is_some_and(|rarer| rarer.canvas_context.presentation.has_capture_sources())
+}
+
 /// What the canvas element keeps about its canvas in the Compositor.
 pub(crate) fn presentation<'a>(main_thread: &mut MainThread<'_>, canvas: NodeRef) -> &'a CanvasPresentation {
     &ensure_rare_extras(main_thread, canvas)

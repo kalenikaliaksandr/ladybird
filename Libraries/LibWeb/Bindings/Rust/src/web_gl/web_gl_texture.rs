@@ -96,3 +96,9 @@ impl WebGLTexture {
         self.object.count_memory(image_sizes.iter().map(|(_, size)| size).sum());
     }
 }
+
+super::web_gl_object::save_webgl_object!(WebGLTexture { target, image_sizes }, |object, _defer_gc| Self {
+    object,
+    target: Cell::new(None),
+    image_sizes: RefCell::new(Vec::new()),
+});

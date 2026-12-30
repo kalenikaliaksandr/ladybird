@@ -71,3 +71,15 @@ impl WebGLTransformFeedback {
         })
     }
 }
+
+super::web_gl_object::save_webgl_object!(
+    WebGLTransformFeedback {
+        buffer_bindings,
+        activity,
+    },
+    |object, defer_gc| Self {
+        object,
+        buffer_bindings: IndexedBindings::new(defer_gc),
+        activity: TransformFeedbackActivity::default(),
+    }
+);

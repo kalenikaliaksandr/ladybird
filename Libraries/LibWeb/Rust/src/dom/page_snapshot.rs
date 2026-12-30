@@ -128,6 +128,15 @@ pub fn restore_media_later(element: NodeRef, saved: SavedMedia) {
     MEDIA_THAT_LOADS_AGAIN.with_borrow_mut(|media| media.push((element, saved)));
 }
 
+pub fn is_canvas(node: NodeRef) -> bool {
+    node.class_id() == NodeClassId::HTMLCanvasElement
+}
+
+/// Whether a stream may capture what is drawn on the canvas, if the node is one.
+pub fn is_captured_canvas(node: NodeRef) -> bool {
+    is_canvas(node) && crate::html::html_canvas_element::is_captured(node)
+}
+
 /// Whether the insertion steps of a class only keep registries of the tree, so that they also run for the nodes of a
 /// saved page. Those of the others have an effect that the page has already seen, and its result is in the file.
 pub(super) fn insertion_steps_only_keep_registries(class: NodeClassId) -> bool {

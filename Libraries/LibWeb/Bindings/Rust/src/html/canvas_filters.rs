@@ -48,23 +48,31 @@ impl<K: CanvasKind> RenderingContext2D<K> {
 
         // 4. Set this's current filter to the given value.
         let mut state = self.drawing_state_mut(cx.vm());
-        if operations
-            .iter()
-            .any(|operation| matches!(operation, CanvasFilterEntry::Reference(_)))
-        {
-            state.filter = None;
-            state.filter_operations = Some(Rc::from(operations));
-        } else {
-            let graph = filter_functions_graph(operations.into_iter().map(|operation| {
-                let CanvasFilterEntry::Function(function) = operation else {
-                    unreachable!("the list contains only filter functions");
-                };
-                Filter::from(function)
-            }));
-            state.filter = graph.map(|graph| Rc::from(graph.serialize()));
-            state.filter_operations = None;
-        }
+        (state.filter, state.filter_operations) = graph_or_operations(operations);
         state.filter_string = Some(filter);
         Ok(())
     }
+}
+
+type SerializedFilterGraph = Rc<[u8]>;
+type FilterOperations = Rc<[CanvasFilterEntry]>;
+
+/// What a drawing state keeps of a filter: its serialized graph, or its operations if they have to be resolved for every
+/// draw.
+pub(crate) fn graph_or_operations(
+    operations: Vec<CanvasFilterEntry>,
+) -> (Option<SerializedFilterGraph>, Option<FilterOperations>) {
+    if operations
+        .iter()
+        .any(|operation| matches!(operation, CanvasFilterEntry::Reference(_)))
+    {
+        return (None, Some(Rc::from(operations)));
+    }
+    let graph = filter_functions_graph(operations.into_iter().map(|operation| {
+        let CanvasFilterEntry::Function(function) = operation else {
+            unreachable!("the list contains only filter functions");
+        };
+        Filter::from(function)
+    }));
+    (graph.map(|graph| Rc::from(graph.serialize())), None)
 }

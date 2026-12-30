@@ -17,7 +17,7 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use libweb_rust::dom::bindings::HookException;
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::hook_exception_in_realm;
+use crate::bindings::dom_node::{discard_hook_exception, hook_exception_in_realm};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{
     Serializable, SerializationReader, SerializationWriter, TransferDataReader, TransferDataWriter, Transferable,
@@ -28,6 +28,8 @@ use crate::file_api::blob::AnyBlob;
 use crate::html::image_data::ImageData;
 use crate::html::offscreen_canvas::OffscreenCanvas;
 use crate::html::predefined_color_space::PredefinedColorSpace;
+use crate::snapshot::canvas::float;
+use crate::snapshot::prelude::*;
 use crate::web_codecs::video_frame::VideoFrame;
 
 /// The Gfx::ColorSpace of a frame as Libraries/LibWeb/HTML/ImageBitmap.cpp hands it over and reads it, with the bytes
@@ -884,5 +886,195 @@ impl Transferable for ImageBitmap {
         // 1. Set value's bitmap data to dataHolder.[[BitmapData]].
         let bitmap_data = read_transferred_bitmap_data(data_holder)?;
         Ok(allocate(cx.vm(), |_| Self::new(bitmap_data)))
+    }
+}
+
+/// The color space of bitmap data.
+#[derive(Snapshot)]
+enum SavedBitmapColorSpace {
+    #[snapshot("srgb")]
+    Srgb,
+    /// By the code points of ITU-T H.273. The peak is in candelas per square meter, or 0 if it is not known.
+    #[snapshot("coding-independent code points")]
+    Cicp {
+        color_primaries: u8,
+        transfer_characteristics: u8,
+        maximum_content_light_level: f64,
+    },
+    #[snapshot("ICC profile")]
+    Icc { profile: SavedBytes },
+}
+
+/// Bitmap data: the pixels as they are in memory, in rows from the top without gaps.
+#[derive(Snapshot)]
+pub(crate) struct SavedBitmap {
+    #[snapshot("width")]
+    width: u32,
+    #[snapshot("height")]
+    height: u32,
+    /// The order of the bytes of a pixel.
+    #[snapshot("pixel format")]
+    format: Utf16String,
+    #[snapshot("alpha type")]
+    alpha_type: Utf16String,
+    #[snapshot("color space")]
+    color_space: SavedBitmapColorSpace,
+    #[snapshot("pixels")]
+    pixels: SavedBytes,
+}
+
+fn name_of_value(values: &[(i32, &'static [u8])], value: i32) -> Utf16String {
+    let name = values.iter().find(|(known, _)| *known == value);
+    Utf16String::from_ascii(name.expect("bitmap data has a format and an alpha type").1)
+}
+
+fn value_with_name(values: &[(i32, &'static [u8])], of: &str, name: &Utf16String) -> Result<i32, Refusal> {
+    let value = values.iter().find(|(_, known)| *name == Utf16String::from_ascii(known));
+    value
+        .map(|(value, _)| *value)
+        .ok_or_else(|| Refusal::unknown_choice(of, &to_utf8(name)))
+}
+
+impl SavedBitmap {
+    /// Whether each pixel of the frame has the bytes.
+    pub(crate) fn has_only(frame: &ImageFrameHandle, pixel: [u8; 4]) -> bool {
+        let bytes = tightly_packed_frame_bytes(frame);
+        bytes.as_chunks::<4>().0.iter().all(|other| *other == pixel)
+    }
+
+    pub(crate) fn of(writer: &mut Writer<'_>, frame: &ImageFrameHandle) -> Self {
+        #[expect(clippy::float_cmp, reason = "a frame without a gain map has exactly this headroom")]
+        if frame.gain_map_headroom() != 1.0 {
+            writer.refuse("an image with a gain map in a canvas object");
+        }
+        let color_space = frame_color_space(frame);
+        let color_space = match color_space.kind {
+            COLOR_SPACE_KIND_SRGB => SavedBitmapColorSpace::Srgb,
+            COLOR_SPACE_KIND_CICP => SavedBitmapColorSpace::Cicp {
+                color_primaries: color_space.color_primaries,
+                transfer_characteristics: color_space.transfer_characteristics,
+                maximum_content_light_level: color_space.maximum_content_light_level.into(),
+            },
+            _ => SavedBitmapColorSpace::Icc {
+                // SAFETY: The bytes borrow from the frame, which lives for the call.
+                profile: SavedBytes(
+                    unsafe { ak::slice_from_raw_parts(color_space.icc_profile, color_space.icc_profile_size) }.to_vec(),
+                ),
+            },
+        };
+        let pixels = match writer.is_searching() {
+            true => Vec::new(),
+            false => tightly_packed_frame_bytes(frame).into_owned(),
+        };
+        Self {
+            width: frame.width().unsigned_abs(),
+            height: frame.height().unsigned_abs(),
+            format: name_of_value(&BITMAP_FORMATS, frame.bitmap_format_value()),
+            alpha_type: name_of_value(&ALPHA_TYPES, frame.alpha_type_value()),
+            color_space,
+            pixels: SavedBytes(pixels),
+        }
+    }
+
+    pub(crate) fn into_frame(self) -> Result<ImageFrameHandle, Refusal> {
+        let no_bitmap = || Refusal::damaged("a bitmap has not the pixels of its size");
+        let (Ok(width), Ok(height)) = (i32::try_from(self.width), i32::try_from(self.height)) else {
+            return Err(no_bitmap());
+        };
+        let pitch = u64::from(self.width) * 4;
+        if width == 0 || height == 0 || pitch.checked_mul(self.height.into()) != Some(self.pixels.0.len() as u64) {
+            return Err(no_bitmap());
+        }
+        let mut color_space = FrameColorSpace::SRGB;
+        match &self.color_space {
+            SavedBitmapColorSpace::Srgb => {}
+            SavedBitmapColorSpace::Cicp {
+                color_primaries,
+                transfer_characteristics,
+                maximum_content_light_level,
+            } => {
+                color_space.kind = COLOR_SPACE_KIND_CICP;
+                color_space.color_primaries = *color_primaries;
+                color_space.transfer_characteristics = *transfer_characteristics;
+                color_space.maximum_content_light_level = float(*maximum_content_light_level);
+            }
+            SavedBitmapColorSpace::Icc { profile } => {
+                color_space.kind = COLOR_SPACE_KIND_ICC_PROFILE;
+                color_space.icc_profile = profile.0.as_ptr();
+                color_space.icc_profile_size = profile.0.len();
+            }
+        }
+        let pixels = FramePixels {
+            width,
+            height,
+            pitch,
+            format: value_with_name(&BITMAP_FORMATS, "pixel format", &self.format)?,
+            alpha_type: value_with_name(&ALPHA_TYPES, "alpha type", &self.alpha_type)?,
+            data: self.pixels.0.as_ptr(),
+            data_size: self.pixels.0.len(),
+            color_space,
+        };
+        let (mut exception, mut frame) = (HookException::new(), core::ptr::null_mut());
+        // SAFETY: The call borrows the bytes.
+        if !unsafe { web_image_bitmap_create_frame(&raw mut exception, &pixels, &mut frame) } || frame.is_null() {
+            discard_hook_exception(&mut exception);
+            return Err(Refusal::new("this build cannot make a bitmap of the file"));
+        }
+        // SAFETY: C++ hands over the frame it created.
+        Ok(unsafe { ImageFrameHandle::adopt(frame) })
+    }
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedImageBitmap {
+    #[snapshot("bitmap data")]
+    bitmap: Option<SavedBitmap>,
+    #[snapshot("width")]
+    width: u32,
+    #[snapshot("height")]
+    height: u32,
+    #[snapshot("[[Detached]]")]
+    detached: bool,
+    #[snapshot("origin-clean")]
+    origin_clean: bool,
+}
+
+impl SavedInterface for ImageBitmap {
+    type Saved = SavedImageBitmap;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            bitmap,
+            width,
+            height,
+            detached,
+            origin_clean,
+        } = self;
+        SavedImageBitmap {
+            bitmap: bitmap
+                .borrow()
+                .as_ref()
+                .map(|bitmap| SavedBitmap::of(writer, &bitmap.frame)),
+            width: *width,
+            height: *height,
+            detached: detached.get(),
+            origin_clean: origin_clean.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let frame = saved.bitmap.map(SavedBitmap::into_frame).transpose()?;
+        Ok(Self {
+            bitmap: RefCell::new(frame.map(BitmapData::new)),
+            width: saved.width,
+            height: saved.height,
+            detached: Cell::new(saved.detached),
+            origin_clean: Cell::new(saved.origin_clean),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

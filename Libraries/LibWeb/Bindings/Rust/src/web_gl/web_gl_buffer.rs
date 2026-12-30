@@ -62,3 +62,8 @@ impl WebGLBuffer {
         self.kind.record_binding_as(kind);
     }
 }
+
+super::web_gl_object::save_webgl_object!(WebGLBuffer { kind }, |object, _defer_gc| Self {
+    object,
+    kind: KindOfFirstBinding::default(),
+});

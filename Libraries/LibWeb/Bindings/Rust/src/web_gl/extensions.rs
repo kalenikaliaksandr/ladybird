@@ -5,14 +5,15 @@
  */
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, Trace, Vm};
+use libjs_rust::api::{Gc, Object, Trace, Value, Vm};
 
 use super::canvas::expose_experimental_interfaces;
 use super::gl_string::ascii_bytes;
 use super::state::{ContextState, WebGLVersion};
 use crate::bindings::interface::{Ref, create_dictionary_object, wrap};
 use crate::bindings::setlike::WorldEntries;
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, StoredValue, with_call_context};
+use crate::snapshot::prelude::*;
 
 macro_rules! enums_of_extension_interfaces {
     ($($module:ident :: $interface:ident),+ $(,)?) => {
@@ -36,7 +37,41 @@ macro_rules! enums_of_extension_interfaces {
             $($interface(Ref<super::$module::$interface>),)+
         }
 
+        /// By the interface.
+        impl SnapshotField for ExtensionObject {
+            fn wire() -> Wire {
+                Wire::Choice(vec![
+                    $(Field::new(
+                        stringify!($interface),
+                        Wire::Record(vec![Field::new("object", Wire::Reference)]),
+                    ),)+
+                ])
+            }
+
+            fn write(&self, writer: &mut Writer<'_>) {
+                writer.write_unsigned(self.interface() as u64);
+                match self {
+                    $(Self::$interface(object) => object.write(writer),)+
+                }
+            }
+
+            fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+                match wire.choice(loader.read_index()?)? {
+                    $((name, [Field { wire, .. }]) if name == stringify!($interface) => {
+                        Ref::read(loader, wire).map(Self::$interface)
+                    })+
+                    (name, _) => Err(Refusal::unknown_choice("WebGL extension", name)),
+                }
+            }
+        }
+
         impl ExtensionObject {
+            fn interface(self) -> ExtensionInterface {
+                match self {
+                    $(Self::$interface(_) => ExtensionInterface::$interface,)+
+                }
+            }
+
             fn wrap(self, cx: &BrandedCallContext<'_>) -> Gc<Object> {
                 match self {
                     $(Self::$interface(extension) => wrap(cx, extension),)+
@@ -336,6 +371,8 @@ macro_rules! modules_of_extension_interfaces_without_operations {
                 }
             }
 
+            $crate::web_gl::extensions::save_extension_object!($interface);
+
             impl $interface {
                 pub(crate) fn create(vm: &Vm, context: &ContextState) -> Ref<Self> {
                     $($(context.enable_compressed_texture_format($crate::web_gl::constants::$format);)+)?
@@ -351,3 +388,125 @@ macro_rules! modules_of_extension_interfaces_without_operations {
     )+};
 }
 pub(crate) use modules_of_extension_interfaces_without_operations;
+
+/// An object of an extension knows its context, and has no other state.
+macro_rules! save_extension_object {
+    ($interface:ident) => {
+        impl $crate::snapshot::interfaces::SavedInterface for $interface {
+            type Saved = $crate::web_gl::state::ContextRef;
+
+            fn to_saved(&self, _: &mut $crate::snapshot::Writer<'_>) -> Self::Saved {
+                let Self { context } = self;
+                *context
+            }
+
+            fn from_saved(
+                context: Self::Saved,
+                _: &mut $crate::snapshot::Loader<'_>,
+            ) -> Result<Self, $crate::snapshot::Refusal> {
+                Ok(Self { context })
+            }
+
+            fn after_load(
+                _: $crate::bindings::interface::Ref<Self>,
+                _: &mut $crate::snapshot::Loader<'_>,
+            ) -> Result<(), $crate::snapshot::Refusal> {
+                // NB: The context has it among its enabled extensions.
+                Ok(())
+            }
+        }
+    };
+}
+pub(crate) use save_extension_object;
+
+/// An extension that getExtension() enabled.
+#[derive(Snapshot, Trace)]
+pub(crate) enum SavedExtension {
+    #[snapshot("with an interface")]
+    WithInterface { name: Utf16String, object: ExtensionObject },
+    /// The object is gone if nothing refers to it any more, and is made again if the page asks for it.
+    #[snapshot("without an interface")]
+    Empty {
+        name: Utf16String,
+        object: Option<StoredValue>,
+    },
+}
+
+fn extension_named(name: &Utf16String) -> Result<&'static Extension, Refusal> {
+    let known = AVAILABLE_WEBGL_EXTENSIONS
+        .iter()
+        .find(|extension| *name == Utf16String::from_ascii(extension.name.as_bytes()));
+    known.ok_or_else(|| Refusal::unknown_choice("WebGL extension", &crate::snapshot::to_utf8(name)))
+}
+
+impl ContextState {
+    pub(super) fn saved_extensions(&self, writer: &Writer<'_>) -> Vec<SavedExtension> {
+        let name = |name: &str| Utf16String::from_ascii(name.as_bytes());
+        let with_interface = self.enabled_extensions.borrow();
+        let with_interface = with_interface.iter().map(|enabled| SavedExtension::WithInterface {
+            name: name(enabled.name),
+            object: enabled.object,
+        });
+        let empty = self.enabled_empty_extensions.borrow();
+        let empty = empty.iter().map(|enabled| SavedExtension::Empty {
+            name: name(enabled.name),
+            object: with_call_context(writer.vm(), writer.realm(), |cx| enabled.objects.get(cx))
+                .map(|object| Value::from_object(object).into()),
+        });
+        with_interface.chain(empty).collect()
+    }
+
+    pub(super) fn restore_extensions(&self, loader: &Loader<'_>, saved: Vec<SavedExtension>) -> Result<(), Refusal> {
+        for extension in saved {
+            match extension {
+                SavedExtension::WithInterface { name, object } => {
+                    let known = extension_named(&name)?;
+                    if known.kind != Kind::Interface(object.interface()) {
+                        return Err(Refusal::damaged("a WebGL extension has the object of another one"));
+                    }
+                    self.enabled_extensions.borrow_mut(loader.vm()).push(EnabledExtension {
+                        name: known.name,
+                        object,
+                    });
+                }
+                SavedExtension::Empty { name, object } => {
+                    let known = extension_named(&name)?;
+                    if known.kind != Kind::EmptyObject {
+                        return Err(Refusal::damaged("a WebGL extension lacks its object"));
+                    }
+                    let object = object.map(StoredValue::raw_for_snapshot);
+                    if object.is_some_and(|object| !object.is_object()) {
+                        return Err(Refusal::damaged("a WebGL extension is no object"));
+                    }
+                    let object = object.map(|object| object.as_object());
+                    let objects = WorldEntries::default();
+                    with_call_context(loader.vm(), loader.realm(), |cx| objects.set(cx, object));
+                    self.enabled_empty_extensions.borrow_mut().push(EnabledEmptyExtension {
+                        name: known.name,
+                        objects,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enables the extensions of a context that is new again, or returns the name of one that it does not have any more.
+    pub(super) fn enable_extensions_again(&self) -> Result<(), &'static str> {
+        let with_interface = self.enabled_extensions.borrow();
+        let empty = self.enabled_empty_extensions.borrow();
+        let names = with_interface.iter().map(|enabled| enabled.name);
+        for name in names.chain(empty.iter().map(|enabled| enabled.name)) {
+            let extension = AVAILABLE_WEBGL_EXTENSIONS
+                .iter()
+                .find(|extension| extension.name == name);
+            let extension = extension
+                .filter(|extension| is_supported(self, extension))
+                .ok_or(name)?;
+            for required_extension in extension.required_angle_extensions {
+                self.proxy.request_extension_angle(required_extension.as_bytes());
+            }
+        }
+        Ok(())
+    }
+}

@@ -17,6 +17,7 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::canvas_2d::compositor_memory::CompositorMemory;
+use crate::snapshot::prelude::*;
 
 pub(crate) struct InvalidOperation;
 
@@ -226,6 +227,8 @@ macro_rules! modules_of_interfaces_that_only_inherit_from_web_gl_object {
 
             inherits!($interface, WebGLObject, object);
 
+            $crate::web_gl::web_gl_object::save_webgl_object!($interface {}, |object, _defer_gc| Self { object });
+
             impl $interface {
                 pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> {
                     allocate(
@@ -240,3 +243,87 @@ macro_rules! modules_of_interfaces_that_only_inherit_from_web_gl_object {
     )+};
 }
 pub(crate) use modules_of_interfaces_that_only_inherit_from_web_gl_object;
+
+/// Every object of a context is invalid once the context is lost, so what it was in GL is not in a snapshot.
+/// https://registry.khronos.org/webgl/specs/latest/1.0/#WEBGLOBJECT
+#[derive(Snapshot)]
+pub(crate) struct SavedWebGLObject {
+    #[snapshot("context")]
+    context: ContextRef,
+    #[snapshot("invalidated")]
+    invalidated: bool,
+    #[snapshot("the context was lost since it was made")]
+    is_of_earlier_context: bool,
+    #[snapshot("label")]
+    label: ak::Utf16String,
+}
+
+impl WebGLObject {
+    pub(super) fn to_saved(&self) -> SavedWebGLObject {
+        let Self {
+            context,
+            handle: _,
+            context_generation,
+            invalidated,
+            marked_for_deletion: _,
+            attachment_count: _,
+            label,
+            memory: _,
+            was_bound: _,
+        } = self;
+        SavedWebGLObject {
+            context: *context,
+            invalidated: invalidated.get(),
+            is_of_earlier_context: *context_generation != context.state().context_generation(),
+            label: label.borrow().as_utf16_string().clone(),
+        }
+    }
+
+    pub(super) fn from_saved(saved: SavedWebGLObject) -> Self {
+        // NB: The context of a loaded page is in its first generation until it is restored.
+        let context_generation = if saved.is_of_earlier_context { u64::MAX } else { 0 };
+        Self {
+            context: saved.context,
+            handle: 0,
+            context_generation,
+            invalidated: Cell::new(saved.invalidated),
+            marked_for_deletion: Cell::new(false),
+            attachment_count: Cell::new(0),
+            label: RefCell::new(UsvString::from_utf16_string(&saved.label)),
+            memory: CompositorMemory::default(),
+            was_bound: Cell::new(false),
+        }
+    }
+}
+
+/// The interface, the fields that are lost with the context, and how an object is made without them.
+macro_rules! save_webgl_object {
+    ($interface:ident { $($lost_with_context:ident),* $(,)? }, |$object:ident, $defer_gc:ident| $make:expr) => {
+        impl $crate::snapshot::interfaces::SavedInterface for $interface {
+            type Saved = $crate::web_gl::web_gl_object::SavedWebGLObject;
+
+            fn to_saved(&self, _: &mut $crate::snapshot::Writer<'_>) -> Self::Saved {
+                let Self { object, $($lost_with_context: _),* } = self;
+                object.to_saved()
+            }
+
+            fn from_saved(
+                saved: Self::Saved,
+                loader: &mut $crate::snapshot::Loader<'_>,
+            ) -> Result<Self, $crate::snapshot::Refusal> {
+                let $object = $crate::web_gl::web_gl_object::WebGLObject::from_saved(saved);
+                let vm = $crate::snapshot::JsLoader::vm(loader);
+                Ok(libjs_rust::api::DeferGc::scope(vm, |$defer_gc| $make))
+            }
+
+            fn after_load(
+                _: $crate::bindings::interface::Ref<Self>,
+                _: &mut $crate::snapshot::Loader<'_>,
+            ) -> Result<(), $crate::snapshot::Refusal> {
+                // NB: Nothing else knows of a new one.
+                Ok(())
+            }
+        }
+    };
+}
+pub(crate) use save_webgl_object;

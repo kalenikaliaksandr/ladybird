@@ -524,7 +524,8 @@ impl RareExtras {
             top_layer: _,
             pending_fullscreen_events: _,
             form_values,
-            canvas_context,
+            // Written as a part of the node.
+            canvas_context: _,
             input_extras,
             document_scripts,
             document_translator: _,
@@ -551,7 +552,6 @@ impl RareExtras {
             "an element in the top layer",
         );
         lack(form_values.is_set(), "a form value of a form-associated custom element");
-        lack(canvas_context.context.get().is_some(), "a canvas with a context");
         lack(input_extras.has_files(), "an input element with chosen files");
         lack(
             document_scripts.has_scripts_to_run(),

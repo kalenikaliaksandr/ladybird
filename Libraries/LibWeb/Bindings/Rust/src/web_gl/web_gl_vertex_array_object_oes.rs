@@ -43,3 +43,8 @@ impl WebGLVertexArrayObjectOES {
         })
     }
 }
+
+super::web_gl_object::save_webgl_object!(WebGLVertexArrayObjectOES { state }, |object, defer_gc| Self {
+    object,
+    state: VertexArrayState::new(defer_gc),
+});

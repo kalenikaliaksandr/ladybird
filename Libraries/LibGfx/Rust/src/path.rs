@@ -659,6 +659,21 @@ impl Path {
         reversed
     }
 
+    /// Where the last subpath started, unless the next operation has to start one.
+    pub fn start_of_last_subpath(&self) -> Option<FloatPoint> {
+        self.geometry.start_of_last_subpath()
+    }
+
+    /// A path of the contours that goes on as the one that had them, or None if they are none.
+    pub fn from_contours(
+        verbs: &[PathVerb],
+        points: &[FloatPoint],
+        conic_weights: &[f32],
+        start_of_last_subpath: Option<FloatPoint>,
+    ) -> Option<Self> {
+        PathGeometry::from_contours(verbs, points, conic_weights, start_of_last_subpath).map(Self::from_geometry)
+    }
+
     /// The verbs of the contours of the path, each of which takes as many of the points as it stores.
     pub fn verbs(&self) -> &[PathVerb] {
         self.geometry.verbs()

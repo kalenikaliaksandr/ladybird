@@ -307,9 +307,7 @@ impl Canvas {
 
     /// The connection to the Compositor of the page of the canvas, if the page has a Compositor.
     pub(crate) fn compositor_connection(self) -> Option<Rc<CompositorConnection>> {
-        let transport = transport_for_settings_object(&self.settings_object())?;
-        // SAFETY: LibWeb hands over a reference to the connection.
-        unsafe { CompositorConnection::adopt(transport.connection) }
+        compositor_connection_for_settings_object(&self.settings_object())
     }
 
     pub(crate) fn bitmap_size(self) -> IntSize {
@@ -588,6 +586,15 @@ fn transport_for_settings_object(settings_object: &CppEnvironmentSettingsObject)
     let mut transport = TransportAbi::default();
     // SAFETY: The settings object is live, and LibWeb hands over the transport where it answers true.
     unsafe { web_canvas_2d_create_transport(settings_object.as_ptr(), &raw mut transport) }.then_some(transport)
+}
+
+/// The connection to the Compositor of the page of the settings object, if the page has a Compositor.
+pub(crate) fn compositor_connection_for_settings_object(
+    settings_object: &CppEnvironmentSettingsObject,
+) -> Option<Rc<CompositorConnection>> {
+    let transport = transport_for_settings_object(settings_object)?;
+    // SAFETY: LibWeb hands over a reference to the connection.
+    unsafe { CompositorConnection::adopt(transport.connection) }
 }
 
 /// A transport to a new context in the Compositor of the page of the settings object, if the page has a Compositor.

@@ -342,10 +342,13 @@ impl<T: Transport> Recorder<T> {
         &self.state
     }
 
-    pub fn put_back(&mut self, picture: &T::ImageFrame, state: CanvasStateStack) {
+    /// Without a picture, the canvas has the pixels of a new one.
+    pub fn put_back(&mut self, picture: Option<&T::ImageFrame>, state: CanvasStateStack) {
         self.prepare_to_record();
-        let frame = self.add_image_frame(picture);
-        self.record(|tape| tape.put_image_frame(frame, IntPoint::default(), true));
+        if let Some(picture) = picture {
+            let frame = self.add_image_frame(picture);
+            self.record(|tape| tape.put_image_frame(frame, IntPoint::default(), true));
+        }
         state.for_each_step(|step| {
             self.prepare_to_record();
             self.record(|tape| match step {

@@ -75,3 +75,19 @@ impl WebGLProgram {
         self.flush_with_last_link.set(flush_publishing_it);
     }
 }
+
+super::web_gl_object::save_webgl_object!(
+    WebGLProgram {
+        attached_vertex_shader,
+        attached_fragment_shader,
+        link_count,
+        flush_with_last_link,
+    },
+    |object, _defer_gc| Self {
+        object,
+        attached_vertex_shader: RecordedCell::new(None),
+        attached_fragment_shader: RecordedCell::new(None),
+        link_count: Cell::new(0),
+        flush_with_last_link: Cell::new(0),
+    }
+);

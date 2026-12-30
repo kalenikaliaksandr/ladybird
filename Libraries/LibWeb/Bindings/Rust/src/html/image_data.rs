@@ -23,6 +23,7 @@ use crate::bindings::structured_data::{Serializable, SerializationReader, Serial
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredValue;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::prelude::*;
 
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagedatasettings
 #[derive(Clone, Copy, Debug, Default)]
@@ -402,5 +403,56 @@ impl Serializable for ImageData {
             height,
             color_space,
         })
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagedata. The array is an object of the page,
+/// which has it from the data attribute or gave it to the constructor, and may have detached or shrunk its buffer.
+#[derive(Snapshot)]
+pub(crate) struct SavedImageData {
+    #[snapshot("data")]
+    data: StoredValue,
+    #[snapshot("width")]
+    width: u32,
+    #[snapshot("height")]
+    height: u32,
+    #[snapshot("colorSpace")]
+    color_space: PredefinedColorSpace,
+}
+
+impl SavedInterface for ImageData {
+    type Saved = SavedImageData;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            data,
+            width,
+            height,
+            color_space,
+        } = self;
+        SavedImageData {
+            data: *data,
+            width: *width,
+            height: *height,
+            color_space: *color_space,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let data = saved.data.raw_for_snapshot();
+        if !data.is_object() || data.as_object().downcast::<TypedArrayBase>().is_none() {
+            return Err(Refusal::damaged("the data of an ImageData is no typed array"));
+        }
+        Ok(Self {
+            data: saved.data,
+            width: saved.width,
+            height: saved.height,
+            color_space: saved.color_space,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

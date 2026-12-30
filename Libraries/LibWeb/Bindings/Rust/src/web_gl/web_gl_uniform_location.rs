@@ -11,6 +11,7 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use super::web_gl_object::InvalidOperation;
 use super::web_gl_program::WebGLProgram;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 pub(crate) struct WebGLUniformLocation {
@@ -53,5 +54,39 @@ impl WebGLUniformLocation {
             }
             _ => Err(InvalidOperation),
         }
+    }
+}
+
+/// The location in a program of a context that is lost, which names nothing any more.
+#[derive(Snapshot)]
+pub(crate) struct SavedUniformLocation {
+    #[snapshot("program")]
+    program: Ref<WebGLProgram>,
+}
+
+impl SavedInterface for WebGLUniformLocation {
+    type Saved = SavedUniformLocation;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            handle: _,
+            program,
+            link_count: _,
+        } = self;
+        SavedUniformLocation { program: *program }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            handle: 0,
+            program: saved.program,
+            // NB: No program was linked as often, so this is never a location of the last link.
+            link_count: u32::MAX,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

@@ -523,7 +523,7 @@ fn node_document(node: &CppCell, cx: impl OnMainThread) -> *mut c_void {
 }
 
 /// https://www.w3.org/TR/intersection-observer/#intersectionobserverregistration
-#[derive(Snapshot)]
+#[derive(Snapshot, Trace)]
 struct SavedObservationTarget {
     #[snapshot("target")]
     target: SavedNodeRef,
@@ -534,7 +534,7 @@ struct SavedObservationTarget {
 }
 
 /// https://www.w3.org/TR/intersection-observer/#intersection-observer-interface
-#[derive(Snapshot)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct SavedIntersectionObserver {
     #[snapshot("[[callback]]")]
     callback: CallbackFunction,

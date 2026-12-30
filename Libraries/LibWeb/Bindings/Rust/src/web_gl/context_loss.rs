@@ -113,7 +113,7 @@ pub(crate) fn lose_contexts_of_this_thread(vm: &Vm) {
     }
 }
 
-fn queue_task_to_announce_loss(vm: &Vm, context: ContextRef) {
+pub(super) fn queue_task_to_announce_loss(vm: &Vm, context: ContextRef) {
     queue_a_global_task(
         vm,
         context.state().realm().global_object(),
@@ -182,7 +182,7 @@ fn restore_drawing_buffer_if_wanted(vm: &Vm, context: ContextRef) -> bool {
     true
 }
 
-fn restore_context_if_wanted(vm: &Vm, context: ContextRef) {
+pub(super) fn restore_context_if_wanted(vm: &Vm, context: ContextRef) {
     if !restore_drawing_buffer_if_wanted(vm, context) {
         return;
     }

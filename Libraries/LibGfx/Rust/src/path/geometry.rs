@@ -550,6 +550,38 @@ impl PathGeometry {
         self.last_move_to = self.start_of_last_contour();
     }
 
+    /// Where the last subpath started, unless the next operation has to start one.
+    pub fn start_of_last_subpath(&self) -> Option<FloatPoint> {
+        self.has_current_point.then_some(self.last_move_to)
+    }
+
+    /// A path of the contours that goes on as the one that had them. None if a contour does not start with a move, or if
+    /// the verbs need other numbers of points or weights.
+    pub fn from_contours(
+        verbs: &[PathVerb],
+        points: &[FloatPoint],
+        conic_weights: &[f32],
+        start_of_last_subpath: Option<FloatPoint>,
+    ) -> Option<Self> {
+        let starts_contour = |index: usize| index == 0 || verbs[index - 1] == PathVerb::Close;
+        let is_misplaced = |(index, verb): (usize, &PathVerb)| starts_contour(index) && *verb != PathVerb::Move;
+        let needed_points: usize = verbs.iter().map(|verb| verb.stored_point_count()).sum();
+        let needed_weights = verbs.iter().filter(|verb| **verb == PathVerb::Conic).count();
+        if verbs.iter().enumerate().any(is_misplaced)
+            || needed_points != points.len()
+            || needed_weights != conic_weights.len()
+        {
+            return None;
+        }
+        let mut geometry = Self::with_capacity(verbs.len(), points.len(), conic_weights.len());
+        geometry.verbs.extend_from_slice(verbs);
+        geometry.conic_weights.extend_from_slice(conic_weights);
+        geometry.extend_points(points);
+        geometry.has_current_point = start_of_last_subpath.is_some();
+        geometry.last_move_to = start_of_last_subpath.unwrap_or_default();
+        Some(geometry)
+    }
+
     /// A copy with every point mapped by the transform. Conics keep their weights.
     pub fn copy_transformed(&self, transform: AffineTransform) -> PathGeometry {
         let mut copy = self.clone();

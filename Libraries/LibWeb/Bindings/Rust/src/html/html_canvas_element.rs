@@ -189,7 +189,7 @@ fn main_thread() -> impl OnMainThread {
 }
 
 /// The canvas context mode of the canvas element, and its context, if it has one.
-fn context_of(this: &DomNode) -> (CanvasContextMode, Option<RenderingContext>) {
+pub(crate) fn context_of(this: &DomNode) -> (CanvasContextMode, Option<RenderingContext>) {
     let (mode, context) = dom_bindings::canvas_context(main_thread(), this.cell());
     // SAFETY: The canvas element holds a live context of its canvas context mode.
     let context = context.map(NonNull::as_ptr).map(|context| unsafe {
@@ -214,9 +214,17 @@ impl RenderingContext {
     }
 }
 
-fn context_2d(this: &DomNode) -> Option<Ref<CanvasRenderingContext2D>> {
+pub(crate) fn context_2d(this: &DomNode) -> Option<Ref<CanvasRenderingContext2D>> {
     match context_of(this).1 {
         Some(RenderingContext::CanvasRenderingContext2D(context)) => Some(context),
+        _ => None,
+    }
+}
+
+pub(crate) fn webgl_context(this: &DomNode) -> Option<ContextRef> {
+    match context_of(this).1? {
+        RenderingContext::WebGLRenderingContext(context) => Some(ContextRef::WebGL1(context)),
+        RenderingContext::WebGL2RenderingContext(context) => Some(ContextRef::WebGL2(context)),
         _ => None,
     }
 }
@@ -435,6 +443,11 @@ fn presentation(canvas: &NodeCell) -> &CanvasPresentation {
 
 fn push_paint_facts(this: &DomNode) {
     dom_bindings::push_canvas_paint_facts(main_thread(), this.cell());
+}
+
+pub(crate) fn did_get_context(this: &DomNode) {
+    // NB: Paint timing reads from the facts whether the canvas has a context.
+    push_paint_facts(this);
 }
 
 /// The connection of the page of the canvas element to the Compositor, if it has one.
@@ -841,8 +854,7 @@ pub(crate) fn get_context(
             RenderingContext::WebGL2RenderingContext(context) => cell_into_abi(context),
         };
         dom_bindings::set_canvas_context(&*cx, this.cell(), requested_mode, NonNull::new(context_cell));
-        // NB: Paint timing reads from the facts whether the canvas has a context.
-        push_paint_facts(this);
+        did_get_context(this);
         // 3. Return context.
         context
     } else if mode == requested_mode {

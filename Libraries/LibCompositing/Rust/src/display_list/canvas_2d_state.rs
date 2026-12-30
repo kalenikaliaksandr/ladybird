@@ -15,9 +15,9 @@ pub struct CanvasStateStack {
 
 #[derive(Clone, PartialEq)]
 pub struct ClipOfState {
-    matrix: AffineTransform,
-    pub(super) path_bytes: Box<[u8]>,
-    pub(super) winding_rule: WindingRule,
+    pub matrix: AffineTransform,
+    pub path_bytes: Box<[u8]>,
+    pub winding_rule: WindingRule,
 }
 
 #[derive(Clone)]
@@ -57,7 +57,7 @@ impl CanvasStateStack {
         !self.clips.is_empty()
     }
 
-    pub(super) fn save_count(&self) -> usize {
+    pub fn save_count(&self) -> usize {
         self.saved_states.len()
     }
 

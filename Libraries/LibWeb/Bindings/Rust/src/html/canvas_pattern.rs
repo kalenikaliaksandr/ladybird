@@ -25,19 +25,24 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::{CanvasImageSourceKind, capture_video_frame, video_transport};
 use crate::geometry::dictionaries::{DOMMatrix2DInit, validate_and_fixup_2d};
+use crate::html::image_bitmap::SavedBitmap;
+use crate::snapshot::canvas::SavedMatrix;
+use crate::snapshot::prelude::*;
 
 /// The repetition that a value of the repetition argument of createPattern() names exactly, if it names one.
 fn parse_repetition(repetition: &Utf16String) -> Option<Canvas2DPatternRepetition> {
-    [
-        ("repeat", Canvas2DPatternRepetition::Repeat),
-        ("repeat-x", Canvas2DPatternRepetition::RepeatX),
-        ("repeat-y", Canvas2DPatternRepetition::RepeatY),
-        ("no-repeat", Canvas2DPatternRepetition::NoRepeat),
-    ]
-    .into_iter()
-    .find(|(name, _)| *repetition == Utf16String::from_ascii(name.as_bytes()))
-    .map(|(_, repetition)| repetition)
+    REPETITIONS
+        .into_iter()
+        .find(|(name, _)| *repetition == Utf16String::from_ascii(name.as_bytes()))
+        .map(|(_, repetition)| repetition)
 }
+
+const REPETITIONS: [(&str, Canvas2DPatternRepetition); 4] = [
+    ("repeat", Canvas2DPatternRepetition::Repeat),
+    ("repeat-x", Canvas2DPatternRepetition::RepeatX),
+    ("repeat-y", Canvas2DPatternRepetition::RepeatY),
+    ("no-repeat", Canvas2DPatternRepetition::NoRepeat),
+];
 
 /// A copy of the frame of the video at its current playback position, in the color space, which it keeps. A pattern or
 /// an ImageBitmap outlives any one video frame, so it reads the frame back instead of holding it.
@@ -209,6 +214,55 @@ impl CanvasPattern {
         // 3. Reset the pattern's transformation matrix to matrix.
         self.transform.set(matrix.to_affine_transform());
 
+        Ok(())
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#canvaspattern
+#[derive(Snapshot)]
+pub(crate) struct SavedPattern {
+    #[snapshot("image")]
+    image: Option<SavedBitmap>,
+    #[snapshot("repetition")]
+    repetition: Utf16String,
+    #[snapshot("transformation matrix")]
+    transform: SavedMatrix,
+    #[snapshot("origin-clean")]
+    origin_clean: bool,
+}
+
+impl SavedInterface for CanvasPattern {
+    type Saved = SavedPattern;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            image,
+            repetition,
+            transform,
+            not_origin_clean,
+        } = self;
+        let name = REPETITIONS.iter().find(|(_, known)| known == repetition);
+        SavedPattern {
+            image: image.as_ref().map(|image| SavedBitmap::of(writer, image)),
+            repetition: Utf16String::from_utf8(name.expect("every repetition has a name").0),
+            transform: transform.get().into(),
+            origin_clean: !not_origin_clean.get(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let repetition = parse_repetition(&saved.repetition)
+            .ok_or_else(|| Refusal::unknown_choice("repetition", &to_utf8(&saved.repetition)))?;
+        Ok(Self {
+            image: saved.image.map(SavedBitmap::into_frame).transpose()?,
+            repetition,
+            transform: Cell::new(saved.transform.into()),
+            not_origin_clean: Cell::new(!saved.origin_clean),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
         Ok(())
     }
 }

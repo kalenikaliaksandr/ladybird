@@ -43,3 +43,5 @@ impl WebGLDrawBuffers {
         Ok(())
     }
 }
+
+super::extensions::save_extension_object!(WebGLDrawBuffers);

@@ -277,7 +277,7 @@ impl ResizeObserver {
 }
 
 /// https://drafts.csswg.org/resize-observer-1/#resize-observer-interface
-#[derive(Snapshot)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct SavedResizeObserver {
     #[snapshot("[[callback]]")]
     callback: CallbackFunction,

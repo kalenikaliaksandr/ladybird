@@ -19,6 +19,8 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dictionaries::{DOMMatrix2DInit, validate_and_fixup_2d};
+use crate::snapshot::canvas::SavedPath;
+use crate::snapshot::prelude::*;
 
 /// The union (Path2D or DOMString) of HTML/Path2D.idl, whose members the bindings convert.
 pub(crate) enum Path2DOrDOMString {
@@ -278,6 +280,26 @@ impl Path2D {
                 counterclockwise,
             )
         })?;
+        Ok(())
+    }
+}
+
+impl SavedInterface for Path2D {
+    type Saved = SavedPath;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { path } = self;
+        SavedPath::from(&*path.borrow())
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            path: RefCell::new(saved.into_path()?),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
         Ok(())
     }
 }

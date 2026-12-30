@@ -72,3 +72,5 @@ impl ANGLEInstancedArrays {
         Ok(())
     }
 }
+
+super::extensions::save_extension_object!(ANGLEInstancedArrays);

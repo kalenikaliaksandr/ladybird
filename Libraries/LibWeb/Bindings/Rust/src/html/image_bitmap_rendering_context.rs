@@ -19,6 +19,9 @@ use crate::canvas_2d::canvas::Canvas;
 use crate::canvas_2d::context::BackingStorage;
 use crate::html::canvas_bitmap::transparent_frame;
 use crate::html::image_bitmap::ImageBitmap;
+use crate::html::image_bitmap::SavedBitmap;
+use crate::snapshot::canvas::SavedCanvas;
+use crate::snapshot::prelude::*;
 use crate::web_gl::web_gl_rendering_context_base::HTMLCanvasElementOrOffscreenCanvas;
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#concept-imagebitmaprenderingcontext-bitmap-mode
@@ -42,8 +45,8 @@ pub(crate) struct ImageBitmapRenderingContext {
     #[gc(untraced)]
     origin_clean: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/canvas.html#concept-imagebitmaprenderingcontext-alpha
+    // FIXME: Paint the output bitmap as opaque if this is false.
     #[gc(untraced)]
-    #[expect(dead_code, reason = "FIXME: Paint the output bitmap as opaque if this is false.")]
     alpha: bool,
 }
 
@@ -194,5 +197,75 @@ impl ImageBitmapRenderingContext {
 
     pub(crate) fn origin_clean(&self) -> bool {
         self.origin_clean.get()
+    }
+
+    pub(crate) fn canvas_handle(&self) -> Canvas {
+        self.canvas
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#concept-imagebitmaprenderingcontext-bitmap-mode
+#[derive(Snapshot)]
+enum SavedBitmapMode {
+    #[snapshot("blank")]
+    Blank,
+    #[snapshot("valid")]
+    Valid { bitmap: Option<SavedBitmap> },
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#the-imagebitmaprenderingcontext-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedImageBitmapRenderingContext {
+    #[snapshot("canvas")]
+    canvas: SavedCanvas,
+    #[snapshot("bitmap mode")]
+    bitmap_mode: SavedBitmapMode,
+    #[snapshot("origin-clean")]
+    origin_clean: bool,
+    #[snapshot("alpha")]
+    alpha: bool,
+}
+
+impl SavedInterface for ImageBitmapRenderingContext {
+    type Saved = SavedImageBitmapRenderingContext;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            canvas_cell: _,
+            canvas,
+            bitmap_mode,
+            origin_clean,
+            alpha,
+        } = self;
+        SavedImageBitmapRenderingContext {
+            canvas: (*canvas).into(),
+            bitmap_mode: match &*bitmap_mode.borrow() {
+                BitmapMode::Blank => SavedBitmapMode::Blank,
+                BitmapMode::Valid(frame) => SavedBitmapMode::Valid {
+                    bitmap: frame.as_ref().map(|frame| SavedBitmap::of(writer, frame)),
+                },
+            },
+            origin_clean: origin_clean.get(),
+            alpha: *alpha,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let canvas = saved.canvas.into_canvas()?;
+        let this = DeferGc::scope(loader.vm(), |defer_gc| Self::new(defer_gc, canvas, saved.alpha));
+        if let SavedBitmapMode::Valid { bitmap } = saved.bitmap_mode {
+            let frame = bitmap.map(SavedBitmap::into_frame).transpose()?;
+            this.bitmap_mode.replace(BitmapMode::Valid(frame));
+        }
+        this.origin_clean.set(saved.origin_clean);
+        Ok(this)
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Elements, move |_| {
+            this.canvas.did_change_content();
+            Ok(())
+        });
+        Ok(())
     }
 }

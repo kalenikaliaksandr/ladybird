@@ -19,7 +19,7 @@
 
 mod animations;
 mod browser;
-mod canvas;
+pub(crate) mod canvas;
 mod channels;
 pub(crate) mod databases;
 mod elements;
@@ -70,7 +70,7 @@ use libweb_rust::dom::node_ref::NodeRef;
 pub(crate) mod prelude {
     pub(crate) use libjs_rust::api::{CellHeader, Gc};
 
-    pub(crate) use super::fields::{SavedEventTargetRef, SavedNodeRef, SavedUrl, named_values};
+    pub(crate) use super::fields::{SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, named_values};
     pub(crate) use super::interfaces::SavedInterface;
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor, Wire,
@@ -355,6 +355,7 @@ fn make_realm_to_compare_with(vm: &Vm, realm: Gc<Realm>) -> Gc<Realm> {
 
 static EMBEDDER: Embedder = Embedder {
     kinds: all_kinds,
+    hidden_objects: canvas::hidden_prototypes,
     has_no_class: |cell| nodes::as_node(cell).is_some() || is_cpp_cell(cell),
     decide,
     realm_of: realm_of_cell,

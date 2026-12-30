@@ -12,6 +12,7 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 #[derive(Trace)]
 pub(crate) struct WebGLActiveInfo {
@@ -40,5 +41,42 @@ impl WebGLActiveInfo {
 
     pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.name.clone())
+    }
+}
+
+/// https://registry.khronos.org/webgl/specs/latest/1.0/#5.11
+#[derive(Snapshot)]
+pub(crate) struct SavedActiveInfo {
+    #[snapshot("size")]
+    size: i32,
+    #[snapshot("type")]
+    r#type: u32,
+    #[snapshot("name")]
+    name: Utf16String,
+}
+
+impl SavedInterface for WebGLActiveInfo {
+    type Saved = SavedActiveInfo;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { name, r#type, size } = self;
+        SavedActiveInfo {
+            size: *size,
+            r#type: *r#type,
+            name: name.clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            name: saved.name,
+            r#type: saved.r#type,
+            size: saved.size,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

@@ -27,26 +27,61 @@ use libweb_rust::canvas_values::{CanvasFontMetrics, CanvasParsedFont, CanvasStyl
 
 use super::canvas::{Canvas, FontSelection, ResolvedFont, font_metrics_of};
 use super::compositor_memory::CompositorMemory;
+use super::context_loss::ContextRef;
 use super::drawing_state::{CanvasColor, DrawingState, FillOrStrokeStyle};
 use super::host::CompositorTransport;
-use crate::bindings::interface::Wrappable;
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, Wrappable};
 use crate::html::canvas_rendering_context2d::CanvasDirection;
 use crate::html::canvas_rendering_context2d_settings::CanvasRenderingContext2DSettings;
+use crate::html::html_canvas_element::context_2d;
 use crate::html::predefined_color_space::PredefinedColorSpace;
+
+#[path = "saved_context.rs"]
+mod saved_context;
 
 pub(crate) type CanvasRecorder = Recorder<CompositorTransport>;
 
 /// What tells the two kinds of 2D context apart: the canvas that each draws for, an HTMLCanvasElement or an
 /// OffscreenCanvas. Everything else they share.
-pub(crate) trait CanvasKind: 'static {}
+pub(crate) trait CanvasKind: Sized + 'static {
+    /// The context of the canvas, if it is one of the kind.
+    fn context_of(canvas: Canvas) -> Option<Ref<RenderingContext2D<Self>>>;
+
+    fn context_ref(context: Ref<RenderingContext2D<Self>>) -> ContextRef;
+}
 
 /// The kind of a CanvasRenderingContext2D.
 pub(crate) struct OnScreen;
 /// The kind of an OffscreenCanvasRenderingContext2D.
 pub(crate) struct Offscreen;
 
-impl CanvasKind for OnScreen {}
-impl CanvasKind for Offscreen {}
+impl CanvasKind for OnScreen {
+    fn context_of(canvas: Canvas) -> Option<Ref<RenderingContext2D<Self>>> {
+        match canvas {
+            // SAFETY: The cell is that of a live canvas element.
+            Canvas::Element(cell) => context_2d(&DomNode::from(unsafe { cell.cast().as_ref() })),
+            Canvas::Offscreen(_) => None,
+        }
+    }
+
+    fn context_ref(context: Ref<RenderingContext2D<Self>>) -> ContextRef {
+        ContextRef::OnScreen(context)
+    }
+}
+
+impl CanvasKind for Offscreen {
+    fn context_of(canvas: Canvas) -> Option<Ref<RenderingContext2D<Self>>> {
+        match canvas {
+            Canvas::Element(_) => None,
+            Canvas::Offscreen(canvas) => canvas.context_2d(),
+        }
+    }
+
+    fn context_ref(context: Ref<RenderingContext2D<Self>>) -> ContextRef {
+        ContextRef::Offscreen(context)
+    }
+}
 
 /// The attributes and operations that CanvasRenderingContext2D and OffscreenCanvasRenderingContext2D share are
 /// implemented once, for every `K`.
@@ -97,7 +132,8 @@ enum Content {
     NeverDrawn,
     InCompositor(BackingStorage),
     Kept {
-        picture: ImageFrameHandle,
+        /// None for the pixels of a new canvas.
+        picture: Option<ImageFrameHandle>,
         state: CanvasStateStack,
     },
     Lost,
@@ -436,7 +472,7 @@ impl ContextState {
         };
         let next = match storage.picture.take() {
             Some(picture) => Content::Kept {
-                picture,
+                picture: Some(picture),
                 state: storage.recorder.state().clone(),
             },
             None => Content::Lost,
@@ -481,8 +517,8 @@ impl ContextState {
             return false;
         }
         let picture = if let Content::Kept { picture, state } = self.content.take() {
-            recorder.put_back(&picture, state);
-            Some(picture)
+            recorder.put_back(picture.as_ref(), state);
+            picture
         } else {
             None
         };

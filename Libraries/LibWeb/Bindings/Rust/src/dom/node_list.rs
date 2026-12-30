@@ -90,7 +90,7 @@ impl NodeList {
 }
 
 /// A static collection, by its nodes. https://dom.spec.whatwg.org/#concept-collection-static
-#[derive(Snapshot)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct SavedNodeList {
     #[snapshot("nodes")]
     nodes: Vec<SavedNodeRef>,

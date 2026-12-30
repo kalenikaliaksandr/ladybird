@@ -43,8 +43,8 @@ pub use code::{CodeLoader, name_of_function, place_of, write_function_code};
 pub use description::describe;
 pub use frames::{GeneratorBrand, HasPausedFunction};
 pub use kinds::{
-    Embedder, EmbedderDecision, ExtraState, InCell, KindByHand, StateOfEmbedderCell, embedder, header, kind_by_hand,
-    kind_of_embedder_cell, kind_of_embedder_cell_with, of as kind_of, set_embedder,
+    Embedder, EmbedderDecision, ExtraState, HiddenObject, InCell, KindByHand, StateOfEmbedderCell, embedder, header,
+    kind_by_hand, kind_of_embedder_cell, kind_of_embedder_cell_with, of as kind_of, set_embedder,
 };
 pub use libsnapshot_rust::writer::MAGIC;
 pub use libsnapshot_rust::{

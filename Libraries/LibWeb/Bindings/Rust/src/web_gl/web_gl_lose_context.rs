@@ -42,3 +42,5 @@ impl WebGLLoseContext {
         Ok(())
     }
 }
+
+super::extensions::save_extension_object!(WebGLLoseContext);

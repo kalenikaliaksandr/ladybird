@@ -39,6 +39,8 @@ pub(crate) struct Proxy<T: Transport> {
     lost: Cell<bool>,
     pending_local_error: Cell<u32>,
     next_object_id: Cell<u32>,
+    has_recorded_changes: Cell<bool>,
+    has_recorded_drawing: Cell<bool>,
 
     // NB: A call of the transport can mark the context lost, which calls back into the recorder. So nothing below is
     //     borrowed across one: a number is in a Cell, and a vector is taken out of its Cell for as long as it is used.
@@ -77,11 +79,26 @@ impl<T: Transport> Proxy<T> {
     }
 
     pub(super) fn with_shared_data_capacity(transport: T, shared_data_capacity: usize) -> Self {
-        let proxy = Self {
+        let proxy = Self::without_shared_command_buffer(transport, shared_data_capacity);
+        proxy.initialize_shared_command_buffer();
+        proxy
+    }
+
+    /// The recorder of a context that is lost from the start, which restore() gives a transport to a context.
+    pub(crate) fn new_lost(transport: T) -> Self {
+        let proxy = Self::without_shared_command_buffer(transport, DEFAULT_SHARED_DATA_REGION_CAPACITY);
+        proxy.set_lost();
+        proxy
+    }
+
+    fn without_shared_command_buffer(transport: T, shared_data_capacity: usize) -> Self {
+        Self {
             transport: RefCell::new(Rc::new(transport)),
             lost: Cell::new(false),
             pending_local_error: Cell::new(0),
             next_object_id: Cell::new(1),
+            has_recorded_changes: Cell::new(false),
+            has_recorded_drawing: Cell::new(false),
             shared_command_buffer: RefCell::new(None),
             shared_command_buffer_start: Cell::new(ptr::null_mut()),
             shared_data_capacity: Cell::new(0),
@@ -100,15 +117,15 @@ impl<T: Transport> Proxy<T> {
             deferred_record: Cell::new(Vec::new()),
             memory_for_deferred_oversized_record: Cell::new(None),
             deferred_oversized_record: Cell::new(None),
-        };
-        proxy.initialize_shared_command_buffer();
-        proxy
+        }
     }
 
     /// Nothing that was recorded for the lost context reaches the new one.
     pub(crate) fn restore(&self, transport: T) {
         self.transport.replace(Rc::new(transport));
         self.lost.set(false);
+        self.has_recorded_changes.set(false);
+        self.has_recorded_drawing.set(false);
         self.out_of_line_commands.take();
         self.pending_frames.take();
         self.string_cache.borrow_mut().clear();
@@ -188,6 +205,16 @@ impl<T: Transport> Proxy<T> {
         self.lost.get()
     }
 
+    /// Whether the context has got a command that can have left it in another state than a new one is in.
+    pub(crate) fn has_recorded_changes(&self) -> bool {
+        self.has_recorded_changes.get()
+    }
+
+    /// Whether the context has got a command that draws, into the drawing buffer or elsewhere.
+    pub(crate) fn has_recorded_drawing(&self) -> bool {
+        self.has_recorded_drawing.get()
+    }
+
     /// Loses the context and frees it in the replayer, where `restore()` alone would leave it alive.
     pub(crate) fn destroy_context(&self) {
         self.set_lost();
@@ -204,7 +231,7 @@ impl<T: Transport> Proxy<T> {
         id
     }
 
-    pub(super) fn set_pending_local_error(&self, error: u32) {
+    pub(crate) fn set_pending_local_error(&self, error: u32) {
         if self.pending_local_error.get() == 0 {
             self.pending_local_error.set(error);
         }
@@ -227,6 +254,31 @@ impl<T: Transport> Proxy<T> {
     fn record_bytes(&self, command_type: CommandType, payload: &[u8], inline_data: InlineData<'_>) {
         if self.lost.get() {
             return;
+        }
+        // NB: Extensions are enabled again by their names, and a new drawing buffer has the size of the canvas.
+        if !matches!(
+            command_type,
+            CommandType::RequestExtensionANGLE | CommandType::SetDrawingBufferSize
+        ) {
+            self.has_recorded_changes.set(true);
+        }
+        if matches!(
+            command_type,
+            CommandType::BlitFramebuffer
+                | CommandType::Clear
+                | CommandType::ClearBufferfi
+                | CommandType::ClearBufferfv
+                | CommandType::ClearBufferiv
+                | CommandType::ClearBufferuiv
+                | CommandType::DrawArrays
+                | CommandType::DrawArraysInstanced
+                | CommandType::DrawArraysInstancedANGLE
+                | CommandType::DrawElements
+                | CommandType::DrawElementsInstanced
+                | CommandType::DrawElementsInstancedANGLE
+                | CommandType::DrawRangeElements
+        ) {
+            self.has_recorded_drawing.set(true);
         }
         let transport_calls_are_deferred = self.transport_calls_are_deferred.get();
         if transport_calls_are_deferred {

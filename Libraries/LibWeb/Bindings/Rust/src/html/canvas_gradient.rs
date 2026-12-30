@@ -19,6 +19,8 @@ use super::predefined_color_space::PredefinedColorSpace;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::snapshot::canvas::{SavedColor, SavedPoint, float};
+use crate::snapshot::prelude::*;
 
 /// Where the colors of a gradient go, which the method of the context that created it decides. The points and the
 /// radii are in the coordinates that a draw is transformed from.
@@ -212,6 +214,127 @@ impl CanvasGradient {
         )]
         self.color_stops.borrow_mut().add(offset as f32, parsed_color);
 
+        Ok(())
+    }
+}
+
+#[derive(Snapshot)]
+enum SavedGeometry {
+    #[snapshot("createLinearGradient")]
+    Linear { start: SavedPoint, end: SavedPoint },
+    #[snapshot("createRadialGradient")]
+    Radial {
+        start: SavedPoint,
+        start_radius: f64,
+        end: SavedPoint,
+        end_radius: f64,
+    },
+    #[snapshot("createConicGradient")]
+    Conic { center: SavedPoint, start_angle: f64 },
+}
+
+/// A color stop. A context paints with the color in its own color space.
+#[derive(Snapshot)]
+struct SavedColorStop {
+    #[snapshot("offset")]
+    offset: f64,
+    #[snapshot("color in srgb")]
+    srgb: SavedColor,
+    #[snapshot("color in srgb-linear")]
+    srgb_linear: SavedColor,
+    #[snapshot("color in display-p3")]
+    display_p3: SavedColor,
+    #[snapshot("color in display-p3-linear")]
+    display_p3_linear: SavedColor,
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#canvasgradient
+#[derive(Snapshot)]
+pub(crate) struct SavedGradient {
+    #[snapshot("made by")]
+    geometry: SavedGeometry,
+    /// In the order of their offsets, and those with one offset in the order in which they were added.
+    #[snapshot("color stops")]
+    color_stops: Vec<SavedColorStop>,
+}
+
+impl SavedInterface for CanvasGradient {
+    type Saved = SavedGradient;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { geometry, color_stops } = self;
+        let color_stops = color_stops.borrow();
+        let stops = color_stops.positions().iter().enumerate().map(|(index, offset)| {
+            let color = |color_space| color_stops.colors(color_space)[index].into();
+            SavedColorStop {
+                offset: (*offset).into(),
+                srgb: color(PredefinedColorSpace::Srgb),
+                srgb_linear: color(PredefinedColorSpace::SrgbLinear),
+                display_p3: color(PredefinedColorSpace::DisplayP3),
+                display_p3_linear: color(PredefinedColorSpace::DisplayP3Linear),
+            }
+        });
+        SavedGradient {
+            geometry: match *geometry {
+                GradientGeometry::Linear { start_point, end_point } => SavedGeometry::Linear {
+                    start: start_point.into(),
+                    end: end_point.into(),
+                },
+                GradientGeometry::Radial {
+                    start_center,
+                    start_radius,
+                    end_center,
+                    end_radius,
+                } => SavedGeometry::Radial {
+                    start: start_center.into(),
+                    start_radius: start_radius.into(),
+                    end: end_center.into(),
+                    end_radius: end_radius.into(),
+                },
+                GradientGeometry::Conic { center, start_angle } => SavedGeometry::Conic {
+                    center: center.into(),
+                    start_angle: start_angle.into(),
+                },
+            },
+            color_stops: stops.collect(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let mut color_stops = ColorStopList::default();
+        for stop in saved.color_stops {
+            // NB: In the order of PredefinedColorSpace.
+            let colors = [stop.srgb, stop.srgb_linear, stop.display_p3, stop.display_p3_linear];
+            color_stops.add(float(stop.offset), colors.map(Into::into));
+        }
+        Ok(Self {
+            geometry: match saved.geometry {
+                SavedGeometry::Linear { start, end } => GradientGeometry::Linear {
+                    start_point: start.into(),
+                    end_point: end.into(),
+                },
+                SavedGeometry::Radial {
+                    start,
+                    start_radius,
+                    end,
+                    end_radius,
+                } => GradientGeometry::Radial {
+                    start_center: start.into(),
+                    start_radius: float(start_radius),
+                    end_center: end.into(),
+                    end_radius: float(end_radius),
+                },
+                SavedGeometry::Conic { center, start_angle } => GradientGeometry::Conic {
+                    center: center.into(),
+                    start_angle: float(start_angle),
+                },
+            },
+            color_stops: RefCell::new(color_stops),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
         Ok(())
     }
 }

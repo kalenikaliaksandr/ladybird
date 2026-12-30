@@ -106,3 +106,5 @@ impl OESVertexArrayObject {
         Ok(())
     }
 }
+
+super::extensions::save_extension_object!(OESVertexArrayObject);

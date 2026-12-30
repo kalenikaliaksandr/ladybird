@@ -13,7 +13,9 @@ use super::{Field, JsLoader, Loader, Refusal, SnapshotField, SnapshotState, Wire
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::class_id::ClassId;
 use crate::gc::embedder_cell::{EmbedderCell, EmbedderValue};
+use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::runtime::native_steps::KINDS_OF_STEPS;
 use libsnapshot_rust::kind::PlaceOf;
@@ -219,6 +221,7 @@ pub const fn kind_by_hand<K: KindByHand>() -> Kind {
 pub struct Embedder {
     /// In the order in which their cells are made.
     pub kinds: fn() -> Vec<&'static Kind>,
+    pub hidden_objects: fn() -> Vec<HiddenObject>,
     /// Whether the cell is one that the embedder allocates without telling LibGC a class of this library.
     pub has_no_class: fn(Gc<CellHeader>) -> bool,
     pub decide: fn(&mut Writer<'_>, Gc<CellHeader>) -> EmbedderDecision,
@@ -236,6 +239,15 @@ pub struct Embedder {
     pub finish_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
 }
 
+/// A built-in object that no property of the global object leads to, by the name that its standard gives it.
+pub struct HiddenObject {
+    pub name: String,
+    /// Finds the one of the realm. If the realm has not made it yet, this does so only if it may.
+    pub find: Box<FindHiddenObject>,
+}
+
+type FindHiddenObject = dyn Fn(&Vm, Gc<Realm>, bool) -> Option<Gc<Object>>;
+
 pub enum EmbedderDecision {
     Kind(&'static Kind),
     /// The embedder gave the cell a number itself.
@@ -245,6 +257,12 @@ pub enum EmbedderDecision {
 }
 
 static EMBEDDER: OnceLock<&'static Embedder> = OnceLock::new();
+
+pub(super) fn hidden_objects_of_embedder() -> Vec<HiddenObject> {
+    EMBEDDER
+        .get()
+        .map_or_else(Vec::new, |embedder| (embedder.hidden_objects)())
+}
 
 pub fn set_embedder(embedder: &'static Embedder) {
     EMBEDDER.get_or_init(|| embedder);

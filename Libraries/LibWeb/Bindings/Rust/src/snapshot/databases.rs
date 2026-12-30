@@ -13,6 +13,7 @@ use ak::Utf16String;
 use libjs_rust::api::Trace;
 use libwebcommon_rust::indexed_db::key::{Key, KeyType};
 
+use super::fields::SavedBytes;
 use super::groups::{Group, NOTHING, all_of};
 use super::interfaces::{interface, internal};
 use super::window::WindowPart;
@@ -112,22 +113,6 @@ impl From<SavedException> for AnyDOMException {
             SavedException::QuotaExceededError(exception) => Self::QuotaExceededError(exception),
             SavedException::RTCError(exception) => Self::RTCError(exception),
         }
-    }
-}
-
-struct SavedBytes(Vec<u8>);
-
-impl SnapshotField for SavedBytes {
-    fn wire() -> Wire {
-        Wire::Bytes
-    }
-
-    fn write(&self, writer: &mut Writer<'_>) {
-        writer.write_bytes(&self.0);
-    }
-
-    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
-        Ok(Self(loader.read_bytes()?.to_vec()))
     }
 }
 

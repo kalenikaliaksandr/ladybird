@@ -73,6 +73,14 @@ pub(crate) struct RemoteContext {
 }
 
 impl RemoteContext {
+    /// What a context that is lost from the start has in place of one in the Compositor.
+    pub(crate) fn of_lost_context(connection: Rc<CompositorConnection>) -> Self {
+        Self {
+            connection,
+            canvas_id: Cell::new(None),
+        }
+    }
+
     pub(crate) fn create(
         connection: Rc<CompositorConnection>,
         creation: &ContextCreation,

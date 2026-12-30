@@ -104,3 +104,8 @@ impl WebGLFramebuffer {
         self.set_attachment(vm, attachment, new_attachment);
     }
 }
+
+super::web_gl_object::save_webgl_object!(WebGLFramebuffer { attachments }, |object, _defer_gc| Self {
+    object,
+    attachments: GcRefCell::new(Vec::new()),
+});

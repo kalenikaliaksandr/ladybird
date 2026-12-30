@@ -13,6 +13,7 @@ use libjs_rust::api::{Trace, Vm};
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::snapshot::prelude::*;
 
 /// The measurements of a text, in CSS pixels, as the members of TextMetrics describe them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -140,5 +141,104 @@ impl TextMetrics {
 
     pub(crate) fn ideographic_baseline(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.measurements.ideographic_baseline)
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#textmetrics
+#[derive(Snapshot)]
+pub(crate) struct SavedTextMetrics {
+    #[snapshot("width")]
+    width: f64,
+    #[snapshot("actualBoundingBoxLeft")]
+    actual_bounding_box_left: f64,
+    #[snapshot("actualBoundingBoxRight")]
+    actual_bounding_box_right: f64,
+    #[snapshot("fontBoundingBoxAscent")]
+    font_bounding_box_ascent: f64,
+    #[snapshot("fontBoundingBoxDescent")]
+    font_bounding_box_descent: f64,
+    #[snapshot("actualBoundingBoxAscent")]
+    actual_bounding_box_ascent: f64,
+    #[snapshot("actualBoundingBoxDescent")]
+    actual_bounding_box_descent: f64,
+    #[snapshot("emHeightAscent")]
+    em_height_ascent: f64,
+    #[snapshot("emHeightDescent")]
+    em_height_descent: f64,
+    #[snapshot("hangingBaseline")]
+    hanging_baseline: f64,
+    #[snapshot("alphabeticBaseline")]
+    alphabetic_baseline: f64,
+    #[snapshot("ideographicBaseline")]
+    ideographic_baseline: f64,
+}
+
+impl SavedInterface for TextMetrics {
+    type Saved = SavedTextMetrics;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        // NB: Script cannot tell when the ink is measured.
+        let InkMeasurements {
+            actual_bounding_box_left,
+            actual_bounding_box_right,
+            actual_bounding_box_ascent,
+            actual_bounding_box_descent,
+        } = self.ink();
+        let Self {
+            measurements,
+            ink: _,
+            unmeasured_ink_bytes: _,
+        } = self;
+        let TextMeasurements {
+            width,
+            font_bounding_box_ascent,
+            font_bounding_box_descent,
+            em_height_ascent,
+            em_height_descent,
+            hanging_baseline,
+            alphabetic_baseline,
+            ideographic_baseline,
+        } = *measurements;
+        SavedTextMetrics {
+            width,
+            actual_bounding_box_left,
+            actual_bounding_box_right,
+            font_bounding_box_ascent,
+            font_bounding_box_descent,
+            actual_bounding_box_ascent,
+            actual_bounding_box_descent,
+            em_height_ascent,
+            em_height_descent,
+            hanging_baseline,
+            alphabetic_baseline,
+            ideographic_baseline,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            measurements: TextMeasurements {
+                width: saved.width,
+                font_bounding_box_ascent: saved.font_bounding_box_ascent,
+                font_bounding_box_descent: saved.font_bounding_box_descent,
+                em_height_ascent: saved.em_height_ascent,
+                em_height_descent: saved.em_height_descent,
+                hanging_baseline: saved.hanging_baseline,
+                alphabetic_baseline: saved.alphabetic_baseline,
+                ideographic_baseline: saved.ideographic_baseline,
+            },
+            ink: RefCell::new(Ink::Measured(InkMeasurements {
+                actual_bounding_box_left: saved.actual_bounding_box_left,
+                actual_bounding_box_right: saved.actual_bounding_box_right,
+                actual_bounding_box_ascent: saved.actual_bounding_box_ascent,
+                actual_bounding_box_descent: saved.actual_bounding_box_descent,
+            })),
+            unmeasured_ink_bytes: Cell::new(0),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
     }
 }

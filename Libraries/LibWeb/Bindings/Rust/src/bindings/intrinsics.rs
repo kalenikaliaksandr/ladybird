@@ -521,6 +521,15 @@ pub(crate) fn ensure_interface_prototype_object(vm: &Vm, realm: Gc<Realm>, inter
     intrinsic(vm, realm, IntrinsicKind::Prototype, interface_name).expect("the bindings created the prototype")
 }
 
+/// The interface prototype object of the interface in the realm, if anything has asked for it.
+pub(crate) fn existing_interface_prototype_object(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    interface_name: u16,
+) -> Option<Gc<Object>> {
+    intrinsic(vm, realm, IntrinsicKind::Prototype, interface_name)
+}
+
 /// The interface object of the interface in the realm, which the first call for it creates, with the interface
 /// prototype object.
 pub(crate) fn ensure_interface_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) -> Gc<Object> {
