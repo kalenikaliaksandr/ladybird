@@ -12,17 +12,21 @@
 //! - `writer` walks everything a page reaches, `loader` makes the cells and gives them their state.
 //! - `context` has what those crates keep in a writer or a loader.
 //! - `field` has what a field can hold, `bits` the words of flags.
+//! - `container` is the file that a body of such records is in, compressed and sealed. `source_store` keeps source texts in
+//!   files of their own.
 //!
 //! What the cells of a language or of a document are is said in the crates that define them.
 
 extern crate self as libsnapshot_rust;
 
 pub mod bits;
+pub mod container;
 pub mod context;
 pub mod field;
 pub mod kind;
 pub mod loader;
 pub mod numbers;
+pub mod source_store;
 pub mod stream;
 pub mod wire;
 pub mod writer;

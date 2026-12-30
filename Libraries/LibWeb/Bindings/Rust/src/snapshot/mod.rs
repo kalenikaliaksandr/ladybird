@@ -50,6 +50,7 @@ pub(crate) use libjs_rust::api::snapshot::{
     Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor, Wire, Writer,
 };
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, Object, Realm, Vm, wrappable_of};
+use libsnapshot_rust::container;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
@@ -575,9 +576,7 @@ pub unsafe extern "C" fn web_page_snapshot_save(
         Err(refusals) if !is_last_try && refusals.iter().any(is_busy) => return false,
         Err(refusals) => format!("refused in {elapsed:.1} ms\n{}", list_of(refusals)),
         Ok(_) if response_of(&document).is_none() => "refused\nthe response of the document is not known\n".to_string(),
-        Ok(file) => match std::fs::write(&path, file)
-            .and_then(|()| std::fs::write(format!("{path}.response"), response_of(&document).unwrap_or_default()))
-        {
+        Ok(body) => match write_file(&path, body, &response_of(&document).unwrap_or_default()) {
             Ok(()) => {
                 let losses = LOSSES
                     .take()
@@ -585,7 +584,7 @@ pub unsafe extern "C" fn web_page_snapshot_save(
                     .map(|(what, count)| format!("lost: {what} ×{count}\n"));
                 format!(
                     "saved {} bytes in {elapsed:.1} ms\n{}",
-                    file.len(),
+                    body.len(),
                     losses.collect::<String>()
                 )
             }
@@ -666,6 +665,39 @@ fn list_of(refusals: &[Refusal]) -> String {
     refusals.iter().map(|refusal| format!("{refusal}\n")).collect()
 }
 
+/// Writes the body of a page to a file, compressed and sealed, with the key and the response of the document beside it.
+// FIXME: Hub makes the key of a page and keeps it with its record, and knows the build.
+fn write_file(path: &str, body: &[u8], response: &str) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let header = container::Header {
+        release: "test".to_string(),
+        commit: "test".to_string(),
+        committed_at: 0,
+        saved_at: now.map_or(0, |now| now.as_secs()),
+        unpacked_size: body.len() as u64,
+    };
+    let failed = |error: container::Error| format!("{error:?}");
+    let key = container::new_key().map_err(failed)?;
+    let write = |name: &str, bytes: &[u8]| std::fs::write(name, bytes).map_err(|error| format!("{name}: {error}"));
+    write(&format!("{path}.key"), &key)?;
+    write(&format!("{path}.response"), response.as_bytes())?;
+    let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+    container::write(&mut file, &key, &header, |output| output.push(body)).map_err(failed)
+}
+
+/// The body of a page that write_file() wrote.
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    let key = std::fs::read(format!("{path}.key")).map_err(|error| error.to_string())?;
+    let key = key.try_into().map_err(|_| "the key has another length".to_string())?;
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut body = Vec::new();
+    let read = container::read(&mut file, &key, |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    });
+    read.map(|_| body).map_err(|error| format!("{error:?}"))
+}
+
 /// The file of the page that this process was started to load, for a document of the top-level window.
 pub(crate) fn file_to_load() -> Option<String> {
     std::env::var("LADYBIRD_LOAD_PAGE").ok().filter(|path| !path.is_empty())
@@ -674,9 +706,9 @@ pub(crate) fn file_to_load() -> Option<String> {
 /// Loads the page of the file into the document, whose own load is over, and says how it went on standard error.
 pub(crate) fn load_page_from_file(vm: &Vm, document: &CppDocument, path: &str) {
     let start = std::time::Instant::now();
-    let result = std::fs::read(path)
-        .map_err(|error| vec![Refusal::new(error.to_string())])
-        .and_then(|file| load_page(vm, document, &file));
+    let result = read_file(path)
+        .map_err(|error| vec![Refusal::new(error)])
+        .and_then(|body| load_page(vm, document, &body));
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
     let start = std::time::Instant::now();
     if result.is_ok() && std::env::var_os("LADYBIRD_MEASURE_PAGE").is_some() {
