@@ -19,6 +19,8 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::{on_main_thread, with_call_context};
+use crate::bindings::world_realms::has_realm_of_world_other_than;
+use crate::bindings::wrapper_world::extension_world;
 use crate::css::css::SavedRegisteredProperty;
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
 use crate::html::import_map::SavedImportMap;
@@ -38,7 +40,7 @@ pub(super) fn cell_of(realm: Gc<Realm>) -> Option<Gc<CellHeader>> {
 pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
     let RealmData {
         wrapper_world: _,
-        // NB: The world that page snapshots compare the realm with is one of these.
+        // NB: The world that page snapshots compare the realm with is one of these, any other is asked for below.
         world_realms: _,
         intrinsics: _,
         count_queuing_strategy_size_function: _,
@@ -80,7 +82,12 @@ pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
         service_worker_client_message_queue: _,
         service_worker_pending_requests: _,
     } = data;
+    let world_to_compare_with = extension_world(writer.vm(), &super::world_to_compare_with());
     for (is_there, what) in [
+        (
+            has_realm_of_world_other_than(writer.vm(), writer.realm(), world_to_compare_with),
+            "a script of a browser extension, which has a world of its own in the page",
+        ),
         (
             idle_callbacks.get().is_some_and(|callbacks| callbacks.has_callbacks()),
             "a callback of requestIdleCallback()",

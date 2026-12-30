@@ -36,6 +36,7 @@ pub(crate) mod nodes;
 mod observers;
 pub(crate) mod parts;
 mod performance;
+mod restrictions;
 pub(crate) mod service_workers;
 mod small_objects;
 mod styles;
@@ -309,10 +310,15 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
     if let Some(frame) = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell()) {
         // NB: The window that a frame is in is made before that of the frame.
         writer.number_of_realm(realm_of_document(frame.document()))?;
-        if let Some(why) = what_keeps_frame_from_a_snapshot(&document, frame) {
+        if let Some(why) = what_keeps_frame_from_a_snapshot(writer, &document, frame) {
             writer.refuse(why);
             return None;
         }
+    } else if let Some(document_of_page) = page_writer(writer).windows[0].document.clone()
+        && let Some(why) = what_a_new_frame_has_otherwise(writer, &document, &document_of_page)
+    {
+        writer.refuse(why);
+        return None;
     }
     let new_realm = make_realm_to_compare_with(writer.vm(), realm);
     page_writer(writer).windows.push(PageWindow {
@@ -323,16 +329,22 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
     Some(new_realm)
 }
 
-fn what_keeps_frame_from_a_snapshot(document: &CppDocument, frame: NodeRef) -> Option<&'static str> {
-    if !document
-        .origin()
-        .is_same_origin(&as_document(frame.document()).origin())
-    {
-        return Some("a frame of another origin");
+fn what_keeps_frame_from_a_snapshot(writer: &mut Writer<'_>, document: &CppDocument, frame: NodeRef) -> Option<String> {
+    let document_around_it = as_document(frame.document());
+    if !document.origin().is_same_origin(&document_around_it.origin()) {
+        return Some("a frame of another origin".to_string());
     }
-    let has_policy_of_its_own = response_of(document)
-        .is_some_and(|response| response.to_ascii_lowercase().contains("\ncontent-security-policy"));
-    has_policy_of_its_own.then_some("a frame with a policy of its own")
+    what_a_new_frame_has_otherwise(writer, document, &document_around_it)
+}
+
+fn what_a_new_frame_has_otherwise(
+    writer: &mut Writer<'_>,
+    document: &CppDocument,
+    document_around_it: &CppDocument,
+) -> Option<String> {
+    let document_of_page = page_writer(writer).windows[0].document.as_ref()?;
+    let name = restrictions::what_a_new_frame_has_otherwise(document, document_around_it, document_of_page)?;
+    Some(format!("a frame whose {name} loading would not give back"))
 }
 
 /// Refers to what is alive in a window although no script leads to it.

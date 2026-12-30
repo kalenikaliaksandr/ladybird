@@ -38,6 +38,7 @@ set(SOURCES
     DOM/DocumentBindingsExports.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
+    DOM/DocumentRestrictions.cpp
     DOM/Element.cpp
     DOM/ElementBindingsExports.cpp
     DOM/ElementFactory.cpp

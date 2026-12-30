@@ -1,0 +1,138 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! What a document may not do: its sandboxing flags and policies, and what the browser process says of its origin.
+//!
+//! A loaded page has to be as restricted as it was. The file says how that is, and after loading every document is
+//! compared with it, whichever way it got its restrictions.
+
+use core::ffi::c_void;
+
+use ak::{Span, Utf16String};
+
+use super::groups::{Group, NOTHING};
+use super::prelude::*;
+use super::window::{WindowPart, window_of};
+use super::{response_of, to_utf8};
+use crate::dom::document::CppDocument;
+
+pub(super) const GROUP: Group = Group {
+    window_parts: &[WindowPart {
+        name: "restrictions",
+        wire: Vec::<Restriction>::wire,
+        write: |writer, _| restrictions_of(&window_of(writer.realm()).associated_document()).write(writer),
+        read: |loader, wire| {
+            let saved = Vec::<Restriction>::read(loader, wire)?;
+            after_insertion(loader, Stage::Observers, move |loader| {
+                let loaded = restrictions_of(&window_of(loader.realm()).associated_document());
+                first_difference(&saved, &loaded)
+                    .or_else(|| first_difference(&loaded, &saved))
+                    .map_or(Ok(()), |name| {
+                        Err(Refusal::new(format!(
+                            "the {name} of a document would not be what they were"
+                        )))
+                    })
+            });
+            Ok(())
+        },
+    }],
+    ..NOTHING
+};
+
+#[derive(Snapshot)]
+struct Restriction {
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("values")]
+    values: Vec<Utf16String>,
+}
+
+/// The name of a restriction that `others` do not have, or have with other values.
+fn first_difference(restrictions: &[Restriction], others: &[Restriction]) -> Option<String> {
+    let is_the_same = |restriction: &&Restriction| {
+        others
+            .iter()
+            .any(|other| other.name == restriction.name && other.values == restriction.values)
+    };
+    let restriction = restrictions.iter().find(|restriction| !is_the_same(restriction))?;
+    Some(to_utf8(&restriction.name))
+}
+
+/// What a frame is restricted by that the frame which loading makes in its place would not be, or the other way round.
+pub(super) fn what_a_new_frame_has_otherwise(
+    document: &CppDocument,
+    document_around_it: &CppDocument,
+    document_of_page: &CppDocument,
+) -> Option<String> {
+    let response = response_of(document_of_page).unwrap_or_default();
+    let mut lines = response.lines();
+    let status = lines.next().and_then(|status| status.parse().ok()).unwrap_or(200);
+    let headers: Vec<_> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| LentHeader {
+            name: Span::new(name.as_bytes()),
+            value: Span::new(value.as_bytes()),
+        })
+        .collect();
+    let mut of_new_frame = Vec::new();
+    // SAFETY: The documents are live, and everything is lent for the call.
+    unsafe {
+        web_page_snapshot_restrictions_of_new_frame(
+            document.as_ptr(),
+            document_around_it.as_ptr(),
+            document_of_page.as_ptr(),
+            status,
+            Span::new(&headers),
+            (&raw mut of_new_frame).cast(),
+            append,
+        );
+    }
+    first_difference(&of_new_frame, &restrictions_of(document))
+}
+
+#[repr(C)]
+struct LentHeader<'a> {
+    name: Span<'a, u8>,
+    value: Span<'a, u8>,
+}
+
+#[repr(C)]
+struct LentRestriction<'a> {
+    name: Span<'a, u8>,
+    values: Span<'a, Span<'a, u8>>,
+}
+
+type OnRestriction = unsafe extern "C" fn(*mut c_void, LentRestriction<'_>);
+
+unsafe extern "C" {
+    fn web_page_snapshot_restrictions(document: *mut c_void, context: *mut c_void, on_restriction: OnRestriction);
+    fn web_page_snapshot_restrictions_of_new_frame(
+        document_of_frame: *mut c_void,
+        document_around_it: *mut c_void,
+        document_of_page: *mut c_void,
+        status: u16,
+        headers: Span<'_, LentHeader<'_>>,
+        context: *mut c_void,
+        on_restriction: OnRestriction,
+    );
+}
+
+unsafe extern "C" fn append(restrictions: *mut c_void, restriction: LentRestriction<'_>) {
+    let to_string = |bytes: Span<'_, u8>| Utf16String::from_utf8(&String::from_utf8_lossy(bytes.as_slice()));
+    // SAFETY: The context is the list that the callers here lend.
+    let restrictions = unsafe { &mut *restrictions.cast::<Vec<Restriction>>() };
+    restrictions.push(Restriction {
+        name: to_string(restriction.name),
+        values: restriction.values.as_slice().iter().copied().map(to_string).collect(),
+    });
+}
+
+fn restrictions_of(document: &CppDocument) -> Vec<Restriction> {
+    let mut restrictions = Vec::new();
+    // SAFETY: The document is live, and the list is lent for the call.
+    unsafe { web_page_snapshot_restrictions(document.as_ptr(), (&raw mut restrictions).cast(), append) };
+    restrictions
+}

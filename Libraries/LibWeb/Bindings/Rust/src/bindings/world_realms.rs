@@ -239,6 +239,13 @@ pub unsafe extern "C" fn web_bindings_realm_of_wrapper_world_for_window(
         .cast()
 }
 
+/// Whether the Window or the worker with the principal realm has a realm in a world other than the main one and `world`.
+pub(crate) fn has_realm_of_world_other_than(vm: &Vm, principal_realm: Gc<Realm>, world: WrapperWorld) -> bool {
+    let data = realm_data(vm, principal_realm);
+    let world_realms = data.world_realms.borrow();
+    world_realms.iter().any(|world_realm| world_realm.world != world)
+}
+
 /// Lets go of the realm that a Window has in the world, for one that was only made to look at.
 pub(crate) fn forget_realm_of_world(vm: &Vm, principal_realm: Gc<Realm>, world: WrapperWorld) {
     let data = realm_data(vm, principal_realm);
