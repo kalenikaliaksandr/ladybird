@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        internals.setAutoplayPolicy("allow-audio-and-video");
+        const event = (video, name) => new Promise(resolve => video.addEventListener(name, resolve, { once: true }));
+        const frame = video => new Promise(resolve => video.requestVideoFrameCallback((_, metadata) => resolve(metadata.mediaTime)));
+        let errors = 0;
+        async function create() {
+            const video = document.createElement("video");
+            video.preload = "auto";
+            video.muted = true;
+            video.addEventListener("error", () => ++errors);
+            document.body.append(video);
+            video.src = "../../../Assets/red-with-second-in-gray-64x36.webm";
+            await frame(video);
+            return video;
+        }
+        async function seek(video, position) {
+            const done = Promise.all([event(video, "seeked"), frame(video)]);
+            video.currentTime = position;
+            await done;
+        }
+        const [playing, paused, sought, ended] = await Promise.all([create(), create(), create(), create()]);
+        await seek(ended, ended.duration - 0.25);
+        const finished = event(ended, "ended");
+        await ended.play();
+        await finished;
+        await seek(paused, 1);
+        await seek(sought, 2.05);
+        const canvas = document.createElement("canvas");
+        canvas.width = 64;
+        canvas.height = 36;
+        const ctx = canvas.getContext("2d");
+        function pixels() {
+            ctx.drawImage(paused, 0, 0);
+            return ctx.getImageData(0, 0, 64, 36).data.join(",");
+        }
+        const before = pixels();
+        await playing.play();
+        await frame(playing);
+        const prior = playing.currentTime;
+        const restored = Promise.all([frame(paused), frame(sought)]);
+        internals.disconnectMediaServer();
+        println("position held " + (paused.currentTime === 1 && !paused.seeking));
+        await restored;
+        while (playing.currentTime <= prior)
+            await frame(playing);
+        println("playing " + (!playing.paused && playing.muted));
+        println("paused frame " + (paused.paused && paused.currentTime === 1 && before === pixels()));
+        println("sought " + (Math.abs(sought.currentTime - 2.05) < 0.01 && !sought.seeking));
+        println("ended " + ended.ended);
+        println("errors " + errors);
+        const failed = event(playing, "error");
+        internals.disconnectMediaServer();
+        await failed;
+        println("second loss " + playing.error.code);
+    });
+</script>

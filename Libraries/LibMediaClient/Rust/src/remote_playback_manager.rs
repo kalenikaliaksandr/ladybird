@@ -33,6 +33,7 @@ use libmedia_rust::video_sink_handle::{VideoSinkHandle, allocate_video_sink_hand
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 const PLAYBACK_MANAGER_DEBUG: bool = false;
 
@@ -50,7 +51,16 @@ pub type SeekDecidedCallback = Rc<dyn Fn(SeekDecision)>;
 pub type ErrorCallback = Rc<dyn Fn(DecoderError)>;
 pub type VideoResizeHandler = Rc<dyn Fn(Size<u32>)>;
 
+struct SessionInputs {
+    audio_group: Cell<PlaybackGroupId>,
+    volume: Cell<f64>,
+    playback_rate: Cell<f32>,
+    has_started: Cell<bool>,
+    plays: Cell<bool>,
+}
+
 struct VideoSink {
+    ticking: Option<bool>,
     track_identifier: u64,
     on_resize: Option<VideoResizeHandler>,
 }
@@ -81,7 +91,13 @@ pub struct RemotePlaybackManager {
     client: RefCell<Option<Rc<Client>>>,
     debug_info_reporter: CallbackSlot<PlaybackManagerCallback>,
     latest_debug_info: RefCell<Option<PlaybackDebugInfo>>,
-    session_id: u64,
+    session_id: Cell<u64>,
+    inputs: SessionInputs,
+    streams: RefCell<HashMap<u64, Weak<RemoteMediaStream>>>,
+    last_reopen: Cell<Option<Instant>>,
+    waiting_for_tracks: RefCell<HashSet<u64>>,
+    resume_at: Cell<Option<Duration>>,
+    deferred_seek: Cell<Option<SeekMode>>,
 
     time_reader: RefCell<Option<MediaTimeReader>>,
     timeline: Cell<MediaTimeline>,
@@ -149,12 +165,8 @@ impl RemotePlaybackManager {
         };
         let playback_manager = Rc::new(Self::new(Some(Rc::clone(&client)), client.allocate_id()));
         playback_manager.mode.set(mode);
-        client.register_playback_manager(&playback_manager);
-        client.post(media_server::messages::CreatePlaybackSession {
-            session_id: playback_manager.session_id(),
-            audio_group,
-            mode,
-        });
+        playback_manager.inputs.audio_group.set(audio_group);
+        playback_manager.open_session(&client);
         if mode == PlaybackMode::Live {
             playback_manager.set_duration(Duration::max());
         }
@@ -178,7 +190,19 @@ impl RemotePlaybackManager {
             client: RefCell::new(client),
             debug_info_reporter: CallbackSlot::new(),
             latest_debug_info: RefCell::new(None),
-            session_id,
+            session_id: Cell::new(session_id),
+            inputs: SessionInputs {
+                audio_group: Cell::default(),
+                volume: Cell::new(1.0),
+                playback_rate: Cell::new(1.0),
+                has_started: Cell::new(false),
+                plays: Cell::new(false),
+            },
+            streams: RefCell::default(),
+            last_reopen: Cell::new(None),
+            waiting_for_tracks: RefCell::default(),
+            resume_at: Cell::new(None),
+            deferred_seek: Cell::new(None),
             time_reader: RefCell::new(None),
             timeline: Cell::new(MediaTimeline::default()),
             duration_is_set_by_owner: Cell::new(false),
@@ -216,7 +240,7 @@ impl RemotePlaybackManager {
     }
 
     pub fn session_id(&self) -> u64 {
-        self.session_id
+        self.session_id.get()
     }
 
     pub fn client(&self) -> Option<Rc<Client>> {
@@ -313,7 +337,7 @@ impl RemotePlaybackManager {
         });
         if self.can_send() {
             self.send(media_server::messages::SetDuration {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 duration,
             });
         }
@@ -321,6 +345,9 @@ impl RemotePlaybackManager {
     }
 
     pub fn current_time(&self) -> Duration {
+        if let Some(position) = self.resume_at.get() {
+            return position;
+        }
         let timeline = self.timeline.get();
         let time = match self.state() {
             PlaybackState::Ended => {
@@ -347,15 +374,16 @@ impl RemotePlaybackManager {
         self.video_sinks.borrow_mut().insert(
             handle,
             VideoSink {
+                ticking: None,
                 track_identifier,
                 on_resize: None,
             },
         );
         let resume_ended_playback = self.state() != PlaybackState::Ended;
         self.advance_seek_request_id();
-        if self.can_send() {
+        if self.can_send() && self.waiting_for_tracks.borrow().is_empty() {
             self.send(media_server::messages::ReserveVideoSink {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id: self.latest_seek_request_id.get(),
                 track_identifier,
                 handle,
@@ -370,9 +398,9 @@ impl RemotePlaybackManager {
         let removed_sink = self.video_sinks.borrow_mut().remove(&handle);
         drop(removed_sink);
         self.advance_seek_request_id();
-        if self.can_send() {
+        if self.can_send() && self.waiting_for_tracks.borrow().is_empty() {
             self.send(media_server::messages::DisableVideoSink {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id: self.latest_seek_request_id.get(),
                 handle,
             });
@@ -381,9 +409,12 @@ impl RemotePlaybackManager {
     }
 
     pub fn set_video_sink_ticking(&self, handle: VideoSinkHandle, ticking: bool) {
-        if self.can_send() {
+        if let Some(sink) = self.video_sinks.borrow_mut().get_mut(&handle) {
+            sink.ticking = Some(ticking);
+        }
+        if self.can_send() && self.waiting_for_tracks.borrow().is_empty() {
             self.send(media_server::messages::SetVideoSinkTicking {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 handle,
                 ticking,
             });
@@ -403,9 +434,9 @@ impl RemotePlaybackManager {
         let resume_ended_playback = self.state() != PlaybackState::Ended;
         self.enabled_audio_tracks.borrow_mut().insert(track_identifier);
         self.advance_seek_request_id();
-        if self.can_send() {
+        if self.can_send() && self.waiting_for_tracks.borrow().is_empty() {
             self.send(media_server::messages::SetAudioTrackEnabled {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id: self.latest_seek_request_id.get(),
                 track_identifier,
                 enabled: true,
@@ -418,9 +449,9 @@ impl RemotePlaybackManager {
     pub fn disable_an_audio_track(&self, track_identifier: u64) {
         self.enabled_audio_tracks.borrow_mut().remove(&track_identifier);
         self.advance_seek_request_id();
-        if self.can_send() {
+        if self.can_send() && self.waiting_for_tracks.borrow().is_empty() {
             self.send(media_server::messages::SetAudioTrackEnabled {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id: self.latest_seek_request_id.get(),
                 track_identifier,
                 enabled: false,
@@ -430,17 +461,18 @@ impl RemotePlaybackManager {
         self.dispatch_buffered_ranges_change();
     }
 
-    pub fn add_media_source(&self, stream: &RemoteMediaStream) -> Rc<AddMediaSourcePromise> {
+    pub fn add_media_source(&self, stream: &Rc<RemoteMediaStream>) -> Rc<AddMediaSourcePromise> {
         let promise = AddMediaSourcePromise::construct();
         if !self.can_send() {
             promise.reject(media_server_gone_error());
             return promise;
         }
+        self.streams.borrow_mut().insert(stream.id(), Rc::downgrade(stream));
         self.pending_media_stream_sources
             .borrow_mut()
             .insert(stream.id(), Rc::clone(&promise));
         self.send(media_server::messages::AddMediaStreamSource {
-            session_id: self.session_id,
+            session_id: self.session_id(),
             stream_id: stream.id(),
         });
         promise
@@ -469,7 +501,7 @@ impl RemotePlaybackManager {
         self.advance_seek_request_id();
         if self.can_send() {
             self.send(media_server::messages::RemoveLiveSource {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id: self.latest_seek_request_id.get(),
                 source_id: source.id(),
             });
@@ -518,22 +550,24 @@ impl RemotePlaybackManager {
     }
 
     pub fn start(&self) {
+        self.inputs.has_started.set(true);
         // The state the server settles in before starting does not account for the start.
         self.advance_seek_request_id();
-        if self.can_send() {
+        if self.can_send() && self.waiting_for_tracks.borrow().is_empty() {
             self.send(media_server::messages::StartPlayback {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id: self.latest_seek_request_id.get(),
             });
         }
     }
 
     pub fn play(&self) {
-        if !self.can_send() {
+        self.inputs.plays.set(true);
+        if !self.can_send() || !self.waiting_for_tracks.borrow().is_empty() {
             return;
         }
         self.send(media_server::messages::Play {
-            session_id: self.session_id,
+            session_id: self.session_id(),
         });
         if self.mode.get() == PlaybackMode::Live && self.state.get() == PlaybackState::Ended {
             let previous_state = self.state();
@@ -545,14 +579,21 @@ impl RemotePlaybackManager {
     }
 
     pub fn pause(&self) {
-        if self.can_send() {
+        self.inputs.plays.set(false);
+        if self.can_send() && self.waiting_for_tracks.borrow().is_empty() {
             self.send(media_server::messages::Pause {
-                session_id: self.session_id,
+                session_id: self.session_id(),
             });
         }
     }
 
     pub fn seek(self: &Rc<Self>, timestamp: Duration, mode: SeekMode) {
+        if !self.waiting_for_tracks.borrow().is_empty() {
+            self.deferred_seek.set(Some(mode));
+            self.resume_at.set(Some(timestamp));
+            return;
+        }
+        self.resume_at.set(None);
         self.seek_timestamp.set(timestamp);
         self.advance_seek_request_id();
         let seek_request_id = self.latest_seek_request_id.get();
@@ -560,7 +601,7 @@ impl RemotePlaybackManager {
         if PLAYBACK_MANAGER_DEBUG {
             ak::dbgln!(
                 "RemotePlaybackManager({}): Requesting seek {} to {:?} ({}) in {}",
-                self.session_id,
+                self.session_id(),
                 seek_request_id,
                 timestamp,
                 mode,
@@ -575,7 +616,7 @@ impl RemotePlaybackManager {
         };
         if let Some(client) = self.client() {
             let request = media_server::messages::Seek {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id,
                 timestamp,
                 mode,
@@ -607,18 +648,20 @@ impl RemotePlaybackManager {
     }
 
     pub fn set_volume(&self, volume: f64) {
+        self.inputs.volume.set(volume);
         if self.can_send() {
             self.send(media_server::messages::SetVolume {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 volume,
             });
         }
     }
 
     pub fn set_playback_rate(&self, rate: f32) {
+        self.inputs.playback_rate.set(rate);
         if self.can_send() {
             self.send(media_server::messages::SetPlaybackRate {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 rate,
             });
         }
@@ -635,7 +678,7 @@ impl RemotePlaybackManager {
         }
         if reports != was_reporting && self.can_send() {
             self.send(media_server::messages::SetPlaybackSessionReportsDebugInfo {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 reports,
             });
         }
@@ -657,9 +700,10 @@ impl RemotePlaybackManager {
     }
 
     pub fn set_audio_group(&self, audio_group: PlaybackGroupId) {
+        self.inputs.audio_group.set(audio_group);
         if self.can_send() {
             self.send(media_server::messages::SetAudioGroup {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 audio_group,
             });
         }
@@ -764,7 +808,7 @@ impl RemotePlaybackManager {
         });
         if self.can_send() {
             self.send(media_server::messages::SetLiveSeekableRange {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 range,
             });
         }
@@ -827,18 +871,184 @@ impl RemotePlaybackManager {
             .and_then(|source| source.source_buffer.upgrade())
     }
 
-    pub(crate) fn connection_lost(&self) {
-        self.handle_connection_lost(media_server_gone_error());
+    fn open_session(self: &Rc<Self>, client: &Rc<Client>) {
+        client.register_playback_manager(self);
+        let session_id = self.session_id();
+        client.post(media_server::messages::CreatePlaybackSession {
+            session_id,
+            audio_group: self.inputs.audio_group.get(),
+            mode: self.mode.get(),
+        });
+        if self.duration_is_set_by_owner.get() {
+            client.post(media_server::messages::SetDuration {
+                session_id,
+                duration: self.duration(),
+            });
+        }
+        if self.last_reopen.get().is_none() {
+            return;
+        }
+        self.set_volume(self.inputs.volume.get());
+        self.set_playback_rate(self.inputs.playback_rate.get());
+        if self.debug_info_reporter.is_set() {
+            client.post(media_server::messages::SetPlaybackSessionReportsDebugInfo {
+                session_id,
+                reports: true,
+            });
+        }
+        for &stream_id in self.streams.borrow().keys() {
+            client.post(media_server::messages::AddMediaStreamSource { session_id, stream_id });
+        }
+    }
+
+    pub(crate) fn connection_lost(self: &Rc<Self>) {
+        if !self.open_session_again() {
+            self.handle_connection_lost(media_server_gone_error());
+        }
+    }
+
+    fn open_session_again(self: &Rc<Self>) -> bool {
+        if self.is_in_error_state.get()
+            || self.mode.get() == PlaybackMode::Live
+            || !self.live_sources.borrow().is_empty()
+            || !self.source_buffers.borrow().is_empty()
+            || self.streams.borrow().is_empty()
+            || self.last_reopen.get().is_some_and(|last| last.elapsed().as_secs() < 10)
+        {
+            return false;
+        }
+        let Some(streams) = self
+            .streams
+            .borrow()
+            .values()
+            .map(Weak::upgrade)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        if !streams.iter().all(|stream| stream.can_reopen()) {
+            return false;
+        }
+        let position = self.current_time();
+        let Ok(client) = Client::acquire() else { return false };
+        if self
+            .client
+            .borrow()
+            .as_ref()
+            .is_some_and(|old| Rc::ptr_eq(old, &client))
+        {
+            return false;
+        }
+
+        self.last_reopen.set(Some(Instant::now()));
+        self.time_reader.take();
+        self.client.replace(Some(client.clone()));
+        self.session_id.set(client.allocate_id());
+        self.resume_at.set(Some(position));
+        self.available_data.set(AvailableData::None);
+        self.is_playing.set(false);
+        self.advance_seek_request_id();
+        self.streams.borrow_mut().clear();
+        let mut sources = self.media_stream_sources.take();
+        let mut pending = self.pending_media_stream_sources.take();
+        for stream in &streams {
+            let old_id = stream.id();
+            stream.open_on(&client);
+            self.streams.borrow_mut().insert(stream.id(), Rc::downgrade(stream));
+            if let Some(source) = sources.remove(&old_id) {
+                self.media_stream_sources.borrow_mut().insert(stream.id(), source);
+                self.waiting_for_tracks.borrow_mut().insert(stream.id());
+            } else if let Some(promise) = pending.remove(&old_id) {
+                self.pending_media_stream_sources
+                    .borrow_mut()
+                    .insert(stream.id(), promise);
+            }
+        }
+        self.open_session(&client);
+        if self.waiting_for_tracks.borrow().is_empty() {
+            self.resume_at.set(None);
+        } else if self.state() != PlaybackState::Ended {
+            self.dispatch_state_change();
+        }
+        for stream in streams {
+            stream.restart_fetch();
+        }
+        true
+    }
+
+    fn choose_tracks_again(self: &Rc<Self>) {
+        let session_id = self.session_id();
+        let seek_request_id = self.latest_seek_request_id.get();
+        let ended = self.state() == PlaybackState::Ended;
+        for &track_identifier in self.enabled_audio_tracks.borrow().iter() {
+            self.send(media_server::messages::SetAudioTrackEnabled {
+                session_id,
+                seek_request_id,
+                track_identifier,
+                enabled: true,
+                resume_ended_playback: !ended,
+            });
+        }
+        for (&handle, sink) in self.video_sinks.borrow().iter() {
+            self.send(media_server::messages::ReserveVideoSink {
+                session_id,
+                seek_request_id,
+                track_identifier: sink.track_identifier,
+                handle,
+                resume_ended_playback: !ended,
+            });
+            if let Some(ticking) = sink.ticking {
+                self.send(media_server::messages::SetVideoSinkTicking {
+                    session_id,
+                    handle,
+                    ticking,
+                });
+            }
+        }
+        let Some(timestamp) = self.resume_at.get() else { return };
+        if let Some(mode) = self.deferred_seek.take() {
+            self.seek(timestamp, mode);
+        } else if let Some(client) = self.client() {
+            // This seek restores the clock. It does not start a seek of the media element.
+            self.advance_seek_request_id();
+            let request = media_server::messages::Seek {
+                session_id,
+                seek_request_id: self.latest_seek_request_id.get(),
+                timestamp,
+                mode: SeekMode::Accurate,
+            };
+            let weak = Rc::downgrade(self);
+            if let Err(unsent) = client.connection.call_local(request, move |result| {
+                if let Ok(response) = result
+                    && response.decision == SeekDecision::Skip
+                    && timestamp != Duration::zero()
+                    && let Some(manager) = weak.upgrade()
+                    && manager.resume_at.get().is_some()
+                {
+                    manager.session_refused(media_server_gone_error());
+                }
+            }) {
+                current_event_loop().deferred_invoke_local(move || unsent.fail());
+            }
+        }
+        if self.inputs.has_started.get() {
+            self.start();
+        }
+        if self.inputs.plays.get() && !ended {
+            self.play();
+        }
     }
 
     pub(crate) fn session_refused(&self, error: DecoderError) {
         if let Some(client) = self.client() {
-            client.unregister_playback_manager(self.session_id);
+            client.unregister_playback_manager(self.session_id());
         }
         self.handle_connection_lost(error);
     }
 
     fn handle_connection_lost(&self, error: DecoderError) {
+        self.waiting_for_tracks.borrow_mut().clear();
+        self.resume_at.set(None);
         let was_settled = self.playback_state_is_settled();
         let lost_client = self.client.borrow_mut().take();
         drop(lost_client);
@@ -917,7 +1127,10 @@ impl RemotePlaybackManager {
         });
     }
 
-    pub(crate) fn media_source_added(&self, message: media_client::messages::PlaybackSessionMediaSourceAdded) {
+    pub(crate) fn media_source_added(
+        self: &Rc<Self>,
+        message: media_client::messages::PlaybackSessionMediaSourceAdded,
+    ) {
         let media_client::messages::PlaybackSessionMediaSourceAdded {
             stream_id,
             audio_tracks,
@@ -929,6 +1142,22 @@ impl RemotePlaybackManager {
             scan_state,
             ..
         } = message;
+        if self.waiting_for_tracks.borrow_mut().remove(&stream_id) {
+            let matches = self
+                .media_stream_sources
+                .borrow()
+                .get(&stream_id)
+                .is_some_and(|source| source.audio_tracks == audio_tracks && source.video_tracks == video_tracks);
+            if !matches {
+                self.session_refused(media_server_gone_error());
+                return;
+            }
+            self.media_stream_scan_state_changed(stream_id, scan_state);
+            if self.waiting_for_tracks.borrow().is_empty() {
+                self.choose_tracks_again();
+            }
+            return;
+        }
         self.add_tracks_of_media_source(
             &audio_tracks,
             &video_tracks,
@@ -1046,7 +1275,7 @@ impl RemotePlaybackManager {
         self.advance_seek_request_id();
         if self.can_send() {
             self.send(media_server::messages::RemoveSourceBufferMediaSource {
-                session_id: self.session_id,
+                session_id: self.session_id(),
                 seek_request_id: self.latest_seek_request_id.get(),
                 source_buffer_id: source_buffer.id(),
             });
@@ -1055,6 +1284,11 @@ impl RemotePlaybackManager {
     }
 
     pub(crate) fn media_stream_source_failed(&self, stream_id: u64, error: DecoderError) {
+        self.streams.borrow_mut().remove(&stream_id);
+        if self.waiting_for_tracks.borrow().contains(&stream_id) {
+            self.session_refused(error);
+            return;
+        }
         let promise = self.pending_media_stream_sources.borrow_mut().remove(&stream_id);
         if let Some(promise) = promise {
             promise.reject(error);
@@ -1098,11 +1332,14 @@ impl RemotePlaybackManager {
         server_playback_state_is_settled: bool,
         current_time: Duration,
     ) {
+        if !self.waiting_for_tracks.borrow().is_empty() {
+            return;
+        }
         if applied_seek_request_id != self.latest_seek_request_id.get() {
             if PLAYBACK_MANAGER_DEBUG {
                 ak::dbgln!(
                     "RemotePlaybackManager({}): Dropping {} reported after seek {}, latest is {}",
-                    self.session_id,
+                    self.session_id(),
                     state,
                     applied_seek_request_id,
                     self.latest_seek_request_id.get()
@@ -1113,7 +1350,7 @@ impl RemotePlaybackManager {
         if PLAYBACK_MANAGER_DEBUG {
             ak::dbgln!(
                 "RemotePlaybackManager({}): Server reports {} playing={} available={} settled={} time={:?} (mirror was {})",
-                self.session_id,
+                self.session_id(),
                 state,
                 is_playing,
                 available_data as u8,
@@ -1121,6 +1358,17 @@ impl RemotePlaybackManager {
                 current_time,
                 self.state()
             );
+        }
+        let resuming = self.resume_at.get().is_some();
+        if resuming {
+            if matches!(
+                state,
+                PlaybackState::Starting | PlaybackState::Seeking | PlaybackState::Buffering
+            ) {
+                return;
+            }
+            self.resume_at.set(None);
+            self.seek_timestamp.set(current_time);
         }
         if state == PlaybackState::Seeking {
             self.seek_timestamp.set(current_time);
@@ -1138,8 +1386,11 @@ impl RemotePlaybackManager {
         if state != PlaybackState::Ended {
             self.live_playback_is_resuming.set(false);
         }
+        if resuming && previous_state == PlaybackState::Ended {
+            return;
+        }
         self.state.set(state);
-        if self.state() != previous_state {
+        if resuming || self.state() != previous_state {
             self.dispatch_state_change();
         }
     }
@@ -1208,10 +1459,10 @@ impl Drop for RemotePlaybackManager {
         let Some(client) = self.client.get_mut().take() else {
             return;
         };
-        client.unregister_playback_manager(self.session_id);
+        client.unregister_playback_manager(self.session_id());
         if client.is_open() {
             client.post(media_server::messages::DestroyPlaybackSession {
-                session_id: self.session_id,
+                session_id: self.session_id(),
             });
         }
     }

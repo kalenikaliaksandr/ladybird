@@ -181,6 +181,7 @@ impl RemoteFetchData {
 
 impl Drop for RemoteFetchData {
     fn drop(&mut self) {
+        self.stream.set_on_reopen(None);
         self.stream.set_data_request_callback(None);
         self.stop_fetch();
     }
@@ -606,6 +607,24 @@ pub(crate) fn load_url_resource(
 
     let stream = RemoteMediaStream::create();
     let weak = WeakNode::new(element);
+    stream.set_on_reopen(Some(Rc::new(move || {
+        weak.with_live(|main_thread, element| {
+            let Some(fetch) = remote_fetch_data(&element) else {
+                return;
+            };
+            fetch.resource_was_complete.set(false);
+            fetch.accepts_byte_ranges.set(false);
+            fetch.range_end.set(None);
+            fetch.resource_length.set(None);
+            fetch.download_is_suspended.set(false);
+            fetch.may_suspend_after_first_frame.set(false);
+            fetch.fetching_was_interrupted.set(false);
+            register_video_sink(main_thread, element);
+            // A new stream considers offset zero already requested.
+            run_remote_mode_resource_fetch_steps(main_thread, element, 0, next_fetch_generation(&element));
+        });
+    })));
+    let weak = WeakNode::new(element);
     stream.set_data_request_callback(Some(Rc::new(move |offset| {
         weak.with_live(|main_thread, element| {
             handle_data_request(main_thread, element, offset);
@@ -943,20 +962,22 @@ pub(crate) fn resource_fetch_failed(main_thread: &mut MainThread<'_>, element: N
     }
 }
 
+fn let_go_of_fetch(element: &NodeRef, fetch: &RemoteFetchData) {
+    next_fetch_generation(element);
+    fetch.stop_fetch();
+}
+
 /// Fetches the media resource of `element` from `offset` on, as its stream asks for, or stops the fetch.
 fn handle_data_request(main_thread: &mut MainThread<'_>, element: NodeRef, offset: Option<u64>) {
     let fetch_data = remote_fetch_data(&element).expect("the element fetches its media resource");
 
+    let Some(offset) = offset else {
+        let_go_of_fetch(&element, &fetch_data);
+        return;
+    };
     if media_core(&element).error_code.get() != MEDIA_ERROR_NONE || fetch_data.fetching_was_interrupted.get() {
         return;
     }
-
-    let Some(offset) = offset else {
-        fetch_data.stop_fetch();
-        // Tasks that the stopped fetch already queued must not continue it.
-        next_fetch_generation(&element);
-        return;
-    };
 
     if !fetch_data.accepts_byte_ranges.get() {
         if fetch_data.fetch_controller().is_none() {

@@ -435,3 +435,61 @@ fn an_ended_live_playback_reads_as_playing_once_played() {
     assert_eq!(playback_manager.state(), PlaybackState::Playing);
     assert_eq!(state_changes.get(), 1);
 }
+
+fn report_video(manager: &Rc<RemotePlaybackManager>, stream: &RemoteMediaStream, id: usize) {
+    manager.media_source_added(media_client::messages::PlaybackSessionMediaSourceAdded {
+        session_id: manager.session_id(),
+        stream_id: stream.id(),
+        audio_tracks: Vec::new(),
+        video_tracks: vec![track(TrackType::Video, id)],
+        preferred_audio_track: None,
+        preferred_video_track: None,
+        start_time_realtime: None,
+        earliest_possible_position: Duration::zero(),
+        scan_state: DemuxerScanState::default(),
+    });
+}
+
+#[test]
+fn a_new_server_gets_the_same_video_sink_once_after_it_names_the_track() {
+    let manager = create_playback_manager();
+    let stream = RemoteMediaStream::create();
+    let (reopens, reopen) = counter();
+    stream.set_on_reopen(Some(reopen));
+    let _source = manager.add_media_source(&stream);
+    report_video(&manager, &stream, 42);
+    let handle = manager.reserve_video_sink_handle(42);
+    manager.set_video_sink_ticking(handle, true);
+    manager.set_volume(0.25);
+    manager.set_playback_rate(0.5);
+    manager.start();
+    manager.play();
+    let first = manager.client().expect("a scripted peer");
+    first.shutdown();
+    assert_eq!(reopens.get(), 1);
+    let second = manager.client().expect("a replacement peer");
+    assert!(!Rc::ptr_eq(&first, &second));
+    assert!(take_posted::<media_server::messages::ReserveVideoSink>().is_empty());
+    report_video(&manager, &stream, 42);
+    assert_eq!(manager.video_tracks().len(), 1);
+    let sinks = take_posted::<media_server::messages::ReserveVideoSink>();
+    assert_eq!(sinks.len(), 1);
+    assert_eq!(sinks[0].handle, handle);
+    assert_eq!(sinks[0].track_identifier, 42);
+    second.shutdown();
+    assert!(manager.is_in_error_state.get());
+    assert_eq!(reopens.get(), 1);
+}
+
+#[test]
+fn another_track_is_not_a_replacement_for_the_selected_track() {
+    let manager = create_playback_manager();
+    let stream = RemoteMediaStream::create();
+    stream.set_on_reopen(Some(Rc::new(|| {})));
+    let _source = manager.add_media_source(&stream);
+    report_video(&manager, &stream, 42);
+    manager.client().expect("a scripted peer").shutdown();
+    report_video(&manager, &stream, 43);
+    assert!(manager.is_in_error_state.get());
+    assert_eq!(manager.video_tracks().len(), 1);
+}

@@ -9,6 +9,7 @@ use crate::callback_slot::CallbackSlot;
 use crate::client::Client;
 use crate::ipc_types::media_server;
 use ak::error::{Error, ErrorOr};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub type DataRequestCallback = Rc<dyn Fn(Option<u64>)>;
@@ -16,8 +17,9 @@ pub type DataRequestCallback = Rc<dyn Fn(Option<u64>)>;
 // The renderer's end of a media stream that the media server demuxes: bytes go to the server as they arrive, and the
 // server asks for the offset it needs next.
 pub struct RemoteMediaStream {
-    client: Option<Rc<Client>>,
-    id: u64,
+    client: RefCell<Option<Rc<Client>>>,
+    id: Cell<u64>,
+    on_reopen: CallbackSlot<Rc<dyn Fn()>>,
     data_request_callback: CallbackSlot<DataRequestCallback>,
 }
 
@@ -38,18 +40,41 @@ impl RemoteMediaStream {
 
     fn new(client: Option<Rc<Client>>, id: u64) -> Self {
         Self {
-            client,
-            id,
+            client: RefCell::new(client),
+            id: Cell::new(id),
+            on_reopen: CallbackSlot::new(),
             data_request_callback: CallbackSlot::new(),
         }
     }
 
     pub fn id(&self) -> u64 {
-        self.id
+        self.id.get()
     }
 
-    fn open_client(&self) -> Option<&Rc<Client>> {
-        self.client.as_ref().filter(|client| client.is_open())
+    fn open_client(&self) -> Option<Rc<Client>> {
+        self.client.borrow().clone().filter(|client| client.is_open())
+    }
+
+    pub fn set_on_reopen(&self, callback: Option<Rc<dyn Fn()>>) {
+        self.on_reopen.set(callback);
+    }
+
+    pub(crate) fn can_reopen(&self) -> bool {
+        self.on_reopen.is_set()
+    }
+
+    pub(crate) fn open_on(self: &Rc<Self>, client: &Rc<Client>) {
+        self.data_requested(None);
+        self.client.replace(Some(Rc::clone(client)));
+        self.id.set(client.allocate_id());
+        client.register_media_stream(self);
+        client.post(media_server::messages::CreateMediaStream { stream_id: self.id() });
+    }
+
+    pub(crate) fn restart_fetch(&self) {
+        if let Some(callback) = self.on_reopen.get() {
+            callback();
+        }
     }
 
     pub fn set_data_request_callback(&self, callback: Option<DataRequestCallback>) {
@@ -69,7 +94,7 @@ impl RemoteMediaStream {
         let mut piece_offset = offset;
         for piece in bytes.chunks(MAX_CODED_BYTES_PER_MESSAGE) {
             client.post(media_server::messages::AddMediaStreamChunk {
-                stream_id: self.id,
+                stream_id: self.id(),
                 offset: piece_offset,
                 data: piece.to_vec(),
             });
@@ -81,7 +106,7 @@ impl RemoteMediaStream {
     pub fn set_expected_size(&self, size: u64) {
         if let Some(client) = self.open_client() {
             client.post(media_server::messages::SetMediaStreamExpectedSize {
-                stream_id: self.id,
+                stream_id: self.id(),
                 size,
             });
         }
@@ -90,7 +115,7 @@ impl RemoteMediaStream {
     pub fn set_may_idle(&self, may_idle: bool) {
         if let Some(client) = self.open_client() {
             client.post(media_server::messages::SetMediaStreamMayIdle {
-                stream_id: self.id,
+                stream_id: self.id(),
                 may_idle,
             });
         }
@@ -98,7 +123,7 @@ impl RemoteMediaStream {
 
     pub fn close(&self) {
         if let Some(client) = self.open_client() {
-            client.post(media_server::messages::CloseMediaStream { stream_id: self.id });
+            client.post(media_server::messages::CloseMediaStream { stream_id: self.id() });
         }
     }
 
@@ -111,12 +136,12 @@ impl RemoteMediaStream {
 
 impl Drop for RemoteMediaStream {
     fn drop(&mut self) {
-        let Some(client) = &self.client else {
+        let Some(client) = self.client.take() else {
             return;
         };
-        client.unregister_media_stream(self.id);
+        client.unregister_media_stream(self.id());
         if client.is_open() {
-            client.post(media_server::messages::DestroyMediaStream { stream_id: self.id });
+            client.post(media_server::messages::DestroyMediaStream { stream_id: self.id() });
         }
     }
 }

@@ -1,0 +1,7 @@
+position held true
+playing true
+paused frame true
+sought true
+ended true
+errors 0
+second loss 3
