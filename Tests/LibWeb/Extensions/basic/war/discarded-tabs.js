@@ -76,10 +76,6 @@ addEventListener("message", async ({ data: url }) => {
         const kept = await chrome.tabs.update(legacy.id, { active: false, selected: true });
         lines.push(`update with active: ${kept.discarded}`);
         lines.push(`select: ${await load(legacy.id, () => chrome.tabs.update(legacy.id, { selected: true }))}`);
-        await internals.unloadTabForTesting(tab.id);
-        lines.push(
-            `user unload: same id ${(await tabs.get(tab.id)).id === tab.id}, in discarded: ${await contains(true)}`
-        );
         lines.push(`requests: ${requests.length}, only intended URL: ${requests.every(request => request === url)}`);
     } finally {
         await tabs.remove(ownTabs);

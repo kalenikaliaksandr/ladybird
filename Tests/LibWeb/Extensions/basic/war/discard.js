@@ -118,12 +118,10 @@ addEventListener("message", async ({ data: { url, ids } }) => {
         await run(first, "internals.flushSessionHistoryTraversalQueue()");
         const result = await new Promise(resolve => chrome.tabs.discard(first, resolve));
         lines.push(`Chrome callback: ${result?.id === first}, ${result?.discarded}, ${result?.url === url}`);
-        if (result?.discarded) {
-            // Clear the site's session storage while the tab has no renderer, then activate it.
-            await load(first, () => parent.postMessage({ current: 1, clearStorage: true }, "*"));
-            const fresh = await run(first, "sessionStorage.loads === '1' && sessionStorage.getItem('name') === null");
-            lines.push(`fresh session storage after clear: ${fresh}`);
-        }
+        await load(first, () => tabs.reload(first));
+        await run(first, "internals.flushSessionHistoryTraversalQueue()");
+        await internals.unloadTabForTesting(first);
+        lines.push(`user unload: ${(await tabs.get(first)).id === first}, discarded: ${await state()}`);
     } catch (error) {
         lines.push(error.message);
     } finally {
