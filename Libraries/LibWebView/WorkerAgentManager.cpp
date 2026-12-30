@@ -390,11 +390,13 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
 }
 
 // NB: The owner names outside settings, an environment it hosts.
-void WorkerAgentManager::register_dedicated_worker(WebContentClient& owner_client, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
+void WorkerAgentManager::register_dedicated_worker(WebContentPage& page, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
+    auto& owner_client = page.client();
     DedicatedWorkerOwner owner {
         .is_private = owner_client.is_private(),
         .process = owner_client,
+        .lock_owner = page,
         .request_server_site_bindings = owner_client.request_server_site_bindings(),
         .may_read_local_files = owner_client.may_read_local_files(),
     };
@@ -409,6 +411,7 @@ void WorkerAgentManager::register_dedicated_worker(WebWorkerClient& owner_client
     DedicatedWorkerOwner owner {
         .is_private = owner_client.is_private(),
         .process = *host,
+        .lock_owner = owner_client,
         .request_server_site_bindings = owner_client.request_server_site_bindings(),
         .may_read_local_files = owner_client.may_read_local_files(),
     };
@@ -435,6 +438,7 @@ void WorkerAgentManager::register_dedicated_worker(DedicatedWorkerOwner const& o
     }
 
     auto client = client_or_error.release_value();
+    owner.lock_owner.add_dedicated_worker(outside_settings.id(), request.owner_token, *client);
     set_up_worker(*client, request, outside_settings, owner.may_read_local_files);
     auto serialized_outside_settings = outside_settings.serialize(request.outside_settings);
     start_worker(*client, move(request), serialized_outside_settings, false, Web::HighResolutionTime::unsafe_shared_current_time(), {});

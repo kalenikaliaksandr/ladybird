@@ -141,6 +141,11 @@ void PageHost::page_did_report_violation_of_remote_client(u64 policy_index, Stri
     m_client.async_did_report_outside_settings_content_security_policy_violation(policy_index, effective_directive, resource);
 }
 
+void PageHost::send_web_lock_command(Web::WebLocks::Command const& command)
+{
+    m_client.async_web_lock_command(command);
+}
+
 void PageHost::page_did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage const& message)
 {
     m_client.async_did_post_broadcast_channel_message(message);

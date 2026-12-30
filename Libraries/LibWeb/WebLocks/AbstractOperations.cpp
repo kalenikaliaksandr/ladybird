@@ -9,26 +9,37 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebLocks/AbstractOperations.h>
+#include <LibWebCommon/WebLocks/Messages.h>
+
+GC_UNTRACED_CAPTURE(Web::WebLocks::Notice);
 
 namespace Web::WebLocks {
 
 extern "C" {
 void web_locks_queue_task(HTML::EnvironmentSettingsObject*, GC::Cell*, void (*steps)(void*));
 void web_locks_queue_callback_task(WebIDL::CallbackType*, GC::Cell*, void (*steps)(void*));
-void web_locks_queue_notices_task(void (*steps)());
+void web_locks_request(HTML::EnvironmentSettingsObject*, u64, FlatPtr name, bool shared, bool if_available, bool steal);
+void web_locks_query(HTML::EnvironmentSettingsObject*, u64);
+void web_locks_abort(HTML::EnvironmentSettingsObject*, u64);
+void web_locks_release(HTML::EnvironmentSettingsObject*, u64);
+void web_locks_read_snapshot(Notice const&, void*, void (*)(void*, FlatPtr, FlatPtr, bool, bool));
 
-u64 web_rust_web_locks_agent_id();
-void web_rust_web_locks_terminate_remaining_locks_and_requests_of_agent(u64 agent_id);
+void web_rust_web_locks_granted(u64);
+void web_rust_web_locks_unavailable(u64);
+void web_rust_web_locks_stolen(u64);
+void web_rust_web_locks_released(u64);
+void web_rust_web_locks_refused(u64);
+void web_rust_web_locks_snapshot(u64, Notice const&);
 }
 
 // https://w3c.github.io/web-locks/#lock-task-queue
 static HTML::ParallelQueue& lock_task_queue()
 {
     // A user agent has a lock task queue which is the result of starting a new parallel queue.
-    // NB: A parallel queue queues tasks on the agent that uses it, so this is one queue per agent. The lock managers that
-    //     agents share are in a table behind a lock, and each agent acts on its own requests and locks from its own queue.
+    // The agents send their operations to Hub and receive the results in order on this queue.
     auto& agent = HTML::surrounding_agent();
     if (!agent.lock_task_queue)
         agent.lock_task_queue = HTML::ParallelQueue::create();
@@ -51,22 +62,50 @@ void web_locks_queue_callback_task(WebIDL::CallbackType* callback, GC::Cell* cel
     }));
 }
 
-// NB: The steps act on objects of more than one realm, and enter the realm of each themselves.
-void web_locks_queue_notices_task(void (*steps)())
+void web_locks_request(HTML::EnvironmentSettingsObject* settings, u64 id, FlatPtr name, bool shared, bool if_available, bool steal)
 {
-    lock_task_queue().enqueue(GC::create_function(GC::Heap::the(), GC::captures(steps), [](auto& steps) {
-        steps();
+    settings->page().client().send_web_lock_command({ settings->id(), Operation::Request, id, Utf16String::from_raw(name), shared, if_available, steal });
+}
+
+void web_locks_query(HTML::EnvironmentSettingsObject* settings, u64 id)
+{
+    settings->page().client().send_web_lock_command({ settings->id(), Operation::Query, id });
+}
+
+void web_locks_abort(HTML::EnvironmentSettingsObject* settings, u64 id)
+{
+    settings->page().client().send_web_lock_command({ settings->id(), Operation::Abort, id });
+}
+
+void web_locks_release(HTML::EnvironmentSettingsObject* settings, u64 id)
+{
+    settings->page().client().send_web_lock_command({ settings->id(), Operation::Release, id });
+}
+
+void web_locks_read_snapshot(Notice const& notice, void* context, void (*append)(void*, FlatPtr, FlatPtr, bool, bool))
+{
+    for (auto const& lock : notice.locks)
+        append(context, Utf16String { lock.name }.into_raw(), Utf16String::from_utf8(lock.client_id.to_string()).into_raw(), lock.shared, lock.held);
+}
+
+void deliver_notice(Notice notice)
+{
+    lock_task_queue().enqueue(GC::create_function(GC::Heap::the(), GC::captures(move(notice)), [](auto& notice) {
+        switch (notice.outcome) {
+        case Outcome::Granted:
+            return web_rust_web_locks_granted(notice.id);
+        case Outcome::Unavailable:
+            return web_rust_web_locks_unavailable(notice.id);
+        case Outcome::Stolen:
+            return web_rust_web_locks_stolen(notice.id);
+        case Outcome::Released:
+            return web_rust_web_locks_released(notice.id);
+        case Outcome::Snapshot:
+            return web_rust_web_locks_snapshot(notice.id, notice);
+        case Outcome::Refused:
+            return web_rust_web_locks_refused(notice.id);
+        }
     }));
-}
-
-u64 lock_agent_id()
-{
-    return web_rust_web_locks_agent_id();
-}
-
-void terminate_remaining_locks_and_requests(u64 lock_agent_id)
-{
-    web_rust_web_locks_terminate_remaining_locks_and_requests_of_agent(lock_agent_id);
 }
 
 }

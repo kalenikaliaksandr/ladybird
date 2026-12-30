@@ -25,6 +25,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
+#include <LibWebCommon/WebLocks/Messages.h>
 
 namespace Web::HTML {
 
@@ -188,6 +189,8 @@ void WorkerAgentParent::did_worker_agent_die(WorkerAgentOwnerToken owner_token)
 void WorkerAgentParent::terminate()
 {
     if (auto dedicated_worker_thread_link = m_dedicated_worker_thread_link) {
+        // A worker stuck in script cannot release its own locks.
+        m_outside_settings->page().client().send_web_lock_command({ m_outside_settings->id(), WebLocks::Operation::TerminateWorker, m_owner_token });
         forget_agent();
         dedicated_worker_thread_link->terminate();
         return;

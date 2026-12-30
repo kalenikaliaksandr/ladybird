@@ -33,6 +33,7 @@
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
+#include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/TransformedAudioSink.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
@@ -516,6 +517,11 @@ void ConnectionFromClient::connect_shared_worker(Web::HTML::TransferDataEncoder 
     if (!m_worker_host)
         return;
     m_worker_host->connect_shared_worker(move(message_port), move(outside_settings));
+}
+
+void ConnectionFromClient::web_lock_notice(Web::WebLocks::Notice notice)
+{
+    Web::WebLocks::deliver_notice(move(notice));
 }
 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)

@@ -8,12 +8,12 @@ use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::web_locks::abstract_operations::queue_web_locks_task;
-use crate::web_locks::agent::{act_on_notices, agent_id, take_lock};
+use crate::web_locks::agent::{self, EntryId};
 use crate::web_locks::lock_manager::LockMode;
-use crate::web_locks::lock_table::{self, EntryId, LockManagerKey};
 
 #[derive(Trace)]
 pub(crate) struct Lock {
@@ -48,8 +48,7 @@ pub(crate) struct LockData {
     pub(crate) id: EntryId,
     #[gc(untraced)]
     pub(crate) client_id: Utf16String,
-    #[gc(untraced)]
-    pub(crate) manager_key: LockManagerKey,
+    pub(crate) environment: CppEnvironmentSettingsObject,
     /// The realm of the LockManager object that the lock's request came from.
     pub(crate) realm: Gc<Realm>,
     #[gc(untraced)]
@@ -70,21 +69,8 @@ pub(crate) type LockDataRef = Gc<EmbedderCell<LockData>>;
 
 impl LockData {
     // https://w3c.github.io/web-locks/#release-the-lock
-    pub(crate) fn release_lock(this: LockDataRef, vm: &Vm) {
-        // 1. Assert: these steps are running on the lock task queue.
-
-        // 2. Let manager be lock’s manager.
-        // 3. Let queueMap be manager’s lock request queue map.
-        // 4. Let name be lock’s resource name.
-        // 5. Let queue be the result of getting the lock request queue from queueMap for name.
-        // 6. Remove lock from the manager’s held lock set.
-        // 7. Process the lock request queue queue.
-        lock_table::release_lock(&this.manager_key, &this.name, this.id, agent_id());
-
-        // NB: The agent keeps the lock's objects until it has acted on its notices. If another agent stole the lock
-        //     before this, its notice is still to reject the released promise.
-        act_on_notices(vm);
-        take_lock(vm, this.id);
+    pub(crate) fn release_lock(this: LockDataRef) {
+        agent::release_lock(this);
     }
 
     // https://w3c.github.io/web-locks/#concept-lock
@@ -95,12 +81,9 @@ impl LockData {
     ) -> WebIdlResult<world::Value<'p>> {
         // When lock lock’s waiting promise settles (fulfills or rejects), enqueue the following steps on the lock task
         // queue:
-        queue_web_locks_task(cx.vm(), lock.realm, lock, |vm, lock| {
-            // 1. Release the lock lock.
-            Self::release_lock(lock, vm);
-
-            // 2. Resolve lock’s released promise with lock’s waiting promise.
-            lock.released_promise.resolve(vm, lock.waiting_promise);
+        queue_web_locks_task(cx.vm(), lock.realm, lock, |_, lock| {
+            // Hub acknowledges release in order with any notice that this lock was stolen.
+            Self::release_lock(lock);
         });
         Ok(world::Value::UNDEFINED)
     }

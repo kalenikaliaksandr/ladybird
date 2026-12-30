@@ -39,6 +39,7 @@
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/OngoingNavigation.h>
+#include <LibWebView/WebLockRegistry.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentServerEndpoint.h>
 #include <WebContent/WebContentTestClientEndpoint.h>
@@ -57,6 +58,7 @@ enum class WebContentProcessLost : bool {
 
 class WEBVIEW_API WebContentPage final
     : public RefCounted<WebContentPage>
+    , public WebLockClient
     , public WebContentClientPageStub
     , public WebContentTestClientPageStub
     , public WebContentServerPageProxy {
@@ -512,6 +514,8 @@ private:
     void register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
     Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::HTML::EnvironmentId environment_id);
     Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::HTML::EnvironmentId environment_id);
+    virtual void web_lock_command(Web::WebLocks::Command) override;
+    virtual void send_web_lock_notice(Web::WebLocks::Notice) override;
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) override;
     virtual void did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply) override;
     virtual void did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, URL::URL client_url, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply) override;

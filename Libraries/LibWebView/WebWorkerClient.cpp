@@ -66,6 +66,7 @@ void WebWorkerClient::did_misbehave(StringView message_name, StringView reason)
 
 void WebWorkerClient::die()
 {
+    end_web_lock_client();
     remove_blob_url_entries();
     release_file_system_handles();
     IndexedDBRegistry::the().remove_owner(*this);
@@ -90,6 +91,7 @@ void WebWorkerClient::did_close_worker()
 
 void WebWorkerClient::did_close_shared_worker()
 {
+    end_web_lock_client();
     ExtensionWebRequests::requester_did_close(m_resource_requester_id);
     WorkerAgentManager::the().shared_worker_did_close(m_agent_id);
 }
@@ -160,6 +162,7 @@ void WebWorkerClient::set_inside_settings(NonnullOwnPtr<CanonicalWorkerEnvironme
 
 void WebWorkerClient::forget_inside_settings_of_closing_worker()
 {
+    end_web_lock_client();
     m_inside_settings = nullptr;
     m_script_blob_url = {};
 }
@@ -383,6 +386,20 @@ void WebWorkerClient::did_release_image_decoder()
 void WebWorkerClient::request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply)
 {
     Application::the().connect_worker_to_compositor(*this, move(client), move(reply));
+}
+
+void WebWorkerClient::web_lock_command(Web::WebLocks::Command command)
+{
+    auto session = this->session();
+    auto environment = hosted_environment(command.environment_id);
+    if (!session || !environment.has_value())
+        return send_web_lock_notice({ command.id, Web::WebLocks::Outcome::Refused });
+    submit_web_lock_command(*session, *environment, move(command));
+}
+
+void WebWorkerClient::send_web_lock_notice(Web::WebLocks::Notice notice)
+{
+    async_web_lock_notice(notice);
 }
 
 void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)

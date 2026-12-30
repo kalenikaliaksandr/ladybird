@@ -1,0 +1,29 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+#include <LibWebCommon/WebLocks/Messages.h>
+
+[ExistingCpp]
+struct Web::WebLocks::Command {
+    Web::HTML::EnvironmentId environment_id;
+    Web::WebLocks::Operation operation;
+    u64 id;
+    Utf16String name;
+    bool shared;
+    bool if_available;
+    bool steal;
+}
+
+[ExistingCpp]
+struct Web::WebLocks::LockInfo {
+    Utf16String name;
+    Web::HTML::EnvironmentId client_id;
+    bool shared;
+    bool held;
+}
+
+[ExistingCpp]
+struct Web::WebLocks::Notice {
+    u64 id;
+    Web::WebLocks::Outcome outcome;
+    Vector<Web::WebLocks::LockInfo> locks;
+}

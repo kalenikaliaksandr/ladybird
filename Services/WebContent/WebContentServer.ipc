@@ -26,6 +26,7 @@
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
+#include <LibWebCommon/WebLocks/Messages.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/RendererSeed.h>
@@ -364,6 +365,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer) =|
     set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) =|
     cookies_changed(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie> cookies) =|
+    web_lock_notice(Web::WebLocks::Notice notice) =|
     broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) =|
     service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) =|
     service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) =|

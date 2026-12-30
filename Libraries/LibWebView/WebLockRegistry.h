@@ -1,0 +1,71 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/WeakPtr.h>
+#include <LibWebCommon/StorageAPI/StorageKey.h>
+#include <LibWebCommon/WebLocks/Messages.h>
+#include <LibWebView/Export.h>
+#include <LibWebView/Forward.h>
+
+namespace WebView {
+
+class WEBVIEW_API WebLockClient {
+public:
+    virtual ~WebLockClient();
+    virtual void send_web_lock_notice(Web::WebLocks::Notice) = 0;
+
+    void submit_web_lock_command(BrowsingSession const&, CanonicalEnvironmentSettingsObject const&, Web::WebLocks::Command);
+    void add_dedicated_worker(Web::HTML::EnvironmentId const&, u64 token, WebWorkerClient&);
+    void end_web_lock_client();
+    void end_web_lock_environment(Web::HTML::EnvironmentId const&);
+
+private:
+    struct Worker {
+        Web::HTML::EnvironmentId owner;
+        u64 token;
+        WeakPtr<WebWorkerClient> client;
+    };
+    void remove_web_locks(Optional<Web::HTML::EnvironmentId> const&, Optional<u64> worker_token = {});
+    Vector<Worker> m_workers;
+    bool m_ended { false };
+};
+
+class WEBVIEW_API WebLockRegistry {
+public:
+    static WebLockRegistry& the();
+
+    struct Key {
+        u64 session_id;
+        Web::StorageAPI::StorageKey storage_key;
+        Utf16String top_level_site;
+        bool operator==(Key const&) const = default;
+    };
+
+    void handle(WebLockClient&, Key const&, Web::WebLocks::Command);
+    void remove(WebLockClient&, Optional<Web::HTML::EnvironmentId> const&);
+
+private:
+    struct Entry {
+        WebLockClient* client;
+        u64 id;
+        Web::WebLocks::LockInfo info;
+    };
+    struct Manager {
+        Key key;
+        Vector<Entry> held;
+        Vector<Entry> pending;
+
+        bool can_share_with_holders(Web::WebLocks::LockInfo const&) const;
+        void process_queue(Utf16String const&);
+        void handle(WebLockClient&, Web::WebLocks::Command);
+        bool is_empty() const { return held.is_empty() && pending.is_empty(); }
+    };
+    Vector<Manager> m_managers;
+};
+
+}

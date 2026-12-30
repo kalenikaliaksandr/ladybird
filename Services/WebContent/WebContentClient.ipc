@@ -30,6 +30,7 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
+#include <LibWebCommon/WebLocks/Messages.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FaviconChangeCause.h>
 #include <LibWebCommon/HTML/FileFilter.h>
@@ -198,6 +199,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     disconnect_from_indexed_db(u64 client_id) =|
     indexed_db_inspect(u64 client_id, ByteBuffer inspection) => (ByteBuffer result)
     did_update_indexed_database(Web::PageId page_id, String update) =|
+    web_lock_command(Web::PageId page_id, Web::WebLocks::Command command) =|
     did_post_broadcast_channel_message(Web::PageId page_id, Web::HTML::PostedBroadcastChannelMessage message) =|
     did_schedule_service_worker_job(Web::PageId page_id, Web::ServiceWorker::ServiceWorkerJobRequest request) => async (Web::ServiceWorker::ServiceWorkerJobResult result)
     did_request_service_worker_registration(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, URL::URL client_url) => async (Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations)

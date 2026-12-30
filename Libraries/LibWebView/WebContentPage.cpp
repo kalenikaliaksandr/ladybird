@@ -774,6 +774,7 @@ void WebContentPage::close(WebContentProcessLost process_lost)
         DisplayCaptureManager::the().page_did_close(*this);
     forget_extension_message_receivers_of(*this);
     ExtensionIdentity::page_did_close(*this);
+    end_web_lock_client();
     ExtensionPorts::page_did_close(*this);
     ExtensionContentScripts::page_did_close(*this);
     ExtensionWebRequests::page_did_close(*this);
@@ -5154,7 +5155,7 @@ void WebContentPage::register_dedicated_worker(Web::HTML::WorkerAgentStartReques
     auto outside_settings = hosted_environment(request.outside_settings.id);
     if (!outside_settings.has_value())
         return;
-    WorkerAgentManager::the().register_dedicated_worker(client(), *outside_settings, move(request), move(end));
+    WorkerAgentManager::the().register_dedicated_worker(*this, *outside_settings, move(request), move(end));
 }
 
 Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentPage::did_request_media_device_salt(Web::HTML::EnvironmentId environment_id)
@@ -5190,6 +5191,19 @@ Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_r
         usage += client().session().service_worker_registry->storage_usage(client_environment);
     }
     return usage;
+}
+
+void WebContentPage::web_lock_command(Web::WebLocks::Command command)
+{
+    auto environment = hosted_environment(command.environment_id);
+    if (!environment.has_value())
+        return send_web_lock_notice({ command.id, Web::WebLocks::Outcome::Refused });
+    submit_web_lock_command(client().session(), *environment, move(command));
+}
+
+void WebContentPage::send_web_lock_notice(Web::WebLocks::Notice notice)
+{
+    client().async_web_lock_notice(notice);
 }
 
 void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)

@@ -96,6 +96,7 @@
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
+#include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/UserAgent.h>
@@ -3846,6 +3847,11 @@ void ConnectionFromClient::cookies_changed(Web::PageId page_id, Web::HTML::Cross
 
         Web::CookieStore::process_cookie_changes(*window, cookies);
     }
+}
+
+void ConnectionFromClient::web_lock_notice(Web::WebLocks::Notice notice)
+{
+    Web::WebLocks::deliver_notice(move(notice));
 }
 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)

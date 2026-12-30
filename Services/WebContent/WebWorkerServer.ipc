@@ -3,6 +3,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
+#include <LibWebCommon/WebLocks/Messages.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
@@ -45,6 +46,7 @@ endpoint WebWorkerServer {
 
     close_worker() =|
 
+    web_lock_notice(Web::WebLocks::Notice notice) =|
     broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) =|
     service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) =|
     service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) =|

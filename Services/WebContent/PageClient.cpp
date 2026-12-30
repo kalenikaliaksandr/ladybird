@@ -2094,6 +2094,11 @@ void PageClient::page_did_update_indexed_database(String const& update)
     client().async_did_update_indexed_database(m_id, update);
 }
 
+void PageClient::send_web_lock_command(Web::WebLocks::Command const& command)
+{
+    client().async_web_lock_command(m_id, command);
+}
+
 void PageClient::page_did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage const& message)
 {
     client().async_did_post_broadcast_channel_message(m_id, message);

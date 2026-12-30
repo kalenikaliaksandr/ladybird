@@ -25,6 +25,7 @@
 #include <LibWebView/Export.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/RequestServerSiteBindings.h>
+#include <LibWebView/WebLockRegistry.h>
 #include <WebContent/WebWorkerClientEndpoint.h>
 #include <WebContent/WebWorkerServerEndpoint.h>
 
@@ -39,6 +40,7 @@ class WorkerAgentManager;
 
 class WEBVIEW_API WebWorkerClient final
     : public IPC::ConnectionToServer<WebWorkerClientEndpoint, WebWorkerServerEndpoint>
+    , public WebLockClient
     , public WebWorkerClientEndpoint
     , public IndexedDBClientOwner {
     C_OBJECT_ABSTRACT(WebWorkerClient);
@@ -100,6 +102,8 @@ public:
     virtual void request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client) override;
     virtual void did_release_image_decoder() override;
     virtual void request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply) override;
+    virtual void web_lock_command(Web::WebLocks::Command) override;
+    virtual void send_web_lock_notice(Web::WebLocks::Notice) override;
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage) override;
     virtual void register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) override;
     virtual Messages::WebWorkerClient::ConnectToIndexedDbResponse connect_to_indexed_db(Web::HTML::EnvironmentId environment_id) override;

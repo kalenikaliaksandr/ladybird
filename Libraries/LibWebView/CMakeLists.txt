@@ -127,6 +127,7 @@ set(SOURCES
     IndexedDBRegistry.cpp
     IndexedDBStore.cpp
     StorageAreaRegistry.cpp
+    WebLockRegistry.cpp
     StorageJar.cpp
     SystemCertificates.cpp
     SystemDescription.cpp

@@ -105,7 +105,7 @@ public:
     };
     StartedWorkerAgent start_worker_agent(WebContentClient&, Web::PageId page_id, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest);
 
-    void register_dedicated_worker(WebContentClient&, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
+    void register_dedicated_worker(WebContentPage&, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
     void register_dedicated_worker(WebWorkerClient&, CanonicalWorkerEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
 
     // A service worker runs on a thread of a WebContent process of its own, which has no pages.
@@ -168,6 +168,7 @@ private:
     struct DedicatedWorkerOwner {
         IsPrivate is_private { IsPrivate::No };
         WebContentClient& process;
+        WebLockClient& lock_owner;
         RequestServerSiteBindings const& request_server_site_bindings;
         bool may_read_local_files { false };
     };

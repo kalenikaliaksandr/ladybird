@@ -787,11 +787,12 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
 }
 
 // NB: A document without a host lost it as its page closed, which tore down what the Hub kept for the document.
-static void extension_document_did_go_away(CanonicalDocument const& document)
+static void document_did_go_away(CanonicalDocument const& document)
 {
     auto const& host = document.host();
     if (!host)
         return;
+    host->end_web_lock_environment(document.relevant_global_object().relevant_settings_object().id());
     host->forget_extension_click(document.id());
     ExtensionIdentity::document_did_go_away(*host, document.id());
     ExtensionPorts::document_did_go_away(*host, document.id());
@@ -813,7 +814,7 @@ CanonicalNavigable::~CanonicalNavigable()
 {
     if (m_active_session_history_entry) {
         if (auto const& document = m_active_session_history_entry->document_state->document) {
-            extension_document_did_go_away(*document);
+            document_did_go_away(*document);
             web_navigation_document_did_go_away(*document);
             display_capture_document_did_go_away(*document);
         }
@@ -1591,7 +1592,7 @@ void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocum
     document->set_page_cover_hold(nullptr);
     // NB: The scripts of a document that was about to be committed may have opened ports already.
     if (!m_active_session_history_entry || m_active_session_history_entry->document_state->document != document.ptr())
-        extension_document_did_go_away(*document);
+        document_did_go_away(*document);
     RefPtr<WebContentPage> host = document->host();
     if (!host || top_level_traversable().hosts(*this, *host) || pending_host_matches(*host))
         return;
@@ -2103,7 +2104,7 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
             cancel_uncommitted_navigation(*navigation);
         }
 
-        extension_document_did_go_away(*previous_document);
+        document_did_go_away(*previous_document);
         web_navigation_document_did_go_away(*previous_document);
         ExtensionWebRequests::documents_may_have_gone_away();
         display_capture_document_did_go_away(*previous_document);
