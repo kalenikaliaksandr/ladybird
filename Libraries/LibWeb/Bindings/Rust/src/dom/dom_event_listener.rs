@@ -81,10 +81,6 @@ pub(crate) fn event_listener_ref(listener: Gc<EmbedderCell<DomEventListener>>) -
 }
 
 impl DomEventListener {
-    pub(crate) fn event_type(&self) -> &Utf16FlyString {
-        &self.r#type
-    }
-
     /// Whether the engine added the listener for itself.
     pub(crate) fn is_of_engine(&self) -> bool {
         crate::webidl::callback_type::is_callback_of_engine(self.callback.callback_object())

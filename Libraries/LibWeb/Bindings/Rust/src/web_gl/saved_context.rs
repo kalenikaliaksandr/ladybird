@@ -5,8 +5,8 @@
  */
 
 //! WebGL contexts in page snapshots. What a context has in GL cannot be read back, so it is lost, and the page hears of it
-//! as of a Compositor that is gone. A page that does not listen would show an empty canvas forever, so it is refused.
-//! A context that was only asked questions is as a new one, and is made again.
+//! as of a Compositor that is gone. The canvas of a page that does not listen stays empty. A context that was only asked
+//! questions is as a new one, and is made again.
 
 use libjs_rust::api::{DeferGc, Trace};
 
@@ -16,7 +16,7 @@ use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{Interface, Ref};
 use crate::canvas_2d::canvas::{Canvas, compositor_connection_for_settings_object};
 use crate::html::html_canvas_element;
-use crate::snapshot::canvas::{SavedCanvas, listens_for};
+use crate::snapshot::canvas::SavedCanvas;
 use crate::snapshot::prelude::*;
 use crate::web_gl::constants::{GL_BROWSER_DEFAULT_WEBGL, GL_CONTEXT_LOST_WEBGL, GL_NO_ERROR};
 use crate::web_gl::context_loss::{queue_task_to_announce_loss, restore_context_if_wanted};
@@ -288,16 +288,6 @@ where
                 compressed_texture_formats: enabled_compressed_texture_formats.borrow().clone(),
             }
         } else {
-            if !listens_for(writer, canvas.event_target().cell(), "webglcontextlost") {
-                // NB: One that nothing was drawn with yet has shaders or buffers to draw with later, which would fail
-                //     without a word if the context was lost by then.
-                writer.refuse(match self.state.proxy.has_recorded_drawing() {
-                    true => "a WebGL context that drew, whose canvas has no listener for webglcontextlost",
-                    false => {
-                        "a WebGL context with objects or settings, whose canvas has no listener for webglcontextlost"
-                    }
-                });
-            }
             SavedState::LostWithSnapshot
         };
         SavedWebGLContext {

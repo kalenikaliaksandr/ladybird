@@ -11,12 +11,11 @@
 
 use core::ptr::NonNull;
 
-use ak::Utf16FlyString;
 use libgfx_rust::path::{Path, PathVerb};
 use libgfx_rust::{AffineTransform, Color, FloatPoint};
 use libjs_rust::api::snapshot::HiddenObject;
 use libjs_rust::api::{Gc, Trace};
-use libweb_rust::dom::bindings::{self as dom_bindings, CanvasContextMode, EventTargetCell};
+use libweb_rust::dom::bindings::{self as dom_bindings, CanvasContextMode};
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
@@ -24,13 +23,12 @@ use super::fields::SavedNodeRef;
 use super::groups::{Group, NOTHING};
 use super::interfaces::interface;
 use super::parts::{NodePart, part};
-use super::{JsLoader, JsWriter, Loader, Refusal, Snapshot, Stage, Writer, after_insertion, as_node};
+use super::{JsLoader, Loader, Refusal, Snapshot, Stage, Writer, after_insertion, as_node};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::{Interface, Ref, cell_into_abi};
 use crate::bindings::intrinsics::{ensure_interface_prototype_object, existing_interface_prototype_object};
 use crate::bindings::world::on_main_thread;
 use crate::canvas_2d::canvas::Canvas;
-use crate::dom::dom_event_listener::DomEventListener;
 use crate::html::canvas_rendering_context2d::CanvasRenderingContext2D;
 use crate::html::html_canvas_element::{self, RenderingContext};
 use crate::html::image_bitmap_rendering_context::ImageBitmapRenderingContext;
@@ -253,18 +251,6 @@ impl SavedCanvas {
             Self::Offscreen { canvas } => Ok(Canvas::Offscreen(canvas)),
         }
     }
-}
-
-/// Whether script of the page listens to the canvas for events of the type.
-pub(crate) fn listens_for(writer: &Writer<'_>, target: &EventTargetCell, event_type: &str) -> bool {
-    let event_type = Utf16FlyString::from_utf8(event_type);
-    let saved = dom_snapshot::saved_event_target(on_main_thread(writer.vm()), target);
-    saved.is_some_and(|saved| {
-        saved.listeners.into_iter().any(|listener| {
-            let listener = DomEventListener::of_ref(listener);
-            *listener.event_type() == event_type && !listener.is_of_engine()
-        })
-    })
 }
 
 #[expect(
