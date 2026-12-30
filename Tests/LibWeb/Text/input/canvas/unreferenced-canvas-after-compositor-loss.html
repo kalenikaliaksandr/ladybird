@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        const canvases = [document.createElement("canvas"), new OffscreenCanvas(1, 1)];
+        // From here on only their own listeners refer to the canvases, and to everything that waits for them.
+        const restored = canvases.map(canvas => {
+            canvas.getContext("2d").fillRect(0, 0, 1, 1);
+            canvas.addEventListener("contextlost", event => println(event.type));
+            return new Promise(resolve => {
+                canvas.addEventListener("contextrestored", event => {
+                    println(event.type);
+                    resolve();
+                });
+            });
+        });
+        internals.disconnectCompositor();
+        internals.gcAsync();
+        await Promise.all(restored);
+    });
+</script>

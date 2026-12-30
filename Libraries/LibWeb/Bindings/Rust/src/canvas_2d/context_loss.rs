@@ -43,6 +43,7 @@ impl WeakContext {
 struct ContextsOfThisThread {
     contexts: Vec<WeakContext>,
     live_after_pruning: usize,
+    kept_alive_until_told_of_loss: Option<MarkedVec<'static, ContextRef>>,
 }
 
 impl ContextsOfThisThread {
@@ -65,6 +66,7 @@ thread_local! {
         RefCell::new(ContextsOfThisThread {
             contexts: Vec::new(),
             live_after_pruning: 0,
+            kept_alive_until_told_of_loss: None,
         })
     };
 }
@@ -77,6 +79,7 @@ pub(crate) fn forget_contexts_of_agent() {
     CONTEXTS_OF_THIS_THREAD.with_borrow_mut(|contexts| {
         contexts.contexts.clear();
         contexts.live_after_pruning = 0;
+        contexts.kept_alive_until_told_of_loss = None;
     });
 }
 
@@ -108,11 +111,23 @@ pub extern "C" fn web_canvas_2d_take_pictures_of_this_thread() {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_canvas_2d_lose_contents_of_this_thread() {
     crate::html::html_canvas_element::lose_placeholders();
-    for_each_context(|context| context.state().lose_content());
+    // NB: The task that tells the page of the loss would keep its context alive, but is only queued once there is a
+    //     Compositor to restore the context in.
+    let contexts_to_tell_of_loss = MarkedVec::new(Vm::of_this_thread());
+    for_each_context(|context| {
+        context.state().lose_content();
+        if context.state().needs_loss_event() {
+            contexts_to_tell_of_loss.push(context);
+        }
+    });
+    CONTEXTS_OF_THIS_THREAD.with_borrow_mut(|contexts| {
+        contexts.kept_alive_until_told_of_loss = Some(contexts_to_tell_of_loss);
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_canvas_2d_announce_lost_contents_of_this_thread() {
     crate::html::html_canvas_element::restore_placeholders();
     for_each_context(notify_backing_storage_lost);
+    CONTEXTS_OF_THIS_THREAD.with_borrow_mut(|contexts| contexts.kept_alive_until_told_of_loss = None);
 }
