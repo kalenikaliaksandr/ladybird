@@ -261,7 +261,13 @@ public:
 
     void tell_of_noted_change_of_system_focus();
     bool freeze_for_testing(u32 milliseconds, WebIDL::Promise&);
-    void thaw_for_testing();
+    // Fires freeze at the documents of the page that this process hosts, unless they were told already. Not from a
+    // rendering update.
+    void tell_documents_to_freeze();
+    // Holds the tasks of those documents until the thaw. Returns false if there are none.
+    bool freeze_documents();
+    void thaw_documents();
+    void tell_documents_to_resume();
     void focused_navigable_changed_in_another_page(Optional<HTML::CrossProcessId>);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
@@ -623,8 +629,10 @@ private:
     GC::Ref<GC::ForeignCell> m_state;
 
     GC::Weak<HTML::Navigable> m_focused_navigable;
+    GC::RootVector<GC::Ref<DOM::Document>> fully_active_hosted_documents();
+
     Optional<bool> m_focus_before_freeze_change;
-    Vector<GC::Ref<DOM::Document>> m_frozen_documents_for_testing;
+    Vector<GC::Ref<DOM::Document>> m_frozen_documents;
     GC::Ptr<Platform::Timer> m_thaw_timer_for_testing;
 
     struct MousePointer {

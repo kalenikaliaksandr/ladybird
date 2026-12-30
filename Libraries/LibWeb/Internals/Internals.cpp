@@ -2111,32 +2111,72 @@ static RefPtr<Core::Timer>& page_snapshot_timer()
     return *timer;
 }
 
-static void save_page_once_quiet(GC::Root<HTML::Window> window, Utf16String path, MonotonicTime deadline)
+struct PageToSave {
+    GC::Root<HTML::Window> window;
+    Utf16String path;
+    MonotonicTime deadline;
+
+    bool is_last_try() const { return MonotonicTime::now() >= deadline; }
+};
+
+static bool event_loop_is_quiet()
 {
-    Core::deferred_invoke([window = move(window), path = move(path), deadline]() mutable {
-        auto is_last_try = MonotonicTime::now() >= deadline;
-        // A nested event loop has script waiting further up the stack, so wait for it to finish.
-        if (!Core::ThreadEventQueue::current().is_processing_nested()) {
-            auto& event_loop = HTML::main_thread_event_loop();
-            auto is_quiet = event_loop.microtask_queue_empty() && event_loop.task_queue().is_empty();
-            if (is_quiet || is_last_try) {
-                // NB: Nothing further up the stack holds a cell that is not rooted, and a word there that only looks like one would
-                //     keep something alive that the page can no longer reach.
-                GC::Heap::the().collect_garbage_without_scanning_the_stack();
-                if (web_page_snapshot_save(window->associated_document(), path.raw_identity(), is_last_try))
-                    return;
-            }
+    auto& event_loop = HTML::main_thread_event_loop();
+    return event_loop.microtask_queue_empty() && event_loop.task_queue().is_empty() && !event_loop.running_rendering_task();
+}
+
+static void save_page_once_quiet(PageToSave save);
+
+static void try_to_save_page_again(PageToSave save)
+{
+    page_snapshot_timer() = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(20), [save = move(save)]() mutable {
+        save_page_once_quiet(move(save));
+    });
+    page_snapshot_timer()->start();
+}
+
+static void save_page_between_pumps(PageToSave save)
+{
+    Core::EventLoop::current().run_between_pumps([save = move(save)]() mutable {
+        // NB: The page may have started something when it was told to freeze.
+        if (!event_loop_is_quiet() && !save.is_last_try()) {
+            try_to_save_page_again(move(save));
+            return Core::BetweenPumps::Done;
         }
-        page_snapshot_timer() = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(20), [window = move(window), path = move(path), deadline]() mutable {
-            save_page_once_quiet(move(window), move(path), deadline);
-        });
-        page_snapshot_timer()->start();
+        auto& page = save.window->page();
+        page.freeze_documents();
+        // NB: Nothing further up the stack holds a cell that is not rooted, and a word there that only looks like one would
+        //     keep something alive that the page can no longer reach.
+        GC::Heap::the().collect_garbage_without_scanning_the_stack();
+        auto is_done = web_page_snapshot_save(save.window->associated_document(), save.path.raw_identity(), save.is_last_try());
+        page.thaw_documents();
+        if (!is_done) {
+            try_to_save_page_again(move(save));
+            return Core::BetweenPumps::Done;
+        }
+        Core::deferred_invoke([window = move(save.window)] { window->page().tell_documents_to_resume(); });
+        return Core::BetweenPumps::Done;
+    });
+}
+
+static void save_page_once_quiet(PageToSave save)
+{
+    // NB: Telling the page runs script, so it needs an event of its own.
+    Core::deferred_invoke([save = move(save)]() mutable {
+        // A nested event loop has script waiting further up the stack, so wait for it to finish.
+        if (Core::ThreadEventQueue::current().is_processing_nested() || (!event_loop_is_quiet() && !save.is_last_try())) {
+            try_to_save_page_again(move(save));
+            return;
+        }
+        save.window->page().tell_documents_to_freeze();
+        save_page_between_pumps(move(save));
     });
 }
 
 void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, double limit)
 {
-    save_page_once_quiet(GC::make_root(window), Utf16String::from_raw(path), MonotonicTime::now() + AK::Duration::from_milliseconds(static_cast<i64>(limit)));
+    auto deadline = MonotonicTime::now() + AK::Duration::from_milliseconds(static_cast<i64>(limit));
+    save_page_once_quiet({ GC::make_root(window), Utf16String::from_raw(path), deadline });
 }
 
 static void load_page_once_complete(GC::Root<DOM::Document> document)
@@ -2146,6 +2186,8 @@ static void load_page_once_complete(GC::Root<DOM::Document> document)
         auto root = move(document);
         if (Core::ThreadEventQueue::current().is_processing_nested() || !web_page_snapshot_load(*root))
             Core::deferred_invoke([root = move(root)]() mutable { load_page_once_complete(move(root)); });
+        else
+            Core::deferred_invoke([root = move(root)] { root->page().tell_documents_to_resume(); });
     });
     page_snapshot_timer()->start();
 }

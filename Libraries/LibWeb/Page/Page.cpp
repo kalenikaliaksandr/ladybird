@@ -191,7 +191,7 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
 
     visitor.visit(m_unloading_canceled_checks);
     visitor.visit(m_thaw_timer_for_testing);
-    visitor.visit(m_frozen_documents_for_testing);
+    visitor.visit(m_frozen_documents);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#user-attention
@@ -346,7 +346,7 @@ void Page::tell_of_noted_change_of_system_focus()
 
 bool Page::freeze_for_testing(u32 milliseconds, WebIDL::Promise& promise)
 {
-    if (!m_frozen_documents_for_testing.is_empty())
+    if (!m_frozen_documents.is_empty())
         return false;
 
     auto& event_loop = HTML::main_thread_event_loop();
@@ -358,31 +358,13 @@ bool Page::freeze_for_testing(u32 milliseconds, WebIDL::Promise& promise)
         return true;
     }
 
-    auto fully_active_documents = [&] {
-        GC::RootVector<GC::Ref<DOM::Document>> documents;
-        for (auto& navigable : hosted_navigables()) {
-            if (auto document = navigable->active_document(); document && document->is_fully_active())
-                documents.append(*document);
-        }
-        return documents;
-    };
-
-    // NB: The rest of a rendering update in flight runs script, and the updates of other pages wait for it.
-    event_loop.finish_rendering_update_in_flight();
-
-    for (auto& document : fully_active_documents()) {
-        if (document->is_fully_active())
-            document->fire_freeze_event();
-    }
-    for (auto& document : fully_active_documents()) {
-        document->set_frozen(true);
-        m_frozen_documents_for_testing.append(document);
-    }
-    if (m_frozen_documents_for_testing.is_empty())
+    tell_documents_to_freeze();
+    if (!freeze_documents())
         return false;
 
     auto thaw = GC::create_function(heap(), GC::captures(*this, promise), [](Page& page, WebIDL::Promise& promise) {
-        page.thaw_for_testing();
+        page.tell_documents_to_resume();
+        page.thaw_documents();
         HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise) };
         WebIDL::resolve_promise(promise);
     });
@@ -394,15 +376,49 @@ bool Page::freeze_for_testing(u32 milliseconds, WebIDL::Promise& promise)
     return true;
 }
 
-void Page::thaw_for_testing()
+GC::RootVector<GC::Ref<DOM::Document>> Page::fully_active_hosted_documents()
 {
-    for (auto& document : m_frozen_documents_for_testing) {
+    GC::RootVector<GC::Ref<DOM::Document>> documents;
+    for (auto& navigable : hosted_navigables()) {
+        if (auto document = navigable->active_document(); document && document->is_fully_active())
+            documents.append(*document);
+    }
+    return documents;
+}
+
+void Page::tell_documents_to_freeze()
+{
+    // NB: The rest of a rendering update in flight runs script, and the updates of other pages wait for it.
+    HTML::main_thread_event_loop().finish_rendering_update_in_flight();
+
+    for (auto& document : fully_active_hosted_documents()) {
+        if (document->is_fully_active())
+            document->fire_freeze_event();
+    }
+}
+
+bool Page::freeze_documents()
+{
+    for (auto& document : fully_active_hosted_documents()) {
+        document->set_frozen(true);
+        m_frozen_documents.append(document);
+    }
+    return !m_frozen_documents.is_empty();
+}
+
+void Page::tell_documents_to_resume()
+{
+    for (auto& document : fully_active_hosted_documents()) {
         if (document->is_fully_active() && document->was_told_to_freeze())
             document->fire_resume_event();
     }
-    for (auto& document : m_frozen_documents_for_testing)
+}
+
+void Page::thaw_documents()
+{
+    for (auto& document : m_frozen_documents)
         document->set_frozen(false);
-    m_frozen_documents_for_testing.clear();
+    m_frozen_documents.clear();
     m_thaw_timer_for_testing = nullptr;
     tell_of_noted_change_of_system_focus();
 }

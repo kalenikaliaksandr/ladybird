@@ -270,10 +270,7 @@ fn everything_in_the_way_is_named_with_the_way_to_it() {
     first.sources.borrow()[0].is_running_abort_steps.set(true);
     assert_eq!(
         words(&save(first).unwrap_err()),
-        [
-            "RunningAbortSteps (at Signal → timer)",
-            "RunningAbortSteps (at Signal → source signals → timer)",
-        ]
+        ["RunningAbortSteps ×2 (at Signal → timer)"]
     );
 }
 
