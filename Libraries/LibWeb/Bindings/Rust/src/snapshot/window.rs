@@ -19,6 +19,7 @@ use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
+use crate::html::import_map::SavedImportMap;
 use crate::html::module_map::{SavedModule, restore_module_map, saved_module_map};
 use crate::html::timers::{GlobalTimers, SavedTimers, timers_of};
 use crate::html::window_or_worker_global_scope::trusted_types;
@@ -65,7 +66,8 @@ pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
         adopted_style_sheets_views: _,
         adopted_style_sheets_world_views: _,
         world_promise_mirrors: _,
-        import_map,
+        // NB: SavedImportMap has both.
+        import_map: _,
         resolved_module_set: _,
         module_map: _,
         file_system_held_paths: _,
@@ -76,10 +78,6 @@ pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
         service_worker_client_message_queue: _,
         service_worker_pending_requests: _,
     } = data;
-    let has_import_map = {
-        let import_map = import_map.borrow();
-        !import_map.imports.is_empty() || !import_map.scopes.is_empty() || !import_map.integrity.is_empty()
-    };
     for (is_there, what) in [
         (
             idle_callbacks.get().is_some_and(|callbacks| callbacks.has_callbacks()),
@@ -89,7 +87,6 @@ pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
             !about_to_be_notified_rejected_promises.borrow().is_empty(),
             "a rejected promise whose event is still to come",
         ),
-        (has_import_map, "an import map"),
     ] {
         if is_there {
             writer.refuse(what);
@@ -235,6 +232,15 @@ pub(super) const PARTS: &[WindowPart] = &[
                         .ok_or_else(|| Refusal::new("history.state cannot be set"))
                 });
             }
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "import map",
+        wire: SavedImportMap::wire,
+        write: |writer, data| SavedImportMap::of(data).write(writer),
+        read: |loader, wire| {
+            SavedImportMap::read(loader, wire)?.restore(&realm_data(loader.vm(), loader.realm()));
             Ok(())
         },
     },

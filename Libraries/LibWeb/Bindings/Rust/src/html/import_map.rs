@@ -28,7 +28,9 @@ use crate::bindings::interface::{
 };
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::html::debug_output::output_debug_message;
+use crate::html::environments::SpecifierResolution;
 use crate::html::fetching::resolve_a_url_like_module_specifier;
+use crate::snapshot::prelude::*;
 
 /// A key of an ordered map, where a key that is code unit less than another is greater than it, so that iterating the
 /// map goes over its keys in descending order.
@@ -630,5 +632,121 @@ pub(crate) unsafe fn register_an_import_map(element: &NodeCell, result: NonNull<
         ImportMapParseResult::ImportMap(import_map) => {
             merge_existing_and_new_import_maps(&realm_data(vm, realm), import_map);
         }
+    }
+}
+
+/// An entry of a module specifier map. Without an address, resolving the specifier fails.
+#[derive(Snapshot)]
+struct SavedRule {
+    #[snapshot("specifier key")]
+    specifier_key: Utf16String,
+    #[snapshot("address")]
+    address: Option<SavedUrl>,
+}
+
+#[derive(Snapshot)]
+struct SavedScope {
+    #[snapshot("scope prefix")]
+    prefix: Utf16String,
+    #[snapshot("imports")]
+    imports: Vec<SavedRule>,
+}
+
+/// https://html.spec.whatwg.org/multipage/webappapis.html#specifier-resolution-record
+#[derive(Snapshot)]
+struct SavedSpecifierResolution {
+    #[snapshot("serialized base URL")]
+    serialized_base_url: Utf16String,
+    #[snapshot("specifier")]
+    specifier: Utf16String,
+    #[snapshot("specifier is bare or URL-like that is special")]
+    specifier_is_bare_or_url_like_that_is_special: bool,
+}
+
+/// The import map of a window, and what it resolved, which decides what another import map may still say.
+#[derive(Snapshot)]
+pub(crate) struct SavedImportMap {
+    #[snapshot("imports")]
+    imports: Vec<SavedRule>,
+    #[snapshot("scopes")]
+    scopes: Vec<SavedScope>,
+    #[snapshot("integrity")]
+    integrity: Vec<(SavedUrl, Utf16String)>,
+    #[snapshot("resolved module set")]
+    resolved_module_set: Vec<SavedSpecifierResolution>,
+}
+
+fn saved_rules(rules: &ModuleSpecifierMap) -> Vec<SavedRule> {
+    let rules = rules.iter().map(|(DescendingKey(specifier_key), address)| SavedRule {
+        specifier_key: specifier_key.clone(),
+        address: address.clone().map(SavedUrl),
+    });
+    rules.collect()
+}
+
+fn rules_of_saved(rules: Vec<SavedRule>) -> ModuleSpecifierMap {
+    let rules = rules.into_iter();
+    rules
+        .map(|rule| (rule.specifier_key.into(), rule.address.map(|address| address.0)))
+        .collect()
+}
+
+impl SavedImportMap {
+    pub(crate) fn of(global: &RealmData) -> Self {
+        let ImportMap {
+            imports,
+            scopes,
+            integrity,
+        } = &*global.import_map.borrow();
+        let scopes = scopes.iter().map(|(DescendingKey(prefix), imports)| SavedScope {
+            prefix: prefix.clone(),
+            imports: saved_rules(imports),
+        });
+        let mut integrity: Vec<_> = integrity.iter().collect();
+        integrity.sort_by_key(|(url, _)| url.as_str());
+        let resolved_module_set = global.resolved_module_set.borrow();
+        let resolved_module_set = resolved_module_set.iter().map(|record| {
+            let SpecifierResolution {
+                serialized_base_url,
+                specifier,
+                specifier_is_bare_or_url_like_that_is_special,
+            } = record;
+            SavedSpecifierResolution {
+                serialized_base_url: serialized_base_url.clone(),
+                specifier: specifier.clone(),
+                specifier_is_bare_or_url_like_that_is_special: *specifier_is_bare_or_url_like_that_is_special,
+            }
+        });
+        Self {
+            imports: saved_rules(imports),
+            scopes: scopes.collect(),
+            integrity: integrity
+                .into_iter()
+                .map(|(url, integrity)| (SavedUrl(url.clone()), integrity.clone()))
+                .collect(),
+            resolved_module_set: resolved_module_set.collect(),
+        }
+    }
+
+    pub(crate) fn restore(self, global: &RealmData) {
+        global.import_map.replace(ImportMap {
+            imports: rules_of_saved(self.imports),
+            scopes: self
+                .scopes
+                .into_iter()
+                .map(|scope| (scope.prefix.into(), rules_of_saved(scope.imports)))
+                .collect(),
+            integrity: self
+                .integrity
+                .into_iter()
+                .map(|(url, integrity)| (url.0, integrity))
+                .collect(),
+        });
+        let resolved_module_set = self.resolved_module_set.into_iter().map(|record| SpecifierResolution {
+            serialized_base_url: record.serialized_base_url,
+            specifier: record.specifier,
+            specifier_is_bare_or_url_like_that_is_special: record.specifier_is_bare_or_url_like_that_is_special,
+        });
+        global.resolved_module_set.replace(resolved_module_set.collect());
     }
 }

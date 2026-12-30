@@ -336,7 +336,7 @@ impl FontComputer {
     ) {
         let font_face = FontFace::create_css_connected(vm, self.relevant_settings_object(), sheet, rule, descriptors);
         self.set_connected_font_face(vm, rule, font_face);
-        self.fonts.add_css_connected_font(vm, font_face);
+        self.fonts.add_font(vm, font_face);
     }
 
     fn unload_fonts_from_sheet(&self, vm: &Vm, sheet: &NativeStyleSheet) {

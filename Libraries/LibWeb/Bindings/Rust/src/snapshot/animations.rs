@@ -7,16 +7,19 @@
 //! CSS animations and transitions, SVG animations, and what script animates.
 
 use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::snapshot::GcCell;
+use libjs_rust::api::{EmbedderCell, Realm};
 use libweb_rust::animation_snapshot::{self, SavedCssAnimations};
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSvgAnimation, SavedSvgTimeline};
 
-use super::groups::{Group, NOTHING, all_of, object};
+use super::groups::{Group, NOTHING, RealmOfObjects, all_of, object};
 use super::interfaces::interface;
 use super::parts::{NodePart, fly_to_utf8, part};
 use super::prelude::*;
 use super::restore_css_animations_later;
 use crate::animations::animation::Animation;
+use crate::animations::animation_timeline::AnimationTimeline;
 use crate::animations::document_timeline::DocumentTimeline;
 use crate::animations::keyframe_effect::KeyframeEffect;
 use crate::animations::scroll_timeline::ScrollTimeline;
@@ -25,6 +28,7 @@ use crate::bindings::interface::{Interface, Wrapped};
 use crate::bindings::world::on_main_thread;
 use crate::css::css_animation::CSSAnimation;
 use crate::css::css_transition::CSSTransition;
+use crate::dom::document::CppDocument;
 
 pub(super) const GROUP: Group = Group {
     kinds: &[
@@ -38,6 +42,24 @@ pub(super) const GROUP: Group = Group {
     kept_by_standards: &[
         // NB: One is alive for as long as it is in effect, or has something to tell script.
         all_of::<Animation>(),
+    ],
+    realms: &[
+        RealmOfObjects {
+            class: || <EmbedderCell<Wrapped<DocumentTimeline>> as GcCell>::CLASS,
+            realm_of: |cell| Some(realm_of_timeline(object::<DocumentTimeline>(cell).timeline())),
+        },
+        RealmOfObjects {
+            class: || <EmbedderCell<Wrapped<ScrollTimeline>> as GcCell>::CLASS,
+            realm_of: |cell| Some(realm_of_timeline(object::<ScrollTimeline>(cell).timeline())),
+        },
+        RealmOfObjects {
+            class: || <EmbedderCell<Wrapped<ViewTimeline>> as GcCell>::CLASS,
+            realm_of: |cell| {
+                Some(realm_of_timeline(
+                    object::<ViewTimeline>(cell).scroll_timeline().timeline(),
+                ))
+            },
+        },
     ],
     made_again: &[
         // NB: The style of an element makes its CSS animations again.
@@ -69,6 +91,13 @@ pub(super) const GROUP: Group = Group {
     ],
     ..NOTHING
 };
+
+fn realm_of_timeline(timeline: &AnimationTimeline) -> Gc<Realm> {
+    // SAFETY: A timeline keeps its document alive.
+    unsafe { CppDocument::from_raw(timeline.record().document().as_ptr()) }
+        .relevant_settings_object()
+        .realm()
+}
 
 /// Whether script gave an object that goes with a CSS animation properties of its own, which it finds again by
 /// getAnimations().

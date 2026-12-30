@@ -48,6 +48,8 @@ pub(super) const GROUP: Group = Group {
         "HTMLAllCollection",
         "HTMLCollection",
         "HTMLFormControlsCollection",
+        // Of a script element whose import map is registered, which happens as it is executed.
+        "HTMLImportMapParseResult",
         "HTMLOptionsCollection",
         "NamedNodeMap",
         "NodeList",

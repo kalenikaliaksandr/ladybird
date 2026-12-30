@@ -19,9 +19,11 @@ use ak::time::Duration;
 use ak::{Utf16FlyString, Utf16String};
 use libgfx_rust::face_font::RenderingTypeface;
 use libgfx_rust::font::PendingFontState;
+use libgfx_rust::font_data::FontData;
 use libgfx_rust::typeface::Typeface;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Realm, RecordedCell, Trace, Value, Vm,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Realm, RecordedCell, Trace,
+    Value, Vm,
 };
 use libweb_rust::fonts::{
     FfiLengthResolutionContext, FfiViewportSize, FontDisplay, FontFaceDescriptor, FontFaceGroup, FontFaceKey,
@@ -47,6 +49,7 @@ use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::platform::timer::CppTimer;
+use crate::snapshot::prelude::*;
 
 /// https://drafts.csswg.org/css-font-loading/#enumdef-fontfaceloadstatus
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -200,6 +203,10 @@ impl Wrappable for FontFace {
         FONT_FACES_BY_ID.with_borrow_mut(|font_faces| font_faces.insert(this.id, weak_font_face));
     }
 
+    fn relevant_realm(&self) -> Option<Gc<Realm>> {
+        Some(self.realm())
+    }
+
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
 }
 
@@ -225,11 +232,16 @@ impl WaitsForFont for Wrapped<FontFace> {
 
 impl FontFace {
     fn create(vm: &Vm, environment: CppEnvironmentSettingsObject, is_from_injected_style_sheet: bool) -> Ref<Self> {
-        let id = FontFaceId::next();
-        allocate(vm, |_| Self {
+        allocate(vm, |defer_gc| {
+            Self::new(defer_gc, environment, is_from_injected_style_sheet)
+        })
+    }
+
+    fn new(_: &DeferGc<'_>, environment: CppEnvironmentSettingsObject, is_from_injected_style_sheet: bool) -> Self {
+        Self {
             this: RecordedCell::new(None),
             environment,
-            id,
+            id: FontFaceId::next(),
             font_status_promise: RecordedCell::new(None),
             data: RefCell::default(),
             urls: RefCell::new(Rc::new([])),
@@ -247,7 +259,7 @@ impl FontFace {
             is_from_injected_style_sheet,
             css_connection: RecordedCell::new(None),
             containing_sets: GcRefCell::new(Vec::new()),
-        })
+        }
     }
 
     // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
@@ -861,11 +873,17 @@ impl FontFace {
         if font_face.data.borrow().is_empty() {
             return Ok(font_face);
         }
+        font_face.queue_a_task_to_load_the_data(vm);
+
+        Ok(font_face)
+    }
+
+    fn queue_a_task_to_load_the_data(&self, vm: &Vm) {
         queue_a_global_task(
             vm,
-            realm.global_object(),
+            self.realm().global_object(),
             TaskSource::FontLoading,
-            font_face,
+            self.this(),
             |vm, font_face| {
                 with_temporary_execution_context_and_callbacks(font_face.realm(), || {
                     // 1. Set font face’s status attribute to "loading".
@@ -886,8 +904,6 @@ impl FontFace {
                 });
             },
         );
-
-        Ok(font_face)
     }
 
     // https://drafts.csswg.org/css-font-loading/#fontface-interface
@@ -1155,5 +1171,142 @@ impl libjs_rust::api::native_steps::OnceSteps for EndFontDisplayPeriod {
     fn run(self, vm: &Vm) {
         let Self { font_face } = self;
         font_face.update_font_display_period(vm);
+    }
+}
+
+named_values!(FontFaceLoadStatus {
+    FontFaceLoadStatus::Unloaded => "unloaded",
+    FontFaceLoadStatus::Loading => "loading",
+    FontFaceLoadStatus::Loaded => "loaded",
+    FontFaceLoadStatus::Error => "error",
+});
+
+/// A font face that script made. The style sheets of a page make the others again.
+#[derive(Snapshot)]
+pub(crate) struct SavedFontFace {
+    #[snapshot("status")]
+    status: FontFaceLoadStatus,
+    #[snapshot("[[FontStatusPromise]]")]
+    font_status_promise: Option<StoredPromise>,
+    #[snapshot("family")]
+    family: Utf16String,
+    /// The texts of the other descriptors that are set, by their names in an @font-face rule.
+    #[snapshot("descriptors")]
+    descriptors: Vec<(Utf16String, Utf16String)>,
+    #[snapshot("[[Urls]]")]
+    urls: Option<Utf16String>,
+    #[snapshot("[[Data]]")]
+    data: Option<SavedBytes>,
+    /// The font that the face represents, as an SFNT file.
+    #[snapshot("font")]
+    font: Option<SavedBytes>,
+}
+
+impl SavedInterface for FontFace {
+    type Saved = SavedFontFace;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            this: _,
+            environment: _,
+            id: _,
+            font_status_promise,
+            data,
+            urls,
+            status,
+            values,
+            parsed_font,
+            rendering_typeface: _,
+            // NB: A load that is under way starts again, and with it the timeline of the font.
+            font_loader: _,
+            font_download_timer_start: _,
+            font_download_timer: _,
+            font_display_time_for_testing: _,
+            font_display_period: _,
+            font_display_failed: _,
+            font_download_completed: _,
+            is_from_injected_style_sheet: _,
+            css_connection,
+            // NB: The document has the faces that script added to its fonts.
+            containing_sets,
+        } = self;
+        if css_connection.get().is_some() {
+            writer.refuse("FontFace: one of an @font-face rule");
+        }
+        if containing_sets.borrow().iter().any(|set| !set.is_of_a_document()) {
+            writer.refuse("FontFace: one among the fonts of a worker");
+        }
+        let status = status.get();
+        let urls = urls.borrow();
+        let (data, parsed_font) = (data.borrow(), parsed_font.borrow());
+        let font = parsed_font.as_ref().and_then(|font| font.file());
+        let is_loading_its_data = status == FontFaceLoadStatus::Loading && urls.is_empty();
+        if is_loading_its_data || parsed_font.is_some() && font.is_none() {
+            writer.refuse("FontFace: one whose font nothing has");
+        }
+        let values = values.borrow();
+        let descriptors = FontFaceDescriptor::ALL.into_iter().filter_map(|descriptor| {
+            let text = values.text(descriptor);
+            (descriptor != FontFaceDescriptor::Family && !text.is_empty())
+                .then(|| (Utf16String::from_utf8(descriptor.name()), text.clone()))
+        });
+        let texts_of_urls: Vec<_> = urls.iter().map(|source| to_utf8(&source.to_text())).collect();
+        SavedFontFace {
+            status,
+            font_status_promise: font_status_promise.get(),
+            family: Utf16String::from(values.family()),
+            descriptors: descriptors.collect(),
+            urls: (!urls.is_empty()).then(|| Utf16String::from_utf8(&texts_of_urls.join(", "))),
+            data: (!data.is_empty()).then(|| SavedBytes(data.to_vec())),
+            font: font.map(|font| SavedBytes(font.to_vec())),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let vm = loader.vm();
+        let face = Self::new(loader.defer_gc(), settings_object_of_realm(vm, loader.realm()), false);
+        let length = face.length_resolution_context(vm);
+        let parse = |name: &str, text: &Utf16String| {
+            parse_value_for_descriptor(FONT_FACE_AT_RULE, name, text)
+                .ok_or_else(|| Refusal::damaged("a descriptor of a font face does not parse"))
+        };
+        face.values
+            .borrow_mut()
+            .set_family(Utf16FlyString::from_utf16_string(&saved.family));
+        for (name, text) in &saved.descriptors {
+            let name = to_utf8(name);
+            let descriptor = FontFaceDescriptor::ALL
+                .into_iter()
+                .find(|descriptor| descriptor.name() == name);
+            let descriptor = descriptor.ok_or_else(|| Refusal::damaged("a font face has a descriptor that is none"))?;
+            face.values
+                .borrow_mut()
+                .apply(descriptor, &parse(&name, text)?, &length);
+        }
+        if let Some(urls) = &saved.urls {
+            face.urls.replace(loadable_font_sources(&parse("src", urls)?));
+        }
+        if let Some(data) = saved.data {
+            face.data.replace(data.0.into());
+        }
+        if let Some(font) = saved.font {
+            let font = FontData::unpack(&font.0).and_then(|font| font.typeface(0, None));
+            face.set_parsed_font(Some(font.map_err(Refusal::damaged)?));
+        }
+        face.font_status_promise.set(saved.font_status_promise);
+        face.status.set(saved.status);
+        Ok(face)
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        if this.load_status() == FontFaceLoadStatus::Loading {
+            this.status.set(FontFaceLoadStatus::Unloaded);
+            once_loaded(loader, move |vm, _| this.load_without_promise(vm));
+        }
+        // NB: The task that would parse the data went with the page that queued it.
+        if !this.data.borrow().is_empty() {
+            once_loaded(loader, move |vm, _| this.queue_a_task_to_load_the_data(vm));
+        }
+        Ok(())
     }
 }

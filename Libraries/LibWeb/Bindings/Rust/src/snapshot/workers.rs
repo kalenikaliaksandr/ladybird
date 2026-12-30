@@ -810,6 +810,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "fullscreen and pointer lock",
     "geolocation",
     "history.state",
+    "import map",
     "media devices",
     "media session",
     "requests for passkeys with conditional mediation",

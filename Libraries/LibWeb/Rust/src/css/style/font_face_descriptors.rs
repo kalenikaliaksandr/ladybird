@@ -222,6 +222,12 @@ impl FontFaceValues {
         }
     }
 
+    /// Sets the name of the family, which is no text of a value.
+    pub fn set_family(&mut self, family: Utf16FlyString) {
+        self.texts[FontFaceDescriptor::Family as usize] = Utf16String::from(&family);
+        self.family = family;
+    }
+
     pub fn apply(
         &mut self,
         descriptor: FontFaceDescriptor,

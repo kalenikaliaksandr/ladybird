@@ -10,8 +10,9 @@ use super::font_face_descriptors::string_from_style_value;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::image_resource_key::ImageResourceKey;
 use crate::css::parser::fonts_parser::font_format_is_supported;
+use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
 use crate::css::style_value::{FontSourcePayload, RetainedRequestUrlModifier, RetainedStyleValueData, StyleValueData};
-use ak::Utf16FlyString;
+use ak::{Utf16FlyString, Utf16String};
 use liburl_rust::url::UrlInput;
 use liburl_rust::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::referrer_policy::ReferrerPolicy;
@@ -34,6 +35,13 @@ impl LoadableFontSource {
         source
             .is_local
             .then(|| string_from_style_value(source.local_name.data()))
+    }
+
+    /// The source as a src descriptor has it.
+    pub fn to_text(&self) -> Utf16String {
+        let mut text = TextSink::new();
+        serialize_style_value(&mut text, self.0.data(), SerializationMode::Normal);
+        text.into_utf16_string()
     }
 
     /// The URL of a source that is not local(), with its request modifiers.

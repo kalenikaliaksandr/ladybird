@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
 use libjs_rust::api::native_steps::PromiseSteps;
-use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Set, Trace, Value, Vm};
+use libjs_rust::api::{Array, DeferGc, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Set, Trace, Value, Vm};
 use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::dom::strings::equals_ignoring_ascii_case;
 use libweb_rust::fonts::font_face_rules_of_document;
@@ -130,6 +130,16 @@ impl FontFaceSet {
         self.this.get().expect("a FontFaceSet knows itself once it is created")
     }
 
+    /// The faces that script added, in their order.
+    pub(crate) fn faces_added_by_script(&self, _: &DeferGc<'_>) -> Vec<Ref<FontFace>> {
+        let faces = self.font_faces.borrow();
+        faces.iter().copied().filter(|face| !face.is_css_connected()).collect()
+    }
+
+    pub(crate) fn is_of_a_document(&self) -> bool {
+        self.document().is_some()
+    }
+
     /// The document whose fonts these are, if they are those of one.
     fn document(&self) -> Option<CppDocument> {
         Some(window_from_global_object(self.environment.global_object())?.associated_document())
@@ -196,14 +206,14 @@ impl FontFaceSet {
         }
 
         // NB: This method implements steps 3 and 4.
-        self.add_css_connected_font(cx.vm(), font);
+        self.add_font(cx.vm(), font);
 
         // 5. Return the FontFaceSet.
         Ok(self.this())
     }
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add
-    pub(crate) fn add_css_connected_font(&self, vm: &Vm, font: Ref<FontFace>) {
+    pub(crate) fn add_font(&self, vm: &Vm, font: Ref<FontFace>) {
         // 3. Add the font argument to the FontFaceSet’s set entries.
         if self.font_faces.borrow().contains(&font) {
             return;

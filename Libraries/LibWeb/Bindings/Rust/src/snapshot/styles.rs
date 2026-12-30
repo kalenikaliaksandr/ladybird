@@ -15,7 +15,7 @@ use libweb_rust::html::link::LinkFlags;
 
 use super::groups::object;
 use super::groups::{Group, NOTHING};
-use super::interfaces::interface_by_hand;
+use super::interfaces::{interface, interface_by_hand};
 use super::parts::{NodePart, part};
 use super::prelude::*;
 use crate::bindings::dom_node::DomNode;
@@ -23,17 +23,20 @@ use crate::bindings::interface::Ref;
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::css::css_style_sheet::CSSStyleSheet;
 use crate::css::font_face::FontFace;
+use crate::css::font_face_set::FontFaceSet;
 use crate::css::link_style::sheet_of;
 use crate::dom::adopted_style_sheets::{restore_adopted_style_sheets, saved_adopted_style_sheets};
+use crate::dom::document::CppDocument;
 use crate::html::html_or_svg_or_math_ml_element::style;
 
 pub(super) const GROUP: Group = Group {
-    kinds: &[interface_by_hand::<
-        CSSStyleSheet,
-        crate::css::css_style_sheet::StyleSheetKind,
-    >()],
+    kinds: &[
+        interface_by_hand::<CSSStyleSheet, crate::css::css_style_sheet::StyleSheetKind>(),
+        interface::<FontFace>("FontFace"),
+    ],
     node_parts: &[
         part::<AdoptedStyleSheets>(),
+        part::<FontsAddedByScript>(),
         part::<InlineStyle>(),
         part::<SheetOwnerState>(),
     ],
@@ -87,6 +90,42 @@ impl NodePart for AdoptedStyleSheets {
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         after_insertion(loader, Stage::StyleSheets, move |loader| {
             restore_adopted_style_sheets(loader.vm(), loader.realm(), node.cell(), &self.sheets)
+        });
+        Ok(())
+    }
+}
+
+/// https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add
+#[derive(Snapshot, Trace)]
+struct FontsAddedByScript {
+    #[snapshot("set entries")]
+    faces: Vec<Ref<FontFace>>,
+}
+
+fn fonts_of_document(document: NodeRef) -> Ref<FontFaceSet> {
+    // SAFETY: The caller passes a document, which is live.
+    unsafe { CppDocument::from_raw(core::ptr::from_ref(document.cell()).cast_mut().cast()) }
+        .font_computer()
+        .fonts()
+}
+
+impl NodePart for FontsAddedByScript {
+    const NAME: &'static str = "fonts that script added";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let faces = node
+            .is_document()
+            .then(|| fonts_of_document(node).faces_added_by_script(writer.defer_gc()))?;
+        (!faces.is_empty()).then_some(Self { faces })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::StyleSheets, move |loader| {
+            let fonts = fonts_of_document(node);
+            for face in self.faces {
+                fonts.add_font(loader.vm(), face);
+            }
+            Ok(())
         });
         Ok(())
     }
