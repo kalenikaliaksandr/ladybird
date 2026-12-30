@@ -416,13 +416,16 @@ void Page::set_focused_navigable(HTML::Navigable& navigable)
         m_client->page_did_change_focused_navigable(navigable.id());
 }
 
-void Page::focused_navigable_changed_in_another_page(HTML::CrossProcessId id)
+void Page::focused_navigable_changed_in_another_page(Optional<HTML::CrossProcessId> id)
 {
+    if (!id.has_value() && !m_focused_navigable)
+        return;
+
     // NB: The focus update steps ran in the page that moved focus, for the documents it hosts. The documents this page
     //     hosts go from the focus chain they held to the one the tab's focused navigable shows here.
     auto root = top_level_traversable();
     auto old_focused_area = root->currently_focused_area();
-    update_focused_navigable(navigable_with_id(id));
+    update_focused_navigable(id.has_value() ? navigable_with_id(*id) : nullptr);
     auto new_focused_area = root->currently_focused_area_shown_by_focused_navigable();
     if (old_focused_area == new_focused_area)
         return;

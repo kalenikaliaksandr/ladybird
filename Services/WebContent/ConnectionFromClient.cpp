@@ -1453,6 +1453,29 @@ static void report_leaked_documents()
     }
 }
 
+void ConnectionFromClient::set_page_options(Web::PageId page_id, WebView::PageOptions options)
+{
+    auto client = page(page_id);
+    if (!client.has_value())
+        return;
+
+    Web::update_loader_config([&](auto& config) { config.user_agent = options.user_agent; });
+    Web::ResourceLoader::set_navigator_compatibility_mode(options.navigator_compatibility_mode);
+    auto& page = client->page();
+    page.set_should_block_pop_ups(options.blocks_pop_ups);
+    if (page.is_scripting_enabled() != options.scripting_enabled) {
+        page.set_is_scripting_enabled(options.scripting_enabled);
+        page.invalidate_style_for_preference_change();
+    }
+    // The debug overlays are drawn by the traversable, which only the page displaying the tab has; a page hosting a
+    // child frame of the tab gets the same options and has nothing to draw them on.
+    if (page.has_local_traversable()) {
+        auto traversable = page.local_traversable();
+        traversable->set_should_show_line_box_borders(options.shows_line_box_borders);
+        traversable->set_should_show_caret_hit_test_debug_overlay(options.shows_caret_hit_test_debug_overlay);
+    }
+}
+
 void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request, ByteString argument)
 {
     auto page = this->page(page_id);
@@ -1587,43 +1610,8 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
         return;
     }
 
-    // The debug overlays are drawn by the traversable, which only the page displaying the tab has; a page hosting a
-    // child frame of the tab gets the same requests and has nothing to draw them on.
-    if (request == "set-line-box-borders") {
-        if (page->page().has_local_traversable())
-            page->page().local_traversable()->set_should_show_line_box_borders(argument == "on");
-        return;
-    }
-
-    if (request == "set-caret-hit-test-debug-overlay") {
-        if (page->page().has_local_traversable())
-            page->page().local_traversable()->set_should_show_caret_hit_test_debug_overlay(argument == "on");
-        return;
-    }
-
-    if (request == "clear-cache") {
-        clear_caches();
-        return;
-    }
-
     if (request == "clear-user-style") {
         page->page().set_user_style({});
-        return;
-    }
-
-    if (request == "spoof-user-agent") {
-        Web::update_loader_config([&](auto& config) { config.user_agent = MUST(String::from_byte_string(argument)); });
-        return;
-    }
-
-    if (request == "scripting") {
-        page->page().set_is_scripting_enabled(argument == "on");
-        page->page().invalidate_style_for_preference_change();
-        return;
-    }
-
-    if (request == "block-pop-ups") {
-        page->page().set_should_block_pop_ups(argument == "on");
         return;
     }
 
@@ -1644,23 +1632,6 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
             else
                 dbgln("Failed to retrieve session storage");
         }
-        return;
-    }
-
-    if (request == "navigator-compatibility-mode") {
-        Web::NavigatorCompatibilityMode compatibility_mode;
-        if (argument == "chrome") {
-            compatibility_mode = Web::NavigatorCompatibilityMode::Chrome;
-        } else if (argument == "gecko") {
-            compatibility_mode = Web::NavigatorCompatibilityMode::Gecko;
-        } else if (argument == "webkit") {
-            compatibility_mode = Web::NavigatorCompatibilityMode::WebKit;
-        } else {
-            dbgln("Unknown navigator compatibility mode '{}', defaulting to Chrome", argument);
-            compatibility_mode = Web::NavigatorCompatibilityMode::Chrome;
-        }
-
-        Web::ResourceLoader::the().set_navigator_compatibility_mode(compatibility_mode);
         return;
     }
 }
@@ -3490,13 +3461,13 @@ void ConnectionFromClient::set_has_focus(Web::PageId page_id, bool has_focus)
         page->set_has_focus(has_focus);
 }
 
-void ConnectionFromClient::set_focused_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
+void ConnectionFromClient::set_focused_navigable(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->page().focused_navigable_changed_in_another_page(navigable_id);
 }
 
-void ConnectionFromClient::set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool closable)
+void ConnectionFromClient::set_top_level_traversable_is_closable_by_script(Web::PageId page_id, Optional<bool> closable)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->page().set_top_level_traversable_is_closable_by_script(closable);
@@ -3779,9 +3750,9 @@ void ConnectionFromClient::set_system_time_zone(Utf16String time_zone)
     Web::Bindings::clear_javascript_system_time_zone_cache();
 }
 
-void ConnectionFromClient::set_system_font_family(String family)
+void ConnectionFromClient::set_system_font_family(Optional<String> family)
 {
-    Web::Platform::FontPlugin::set_system_font_family(Utf16FlyString::from_utf8(family));
+    Web::Platform::FontPlugin::set_system_font_family(family.map([](auto const& name) { return Utf16FlyString::from_utf8(name); }));
 }
 
 void ConnectionFromClient::set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer)

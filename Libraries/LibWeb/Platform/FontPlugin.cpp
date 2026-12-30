@@ -18,9 +18,9 @@ void FontPlugin::install(bool is_layout_test_mode)
     CSS::StyleEngineFFI::font_plugin_install(is_layout_test_mode);
 }
 
-void FontPlugin::set_system_font_family(Utf16FlyString const& system_font_family)
+void FontPlugin::set_system_font_family(Optional<Utf16FlyString> const& system_font_family)
 {
-    CSS::StyleEngineFFI::font_plugin_set_system_font_family(&system_font_family);
+    CSS::StyleEngineFFI::font_plugin_set_system_font_family(system_font_family.has_value() ? &*system_font_family : nullptr);
 }
 
 }

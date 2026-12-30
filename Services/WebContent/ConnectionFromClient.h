@@ -194,6 +194,8 @@ private:
     virtual void update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers) override;
     virtual void drag_event(Web::PageId page_id, Web::DragEvent, u64 after_keyboard_dispatch_id) override;
     virtual void pinch_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::PinchEvent, u64 after_keyboard_dispatch_id) override;
+    virtual void set_page_options(Web::PageId, WebView::PageOptions) override;
+    virtual void clear_http_memory_cache() override;
     virtual void debug_request(Web::PageId page_id, ByteString, ByteString) override;
     virtual void get_source(Web::PageId page_id) override;
     virtual void inspect_dom_tree(Web::PageId page_id, IPC::Reply<String> reply) override;
@@ -291,10 +293,10 @@ private:
     virtual void notification_clicked(Web::PageId page_id, u64 notification_id) override;
     virtual void notification_closed(Web::PageId page_id, u64 notification_id, bool by_user) override;
     virtual void set_has_focus(Web::PageId page_id, bool) override;
-    virtual void set_focused_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
+    virtual void set_focused_navigable(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id) override;
     virtual void consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption) override;
     virtual void notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) override;
-    virtual void set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool) override;
+    virtual void set_top_level_traversable_is_closable_by_script(Web::PageId page_id, Optional<bool>) override;
     virtual void set_page_is_never_rendered(Web::PageId page_id, bool) override;
     virtual void set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType, Optional<u64> tab_id, Optional<u64> window_id) override;
     virtual void set_zoom_level(Web::PageId page_id, double zoom_level) override;
@@ -365,7 +367,7 @@ private:
     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
 
     virtual void set_system_time_zone(Utf16String) override;
-    virtual void set_system_font_family(String family) override;
+    virtual void set_system_font_family(Optional<String> family) override;
 
     virtual void set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer) override;
     virtual void gamepad_connected(Web::Gamepad::GamepadDescription description) override;

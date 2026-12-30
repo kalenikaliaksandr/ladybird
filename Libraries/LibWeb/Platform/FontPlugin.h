@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Optional.h>
 #include <AK/Utf16FlyString.h>
 #include <LibWeb/Export.h>
 
@@ -18,7 +19,7 @@ public:
     // Without installed fonts, this process loads the fonts of the platform by itself.
     static void install(bool is_layout_test_mode);
 
-    static void set_system_font_family(Utf16FlyString const&);
+    static void set_system_font_family(Optional<Utf16FlyString> const&);
 };
 
 }

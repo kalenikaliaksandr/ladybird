@@ -703,6 +703,20 @@ void WebContentClient::remember_compositor_context(Web::CompositorContextId cont
     m_compositor_contexts.set(context_id, page_id);
 }
 
+void WebContentClient::send_browser_state()
+{
+    auto& application = Application::the();
+    async_set_system_font_family(application.system_font_family());
+    application.send_system_time_zone_to(*this);
+    async_set_site_compatibility_data(application.site_compatibility_data());
+    // A renderer only learns site permissions when it hosts the site and asks.
+    async_set_permission_snapshot(session().permission_manager->snapshot_for(permission_origins()));
+    if (auto* bidi = WebDriverBiDi::the())
+        bidi->push_session_state_for_client(*this);
+    application.send_content_blockers(*this);
+    async_set_urls_that_extensions_observe(Vector<String> { ExtensionWebRequests::urls_that_extensions_observe(is_private()) });
+}
+
 void WebContentClient::set_initialization_state(Badge<Application>, u64 cross_process_id_namespace, Web::HTML::RendererSeed const& renderer_seed)
 {
     VERIFY(!m_cross_process_id_namespace.has_value());
@@ -814,19 +828,10 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
 
 void WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTraversable& traversable)
 {
-    auto& page = open_page(page_id, traversable);
+    open_page(page_id, traversable);
     if (m_unassigned_initial_page_id == page_id)
         m_unassigned_initial_page_id.clear();
     Application::process_manager().cancel_forced_exit(child_id());
-
-    page.view().send_preferences_to_page(page);
-    page.view().send_force_dark_to_embedded_page(page);
-    if (Application::browser_options().webdriver_browser_endpoint.has_value())
-        Application::the().push_webdriver_session_config(page);
-    page.async_set_has_focus(traversable.has_system_focus());
-    page.async_set_viewport_is_fullscreen(page.view().is_fullscreen());
-    if (auto focused_navigable_id = traversable.focused_navigable_id(); focused_navigable_id.has_value())
-        page.async_set_focused_navigable(*focused_navigable_id);
 }
 
 Optional<Web::PageId> WebContentClient::page_id_for_traversable(CanonicalTraversable const& traversable) const

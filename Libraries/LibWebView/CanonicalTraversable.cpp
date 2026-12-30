@@ -388,7 +388,9 @@ void CanonicalTraversable::represent_group_in(WebContentClient& client)
         auto page_id = Application::the().allocate_page_id();
         client.async_create_representing_page(page_id, traversable.remote_navigable_graph());
         client.register_embedded_page(page_id, traversable);
-        traversable.m_representing_pages.append(*client.page(page_id));
+        auto& page = *client.page(page_id);
+        page.view().send_tab_state(page);
+        traversable.m_representing_pages.append(page);
     }
 }
 

@@ -265,13 +265,13 @@ pub extern "C" fn font_plugin_install(is_layout_test_mode: bool) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn font_plugin_set_system_font_family(family: &Utf16FlyString) {
+pub extern "C" fn font_plugin_set_system_font_family(family: Option<&Utf16FlyString>) {
     let mut generic_fonts = FontPlugin::the().generic_fonts();
-    if generic_fonts.system_font_family.as_ref() == Some(family) {
+    if generic_fonts.system_font_family.as_ref() == family {
         return;
     }
     *generic_fonts = GenericFonts {
-        system_font_family: Some(family.clone()),
+        system_font_family: family.cloned(),
         ..Default::default()
     };
 }

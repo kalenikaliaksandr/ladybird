@@ -256,7 +256,7 @@ public:
     void tell_of_noted_change_of_system_focus();
     bool freeze_for_testing(u32 milliseconds, WebIDL::Promise&);
     void thaw_for_testing();
-    void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
+    void focused_navigable_changed_in_another_page(Optional<HTML::CrossProcessId>);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
     void queue_screenshot_task(Compositing::ScreenshotRequestId, Optional<UniqueNodeID> node_id, ScreenshotOrigin = ScreenshotOrigin::Document);
@@ -312,7 +312,7 @@ public:
     // The browser keeps script from closing a top-level traversable that it opened for itself, such as the background
     // page of a WebExtension.
     Optional<bool> top_level_traversable_is_closable_by_script() const { return m_top_level_traversable_is_closable_by_script; }
-    void set_top_level_traversable_is_closable_by_script(bool closable) { m_top_level_traversable_is_closable_by_script = closable; }
+    void set_top_level_traversable_is_closable_by_script(Optional<bool> closable) { m_top_level_traversable_is_closable_by_script = closable; }
 
     // The browser never renders some pages that it keeps open for itself, so their documents are hidden for good, and
     // have no rendering opportunities that would evaluate their media queries.

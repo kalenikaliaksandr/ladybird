@@ -83,9 +83,9 @@ void Application::set_ui_info(Hub::UIInfo info)
         platform_contrast_preference_changed();
     // NB: A WebContent process is told the family when it starts, so only the running ones are told of a change here.
     //     The UI can learn the family after startup, from the desktop's settings portal.
-    if (auto family = system_font_family(); system_font_family_changed && family.has_value()) {
+    if (system_font_family_changed) {
         WebView::WebContentClient::for_each_client([&](WebView::WebContentClient& client) {
-            client.async_set_system_font_family(*family);
+            client.async_set_system_font_family(system_font_family());
             return IterationDecision::Continue;
         });
     }

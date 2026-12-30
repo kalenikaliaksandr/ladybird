@@ -503,7 +503,7 @@ public:
     void preferred_contrast_changed();
     void preferred_motion_changed();
     // A page created to host documents of the tab in another process takes the preferences the view's page has.
-    void send_preferences_to_page(WebContentPage&);
+    void send_tab_state(WebContentPage&);
     void send_system_theme_to_page(WebContentPage&);
     // Sends the theme to every page hosting documents of the tab, including the pages of out-of-process iframes.
     void update_system_theme(Core::AnonymousBuffer const&);
