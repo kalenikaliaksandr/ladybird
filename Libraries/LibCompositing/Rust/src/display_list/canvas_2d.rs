@@ -395,8 +395,12 @@ impl<'a> TapeWriter<'a> {
     }
 
     pub fn clip_path(&mut self, path: &Path, winding_rule: WindingRule) {
+        self.clip_path_bytes(&path.serialize_to_bytes(), winding_rule);
+    }
+
+    pub fn clip_path_bytes(&mut self, path: &[u8], winding_rule: WindingRule) {
         self.append_with_inline_data(|inline_data| Canvas2DClipPath {
-            path_data: inline_data.append_path(|bytes| path.serialize_into(bytes)),
+            path_data: inline_data.append_path(|bytes| bytes.extend_from_slice(path)),
             winding_rule,
         });
     }

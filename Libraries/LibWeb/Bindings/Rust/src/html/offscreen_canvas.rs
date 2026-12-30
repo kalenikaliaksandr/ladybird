@@ -156,14 +156,7 @@ pub(crate) struct ImageEncodeOptions {
     pub(crate) quality: Option<f64>,
 }
 
-/// The link of an OffscreenCanvas to its placeholder canvas element, which is a canvas in the Compositor: its id, and
-/// the secret that commits to it. Web::Compositor::PlaceholderCanvasLink of C++.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(crate) struct PlaceholderLink {
-    pub(crate) canvas_id: u64,
-    pub(crate) secret: u64,
-}
+pub(crate) use libcompositing_rust::ipc_types::Compositing_PlaceholderCanvasToken as PlaceholderLink;
 
 /// The rendering context of an OffscreenCanvas, which its context mode names.
 #[derive(Clone, Copy, Trace)]
@@ -770,8 +763,8 @@ impl Transferable for OffscreenCanvas {
         let placeholder_link = this.placeholder_link.take();
         data_holder.write_bool(placeholder_link.is_some());
         if let Some(link) = placeholder_link {
-            data_holder.write(&link.canvas_id);
-            data_holder.write(&link.secret);
+            data_holder.write(&link.high);
+            data_holder.write(&link.low);
         }
         Ok(())
     }
@@ -794,8 +787,8 @@ impl Transferable for OffscreenCanvas {
         //    dataHolder.[[PlaceholderCanvas]] (while maintaining the weak reference semantics).
         if data_holder.read_bool()? {
             value.set_placeholder_link(PlaceholderLink {
-                canvas_id: data_holder.read()?,
-                secret: data_holder.read()?,
+                high: data_holder.read()?,
+                low: data_holder.read()?,
             });
         }
         Ok(value)

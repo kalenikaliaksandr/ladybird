@@ -14,6 +14,7 @@ use core::ops::Deref;
 use ak::Utf16String;
 use libcompositing_rust::display_list::canvas_2d::{Compositing, Paint, Stroke};
 use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpace, Recorder};
+use libcompositing_rust::display_list::canvas_2d_state::CanvasStateStack;
 use libcompositing_rust::display_list::commands::{Canvas2DShadow, CanvasId};
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
@@ -90,10 +91,32 @@ impl<K: CanvasKind> Wrappable for RenderingContext2D<K> {
     }
 }
 
+#[derive(Default)]
+enum Content {
+    #[default]
+    NeverDrawn,
+    InCompositor(BackingStorage),
+    Kept {
+        picture: ImageFrameHandle,
+        state: CanvasStateStack,
+    },
+    Lost,
+}
+
+impl Content {
+    fn storage(&self) -> Option<&BackingStorage> {
+        match self {
+            Self::InCompositor(storage) => Some(storage),
+            _ => None,
+        }
+    }
+}
+
 /// The backing storage of a context: the recorder of the commands of its context in the Compositor. Dropping it
 /// destroys that context.
 pub(crate) struct BackingStorage {
     recorder: CanvasRecorder,
+    picture: Option<ImageFrameHandle>,
 }
 
 impl BackingStorage {
@@ -108,7 +131,14 @@ impl BackingStorage {
         recorder.prepare_to_record();
         recorder.draw_image_frame(frame, rect, rect, ScalingMode::NearestNeighbor, &Compositing::default());
         recorder.present();
-        Some(Self { recorder })
+        Some(Self {
+            recorder,
+            picture: None,
+        })
+    }
+
+    pub(crate) fn flush(&self) {
+        self.recorder.flush();
     }
 
     pub(crate) fn canvas_id(&self) -> Option<CanvasId> {
@@ -192,7 +222,9 @@ pub(crate) struct ContextState {
     #[gc(untraced)]
     path_transform: Cell<AffineTransform>,
     #[gc(untraced)]
-    backing_storage: RefCell<Option<BackingStorage>>,
+    content: RefCell<Content>,
+    #[gc(untraced)]
+    loss_pending: Cell<bool>,
     #[gc(untraced)]
     backing_storage_memory: CompositorMemory,
     /// OPTIMIZATION: A readback requires a synchronous IPC to the Compositor, so its pixels are reused while no
@@ -245,7 +277,8 @@ impl ContextState {
             states: GcRefCell::new(vec![DrawingState::default()]),
             path: RefCell::new(empty_path()),
             path_transform: Cell::new(AffineTransform::identity()),
-            backing_storage: RefCell::new(None),
+            content: RefCell::default(),
+            loss_pending: Cell::new(false),
             backing_storage_memory: CompositorMemory::default(),
             cached_readback: RefCell::new(None),
             color_cache: RefCell::new(Vec::new()),
@@ -367,12 +400,71 @@ impl ContextState {
     }
 
     pub(crate) fn has_backing_storage(&self) -> bool {
-        self.backing_storage.borrow().is_some()
+        matches!(*self.content.borrow(), Content::InCompositor(_) | Content::Kept { .. })
+    }
+
+    pub(super) fn take_picture(&self) {
+        let size = self.size.get();
+        if self
+            .content
+            .borrow()
+            .storage()
+            .is_none_or(|storage| storage.picture.is_some())
+        {
+            return;
+        }
+        let picture = self.read_pixels(
+            IntRect::new(0, 0, size.width, size.height),
+            AlphaType::Premultiplied,
+            self.context_attributes.color_space.into(),
+        );
+        self.finish_pending_loss();
+        if let Content::InCompositor(storage) = &mut *self.content.borrow_mut() {
+            storage.picture = picture;
+        }
+    }
+
+    pub(super) fn lose_content(&self) {
+        // A synchronous readback can report the loss while the recorder is still borrowed.
+        let Ok(mut content) = self.content.try_borrow_mut() else {
+            self.loss_pending.set(true);
+            return;
+        };
+        self.loss_pending.set(false);
+        let Content::InCompositor(storage) = &mut *content else {
+            return;
+        };
+        let next = match storage.picture.take() {
+            Some(picture) => Content::Kept {
+                picture,
+                state: storage.recorder.state().clone(),
+            },
+            None => Content::Lost,
+        };
+        let old = std::mem::replace(&mut *content, next);
+        drop(content);
+        drop(old);
+        self.drop_cached_readback();
+        self.canvas.set_size_in_compositor(&self.backing_storage_memory, 0);
+        self.canvas.did_change_content();
+    }
+
+    pub(super) fn finish_pending_loss(&self) {
+        if self.loss_pending.get() {
+            self.lose_content();
+        }
+    }
+
+    pub(super) fn needs_loss_event(&self) -> bool {
+        self.loss_pending.get() || matches!(*self.content.borrow(), Content::Lost)
     }
 
     fn ensure_remote_canvas_context(&self) -> bool {
-        if self.has_backing_storage() {
-            return true;
+        self.finish_pending_loss();
+        match *self.content.borrow() {
+            Content::InCompositor(_) => return true,
+            Content::Lost => return false,
+            _ => {}
         }
         let Some(transport) = self.canvas.create_transport() else {
             return false;
@@ -388,7 +480,14 @@ impl ContextState {
         ) {
             return false;
         }
-        self.backing_storage.replace(Some(BackingStorage { recorder }));
+        let picture = if let Content::Kept { picture, state } = self.content.take() {
+            recorder.put_back(&picture, state);
+            Some(picture)
+        } else {
+            None
+        };
+        self.content
+            .replace(Content::InCompositor(BackingStorage { recorder, picture }));
         self.canvas
             .set_size_in_compositor(&self.backing_storage_memory, self.backing_storage_size());
         true
@@ -396,7 +495,7 @@ impl ContextState {
 
     pub(crate) fn ensure_backing_storage(&self) {
         let size = self.size.get();
-        if self.has_backing_storage() || size.width <= 0 || size.height <= 0 {
+        if self.content.borrow().storage().is_some() || size.width <= 0 || size.height <= 0 {
             return;
         }
         if !self.ensure_remote_canvas_context() {
@@ -407,7 +506,8 @@ impl ContextState {
 
     pub(crate) fn discard_backing_storage(&self) {
         self.cached_readback.replace(None);
-        let backing_storage = self.backing_storage.take();
+        self.loss_pending.set(false);
+        let backing_storage = self.content.take();
         drop(backing_storage);
         self.canvas.set_size_in_compositor(&self.backing_storage_memory, 0);
     }
@@ -425,8 +525,11 @@ impl ContextState {
             return false;
         }
         self.ensure_backing_storage();
-        let backing_storage = self.backing_storage.borrow();
-        let Some(backing_storage) = backing_storage.as_ref() else {
+        if matches!(*self.content.borrow(), Content::Kept { .. }) {
+            self.content.replace(Content::Lost);
+        }
+        let backing_storage = self.content.borrow();
+        let Some(backing_storage) = backing_storage.storage() else {
             return false;
         };
         backing_storage.recorder.prepare_to_record();
@@ -435,10 +538,10 @@ impl ContextState {
 
     /// Records with the recorder, which the caller has readied.
     pub(crate) fn record<R>(&self, record: impl FnOnce(&mut CanvasRecorder) -> R) -> R {
-        let mut backing_storage = self.backing_storage.borrow_mut();
-        let backing_storage = backing_storage
-            .as_mut()
-            .expect("the canvas has backing storage while the recorder is ready");
+        let mut content = self.content.borrow_mut();
+        let Content::InCompositor(backing_storage) = &mut *content else {
+            unreachable!("the canvas has backing storage while the recorder is ready")
+        };
         record(&mut backing_storage.recorder)
     }
 
@@ -452,6 +555,9 @@ impl ContextState {
     }
 
     pub(crate) fn did_draw(&self) {
+        if let Content::InCompositor(storage) = &mut *self.content.borrow_mut() {
+            storage.picture = None;
+        }
         self.cached_readback.replace(None);
         // FIXME: Make use of the rectangle that changed to reduce the invalidated area when possible.
         self.canvas.did_draw();
@@ -465,7 +571,7 @@ impl ContextState {
         alpha_type: AlphaType,
         color_space: ColorSpace,
     ) -> Option<ImageFrameHandle> {
-        if !self.has_backing_storage() {
+        if !self.has_backing_storage() || !self.ensure_remote_canvas_context() {
             return None;
         }
         if let Some(readback) = self.cached_readback.borrow().as_ref()
@@ -476,9 +582,9 @@ impl ContextState {
             return Some(readback.pixels.clone());
         }
         let pixels = {
-            let backing_storage = self.backing_storage.borrow();
+            let backing_storage = self.content.borrow();
             let recorder = &backing_storage
-                .as_ref()
+                .storage()
                 .expect("the canvas has backing storage")
                 .recorder;
             recorder.flush();
@@ -508,15 +614,23 @@ impl ContextState {
     }
 
     pub(crate) fn prepare_for_compositing(&self) {
-        if let Some(backing_storage) = self.backing_storage.borrow().as_ref() {
+        self.restore_kept_picture();
+        if let Some(backing_storage) = self.content.borrow().storage() {
             backing_storage.recorder.present();
         }
     }
 
+    fn restore_kept_picture(&self) {
+        if matches!(*self.content.borrow(), Content::Kept { .. }) {
+            self.ensure_backing_storage();
+        }
+    }
+
     pub(crate) fn canvas_id(&self) -> Option<CanvasId> {
-        self.backing_storage
+        self.restore_kept_picture();
+        self.content
             .borrow()
-            .as_ref()
+            .storage()
             .and_then(|backing_storage| backing_storage.recorder.canvas_id())
     }
 

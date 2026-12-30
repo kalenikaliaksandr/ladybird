@@ -22,6 +22,14 @@ use std::sync::Arc;
 
 pub type Web_CompositorContextId = CompositorContextId;
 pub type Compositing_CanvasId = CanvasId;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+pub struct Compositing_PlaceholderCanvasToken {
+    pub high: u64,
+    pub low: u64,
+}
+
 pub type Compositing_ImageFrameResourceId = ImageFrameResourceId;
 pub type Compositing_WebGL_ImageSource = crate::webgl::ImageSource;
 pub type Gfx_AlphaType = crate::display_list::canvas_2d_recorder::AlphaType;

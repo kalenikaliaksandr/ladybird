@@ -9,6 +9,7 @@ pub mod builder;
 pub mod canvas_2d;
 pub mod canvas_2d_recorder;
 pub mod canvas_2d_replay;
+pub mod canvas_2d_state;
 pub mod chunks;
 pub mod commands;
 pub mod depth_sorted_plan;

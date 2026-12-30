@@ -410,18 +410,24 @@ impl Canvas2DContexts {
         Ok(contexts.reserved_ids.clone())
     }
 
+    pub fn claim_canvas_id(&mut self, client: WebContentClientId, id: CanvasId) -> Result<(), &'static str> {
+        let contexts = self.clients.entry(client).or_default();
+        // NB: WebContent names its contexts with the IDs of its range in order, so each ID names one context only.
+        if contexts.reserved_ids.is_empty() || id.0 != contexts.reserved_ids.start {
+            return Err("WebContent named a canvas with an ID other than the next one it reserved");
+        }
+        contexts.reserved_ids.start += 1;
+        Ok(())
+    }
+
     pub fn create(
         &mut self,
         client: WebContentClientId,
         raster: &RasterHost,
         creation: ContextCreation,
     ) -> Result<(), &'static str> {
+        self.claim_canvas_id(client, creation.canvas_id)?;
         let contexts = self.clients.entry(client).or_default();
-        // NB: WebContent names its contexts with the IDs of its range in order, so each ID names one context only.
-        if contexts.reserved_ids.is_empty() || creation.canvas_id.0 != contexts.reserved_ids.start {
-            return Err("WebContent named a 2D canvas context with an ID other than the next one it reserved");
-        }
-        contexts.reserved_ids.start += 1;
         // NB: A context that cannot be created is not a protocol violation: commands recorded for it are dropped.
         if let Some(context) = Context::new(client, raster, &creation) {
             contexts.contexts.insert(creation.canvas_id, context);

@@ -11,6 +11,7 @@ use libjs_rust::api::Vm;
 
 use super::canvas::Canvas;
 use super::context::{ContextParameters, ContextState, Offscreen, OnScreen, RenderingContext2D};
+use super::context_loss::{ContextRef, register_context};
 use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::dom::event::Event;
@@ -28,9 +29,11 @@ pub(crate) fn create_on_screen_context(
         context_attributes,
         size,
     };
-    allocate(vm, |defer_gc| {
+    let context = allocate(vm, |defer_gc| {
         RenderingContext2D::<OnScreen>::new(defer_gc, ContextState::new(defer_gc, parameters))
-    })
+    });
+    register_context(vm, ContextRef::OnScreen(context));
+    context
 }
 
 /// Creates the OffscreenCanvasRenderingContext2D of an OffscreenCanvas, whose bitmap has the size.
@@ -45,22 +48,23 @@ pub(crate) fn create_offscreen_context(
         context_attributes,
         size,
     };
-    allocate(vm, |defer_gc| {
+    let context = allocate(vm, |defer_gc| {
         RenderingContext2D::<Offscreen>::new(defer_gc, ContextState::new(defer_gc, parameters))
-    })
+    });
+    register_context(vm, ContextRef::Offscreen(context));
+    context
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-context-lost
-pub(crate) fn notify_backing_storage_lost(context: Ref<RenderingContext2D<OnScreen>>) {
-    if !context.has_backing_storage() {
+pub(super) fn notify_backing_storage_lost(context: ContextRef) {
+    if !context.state().needs_loss_event() {
         return;
     }
-    context.drop_cached_readback();
 
     // When the user agent detects that the backing storage associated with a canvas context has been lost, then it
     // must queue a global task on the DOM manipulation task source given canvas's relevant global object to run these
     // steps:
-    let canvas = context.canvas_handle();
+    let canvas = context.state().canvas_handle();
     let Some(realm) = canvas.relevant_realm() else {
         return;
     };
@@ -71,11 +75,13 @@ pub(crate) fn notify_backing_storage_lost(context: Ref<RenderingContext2D<OnScre
         TaskSource::DOMManipulation,
         context,
         |_, context| {
+            let context = context.state();
             // 1. Let canvas be context's canvas element.
             let canvas = context.canvas_handle();
 
             // 2. If context's context lost is true, then abort these steps.
-            if context.context_is_lost() {
+            context.finish_pending_loss();
+            if context.context_is_lost() || !context.needs_loss_event() {
                 return;
             }
 

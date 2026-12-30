@@ -50,31 +50,31 @@ use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
 };
 use libcompositing_rust::ipc_types::compositor_web_content_client::messages::DidLoseCompositor;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
-    AddVideoSink, AllocatePlaceholderCanvas, AllocatePlaceholderCanvasResponse, AnimatedImageStateForTesting,
-    AnimatedImageStateForTestingResponse, ApplyScrollRequests, AttachCanvasCaptureReader, BeginInputTraceForTesting,
-    BeginInputTraceForTestingResponse, BringVideoSinkUpToDate, BringVideoSinkUpToDateResponse, CaptureCanvas,
-    CaptureImageFrame, ClearPerTestInputStateForTesting, ClearPerTestInputStateForTestingResponse,
-    CommitPlaceholderCanvas, ConnectToImageDecoder, CreateCanvas2dContext, CreateSnapshot, CreateWebglContext,
-    CreateWebglContextResponse, DecodeStillImage, DecodeStillImageResponse, DestroyCanvas2dContext, DestroyContext,
-    DestroyWebglContext, DiscardPixelsOfStillImagesForTesting, DiscardPixelsOfStillImagesForTestingResponse,
-    DragImageForTesting, DragImageForTestingResponse, GetPlaceholderCanvasPixels, GetPlaceholderCanvasPixelsResponse,
-    HurryRenderingOpportunity, ImageDecoderIsInUse, ImageDecoderIsInUseResponse, InvalidateKeyboardScrollState,
-    InvalidateKeyboardScrollStateResponse, InvalidateWheelEventListenerState, PrepareRemoteDescendantsForScreenshot,
+    AddVideoSink, AnimatedImageStateForTesting, AnimatedImageStateForTestingResponse, ApplyScrollRequests,
+    AttachCanvasCaptureReader, BeginInputTraceForTesting, BeginInputTraceForTestingResponse, BringVideoSinkUpToDate,
+    BringVideoSinkUpToDateResponse, CaptureCanvas, CaptureImageFrame, ClearPerTestInputStateForTesting,
+    ClearPerTestInputStateForTestingResponse, CommitPlaceholderCanvas, ConnectToImageDecoder, CreateCanvas2dContext,
+    CreateSnapshot, CreateWebglContext, CreateWebglContextResponse, DecodeStillImage, DecodeStillImageResponse,
+    DestroyCanvas2dContext, DestroyContext, DestroyWebglContext, DiscardPixelsOfStillImagesForTesting,
+    DiscardPixelsOfStillImagesForTestingResponse, DragImageForTesting, DragImageForTestingResponse,
+    GetPlaceholderCanvasPixels, GetPlaceholderCanvasPixelsResponse, HurryRenderingOpportunity, ImageDecoderIsInUse,
+    ImageDecoderIsInUseResponse, InvalidateKeyboardScrollState, InvalidateKeyboardScrollStateResponse,
+    InvalidateWheelEventListenerState, PrepareRemoteDescendantsForScreenshot,
     PrepareRemoteDescendantsForScreenshotResponse, PresentFrame, RasterizeDisplayList, RasterizeDisplayListResponse,
     RasterizeDisplayListWithoutReply, ReadBackCanvas2dPixels, ReadBackCanvas2dPixelsResponse, ReadBackVideoPlanes,
-    ReadBackVideoPlanesResponse, RegisterEncodedImages, RegisterImageFrames, RegisterTypeface, RegisterVideoFrame,
-    RegisterVideoFrameResponse, ReleasePlaceholderCanvas, ReleaseSnapshot, ReleaseVideoFrameHold, RemoveVideoSink,
-    RequestRenderingOpportunity, ReserveCanvasIds, ReserveCanvasIdsResponse, RouteFirstWheelStepForTesting,
-    RouteFirstWheelStepForTestingResponse, ScreenshotFrameReady, ScrollStateForTesting, ScrollStateForTestingResponse,
-    SetDelayBeforeDecodingStillImagesSmallerForTesting, SetImageAnimationStartTime, SetParentContext, ShowDragImage,
-    StillImagePixelsForTesting, StillImagePixelsForTestingResponse, StillImagesAwaitPixelsForTesting,
-    StillImagesAwaitPixelsForTestingResponse, StopCanvasCapture, StopPresentingToClient, SynchronizeForTesting,
-    SynchronizeForTestingResponse, TakeInputTraceForTesting, TakeInputTraceForTestingResponse,
-    TakePendingAsyncScrollUpdates, TakePendingAsyncScrollUpdatesResponse, TakeWheelEventFromMainThread,
-    TakeWheelEventFromMainThreadResponse, UnregisterImageFrame, UnregisterTypeface, UpdateCanvas2dStream,
-    UpdateDisplayList, UpdateScrollState, UpdateVisualContextTree, WebglClearDrawingBuffer, WebglCommands,
-    WebglCommandsFromSharedBuffer, WebglDrainCommandBuffer, WebglDrainCommandBufferResponse, WebglPresentCanvas,
-    WebglReadBackDrawingBuffer, WebglReadBackDrawingBufferResponse, WebglReadBufferSubData,
+    ReadBackVideoPlanesResponse, RegisterEncodedImages, RegisterImageFrames, RegisterPlaceholderCanvas,
+    RegisterTypeface, RegisterVideoFrame, RegisterVideoFrameResponse, ReleasePlaceholderCanvas, ReleaseSnapshot,
+    ReleaseVideoFrameHold, RemoveVideoSink, RequestRenderingOpportunity, ReserveCanvasIds, ReserveCanvasIdsResponse,
+    RouteFirstWheelStepForTesting, RouteFirstWheelStepForTestingResponse, ScreenshotFrameReady, ScrollStateForTesting,
+    ScrollStateForTestingResponse, SetDelayBeforeDecodingStillImagesSmallerForTesting, SetImageAnimationStartTime,
+    SetParentContext, ShowDragImage, StillImagePixelsForTesting, StillImagePixelsForTestingResponse,
+    StillImagesAwaitPixelsForTesting, StillImagesAwaitPixelsForTestingResponse, StopCanvasCapture,
+    StopPresentingToClient, SynchronizeForTesting, SynchronizeForTestingResponse, TakeInputTraceForTesting,
+    TakeInputTraceForTestingResponse, TakePendingAsyncScrollUpdates, TakePendingAsyncScrollUpdatesResponse,
+    TakeWheelEventFromMainThread, TakeWheelEventFromMainThreadResponse, UnregisterImageFrame, UnregisterTypeface,
+    UpdateCanvas2dStream, UpdateDisplayList, UpdateScrollState, UpdateVisualContextTree, WebglClearDrawingBuffer,
+    WebglCommands, WebglCommandsFromSharedBuffer, WebglDrainCommandBuffer, WebglDrainCommandBufferResponse,
+    WebglPresentCanvas, WebglReadBackDrawingBuffer, WebglReadBackDrawingBufferResponse, WebglReadBufferSubData,
     WebglReadBufferSubDataResponse, WebglReadPixels, WebglReadPixelsResponse, WebglSetCommandBuffer, WebglSyncCall,
     WebglSyncCallResponse, WheelEventCanceled, WheelEventLetThrough, WheelEventLetThroughResponse,
 };
@@ -1071,12 +1071,19 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         })
     }
 
-    fn allocate_placeholder_canvas(
-        &mut self,
-        message: AllocatePlaceholderCanvas,
-    ) -> Result<AllocatePlaceholderCanvasResponse, Misbehavior> {
-        let (canvas_id, secret) = self.core.allocate_placeholder_canvas(self.client_id, message.size);
-        Ok(AllocatePlaceholderCanvasResponse { canvas_id, secret })
+    fn register_placeholder_canvas(&mut self, message: RegisterPlaceholderCanvas) -> Result<(), Misbehavior> {
+        self.core
+            .canvas_2d_contexts()
+            .claim_canvas_id(self.client_id, message.canvas_id)
+            .map_err(Misbehavior)?;
+        self.core.register_placeholder_canvas(
+            self.client_id,
+            message.canvas_id,
+            message.token,
+            message.size,
+            message.origin_clean,
+        );
+        Ok(())
     }
 
     fn release_placeholder_canvas(&mut self, message: ReleasePlaceholderCanvas) -> Result<(), Misbehavior> {
@@ -1099,8 +1106,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
             None => None,
         };
         self.core.commit_placeholder_canvas(
-            message.canvas_id,
-            message.secret,
+            message.token,
             frame.as_ref(),
             message.size,
             message.origin_clean,
@@ -1114,12 +1120,17 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         message: GetPlaceholderCanvasPixels,
     ) -> Result<GetPlaceholderCanvasPixelsResponse, Misbehavior> {
         let pixels = self.map_shared_memory(message.pixels)?;
-        let (size, origin_clean) =
-            self.core
-                .read_placeholder_canvas_pixels(self.client_id, message.canvas_id, message.rect, pixels.as_ref());
+        let (size, origin_clean, generation) = self.core.read_placeholder_canvas_pixels(
+            self.client_id,
+            message.canvas_id,
+            message.known_generation,
+            message.rect,
+            pixels.as_ref(),
+        );
         Ok(GetPlaceholderCanvasPixelsResponse {
             size: size.unwrap_or_default(),
             origin_clean,
+            generation,
         })
     }
 

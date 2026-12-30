@@ -650,9 +650,10 @@ void ConnectionFromClient::disconnect_from_image_decoder()
 
 void ConnectionFromClient::connect_to_compositor_process(i32 connection_id, IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id)
 {
-    m_compositor_connection_replaced_another = !m_compositor_connection.is_null();
-    if (m_compositor_connection)
+    if (m_compositor_connection) {
         m_compositor_connection->stop_telling_client();
+        m_page_host->compositor_process_lost();
+    }
     // A nested event loop can leave keys in an older Hub batch. The new connection cannot
     // answer those keys, and its pointer events must still follow them.
     m_last_key_before_compositor_connection = max(m_last_key_before_compositor_connection, last_keyboard_dispatch_id);
@@ -693,7 +694,7 @@ void ConnectionFromClient::request_video_presentation_channel()
 
 void ConnectionFromClient::compositor_process_reconnected()
 {
-    m_page_host->compositor_process_reconnected(m_compositor_connection_replaced_another);
+    m_page_host->compositor_process_reconnected();
 }
 
 void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClientEndpoint> end, int client_id, Optional<Utf16String> top_level_site)

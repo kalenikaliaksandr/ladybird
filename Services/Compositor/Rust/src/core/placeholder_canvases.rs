@@ -16,7 +16,9 @@ use crate::webgl::host::MappedMemory;
 use ak::time::MonotonicTime;
 use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::ipc_types::compositor_web_content_client::messages::PlaceholderCanvasCommitted;
-use libcompositing_rust::ipc_types::{Gfx_AlphaType, Web_Bindings_PredefinedColorSpace};
+use libcompositing_rust::ipc_types::{
+    Compositing_PlaceholderCanvasToken as Token, Gfx_AlphaType, Web_Bindings_PredefinedColorSpace,
+};
 use libcompositing_rust::scrolling::CompositorContextId;
 use libgfx_rust::{IntRect, IntSize};
 use std::collections::HashMap;
@@ -24,62 +26,94 @@ use std::rc::Rc;
 
 struct PlaceholderCanvas {
     owner: WebContentClientId,
-    /// Who commits a frame proves with the secret that the owner handed it the canvas.
-    secret: u64,
+    token: Token,
+    generation: u64,
     presented_surfaces: PresentableSurfacePool,
     size: IntSize,
     is_origin_clean: bool,
 }
 
 #[derive(Default)]
-pub struct PlaceholderCanvases(HashMap<CanvasId, PlaceholderCanvas>);
+pub struct PlaceholderCanvases {
+    canvases: HashMap<CanvasId, PlaceholderCanvas>,
+    ids: HashMap<Token, CanvasId>,
+}
 
 impl PlaceholderCanvases {
+    fn for_commit(&mut self, token: Token) -> Option<(CanvasId, &mut PlaceholderCanvas)> {
+        let id = *self.ids.get(&token)?;
+        Some((id, self.canvases.get_mut(&id)?))
+    }
+
     fn of_client(&self, client: WebContentClientId, canvas_id: CanvasId) -> Option<&PlaceholderCanvas> {
-        self.0.get(&canvas_id).filter(|placeholder| placeholder.owner == client)
+        self.canvases
+            .get(&canvas_id)
+            .filter(|placeholder| placeholder.owner == client)
     }
 }
 
 impl CompositorCore {
-    /// Answers the placeholder and its secret.
-    pub fn allocate_placeholder_canvas(&self, owner: WebContentClientId, size: IntSize) -> (CanvasId, u64) {
-        let canvas_id = CanvasId(self.raster.canvas_surfaces().reserve_ids(1));
-        let mut secret = [0; size_of::<u64>()];
-        ak::fill_with_random(&mut secret);
-        let secret = u64::from_ne_bytes(secret);
-        let placeholder = PlaceholderCanvas {
-            owner,
-            secret,
-            presented_surfaces: PresentableSurfacePool::default(),
-            size,
-            is_origin_clean: true,
+    pub fn register_placeholder_canvas(
+        &self,
+        owner: WebContentClientId,
+        canvas_id: CanvasId,
+        token: Token,
+        size: IntSize,
+        is_origin_clean: bool,
+    ) {
+        let old = {
+            let placeholders = self.placeholder_canvases.borrow();
+            placeholders
+                .ids
+                .get(&token)
+                .and_then(|id| placeholders.canvases.get(id).map(|canvas| (canvas.owner, *id)))
         };
-        self.placeholder_canvases.borrow_mut().0.insert(canvas_id, placeholder);
-        (canvas_id, secret)
+        if let Some((old_owner, id)) = old {
+            self.release_placeholder_canvas(old_owner, id);
+        }
+        let mut placeholders = self.placeholder_canvases.borrow_mut();
+        placeholders.ids.insert(token, canvas_id);
+        placeholders.canvases.insert(
+            canvas_id,
+            PlaceholderCanvas {
+                owner,
+                token,
+                generation: 1,
+                presented_surfaces: PresentableSurfacePool::default(),
+                size,
+                is_origin_clean,
+            },
+        );
     }
 
     pub fn release_placeholder_canvas(&self, client: WebContentClientId, canvas_id: CanvasId) {
         let mut placeholders = self.placeholder_canvases.borrow_mut();
-        if placeholders.of_client(client, canvas_id).is_none() {
+        let Some(token) = placeholders.of_client(client, canvas_id).map(|canvas| canvas.token) else {
             return;
-        }
-        placeholders.0.remove(&canvas_id);
+        };
+        placeholders.ids.remove(&token);
+        placeholders.canvases.remove(&canvas_id);
+        drop(placeholders);
         self.raster.canvas_surfaces().remove(client, canvas_id);
         self.canvas_was_destroyed(client, canvas_id);
     }
 
     pub fn forget_placeholder_canvases_of_client(&self, client: WebContentClientId) {
-        self.placeholder_canvases
-            .borrow_mut()
-            .0
-            .retain(|_, placeholder| placeholder.owner != client);
+        let mut placeholders = self.placeholder_canvases.borrow_mut();
+        let PlaceholderCanvases { canvases, ids } = &mut *placeholders;
+        canvases.retain(|_, placeholder| {
+            if placeholder.owner == client {
+                ids.remove(&placeholder.token);
+                return false;
+            }
+            true
+        });
     }
 
     /// Has the placeholder show a copy of the frame, or nothing where the OffscreenCanvas has no pixels.
     pub fn commit_placeholder_canvas(
         &self,
-        canvas_id: CanvasId,
-        secret: u64,
+        token: Token,
         frame: Option<&Rc<PaintingSurface>>,
         size: IntSize,
         is_origin_clean: bool,
@@ -87,13 +121,9 @@ impl CompositorCore {
     ) {
         let _entered = self.enter();
 
-        let (owner, owner_knows_of_it) = {
+        let (owner, canvas_id, owner_knows_of_it) = {
             let mut placeholders = self.placeholder_canvases.borrow_mut();
-            let Some(placeholder) = placeholders
-                .0
-                .get_mut(&canvas_id)
-                .filter(|placeholder| placeholder.secret == secret)
-            else {
+            let Some((canvas_id, placeholder)) = placeholders.for_commit(token) else {
                 return;
             };
             let surfaces = self.raster.canvas_surfaces();
@@ -109,7 +139,8 @@ impl CompositorCore {
             let owner_knows_of_it = placeholder.size == size && placeholder.is_origin_clean == is_origin_clean;
             placeholder.size = size;
             placeholder.is_origin_clean = is_origin_clean;
-            (placeholder.owner, owner_knows_of_it)
+            placeholder.generation = placeholder.generation.wrapping_add(1);
+            (placeholder.owner, canvas_id, owner_knows_of_it)
         };
 
         // The contexts that drew the placeholder last show its new pixels next.
@@ -146,15 +177,23 @@ impl CompositorCore {
         &self,
         client: WebContentClientId,
         canvas_id: CanvasId,
+        known_generation: u64,
         rect: IntRect,
         pixels: Option<&SharedMemory>,
-    ) -> (Option<IntSize>, bool) {
+    ) -> (Option<IntSize>, bool, u64) {
         let placeholders = self.placeholder_canvases.borrow();
         let Some(placeholder) = placeholders.of_client(client, canvas_id) else {
-            return (None, true);
+            return (None, false, 0);
+        };
+        if known_generation == placeholder.generation {
+            return (
+                Some(placeholder.size),
+                placeholder.is_origin_clean,
+                placeholder.generation,
+            );
         };
         let size = pixels.and_then(|pixels| self.read_back_placeholder_canvas(client, canvas_id, rect, pixels));
-        (size, placeholder.is_origin_clean)
+        (size, placeholder.is_origin_clean, placeholder.generation)
     }
 
     fn read_back_placeholder_canvas(
@@ -214,5 +253,32 @@ impl CompositorCore {
         // A placeholder shows transparent black until a frame is committed to it.
         pixels.fill_with_zeros();
         Some(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_token_cannot_commit_to_the_placeholder() {
+        let mut placeholders = PlaceholderCanvases::default();
+        let token = Token { high: 1, low: 2 };
+        let id = CanvasId(7);
+        placeholders.ids.insert(token, id);
+        placeholders.canvases.insert(
+            id,
+            PlaceholderCanvas {
+                owner: WebContentClientId(1),
+                token,
+                generation: 1,
+                presented_surfaces: PresentableSurfacePool::default(),
+                size: IntSize::default(),
+                is_origin_clean: true,
+            },
+        );
+        assert!(placeholders.for_commit(Token { high: 3, low: 2 }).is_none());
+        assert!(placeholders.for_commit(Token { high: 1, low: 3 }).is_none());
+        assert_eq!(placeholders.for_commit(token).map(|(id, _)| id), Some(id));
     }
 }

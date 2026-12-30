@@ -17,7 +17,7 @@ use ak::base64;
 use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpace};
 use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
-    AllocatePlaceholderCanvas, GetPlaceholderCanvasPixels, ReleasePlaceholderCanvas,
+    CommitPlaceholderCanvas, GetPlaceholderCanvasPixels, RegisterPlaceholderCanvas, ReleasePlaceholderCanvas,
 };
 use libgc_api::WeakImpl;
 use libgfx_rust::image_frame::ImageFrameHandle;
@@ -40,7 +40,9 @@ use crate::bindings::promise::{deferred_invoke, pending_steps, run_pending_steps
 use crate::bindings::world::{self, BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::Canvas;
-use crate::canvas_2d::exports::{create_on_screen_context, notify_backing_storage_lost};
+use crate::canvas_2d::context::BackingStorage;
+use crate::canvas_2d::exports::create_on_screen_context;
+use crate::canvas_2d::host::reserve_canvas_id;
 use crate::compositor_connection::SharedBuffer;
 use crate::file_api::blob::Blob;
 use crate::html::canvas_bitmap::{CanvasBitmap, ReadIn, bitmap_size_for_dimensions, read_in_for_serialization};
@@ -80,8 +82,8 @@ unsafe extern "C" {
 }
 
 thread_local! {
-    /// The placeholder canvas elements, by the ids of their canvases in the Compositor.
-    static PLACEHOLDER_CANVAS_ELEMENTS: RefCell<HashMap<u64, WeakImpl>> = RefCell::default();
+    /// The tokens outlive a connection and thus its canvas IDs.
+    static PLACEHOLDER_CANVAS_ELEMENTS: RefCell<HashMap<PlaceholderLink, WeakImpl>> = RefCell::default();
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#renderingcontext
@@ -284,7 +286,7 @@ pub(crate) fn frame(this: &DomNode, read_in: ReadIn) -> Option<ImageFrameHandle>
         None => {
             if mode == CanvasContextMode::Placeholder
                 && !size.is_empty()
-                && let Some(frame) = placeholder_frame(this, size)
+                && let Some(frame) = placeholder_frame(this, size, false)
             {
                 return Some(frame);
             }
@@ -301,10 +303,16 @@ pub(crate) fn presented_frame(this: &DomNode) -> Option<ImageFrameHandle> {
 }
 
 /// A copy of the last frame that the OffscreenCanvas of the placeholder canvas element committed, if it has the size.
-fn placeholder_frame(this: &DomNode, size: IntSize) -> Option<ImageFrameHandle> {
+fn placeholder_frame(this: &DomNode, size: IntSize, keep_picture: bool) -> Option<ImageFrameHandle> {
     let IntSize { width, height } = size;
     let presentation = presentation(this.cell());
     let canvas_id = CanvasId(presentation.placeholder_canvas_id.get()?);
+    let known_generation = presentation
+        .placeholder_picture
+        .borrow()
+        .as_ref()
+        .filter(|(_, picture)| picture.size() == size)
+        .map_or(0, |(generation, _)| *generation);
     let byte_count = usize::try_from(width)
         .ok()?
         .checked_mul(usize::try_from(height).ok()?)?
@@ -312,32 +320,113 @@ fn placeholder_frame(this: &DomNode, size: IntSize) -> Option<ImageFrameHandle> 
     let pixels = SharedBuffer::create(byte_count)?;
     let response = compositor_connection(this)?.request(GetPlaceholderCanvasPixels {
         canvas_id,
+        known_generation,
         rect: IntRect::new(0, 0, width, height),
         pixels: pixels.for_message(),
     })?;
     presentation.placeholder_frame_is_tainted.set(!response.origin_clean);
-    if response.size != size {
+    if response.size != size || response.generation == 0 {
+        presentation.placeholder_picture.take();
         return None;
     }
-    pixels.into_image_frame(width, height, AlphaType::Premultiplied, ColorSpace::Srgb)
+    if response.generation == known_generation {
+        return presentation
+            .placeholder_picture
+            .borrow()
+            .as_ref()
+            .map(|(_, frame)| frame.clone());
+    }
+    presentation.placeholder_picture.take();
+    let frame = pixels.into_image_frame(width, height, AlphaType::Premultiplied, ColorSpace::Srgb)?;
+    if keep_picture {
+        presentation
+            .placeholder_picture
+            .replace(Some((response.generation, frame.clone())));
+    }
+    Some(frame)
 }
 
-/// Links the placeholder canvas element to a new canvas in the Compositor, if its page has one.
-fn link_placeholder(this: &DomNode) -> Option<PlaceholderLink> {
-    let size = bitmap_size(this);
-    let response = compositor_connection(this)?.request(AllocatePlaceholderCanvas { size })?;
-    let canvas_id = response.canvas_id.0;
-    presentation(this.cell()).placeholder_canvas_id.set(Some(canvas_id));
+fn link_placeholder(this: &DomNode) -> PlaceholderLink {
+    let mut random = [0; 8];
+    let mut word = || {
+        ak::fill_with_random(&mut random);
+        u64::from_ne_bytes(random)
+    };
+    let token = PlaceholderLink {
+        high: word(),
+        low: word(),
+    };
+    presentation(this.cell()).placeholder_token.set(Some(token));
     // SAFETY: The node is a live cell.
     let weak = unsafe { WeakImpl::for_cell(NonNull::from(this.cell()).cast()) };
-    PLACEHOLDER_CANVAS_ELEMENTS.with_borrow_mut(|elements| elements.insert(canvas_id, weak));
+    PLACEHOLDER_CANVAS_ELEMENTS.with_borrow_mut(|elements| elements.insert(token, weak));
+    register_placeholder(this, token);
+    token
+}
+
+fn register_placeholder(this: &DomNode, token: PlaceholderLink) {
+    let presentation = presentation(this.cell());
+    if presentation.placeholder_canvas_id.get().is_some() {
+        return;
+    }
+    let Some(connection) = compositor_connection(this) else {
+        return;
+    };
+    let Some(canvas_id) = reserve_canvas_id(connection) else {
+        return;
+    };
+    let size = bitmap_size(this);
+    let origin_clean = !presentation.placeholder_frame_is_tainted.get();
+    if !connection.post_or_lose_compositor(RegisterPlaceholderCanvas {
+        canvas_id,
+        token,
+        size,
+        origin_clean,
+    }) {
+        return;
+    }
+    presentation.placeholder_canvas_id.set(Some(canvas_id.0));
     let canvas = Canvas::Element(NonNull::from(this.cell()).cast());
     canvas.did_create_backing_storage();
+    if let Some((_, picture)) = presentation.placeholder_picture.take()
+        && picture.size() == size
+        && let Some(source) = BackingStorage::showing_frame(canvas, &picture)
+    {
+        source.flush();
+        connection.post_or_lose_compositor(CommitPlaceholderCanvas {
+            token,
+            source_canvas_id: source.canvas_id(),
+            size,
+            origin_clean,
+        });
+        presentation.placeholder_picture.replace(Some((0, picture)));
+    }
     canvas.did_change_content();
-    Some(PlaceholderLink {
-        canvas_id,
-        secret: response.secret,
-    })
+}
+
+fn for_each_placeholder(mut visit: impl FnMut(&DomNode, PlaceholderLink)) {
+    let tokens = PLACEHOLDER_CANVAS_ELEMENTS.with_borrow(|elements| elements.keys().copied().collect::<Vec<_>>());
+    for token in tokens {
+        let cell = PLACEHOLDER_CANVAS_ELEMENTS.with_borrow(|elements| elements.get(&token).and_then(WeakImpl::cell));
+        if let Some(cell) = cell {
+            // SAFETY: Only live canvas elements are registered.
+            visit(&element_from(unsafe { cell.cast().as_ref() }), token);
+        }
+    }
+}
+
+pub(crate) fn take_placeholder_pictures() {
+    for_each_placeholder(|canvas, _| {
+        let _ = placeholder_frame(canvas, bitmap_size(canvas), true);
+    });
+}
+
+pub(crate) fn lose_placeholders() {
+    for_each_placeholder(|canvas, _| presentation(canvas.cell()).placeholder_canvas_id.set(None));
+}
+
+pub(crate) fn restore_placeholders() {
+    for_each_placeholder(register_placeholder);
 }
 
 fn presentation(canvas: &NodeCell) -> &CanvasPresentation {
@@ -544,11 +633,11 @@ pub(crate) fn finalize_canvas(canvas: &NodeCell) {
     let canvas = element_from(canvas);
     if let Some(context) = context_2d(&canvas) {
         context.finalize_backing_storage();
-    } else if context_of(&canvas).0 == CanvasContextMode::Placeholder
-        && let Some(canvas_id) = presentation(canvas.cell()).placeholder_canvas_id.get()
-    {
-        PLACEHOLDER_CANVAS_ELEMENTS.with_borrow_mut(|elements| elements.remove(&canvas_id));
-        if let Some(connection) = compositor_connection(&canvas) {
+    } else if let Some(token) = presentation(canvas.cell()).placeholder_token.take() {
+        PLACEHOLDER_CANVAS_ELEMENTS.with_borrow_mut(|elements| elements.remove(&token));
+        if let Some(canvas_id) = presentation(canvas.cell()).placeholder_canvas_id.take()
+            && let Some(connection) = compositor_connection(&canvas)
+        {
             connection.post(ReleasePlaceholderCanvas {
                 canvas_id: CanvasId(canvas_id),
             });
@@ -560,7 +649,15 @@ pub(crate) fn finalize_canvas(canvas: &NodeCell) {
 /// committed to it.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_placeholder_canvas_frame_committed(canvas_id: u64, size: IntSize, origin_clean: bool) {
-    let cell = PLACEHOLDER_CANVAS_ELEMENTS.with_borrow(|elements| elements.get(&canvas_id).and_then(WeakImpl::cell));
+    let cell = PLACEHOLDER_CANVAS_ELEMENTS.with_borrow(|elements| {
+        elements.values().filter_map(WeakImpl::cell).find(|cell| {
+            // SAFETY: The weak reference names a live canvas element.
+            presentation(unsafe { cell.cast().as_ref() })
+                .placeholder_canvas_id
+                .get()
+                == Some(canvas_id)
+        })
+    });
     let Some(cell) = cell else {
         return;
     };
@@ -568,13 +665,6 @@ pub extern "C" fn web_html_placeholder_canvas_frame_committed(canvas_id: u64, si
     let canvas = unsafe { cell.cast().as_ref() };
     presentation(canvas).placeholder_frame_is_tainted.set(!origin_clean);
     dom_bindings::placeholder_canvas_frame_committed(main_thread(), canvas, size);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_canvas_element_notify_backing_storage_lost(canvas: &NodeCell) {
-    if let Some(context) = context_2d(&element_from(canvas)) {
-        notify_backing_storage_lost(context);
-    }
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#attr-canvas-width
@@ -798,9 +888,7 @@ pub(crate) fn transfer_control_to_offscreen(
     );
 
     // 3. Set the placeholder canvas element of offscreenCanvas to a weak reference to this canvas element.
-    if let Some(link) = link {
-        offscreen_canvas.set_placeholder_link(link);
-    }
+    offscreen_canvas.set_placeholder_link(link);
 
     // 4. Set this canvas element's context mode to placeholder.
     // NB: See above.

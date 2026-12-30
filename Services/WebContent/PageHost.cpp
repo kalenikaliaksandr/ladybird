@@ -112,14 +112,14 @@ void PageHost::ensure_compositor_host()
     m_compositor_host = create_web_content_compositor_host(m_client);
 }
 
-void PageHost::compositor_process_reconnected(bool replaced_another_connection)
+void PageHost::compositor_process_reconnected()
 {
     // Every page counts as reconnected before any is brought up to date, so a loss along the way leaves them all lost.
     m_compositor_lost = false;
     for (auto& [_, page] : m_pages)
         page->page().did_reconnect_compositor();
     for (auto& [_, page] : m_pages)
-        page->compositor_process_reconnected(replaced_another_connection);
+        page->compositor_process_reconnected();
     for (auto& [_, page] : m_pages)
         page->page().did_finish_reconnecting_compositor();
 }
@@ -132,7 +132,10 @@ void PageHost::invalidate_user_style()
 
 void PageHost::compositor_process_lost()
 {
-    m_compositor_lost = true;
+    if (exchange(m_compositor_lost, true))
+        return;
+    if (m_compositor_host)
+        m_compositor_host->discard_canvas_2d_stream();
     for (auto& [_, page] : m_pages)
         page->compositor_process_lost();
 }

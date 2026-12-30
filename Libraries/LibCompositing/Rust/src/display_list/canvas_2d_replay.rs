@@ -6,6 +6,7 @@
 
 use super::builder::read_command;
 use super::canvas_2d::for_each_canvas_2d_command;
+use super::canvas_2d_state::{CanvasStateStack, CanvasStateStep};
 use super::commands::{
     Blend, Canvas2DClearCanvas, Canvas2DClearRect, Canvas2DClipPath, Canvas2DColorSpace, Canvas2DCompositing,
     Canvas2DDrawCanvas, Canvas2DDrawGlyphRuns, Canvas2DDrawImageFrame, Canvas2DDrawVideoFrame, Canvas2DFillPath,
@@ -35,24 +36,10 @@ const LARGEST_SIGMA_OF_BLURRED_GEOMETRY: f32 = 128.0;
 /// The matrix, the clips and the saved states of a 2D canvas, which outlive a tape.
 #[derive(Default)]
 pub struct Canvas2DState {
-    matrix: AffineTransform,
-    clips: Vec<ClipOfState>,
-    saved_states: Vec<SavedState>,
+    pub(super) state: CanvasStateStack,
     /// Whether the painter holds a push for each saved state and one for the current state. It is to be given the state
     /// before it draws otherwise.
     is_on_painter: bool,
-}
-
-#[derive(PartialEq)]
-struct ClipOfState {
-    matrix: AffineTransform,
-    path_bytes: Box<[u8]>,
-    winding_rule: WindingRule,
-}
-
-struct SavedState {
-    matrix: AffineTransform,
-    clip_count: usize,
 }
 
 /// What a canvas writes to its pixels directly, whatever its matrix, clip and compositing.
@@ -117,34 +104,20 @@ fn draw_of_path<'a, P: ?Sized>(
 
 impl Canvas2DState {
     fn give_to_painter<P: ReplayPainter + ?Sized>(&mut self, painter: &mut P) {
-        let mut matrix_of_painter = AffineTransform::identity();
-        let mut give_clips_and_matrix = |painter: &mut P, clips: &[ClipOfState], matrix: AffineTransform| {
-            let mut give_matrix = |painter: &mut P, matrix: AffineTransform| {
-                if std::mem::replace(&mut matrix_of_painter, matrix) != matrix {
-                    set_matrix(painter, matrix);
-                }
-            };
-            for clip in clips {
-                give_matrix(painter, clip.matrix);
+        painter.push();
+        self.state.for_each_step(|step| match step {
+            CanvasStateStep::SetMatrix(matrix) => set_matrix(painter, matrix),
+            CanvasStateStep::Save => painter.push(),
+            CanvasStateStep::Clip(clip) => {
                 painter.clip_path_bytes(&clip.path_bytes, clip.winding_rule, ClipMode::Intersect);
             }
-            give_matrix(painter, matrix);
-        };
-        painter.push();
-        let mut given_clip_count = 0;
-        for saved_state in &self.saved_states {
-            let clips = &self.clips[given_clip_count..saved_state.clip_count];
-            give_clips_and_matrix(painter, clips, saved_state.matrix);
-            given_clip_count = saved_state.clip_count;
-            painter.push();
-        }
-        give_clips_and_matrix(painter, &self.clips[given_clip_count..], self.matrix);
+        });
         self.is_on_painter = true;
     }
 
     fn take_from_painter<P: ReplayPainter + ?Sized>(&mut self, painter: &mut P) {
         if std::mem::take(&mut self.is_on_painter) {
-            for _ in 0..=self.saved_states.len() {
+            for _ in 0..=self.state.save_count() {
                 painter.pop();
             }
         }
@@ -206,36 +179,24 @@ impl Canvas2DState {
                     clear_rect(painter, command.rect, command.color);
                 }
                 DisplayListCommandType::Canvas2DSetTransform => {
-                    self.matrix = read_command::<Canvas2DSetTransform>(payload).transform;
-                    set_matrix(painter, self.matrix);
+                    self.state
+                        .set_matrix(read_command::<Canvas2DSetTransform>(payload).transform);
+                    set_matrix(painter, self.state.matrix);
                 }
                 DisplayListCommandType::Canvas2DSave => {
                     painter.push();
-                    self.saved_states.push(SavedState {
-                        matrix: self.matrix,
-                        clip_count: self.clips.len(),
-                    });
+                    self.state.save();
                 }
                 DisplayListCommandType::Canvas2DRestore => {
-                    if let Some(saved_state) = self.saved_states.pop() {
+                    if self.state.restore() {
                         painter.pop();
-                        self.matrix = saved_state.matrix;
-                        self.clips.truncate(saved_state.clip_count);
                     }
                 }
                 DisplayListCommandType::Canvas2DClipPath => {
                     let command: Canvas2DClipPath = read_command(payload);
                     let path_bytes = span_bytes(payload, command.path_data);
-                    let clip = ClipOfState {
-                        matrix: self.matrix,
-                        path_bytes: path_bytes.into(),
-                        winding_rule: command.winding_rule,
-                    };
-                    // NB: A script that sets the same clips for each of its frames, without a restore, would otherwise
-                    //     have the clips grow without end.
-                    if !self.clips.contains(&clip) {
+                    if self.state.clip(path_bytes, command.winding_rule) {
                         painter.clip_path_bytes(path_bytes, command.winding_rule, ClipMode::Intersect);
-                        self.clips.push(clip);
                     }
                 }
                 DisplayListCommandType::Canvas2DReset => {
@@ -269,7 +230,7 @@ impl Canvas2DState {
                     }
                 }
                 DisplayListCommandType::Canvas2DClearCanvas => {
-                    if !self.clips.is_empty() {
+                    if self.state.is_clipped() {
                         self.take_from_painter(painter);
                     }
                     replace_everything_inside_clip(painter, read_command::<Canvas2DClearCanvas>(payload).color);
@@ -471,7 +432,7 @@ impl Canvas2DState {
                     && matches!(operator, Operator::Normal | Operator::SourceOver)
                     && !draw.compositing.has_filter() =>
             {
-                let mut shadow_matrix = self.matrix;
+                let mut shadow_matrix = self.state.matrix;
                 shadow_matrix.values[4] += shadow.offset_x;
                 shadow_matrix.values[5] += shadow.offset_y;
                 set_matrix(painter, shadow_matrix);
@@ -485,7 +446,7 @@ impl Canvas2DState {
                     ..*paint
                 };
                 draw_source(painter, &shadow_paint);
-                set_matrix(painter, self.matrix);
+                set_matrix(painter, self.state.matrix);
             }
             _ => {
                 // NB: Otherwise the source is drawn into a layer that makes its shadow in the coordinates of the canvas.
@@ -494,7 +455,7 @@ impl Canvas2DState {
                 //     the shadow does not cover needs the layer to span the clipping region.
                 let content_bounds = (!affects_pixels_not_covered_by_source(operator)
                     && !draw.compositing.has_filter())
-                .then(|| bounds_in_canvas_pixels(self.matrix, draw.bounds_for_layer(painter)))
+                .then(|| bounds_in_canvas_pixels(self.state.matrix, draw.bounds_for_layer(painter)))
                 .flatten();
                 set_matrix(painter, AffineTransform::identity());
                 painter.push_layer(&ReplayLayer {
@@ -508,10 +469,10 @@ impl Canvas2DState {
                     shadow_sigma: shadow.blur / 2.0,
                     ..Default::default()
                 });
-                set_matrix(painter, self.matrix);
+                set_matrix(painter, self.state.matrix);
                 self.draw_filtered(painter, draw, paint, draw_source);
                 painter.pop();
-                set_matrix(painter, self.matrix);
+                set_matrix(painter, self.state.matrix);
             }
         }
     }
@@ -538,7 +499,7 @@ impl Canvas2DState {
         }
         let content_bounds = if in_bitmap_space {
             set_matrix(painter, AffineTransform::identity());
-            bounds_in_canvas_pixels(self.matrix, draw.bounds_for_layer(painter))
+            bounds_in_canvas_pixels(self.state.matrix, draw.bounds_for_layer(painter))
         } else {
             draw.bounds_for_layer(painter).filter(|bounds| is_finite_rect(*bounds))
         };
@@ -549,14 +510,14 @@ impl Canvas2DState {
             content_bounds: content_bounds.into(),
             ..Default::default()
         });
-        set_matrix(painter, self.matrix);
+        set_matrix(painter, self.state.matrix);
         let unfiltered_paint = Paint {
             blend: Blend::NORMAL,
             ..*paint
         };
         draw_source(painter, &unfiltered_paint);
         painter.pop();
-        set_matrix(painter, self.matrix);
+        set_matrix(painter, self.state.matrix);
     }
 }
 

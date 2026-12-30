@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<canvas id="placeholder" width="2" height="1"></canvas>
+<script>
+    promiseTest(async () => {
+        const worker = new Worker(URL.createObjectURL(new Blob([`
+            let context;
+            onmessage = e => {
+                if (!context) {
+                    context = e.data.getContext("2d");
+                    context.fillStyle = "red";
+                    context.fillRect(0, 0, 2, 1);
+                } else {
+                    context.fillStyle = "blue";
+                    context.fillRect(1, 0, 1, 1);
+                }
+            };
+        `], { type: "text/javascript" })));
+        const canvas = placeholder.transferControlToOffscreen();
+        worker.postMessage(canvas, [canvas]);
+        const probe = document.createElement("canvas").getContext("2d");
+        function pixels() {
+            probe.clearRect(0, 0, 2, 1);
+            probe.drawImage(placeholder, 0, 0);
+            return probe.getImageData(0, 0, 2, 1).data.join(",");
+        }
+        while (pixels() !== "255,0,0,255,255,0,0,255")
+            await new Promise(requestAnimationFrame);
+        const changed = document.createElement("canvas");
+        const ctx = changed.getContext("2d");
+        ctx.fillRect(0, 0, 1, 1);
+        const restored = new Promise(resolve => changed.addEventListener("contextrestored", resolve));
+        internals.takePicturesOfCanvases();
+        ctx.clearRect(0, 0, 1, 1);
+        internals.disconnectCompositor();
+        await restored;
+        println(pixels());
+        worker.postMessage("draw");
+        while (pixels() === "255,0,0,255,255,0,0,255")
+            await new Promise(requestAnimationFrame);
+        println(pixels());
+        worker.terminate();
+    });
+</script>

@@ -59,8 +59,8 @@ enum class ScreenshotResult : u8 {
 };
 
 struct PlaceholderCanvasLink {
-    Compositing::CanvasId canvas_id;
-    u64 secret { 0 };
+    u64 high;
+    u64 low;
 };
 
 class WEB_API CompositorContextHandle {

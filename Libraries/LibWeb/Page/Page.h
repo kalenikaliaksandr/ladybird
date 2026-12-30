@@ -475,7 +475,9 @@ public:
 
     void prepare_canvas_contexts_for_compositing();
     void restore_lost_webgl_contexts();
-    void notify_all_canvas_elements_of_lost_backing_storage();
+    void lose_canvas_contents();
+    void announce_lost_canvas_contents();
+    static void take_pictures_of_canvases();
     void notify_all_webgl_contexts_lost();
 
     bool is_compositor_lost() const { return m_compositor_lost; }

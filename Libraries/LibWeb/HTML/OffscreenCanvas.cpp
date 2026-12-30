@@ -14,8 +14,8 @@ namespace Web::HTML {
 
 // `PlaceholderLink` of Bindings/Rust/src/html/offscreen_canvas.rs.
 struct PlaceholderLink {
-    u64 canvas_id { 0 };
-    u64 secret { 0 };
+    u64 high;
+    u64 low;
 };
 
 extern "C" {
@@ -51,7 +51,7 @@ void web_offscreen_canvas_commit_to_placeholder_canvas(EnvironmentSettingsObject
     Optional<Compositing::CanvasId> source;
     if (has_source_canvas_id)
         source = Compositing::CanvasId { source_canvas_id };
-    page.compositor_host().commit_placeholder_canvas({ Compositing::CanvasId { link.canvas_id }, link.secret }, source, { width, height }, origin_clean);
+    page.compositor_host().commit_placeholder_canvas({ link.high, link.low }, source, { width, height }, origin_clean);
 }
 
 }

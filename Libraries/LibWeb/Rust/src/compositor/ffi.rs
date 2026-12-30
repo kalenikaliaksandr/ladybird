@@ -319,15 +319,14 @@ pub extern "C" fn compositor_connection_stop_canvas_capture(connection: &Composi
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_connection_commit_placeholder_canvas(
     connection: &CompositorConnection,
-    canvas_id: u64,
-    secret: u64,
+    high: u64,
+    low: u64,
     source_canvas_id: Option<&u64>,
     size: IntSize,
     origin_clean: bool,
 ) {
     connection.post(CommitPlaceholderCanvas {
-        canvas_id: CanvasId(canvas_id),
-        secret,
+        token: libcompositing_rust::ipc_types::Compositing_PlaceholderCanvasToken { high, low },
         source_canvas_id: source_canvas_id.copied().map(CanvasId),
         size,
         origin_clean,

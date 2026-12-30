@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        const events = [];
+        const contexts = [{ alpha: false }, { colorSpace: "display-p3" }, { willReadFrequently: true }, {}].map((options, i) => {
+            const canvas = i === 3 ? new OffscreenCanvas(4, 1) : document.createElement("canvas");
+            canvas.width = 4;
+            canvas.height = 1;
+            const ctx = canvas.getContext("2d", options);
+            canvas.addEventListener("contextlost", () => events.push(i));
+            canvas.addEventListener("contextrestored", () => events.push(i));
+            ctx.fillStyle = "rgba(255,0,0,0.5)";
+            ctx.fillRect(0, 0, 4, 1);
+            ctx.save();
+            ctx.translate(1, 0);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, 1, 1);
+            ctx.clip();
+            return ctx;
+        });
+        const pixels = ctx => ctx.getImageData(0, 0, 4, 1).data.join(",");
+        const before = contexts.map(pixels);
+        const changed = document.createElement("canvas");
+        const changedContext = changed.getContext("2d");
+        changedContext.fillRect(0, 0, 1, 1);
+        changed.addEventListener("contextlost", e => events.push(e.type));
+        const restored = new Promise(resolve => changed.addEventListener("contextrestored", e => {
+            events.push(e.type);
+            resolve();
+        }));
+        internals.takePicturesOfCanvases();
+        contexts.forEach(ctx => ctx.getImageData(0, 0, 1, 1));
+        changedContext.clearRect(0, 0, 1, 1);
+        internals.disconnectCompositor();
+        await restored;
+        contexts.forEach((ctx, i) => {
+            const same = before[i] === pixels(ctx);
+            ctx.fillStyle = "blue";
+            ctx.fillRect(-1, 0, 4, 1);
+            const blue = () => [...ctx.getImageData(0, 0, 4, 1).data].filter((_, j) => j % 4 === 2).map(b => +(b > 200)).join("");
+            const clipped = blue();
+            ctx.restore();
+            ctx.fillStyle = "blue";
+            ctx.fillRect(1, 0, 1, 1);
+            const translated = blue();
+            ctx.restore();
+            ctx.fillStyle = "blue";
+            ctx.fillRect(0, 0, 1, 1);
+            println([same, clipped, translated, blue()].join(" "));
+        });
+        println(events.join(" "));
+    });
+</script>

@@ -96,6 +96,8 @@ pub struct CanvasPresentation {
     pub has_unpresented_content: Cell<bool>,
     /// The id of the canvas that the OffscreenCanvas of a placeholder canvas element commits frames to.
     pub placeholder_canvas_id: Cell<Option<u64>>,
+    pub placeholder_token: Cell<Option<libcompositing_rust::ipc_types::Compositing_PlaceholderCanvasToken>>,
+    pub placeholder_picture: core::cell::RefCell<Option<(u64, libgfx_rust::image_frame::ImageFrameHandle)>>,
     /// Whether the last frame that a placeholder canvas element heard of is not origin-clean.
     pub placeholder_frame_is_tainted: Cell<bool>,
     connection_serial: Cell<Option<u64>>,

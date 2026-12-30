@@ -41,11 +41,7 @@ thread_local! {
     static RESERVED_CANVAS_IDS: RefCell<Option<ReservedCanvasIds>> = const { RefCell::new(None) };
 }
 
-fn reserve_canvas_id(connection: &CompositorConnection, size: IntSize) -> Option<CanvasId> {
-    // NB: The Compositor refuses the same sizes, so a context it is asked to create always exists afterwards.
-    if !is_valid_canvas_2d_size(size) {
-        return None;
-    }
+pub(crate) fn reserve_canvas_id(connection: &CompositorConnection) -> Option<CanvasId> {
     let connection_serial = connection.serial();
     let reserved_id = RESERVED_CANVAS_IDS.with_borrow_mut(|reserved| {
         reserved
@@ -200,7 +196,10 @@ impl Transport for CompositorTransport {
 
     fn create_context(&self, size: IntSize, alpha: bool, will_read_frequently: bool, color_space: ColorSpace) -> bool {
         assert!(self.canvas_id.get().is_none(), "a transport creates one context");
-        let Some(canvas_id) = reserve_canvas_id(&self.connection, size) else {
+        if !is_valid_canvas_2d_size(size) {
+            return false;
+        }
+        let Some(canvas_id) = reserve_canvas_id(&self.connection) else {
             return false;
         };
         let message = CreateCanvas2dContext {

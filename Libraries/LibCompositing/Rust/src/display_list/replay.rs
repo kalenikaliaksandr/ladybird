@@ -3396,7 +3396,7 @@ pub fn composite_inside_effects<Painter: ReplayPainter + ?Sized>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::display_list::commands::VISUAL_VIEWPORT_NODE_INDEX;
     use crate::display_list::commands::{ContextRef, FontResourceId, FontSmoothing};
@@ -3516,7 +3516,7 @@ mod tests {
         Run(usize),
     }
 
-    struct RecordingPainter {
+    pub(crate) struct RecordingPainter {
         events: Vec<PainterEvent>,
         base_matrix: FloatMatrix4x4,
         clip_bounds: IntRect,
@@ -3529,7 +3529,7 @@ mod tests {
     }
 
     impl RecordingPainter {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 events: Vec::new(),
                 base_matrix: translation_matrix(100.0, 200.0, 0.0),

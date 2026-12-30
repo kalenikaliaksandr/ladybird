@@ -78,6 +78,9 @@ extern "C" {
 
 // Defined in Bindings/Rust/src/web_gl/exports.rs.
 void web_webgl_lose_contexts_of_this_thread();
+void web_canvas_2d_lose_contents_of_this_thread();
+void web_canvas_2d_announce_lost_contents_of_this_thread();
+void web_canvas_2d_take_pictures_of_this_thread();
 void web_webgl_restore_contexts_of_this_thread();
 }
 
@@ -1893,12 +1896,20 @@ void Page::restore_lost_webgl_contexts()
     web_webgl_restore_contexts_of_this_thread();
 }
 
-void Page::notify_all_canvas_elements_of_lost_backing_storage()
+void Page::lose_canvas_contents()
+{
+    web_canvas_2d_lose_contents_of_this_thread();
+}
+
+void Page::announce_lost_canvas_contents()
 {
     restore_lost_webgl_contexts();
-    for_each_canvas_element([](auto& canvas_element) {
-        HTML::notify_canvas_backing_storage_lost(canvas_element);
-    });
+    web_canvas_2d_announce_lost_contents_of_this_thread();
+}
+
+void Page::take_pictures_of_canvases()
+{
+    web_canvas_2d_take_pictures_of_this_thread();
 }
 
 void Page::notify_all_webgl_contexts_lost()

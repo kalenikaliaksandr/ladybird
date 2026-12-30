@@ -1894,6 +1894,11 @@ impl Internals {
         Ok(())
     }
 
+    pub(crate) fn take_pictures_of_canvases(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        request(cx, "take-pictures-of-canvases", []);
+        Ok(())
+    }
+
     pub(crate) fn disconnect_compositor(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         request(cx, "disconnect-compositor", []);
         Ok(())

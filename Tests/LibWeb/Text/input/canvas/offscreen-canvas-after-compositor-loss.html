@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        function drawAndWatch(canvas, send) {
+            // A canvas that nothing refers to can be collected before it hears of the loss.
+            globalThis.watchedCanvas = canvas;
+            const context = canvas.getContext("2d");
+            context.fillRect(0, 0, 1, 1);
+            const events = [];
+            canvas.addEventListener("contextlost", event => events.push(event.type));
+            canvas.addEventListener("contextrestored", event => {
+                context.fillStyle = "red";
+                context.fillRect(0, 0, 1, 1);
+                send([...events, event.type, context.getImageData(0, 0, 1, 1).data.join(",")].join(" "));
+            });
+        }
+        const main = new Promise(resolve => drawAndWatch(new OffscreenCanvas(2, 2), resolve));
+        const source = `(${drawAndWatch})(new OffscreenCanvas(2, 2), value => postMessage(value)); postMessage("ready");`;
+        const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+        await new Promise(resolve => worker.onmessage = resolve);
+        const result = new Promise(resolve => worker.onmessage = e => resolve(e.data));
+        internals.disconnectCompositor();
+        println("main " + await main);
+        println("worker " + await result);
+        worker.terminate();
+    });
+</script>

@@ -8,6 +8,7 @@
 //! image frames and the video frames that it names, to the stream that WebContent shares between its canvases.
 
 use super::canvas_2d::{Compositing, Paint, Stroke, TapeWriter};
+use super::canvas_2d_state::{CanvasStateStack, CanvasStateStep};
 use super::commands::*;
 use crate::ipc_types::Web_Bindings_PredefinedColorSpace;
 use libgfx_rust::path::Path;
@@ -113,18 +114,10 @@ fn path_of_rect(rect: FloatRect) -> Path {
     path
 }
 
-/// What decides, of the state that the Compositor draws with, where a draw reaches.
-#[derive(Clone, Copy, Default)]
-struct RecordedState {
-    transform: AffineTransform,
-    is_clipped: bool,
-}
-
 pub struct Recorder<T: Transport> {
     transport: T,
     size: IntSize,
-    state: RecordedState,
-    saved_states: Vec<RecordedState>,
+    state: CanvasStateStack,
 }
 
 impl<T: Transport> Recorder<T> {
@@ -132,8 +125,7 @@ impl<T: Transport> Recorder<T> {
         Self {
             transport,
             size: IntSize::default(),
-            state: RecordedState::default(),
-            saved_states: Vec::new(),
+            state: CanvasStateStack::default(),
         }
     }
 
@@ -203,19 +195,14 @@ impl<T: Transport> Recorder<T> {
 
     fn draw_within_bounds_may_cover_canvas(&self, bounds: impl FnOnce() -> FloatRect) -> bool {
         // OPTIMIZATION: A clipped draw cannot become a clear. Avoid walking the path in that case.
-        !self.state.is_clipped
-            && self
-                .state
-                .transform
-                .map_rect(bounds())
-                .contains_rect(self.canvas_rect())
+        !self.state.is_clipped() && self.state.matrix.map_rect(bounds()).contains_rect(self.canvas_rect())
     }
 
     fn surely_covers_canvas(&self, path: &Path, winding_rule: WindingRule) -> bool {
         // OPTIMIZATION: The bounds rule out nearly every path without making a copy of it.
         self.draw_within_bounds_may_cover_canvas(|| FloatRect::from_array(path.bounding_box()))
             && path
-                .copy_transformed(self.state.transform.values)
+                .copy_transformed(self.state.matrix.values)
                 .surely_covers_rect(self.canvas_rect(), winding_rule)
     }
 
@@ -351,31 +338,49 @@ impl<T: Transport> Recorder<T> {
         self.transport.retain_video_frame_hold(hold);
     }
 
+    pub fn state(&self) -> &CanvasStateStack {
+        &self.state
+    }
+
+    pub fn put_back(&mut self, picture: &T::ImageFrame, state: CanvasStateStack) {
+        self.prepare_to_record();
+        let frame = self.add_image_frame(picture);
+        self.record(|tape| tape.put_image_frame(frame, IntPoint::default(), true));
+        state.for_each_step(|step| {
+            self.prepare_to_record();
+            self.record(|tape| match step {
+                CanvasStateStep::SetMatrix(matrix) => tape.set_transform(matrix),
+                CanvasStateStep::Save => tape.save(),
+                CanvasStateStep::Clip(clip) => tape.clip_path_bytes(&clip.path_bytes, clip.winding_rule),
+            });
+        });
+        self.state = state;
+    }
+
     pub fn set_transform(&mut self, transform: AffineTransform) {
-        self.state.transform = transform;
+        self.state.set_matrix(transform);
         self.record(|tape| tape.set_transform(transform));
     }
 
     pub fn save(&mut self) {
-        self.saved_states.push(self.state);
+        self.state.save();
         self.record(|tape| tape.save());
     }
 
     pub fn restore(&mut self) {
-        if let Some(state) = self.saved_states.pop() {
-            self.state = state;
-        }
+        self.state.restore();
         self.record(|tape| tape.restore());
     }
 
     pub fn clip_path(&mut self, path: &Path, winding_rule: WindingRule) {
-        self.state.is_clipped = true;
-        self.record(|tape| tape.clip_path(path, winding_rule));
+        let bytes = path.serialize_to_bytes();
+        if self.state.clip(&bytes, winding_rule) {
+            self.record(|tape| tape.clip_path_bytes(&bytes, winding_rule));
+        }
     }
 
     pub fn reset(&mut self) {
-        self.state = RecordedState::default();
-        self.saved_states.clear();
+        self.state = CanvasStateStack::default();
         self.record(|tape| tape.reset());
     }
 
@@ -401,6 +406,47 @@ mod tests {
         Present,
         Flush,
         ReadBackPixels(IntRect),
+    }
+
+    #[test]
+    fn recorder_and_replay_keep_the_same_state() {
+        use crate::display_list::canvas_2d_replay::Canvas2DState;
+        use crate::display_list::replay::tests::RecordingPainter;
+        let mut recorder = Recorder::new(FakeTransport::default());
+        let mut replay = Canvas2DState::default();
+        let mut painter = RecordingPainter::new();
+        let mut seed = 42u32;
+        let path = path_of_rect(FloatRect::new(1.0, 2.0, 3.0, 4.0));
+        for _ in 0..1024 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            match (seed >> 16) % 8 {
+                0 | 1 => recorder.save(),
+                2 => recorder.restore(),
+                3 | 4 => recorder.clip_path(&path, WindingRule::EvenOdd),
+                5 => recorder.reset(),
+                _ => {
+                    let mut matrix = AffineTransform::identity();
+                    matrix.values[4] = f32::from((seed % 10) as u8);
+                    recorder.set_transform(matrix);
+                }
+            }
+            for record in recorder.transport.records.take() {
+                replay.play_tape(&record, &mut painter, |_, _| None, |_| None, |_| {});
+            }
+            let steps = |state: &CanvasStateStack| {
+                let mut bytes = Vec::new();
+                state.for_each_step(|step| {
+                    let mut writer = TapeWriter::new(&mut bytes);
+                    match step {
+                        CanvasStateStep::SetMatrix(matrix) => writer.set_transform(matrix),
+                        CanvasStateStep::Clip(clip) => writer.clip_path_bytes(&clip.path_bytes, clip.winding_rule),
+                        CanvasStateStep::Save => writer.save(),
+                    }
+                });
+                bytes
+            };
+            assert_eq!(steps(recorder.state()), steps(&replay.state));
+        }
     }
 
     const ID_OF_FRAME_READ_BACK: u64 = 7;

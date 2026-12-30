@@ -599,6 +599,7 @@ void PageClient::set_window_size(Web::DevicePixelSize size)
 void PageClient::compositor_process_lost()
 {
     page().did_lose_compositor();
+    page().lose_canvas_contents();
     page().notify_all_webgl_contexts_lost();
     page().detach_all_media_element_video_sinks_after_compositor_lost();
 
@@ -609,23 +610,11 @@ void PageClient::compositor_process_lost()
     request_rendering_opportunity_if_needed();
 }
 
-void PageClient::compositor_process_reconnected(bool replaced_another_connection)
+void PageClient::compositor_process_reconnected()
 {
-    // Drop canvas commands recorded for the previous Compositor process: the
-    // new process allocates canvas ids from scratch, so flushing stale
-    // segments could target the wrong canvas. Without a previous process, every
-    // canvas with backing storage has it in this one.
-    if (replaced_another_connection) {
-        if (auto* compositor_host = m_owner.compositor_host())
-            compositor_host->discard_canvas_2d_stream();
-    }
-
     for (auto const& navigable : page().local_roots())
         navigable->repaint_after_compositor_process_reconnect();
-    if (replaced_another_connection)
-        page().notify_all_canvas_elements_of_lost_backing_storage();
-    else
-        page().restore_lost_webgl_contexts();
+    page().announce_lost_canvas_contents();
     page().prepare_canvas_contexts_for_compositing();
     page().restore_all_media_element_video_sinks();
     m_compositor_rendering_opportunity_outstanding = false;
@@ -1687,7 +1676,10 @@ static void exit_after_losing_test_connection(StringView message)
 
 String PageClient::page_did_make_request_for_testing(StringView action, ReadonlySpan<String> arguments)
 {
-    if (action == "disconnect-compositor"sv) {
+    if (action == "take-pictures-of-canvases"sv) {
+        Web::Page::take_pictures_of_canvases();
+        WebWorker::post_to_worker_threads(Web::Page::take_pictures_of_canvases);
+    } else if (action == "disconnect-compositor"sv) {
         client().disconnect_compositor_for_testing();
     } else if (action == "set-browser-zoom"sv) {
         auto factor = arguments[0].to_number<double>().value();

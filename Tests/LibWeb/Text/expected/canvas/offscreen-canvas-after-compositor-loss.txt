@@ -1,0 +1,2 @@
+main contextlost contextrestored 255,0,0,255
+worker contextlost contextrestored 255,0,0,255
