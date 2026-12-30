@@ -444,6 +444,10 @@ struct Database {
     version: u64,
     object_stores: Vec<ObjectStore>,
 
+    // When a change of the database was last committed, in milliseconds since the epoch. No two commits have the same
+    // time, so that a page which comes back from a file can tell whether the database is the one it knew.
+    last_write: u64,
+
     next_id: u64,
 
     connections: Vec<ConnectionId>,
@@ -468,6 +472,7 @@ impl Database {
             name,
             version: 0,
             object_stores: Vec::new(),
+            last_write: 0,
             next_id: 1,
             connections: Vec::new(),
             transactions: Vec::new(),
@@ -621,6 +626,7 @@ pub struct Backend {
     unavailable: HashSet<String>,
     limits: Limits,
     written: HashMap<String, u64>,
+    latest_write: u64,
     clearing: Option<String>,
 }
 
@@ -1075,6 +1081,21 @@ impl Backend {
         }
     }
 
+    /// The time that the next write of the database gets, which is later than that of any before it.
+    fn time_of_next_write(&self, storage_key: &str, name: &Name) -> u64 {
+        let last_write = self
+            .database(storage_key, name)
+            .map_or(0, |database| database.last_write);
+        now().max(last_write.max(self.latest_write) + 1)
+    }
+
+    fn note_write(&mut self, storage_key: &str, name: &Name, last_write: u64) {
+        self.latest_write = last_write;
+        if let Some(database) = self.database_mut(storage_key, name) {
+            database.last_write = last_write;
+        }
+    }
+
     fn database(&self, storage_key: &str, name: &Name) -> Option<&Database> {
         self.databases
             .get(storage_key)
@@ -1265,20 +1286,7 @@ impl Backend {
 
                 // 8. Let connection be a new connection to db.
                 // NB: The agent sets connection's version in step 9.
-                self.next_connection_id = connection;
-                self.connections.insert(
-                    connection,
-                    Connection {
-                        client,
-                        storage_key: key.0.clone(),
-                        database: name.clone(),
-                        close_pending: false,
-                    },
-                );
-                self.database_mut(&key.0, &name)
-                    .expect("the database exists")
-                    .connections
-                    .push(connection);
+                self.connect(connection, client, key);
 
                 // 10. If db's version is less than version, then:
                 if current_version < version {
@@ -1357,6 +1365,59 @@ impl Backend {
                 self.check_version_change_events(key)
             }
         }
+    }
+
+    /// A new connection of the client to the database, which exists.
+    fn connect(&mut self, connection: ConnectionId, client: ClientId, key: &(String, Name)) {
+        self.next_connection_id = connection;
+        self.connections.insert(
+            connection,
+            Connection {
+                client,
+                storage_key: key.0.clone(),
+                database: key.1.clone(),
+                close_pending: false,
+            },
+        );
+        self.database_mut(&key.0, &key.1)
+            .expect("the database exists")
+            .connections
+            .push(connection);
+    }
+
+    /// Opens the database for a page that comes back from a file with an open connection to it, or says why the
+    /// database is not the one that the page knew.
+    fn open_again(
+        &mut self,
+        client: ClientId,
+        storage_key: &str,
+        name: &Name,
+        version: u64,
+        last_write: u64,
+    ) -> Result<(ConnectionId, DatabaseMetadata), &'static str> {
+        let key = (storage_key.to_owned(), name.clone());
+        if self.unavailable.contains(storage_key) || self.unreadable.contains(&key) {
+            return Err("cannot be read");
+        }
+        // NB: A connection must not slip in between the versionchange events and the end of an upgrade or a deletion.
+        let is_changing_version = self
+            .queue(&key)
+            .and_then(|queue| queue.front())
+            .is_some_and(|entry| !matches!(entry.stage, Stage::Queued | Stage::WaitingForOpenHandled));
+        if is_changing_version {
+            return Err("is being upgraded or deleted");
+        }
+        let database = self.database(storage_key, name).ok_or("is gone")?;
+        if database.version != version {
+            return Err("has another version");
+        }
+        if database.last_write != last_write {
+            return Err("was written since");
+        }
+        let metadata = database.metadata();
+        let connection = self.next_connection_id.checked_add(1).ok_or("cannot be reached")?;
+        self.connect(connection, client, &key);
+        Ok((connection, metadata))
     }
 
     fn begin_version_change(
@@ -1885,7 +1946,8 @@ impl Backend {
         // 2.4. If an error occurs while writing the changes to the database, then run abort a transaction with
         //      transaction and an appropriate type for the error, for example a QuotaExceededError or an "UnknownError"
         //      DOMException, and terminate these steps.
-        if !self.persist_commit(&transaction) {
+        let last_write = self.time_of_next_write(&transaction.storage_key, &transaction.database);
+        if !self.persist_commit(&transaction, last_write) {
             self.transactions.insert((client, id), transaction);
             self.abort_transaction(
                 client,
@@ -1896,6 +1958,7 @@ impl Backend {
         }
         if transaction.snapshot.is_some() || !transaction.undo.is_empty() {
             self.mark_written(&transaction.storage_key);
+            self.note_write(&transaction.storage_key, &transaction.database, last_write);
         }
         // NB: The agent queues and runs the completion task in step 2.5.
         self.events

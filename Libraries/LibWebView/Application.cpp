@@ -3205,10 +3205,12 @@ ErrorOr<void> Application::launch_services()
             m_default_session->storage_jar = StorageJar::create();
 
         // Backends sharing a profile would overwrite each other's records; potentially shared profiles use memory only.
-        if (indexed_db_outcome == Database::MigrationOutcome::Success && !might_share_profile)
+        // NB: Tests of page snapshots have a browser take over the profile of an earlier one, and say so.
+        auto keeps_site_data = !might_share_profile || getenv("LADYBIRD_KEEP_SITE_DATA");
+        if (indexed_db_outcome == Database::MigrationOutcome::Success && keeps_site_data)
             m_default_session->indexed_db_store = TRY(IndexedDBStore::create(database));
 
-        if (service_workers_outcome == Database::MigrationOutcome::Success && !might_share_profile) {
+        if (service_workers_outcome == Database::MigrationOutcome::Success && keeps_site_data) {
             auto service_worker_directory = LexicalPath::join(profile().paths().data, "ServiceWorkers"sv).string();
             m_default_session->service_worker_store = TRY(ServiceWorkerStore::create(database, service_worker_directory));
             m_default_session->service_worker_cache_store = TRY(ServiceWorkerCacheStore::create(database, service_worker_directory));

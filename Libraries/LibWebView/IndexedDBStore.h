@@ -42,7 +42,7 @@ public:
     virtual void delete_record(u64 store, ReadonlyBytes key) override;
     virtual void delete_store(u64 store) override;
     virtual void delete_database() override;
-    virtual bool end_write(bool durable) override;
+    virtual bool end_write(u64 last_write, bool durable) override;
     virtual bool delete_storage_key(StringView storage_key) override;
 
     ErrorOr<Vector<String>> storage_keys_written_since(UnixDateTime) const;

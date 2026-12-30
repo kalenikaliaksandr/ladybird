@@ -62,6 +62,7 @@ pub struct IndexedDbPersistenceCallbacks {
             name_length: usize,
             metadata: *const u8,
             metadata_length: usize,
+            last_write: u64,
         ),
         on_record: unsafe extern "C" fn(
             sink: *mut c_void,
@@ -113,7 +114,7 @@ pub struct IndexedDbPersistenceCallbacks {
     pub delete_store: unsafe extern "C" fn(context: *mut c_void, store: u64),
     pub delete_database: unsafe extern "C" fn(context: *mut c_void),
     /// Applies the changes since `begin_write`, all or none, and returns whether it did.
-    pub end_write: unsafe extern "C" fn(context: *mut c_void, durable: bool) -> bool,
+    pub end_write: unsafe extern "C" fn(context: *mut c_void, last_write: u64, durable: bool) -> bool,
     /// Deletes every database of the key, or none if the deletion fails.
     pub delete_storage_key: unsafe extern "C" fn(context: *mut c_void, storage_key: *const u8, length: usize) -> bool,
 }
@@ -131,6 +132,7 @@ unsafe extern "C" fn sink_database(
     name_length: usize,
     metadata: *const u8,
     metadata_length: usize,
+    last_write: u64,
 ) {
     // SAFETY: The sink is the one load() lent, and the bytes are lent for the call.
     unsafe {
@@ -138,6 +140,7 @@ unsafe extern "C" fn sink_database(
         (sink.on_database)(
             ak::slice_from_raw_parts(name, name_length),
             ak::slice_from_raw_parts(metadata, metadata_length),
+            last_write,
         );
     }
 }
@@ -228,7 +231,14 @@ impl Persistence for CallbackPersistence {
         unsafe { (self.0.delete_storage_key)(self.0.context, storage_key.as_ptr(), storage_key.len()) }
     }
 
-    fn write(&mut self, storage_key: &str, database: &[u8], writes: Vec<Write>, durable: bool) -> bool {
+    fn write(
+        &mut self,
+        storage_key: &str,
+        database: &[u8],
+        writes: Vec<Write>,
+        last_write: u64,
+        durable: bool,
+    ) -> bool {
         let callbacks = &self.0;
         let context = callbacks.context;
         // SAFETY: The context is the caller's, and every slice is live for its call.
@@ -265,7 +275,7 @@ impl Persistence for CallbackPersistence {
                     Write::DeleteDatabase => (callbacks.delete_database)(context),
                 }
             }
-            (callbacks.end_write)(context, durable)
+            (callbacks.end_write)(context, last_write, durable)
         }
     }
 }

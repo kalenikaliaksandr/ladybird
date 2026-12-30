@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm};
+use libjs_rust::api::{DeferGc, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
@@ -31,6 +31,8 @@ use crate::indexed_db::internal::mutation_log::{MutationLog, MutationLogRef};
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::internal::request_list::RequestList;
 use crate::indexed_db::remote;
+use crate::snapshot::databases::SavedException;
+use crate::snapshot::prelude::*;
 use crate::webidl::dom_exception::AnyDOMException;
 use libwebcommon_rust::indexed_db::backend::{Mode, Request};
 
@@ -112,7 +114,10 @@ pub(crate) struct IDBTransaction {
 impl Wrappable for IDBTransaction {
     fn created(this: Ref<Self>, vm: &Vm) {
         this.event_target.set_owner(this);
-        this.connection.add_transaction(vm, this);
+        // NB: One of a page that comes back from a file is finished.
+        if this.state.get() != TransactionState::Finished {
+            this.connection.add_transaction(vm, this);
+        }
     }
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -524,5 +529,111 @@ impl IDBTransaction {
         // but there must be only one object store handle associated with a particular object store
         // within a transaction.
         Ok(Self::get_or_create_object_store_handle(*this, cx.vm(), store))
+    }
+}
+
+named_values!(IDBTransactionMode {
+    IDBTransactionMode::Readonly => "readonly",
+    IDBTransactionMode::Readwrite => "readwrite",
+    IDBTransactionMode::Versionchange => "versionchange",
+});
+named_values!(IDBTransactionDurability {
+    IDBTransactionDurability::Default => "default",
+    IDBTransactionDurability::Strict => "strict",
+    IDBTransactionDurability::Relaxed => "relaxed",
+});
+
+/// A transaction that is finished, https://w3c.github.io/IndexedDB/#transaction-construct
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedIDBTransaction {
+    #[snapshot("connection")]
+    connection: Ref<IDBDatabase>,
+    #[gc(untraced = "it holds no GC cells")]
+    #[snapshot("mode")]
+    mode: IDBTransactionMode,
+    #[gc(untraced = "it holds no GC cells")]
+    #[snapshot("durability hint")]
+    durability: IDBTransactionDurability,
+    #[snapshot("error")]
+    error: Option<SavedException>,
+    #[snapshot("aborted")]
+    aborted: bool,
+    #[snapshot("scope")]
+    scope: Vec<ObjectStoreRef>,
+    #[snapshot("object store handles")]
+    object_store_handles: Vec<(ObjectStoreRef, Ref<IDBObjectStore>)>,
+    #[snapshot("index handles")]
+    index_handles: Vec<Ref<IDBIndex>>,
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+}
+
+impl SavedInterface for IDBTransaction {
+    type Saved = SavedIDBTransaction;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            connection,
+            mode,
+            durability,
+            state,
+            error,
+            associated_request,
+            aborted,
+            scope,
+            // NB: What follows only means something until the transaction is finished.
+            request_list: _,
+            cleanup_event_loop: _,
+            object_store_handles,
+            index_handles,
+            store_mutation_logs: _,
+            original_version: _,
+            commit_confirmed: _,
+            remote_client: _,
+            remote_id: _,
+        } = self;
+        if state.get() != TransactionState::Finished || associated_request.get().is_some() {
+            writer.refuse("a transaction of IndexedDB that is under way");
+        }
+        SavedIDBTransaction {
+            connection: *connection,
+            mode: *mode,
+            durability: *durability,
+            error: error.borrow().clone().map(SavedException::from),
+            aborted: aborted.get(),
+            scope: scope.borrow().clone(),
+            object_store_handles: object_store_handles.borrow().clone(),
+            index_handles: index_handles.borrow().clone(),
+            event_target: event_target.clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            connection: saved.connection,
+            mode: saved.mode,
+            durability: saved.durability,
+            state: Cell::new(TransactionState::Finished),
+            error: GcRefCell::new(saved.error.map(AnyDOMException::from)),
+            associated_request: RecordedCell::new(None),
+            aborted: Cell::new(saved.aborted),
+            scope: GcRefCell::new(saved.scope),
+            request_list: DeferGc::scope(loader.vm(), RequestList::new),
+            cleanup_event_loop: GcRefCell::new(None),
+            object_store_handles: GcRefCell::new(saved.object_store_handles),
+            index_handles: GcRefCell::new(saved.index_handles),
+            store_mutation_logs: GcRefCell::new(Vec::new()),
+            original_version: Cell::new(0),
+            commit_confirmed: Cell::new(false),
+            remote_client: Cell::new(0),
+            remote_id: Cell::new(0),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The connection has only those that are not finished.
+        Ok(())
     }
 }

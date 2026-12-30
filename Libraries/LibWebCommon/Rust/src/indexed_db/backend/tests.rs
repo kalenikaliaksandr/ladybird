@@ -1238,6 +1238,7 @@ type RecordRow = (String, Vec<u8>, u64, Vec<u8>);
 #[derive(Default)]
 struct Rows {
     databases: std::collections::BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    last_writes: std::collections::BTreeMap<(String, Vec<u8>), u64>,
     records: std::collections::BTreeMap<RecordRow, (Vec<u8>, Vec<u8>)>,
 }
 
@@ -1265,8 +1266,15 @@ impl persistence::Persistence for FlakyPersistence {
         self.1.read_value(storage_key, database, store, key)
     }
 
-    fn write(&mut self, storage_key: &str, database: &[u8], writes: Vec<persistence::Write>, durable: bool) -> bool {
-        self.1.write(storage_key, database, writes, durable)
+    fn write(
+        &mut self,
+        storage_key: &str,
+        database: &[u8],
+        writes: Vec<persistence::Write>,
+        last_write: u64,
+        durable: bool,
+    ) -> bool {
+        self.1.write(storage_key, database, writes, last_write, durable)
     }
 
     fn delete_storage_key(&mut self, storage_key: &str) -> bool {
@@ -1293,7 +1301,7 @@ impl persistence::Persistence for FailingPersistence {
         false
     }
 
-    fn write(&mut self, _: &str, _: &[u8], _: Vec<persistence::Write>, _: bool) -> bool {
+    fn write(&mut self, _: &str, _: &[u8], _: Vec<persistence::Write>, _: u64, _: bool) -> bool {
         false
     }
 }
@@ -1309,7 +1317,8 @@ impl persistence::Persistence for FakePersistence {
         let rows = self.0.borrow();
         for ((key, name), metadata) in &rows.databases {
             if key == storage_key {
-                on_database(name, metadata);
+                let last_write = rows.last_writes.get(&(key.clone(), name.clone())).copied();
+                on_database(name, metadata, last_write.unwrap_or(0));
             }
         }
         for ((key, database, store, record_key), (value, index_keys)) in &rows.records {
@@ -1333,12 +1342,22 @@ impl persistence::Persistence for FakePersistence {
     fn delete_storage_key(&mut self, storage_key: &str) -> bool {
         let mut rows = self.0.borrow_mut();
         rows.databases.retain(|(key, _), _| key != storage_key);
+        rows.last_writes.retain(|(key, _), _| key != storage_key);
         rows.records.retain(|(key, ..), _| key != storage_key);
         true
     }
 
-    fn write(&mut self, storage_key: &str, database: &[u8], writes: Vec<persistence::Write>, _: bool) -> bool {
+    fn write(
+        &mut self,
+        storage_key: &str,
+        database: &[u8],
+        writes: Vec<persistence::Write>,
+        last_write: u64,
+        _: bool,
+    ) -> bool {
         let mut rows = self.0.borrow_mut();
+        rows.last_writes
+            .insert((storage_key.to_owned(), database.to_vec()), last_write);
         let of_database = |entry: &RecordRow| entry.0 == storage_key && entry.1 == database;
         for write in writes {
             match write {

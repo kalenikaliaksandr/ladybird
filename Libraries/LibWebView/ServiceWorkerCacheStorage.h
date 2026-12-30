@@ -53,6 +53,10 @@ public:
 
     // Runs the steps for the client, which is of the partition.
     Web::ServiceWorker::CacheStorageResult perform(ServiceWorkerPartition const&, Web::HTML::EnvironmentId const& client, Web::ServiceWorker::CacheStorageRequest const&);
+    // https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map
+    using NameToCacheMap = OrderedHashMap<Utf16String, Web::ServiceWorker::CacheId>;
+    NameToCacheMap const& name_to_cache_map(ServiceWorkerPartition const& partition) { return name_to_cache_map_of(partition); }
+
     Vector<Web::ServiceWorker::CacheId> cache_objects_of(Web::HTML::EnvironmentId const&) const;
     ErrorOr<void> take_back_client(ServiceWorkerPartition const&, Web::HTML::EnvironmentId const&, ReadonlySpan<Web::ServiceWorker::CacheId>);
     void client_was_discarded(Web::HTML::EnvironmentId const& client);
@@ -81,9 +85,6 @@ private:
     };
 
     using RequestResponseList = Vector<Item>;
-
-    // https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map
-    using NameToCacheMap = OrderedHashMap<Utf16String, Web::ServiceWorker::CacheId>;
 
     // A client, and how many of its Cache objects represent a request response list.
     struct ClientWithCacheObjects {

@@ -16,7 +16,8 @@ use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
-use crate::indexed_db::idb_request::{IDBRequest, IDBRequestSource};
+use crate::indexed_db::idb_request::{IDBRequest, IDBRequestSource, SavedIDBRequest};
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/IndexedDB/#idbopendbrequest
 #[derive(Trace)]
@@ -49,5 +50,25 @@ impl IDBOpenDBRequest {
         allocate(vm, |_| IDBOpenDBRequest {
             request: IDBRequest::new(IDBRequestSource::Empty),
         })
+    }
+}
+
+impl SavedInterface for IDBOpenDBRequest {
+    type Saved = SavedIDBRequest;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self { request } = self;
+        request.to_saved(writer)
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            request: IDBRequest::from_saved(saved, loader)?,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: What it is of refers to it.
+        Ok(())
     }
 }

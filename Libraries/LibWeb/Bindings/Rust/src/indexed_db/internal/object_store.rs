@@ -20,6 +20,7 @@ use crate::indexed_db::internal::algorithms::KeyPath;
 use crate::indexed_db::internal::database::{Database, DatabaseRef};
 use crate::indexed_db::internal::index::IndexRef;
 use crate::indexed_db::internal::mutation_log::MutationLogRef;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/IndexedDB/#object-store-construct
 #[derive(Trace)]
@@ -171,5 +172,66 @@ impl ObjectStore {
 
     pub(crate) fn set_mutation_log(&self, log: Option<MutationLogRef>) {
         self.mutation_log.set(log);
+    }
+}
+
+/// https://w3c.github.io/IndexedDB/#object-store-construct
+#[derive(Snapshot, Trace)]
+struct SavedObjectStore {
+    #[snapshot("database")]
+    database: DatabaseRef,
+    #[snapshot("indexes")]
+    indexes: Vec<(Utf16String, IndexRef)>,
+    #[snapshot("name")]
+    name: Utf16String,
+    #[gc(untraced = "it holds no GC cells")]
+    #[snapshot("key path")]
+    key_path: Option<KeyPath>,
+    #[snapshot("has a key generator")]
+    auto_increment: bool,
+    #[snapshot("deleted")]
+    deleted: bool,
+}
+
+impl SnapshotField for ObjectStore {
+    fn wire() -> Wire {
+        SavedObjectStore::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self {
+            database,
+            indexes,
+            name,
+            key_path,
+            auto_increment,
+            deleted,
+            mutation_log,
+        } = self;
+        if mutation_log.get().is_some() {
+            writer.refuse("a transaction of IndexedDB that is under way");
+        }
+        let saved = SavedObjectStore {
+            database: *database,
+            indexes: indexes.borrow().clone(),
+            name: name.borrow().clone(),
+            key_path: key_path.clone(),
+            auto_increment: *auto_increment,
+            deleted: deleted.get(),
+        };
+        saved.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let saved = SavedObjectStore::read(loader, wire)?;
+        Ok(Self {
+            database: saved.database,
+            indexes: GcRefCell::new(saved.indexes),
+            name: RefCell::new(saved.name),
+            key_path: saved.key_path,
+            auto_increment: saved.auto_increment,
+            deleted: Cell::new(saved.deleted),
+            mutation_log: RecordedCell::new(None),
+        })
     }
 }

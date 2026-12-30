@@ -29,6 +29,7 @@ use crate::indexed_db::internal::database::{Database, DatabaseRef};
 use crate::indexed_db::internal::function::{Function, call_function};
 use crate::indexed_db::internal::object_store::{ObjectStore, ObjectStoreRef};
 use crate::indexed_db::remote;
+use crate::snapshot::prelude::*;
 use libwebcommon_rust::indexed_db::backend::Operation as BackendOperation;
 
 /// The enumeration IDBTransactionDurability of IndexedDB/IDBDatabase.idl.
@@ -521,5 +522,103 @@ impl IDBDatabase {
         if !transaction.is_readonly() {
             transaction.set_up_mutation_logs(vm);
         }
+    }
+}
+
+/// https://w3c.github.io/IndexedDB/#database-connection
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedIDBDatabase {
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("version")]
+    version: u64,
+    #[snapshot("object store set")]
+    object_store_set: Vec<ObjectStoreRef>,
+    #[snapshot("connected database")]
+    associated_database: DatabaseRef,
+    /// When a change of the database was last committed, in milliseconds since the epoch. None if the connection is
+    /// closed.
+    #[snapshot("last write of the database that the connection is open to")]
+    last_write: Option<u64>,
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+}
+
+impl SavedInterface for IDBDatabase {
+    type Saved = SavedIDBDatabase;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            pending_transaction_waits,
+            version,
+            name,
+            close_pending,
+            state,
+            object_store_set,
+            associated_database,
+            realm,
+            transactions,
+            // NB: The numbers of the connection in the backend, which gives a loaded one new ones.
+            remote_client: _,
+            remote_id: _,
+        } = self;
+        if *realm != writer.realm() {
+            writer.refuse("a connection to a database of another document");
+        }
+        let is_open = state.get() == ConnectionState::Open;
+        if !transactions.borrow().is_empty()
+            || !pending_transaction_waits.borrow().is_empty()
+            || (is_open && close_pending.get())
+        {
+            writer.refuse("a transaction of IndexedDB that is under way");
+        }
+        // NB: This waits for the browser, so it is not done again while the writer only looks for a way.
+        let asks = is_open && !writer.is_searching();
+        let last_write = asks.then(|| remote::last_write_of(self, name)).flatten();
+        if asks && last_write.is_none() {
+            writer.refuse("a connection to a database that the browser does not have");
+        }
+        SavedIDBDatabase {
+            name: name.clone(),
+            version: version.get(),
+            object_store_set: object_store_set.borrow().clone(),
+            associated_database: *associated_database,
+            last_write,
+            event_target: event_target.clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let connection = saved
+            .last_write
+            .map(|last_write| remote::open_again(loader, &saved.name, saved.version, last_write))
+            .transpose()?;
+        let (remote_client, remote_id) = connection.unwrap_or((0, 0));
+        let state = match connection {
+            Some(_) => ConnectionState::Open,
+            None => ConnectionState::Closed,
+        };
+        Ok(Self {
+            event_target: saved.event_target,
+            pending_transaction_waits: GcRefCell::new(Vec::new()),
+            version: Cell::new(saved.version),
+            name: saved.name,
+            close_pending: Cell::new(connection.is_none()),
+            state: Cell::new(state),
+            object_store_set: GcRefCell::new(saved.object_store_set),
+            associated_database: saved.associated_database,
+            realm: loader.realm(),
+            transactions: GcRefCell::new(Vec::new()),
+            remote_client: Cell::new(remote_client),
+            remote_id: Cell::new(remote_id),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        if this.state() == ConnectionState::Open {
+            remote::connected_again(loader.vm(), this);
+        }
+        Ok(())
     }
 }

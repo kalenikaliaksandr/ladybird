@@ -1369,6 +1369,24 @@ Optional<u64> WebContentPage::connect_to_indexed_db(Web::HTML::EnvironmentId con
 
 Messages::WebContentClient::ConnectToStorageAreaResponse WebContentPage::connect_to_storage_area(Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id)
 {
+    // The caches are not in a storage jar. A page that comes back from a file asks for the map with their names.
+    if (storage_endpoint == Web::StorageAPI::StorageEndpointType::Caches) {
+        auto settings = hosted_environment(environment_id);
+        if (!settings.has_value())
+            return { {}, {}, {}, 0 };
+        ServiceWorkerClientEnvironment client_environment {
+            .connection = ServiceWorkerClientConnection { client() },
+            .settings = *settings,
+        };
+        Vector<Utf16String> names;
+        Vector<Utf16String> caches;
+        for (auto const& [name, cache] : client().session().service_worker_registry->name_to_cache_map(client_environment)) {
+            names.append(name);
+            caches.append(Utf16String::number(cache));
+        }
+        return { {}, move(names), move(caches), 0 };
+    }
+
     auto canonical_key = canonical_storage_key(environment_id);
     auto* storage_jar = this->storage_jar(storage_endpoint);
     if (!canonical_key.has_value() || !storage_jar)

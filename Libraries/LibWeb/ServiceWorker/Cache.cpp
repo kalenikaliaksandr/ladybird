@@ -46,6 +46,7 @@ void web_service_worker_cache_storage_match(HTML::EnvironmentSettingsObject* set
 void web_service_worker_cache_query(HTML::EnvironmentSettingsObject* settings, GC::Cell& callback, u64 cache_id, u8 kind, Request*, bool ignore_search, bool ignore_method, bool ignore_vary);
 void web_service_worker_cache_batch(HTML::EnvironmentSettingsObject* settings, GC::Cell& callback, u64 cache_id, FfiCacheBatchOperation const* operations, size_t operation_count);
 void web_service_worker_cache_object_was_collected(u64 object_id);
+u64 web_service_worker_cache_object_was_loaded(HTML::EnvironmentSettingsObject* settings, u64 cache_id, u16 const* cache_name, size_t cache_name_length);
 
 // Defined in Bindings/Rust/src/service_worker/cache.rs.
 void web_rust_service_worker_cache_operation_failed(GC::Cell& callback, u8 error);
@@ -114,6 +115,23 @@ void web_service_worker_cache_object_was_collected(u64 object_id)
     objects.collected.append(object.release_value());
     if (!exchange(objects.is_telling_the_hub, true))
         Core::deferred_invoke([] { tell_the_hub_of_collected_cache_objects(); });
+}
+
+// The page of the settings object came back from a file with a Cache object for the request response list, which the name
+// to cache map has under the name.
+u64 web_service_worker_cache_object_was_loaded(HTML::EnvironmentSettingsObject* settings, u64 cache_id, u16 const* cache_name, size_t cache_name_length)
+{
+    auto& objects = cache_objects();
+    auto object_id = ++objects.next_object_id;
+    objects.live.set(object_id, { settings->id(), cache_id });
+
+    // The Hub counts the objects that each client has for a list.
+    CacheStorageRequest request { CacheStorageNameRequest {
+        .operation = CacheStorageNameOperation::Open,
+        .cache_name = Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(cache_name), cache_name_length }),
+    } };
+    (void)settings->page().client().page_did_request_cache_storage_operation(settings->id(), request, [](auto) { });
+    return object_id;
 }
 
 static CacheQueryParameters query_parameters(bool ignore_search, bool ignore_method, bool ignore_vary)

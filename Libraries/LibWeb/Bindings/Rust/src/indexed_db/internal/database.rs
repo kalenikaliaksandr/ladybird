@@ -15,20 +15,26 @@ use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell,
 use crate::bindings::interface::Ref;
 use crate::indexed_db::idb_transaction::IDBTransaction;
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/IndexedDB/#database-construct
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct Database {
     // A database has a name which identifies it within a specific storage key.
+    #[snapshot("name")]
     name: Utf16String,
 
     // A database has a version. When a database is first created, its version is 0 (zero).
+    #[snapshot("version")]
     version: Cell<u64>,
 
     // A database has at most one associated upgrade transaction, which is either null or an upgrade transaction, and is initially null.
+    // NB: A transaction that is still to finish refuses to be in a page snapshot.
+    #[snapshot("upgrade transaction")]
     upgrade_transaction: RecordedCell<Option<Ref<IDBTransaction>>>,
 
     // A database has zero or more object stores which hold the data stored in the database.
+    #[snapshot("object stores")]
     object_stores: GcRefCell<Vec<ObjectStoreRef>>,
 }
 

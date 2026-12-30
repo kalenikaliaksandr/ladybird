@@ -31,7 +31,8 @@ class WEBCOMMON_API BackendPersistence {
 public:
     virtual ~BackendPersistence() = default;
 
-    using OnDatabase = Function<void(ReadonlyBytes name, ReadonlyBytes metadata)>;
+    // The last write of a database is the one that end_write() got last for it, or 0.
+    using OnDatabase = Function<void(ReadonlyBytes name, ReadonlyBytes metadata, u64 last_write)>;
     // A record has no value here if it is larger than what load() was asked for, only its length.
     using OnRecord = Function<void(ReadonlyBytes database, u64 store, ReadonlyBytes key, Optional<ReadonlyBytes> value, size_t value_length, ReadonlyBytes index_keys)>;
     // Returns whether every row could be read; none is handed over if not.
@@ -47,8 +48,9 @@ public:
     virtual void delete_store(u64 store) = 0;
     virtual void delete_database() = 0;
     // Returns whether the changes were made.
-    // A durable write returns only once its changes have reached the disk.
-    virtual bool end_write(bool durable) = 0;
+    // A durable write returns only once its changes have reached the disk. The last write is the time of this one, in
+    // milliseconds since the epoch.
+    virtual bool end_write(u64 last_write, bool durable) = 0;
 
     // Delete all databases and records of the storage key in a single transaction.
     virtual bool delete_storage_key(StringView storage_key) = 0;

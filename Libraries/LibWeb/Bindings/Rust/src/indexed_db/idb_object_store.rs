@@ -38,6 +38,7 @@ use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::remote;
 use crate::indexed_db::remote::name_from;
 use crate::indexed_db::remote_ops::{backend_key, backend_range, index_keys_of, key_conversion, undefined_conversion};
+use crate::snapshot::prelude::*;
 use libwebcommon_rust::indexed_db::backend::Operation as BackendOperation;
 
 /// The dictionary IDBIndexParameters of IndexedDB/IDBObjectStore.idl.
@@ -806,5 +807,74 @@ pub(crate) fn idb_cursor_result(cx: &BrandedCallContext<'_>, cursor: Option<AnyI
     match cursor {
         None => Value::NULL,
         Some(cursor) => cursor.to_js(cx).must(),
+    }
+}
+
+/// The array of the keyPath getter that script of the page has, if it asked for one.
+pub(crate) fn saved_key_path_array(writer: &Writer<'_>, arrays: &[(Gc<Realm>, StoredValue)]) -> Option<StoredValue> {
+    // NB: The others are of extensions, which make themselves new ones.
+    arrays
+        .iter()
+        .find(|(realm, _)| *realm == writer.realm())
+        .map(|(_, array)| *array)
+}
+
+pub(crate) fn key_path_arrays_of(loader: &Loader<'_>, array: Option<StoredValue>) -> Vec<(Gc<Realm>, StoredValue)> {
+    array.into_iter().map(|array| (loader.realm(), array)).collect()
+}
+
+/// https://w3c.github.io/IndexedDB/#object-store-handle-construct
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedIDBObjectStore {
+    #[snapshot("object store")]
+    store: ObjectStoreRef,
+    #[snapshot("transaction")]
+    transaction: Ref<IDBTransaction>,
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("index set")]
+    indexes: Vec<(Utf16String, IndexRef)>,
+    #[snapshot("keyPath")]
+    key_path_array: Option<StoredValue>,
+    #[snapshot("index handles")]
+    index_handles: Vec<(IndexRef, Ref<IDBIndex>)>,
+}
+
+impl SavedInterface for IDBObjectStore {
+    type Saved = SavedIDBObjectStore;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            store,
+            transaction,
+            name,
+            indexes,
+            key_path_arrays,
+            index_handles,
+        } = self;
+        SavedIDBObjectStore {
+            store: *store,
+            transaction: *transaction,
+            name: name.borrow().clone(),
+            indexes: indexes.borrow().clone(),
+            key_path_array: saved_key_path_array(writer, &key_path_arrays.borrow()),
+            index_handles: index_handles.borrow().clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            store: saved.store,
+            transaction: saved.transaction,
+            name: RefCell::new(saved.name),
+            indexes: GcRefCell::new(saved.indexes),
+            key_path_arrays: GcRefCell::new(key_path_arrays_of(loader, saved.key_path_array)),
+            index_handles: GcRefCell::new(saved.index_handles),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Its transaction has it in its own record.
+        Ok(())
     }
 }

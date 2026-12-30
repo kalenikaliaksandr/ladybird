@@ -51,15 +51,18 @@ use crate::indexed_db::internal::key::{Key, KeyType};
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::remote;
 use crate::indexed_db::remote_ops;
+use crate::snapshot::prelude::*;
 use crate::storage_api::storage_key::StorageKey;
 use crate::webidl::dom_exception::AnyDOMException;
 use libwebcommon_rust::indexed_db::backend::cursor::Source as BackendSource;
 use libwebcommon_rust::indexed_db::backend::{Error as BackendError, Operation as BackendOperation, OperationResult};
 
 /// A key path, https://w3c.github.io/IndexedDB/#key-path-construct: a string or a list of strings.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Snapshot)]
 pub(crate) enum KeyPath {
+    #[snapshot("string")]
     String(Utf16String),
+    #[snapshot("list of strings")]
     Sequence(Vec<Utf16String>),
 }
 

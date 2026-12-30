@@ -37,6 +37,8 @@ use crate::indexed_db::remote::name_from;
 use crate::indexed_db::remote_ops::{
     backend_key, cursor_conversion, index_keys_of, key_conversion, undefined_conversion,
 };
+use crate::snapshot::databases::SavedKey;
+use crate::snapshot::prelude::*;
 use libwebcommon_rust::indexed_db::backend::Operation as BackendOperation;
 use libwebcommon_rust::indexed_db::key_range::KeyRange;
 
@@ -56,9 +58,11 @@ pub(crate) enum IDBObjectStoreOrIDBIndex {
 }
 
 /// The source handle of a cursor: the index handle or the object store handle that opened it.
-#[derive(Clone, Copy, PartialEq, Trace)]
+#[derive(Clone, Copy, PartialEq, Snapshot, Trace)]
 pub(crate) enum CursorSourceHandle {
+    #[snapshot("object store handle")]
     ObjectStore(Ref<IDBObjectStore>),
+    #[snapshot("index handle")]
     Index(Ref<IDBIndex>),
 }
 
@@ -879,9 +883,11 @@ impl IDBCursor {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Trace)]
+#[derive(Clone, Copy, PartialEq, Snapshot, Trace)]
 pub(crate) enum AnyIDBCursor {
+    #[snapshot("IDBCursor")]
     IDBCursor(Ref<IDBCursor>),
+    #[snapshot("IDBCursorWithValue")]
     IDBCursorWithValue(Ref<IDBCursorWithValue>),
 }
 
@@ -905,5 +911,148 @@ impl ToJs for AnyIDBCursor {
             Self::IDBCursor(cursor) => cursor.to_js(cx),
             Self::IDBCursorWithValue(cursor) => cursor.to_js(cx),
         }
+    }
+}
+
+named_values!(IDBCursorDirection {
+    IDBCursorDirection::Next => "next",
+    IDBCursorDirection::Nextunique => "nextunique",
+    IDBCursorDirection::Prev => "prev",
+    IDBCursorDirection::Prevunique => "prevunique",
+});
+
+/// A cursor of a transaction that is finished, https://w3c.github.io/IndexedDB/#cursor-construct
+#[derive(Snapshot)]
+pub(crate) struct SavedIDBCursor {
+    #[snapshot("key")]
+    key: Option<SavedKey>,
+    #[snapshot("value")]
+    value: Option<StoredValue>,
+    #[snapshot("position")]
+    position: Option<SavedKey>,
+    #[snapshot("object store position")]
+    object_store_position: Option<SavedKey>,
+    #[snapshot("direction")]
+    direction: IDBCursorDirection,
+    #[snapshot("got value flag")]
+    got_value: bool,
+    #[snapshot("source handle")]
+    source_handle: CursorSourceHandle,
+    #[snapshot("range")]
+    range: Ref<IDBKeyRange>,
+    #[snapshot("request")]
+    request: Option<Ref<IDBRequest>>,
+    #[snapshot("key only flag")]
+    key_only: bool,
+    #[snapshot("the value that script got for key")]
+    key_value: Option<StoredValue>,
+    #[snapshot("the value that script got for primaryKey")]
+    primary_key_value: Option<StoredValue>,
+}
+
+impl SavedInterface for IDBCursor {
+    type Saved = SavedIDBCursor;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            key,
+            value,
+            position,
+            object_store_position,
+            direction,
+            got_value,
+            source_handle,
+            range,
+            request,
+            key_only,
+            cached_key_value,
+            cached_primary_key_value,
+            this: _,
+            // NB: The backend forgets the cursors of a transaction that is finished.
+            remote_id: _,
+            found,
+            found_value: _,
+        } = self;
+        if found.borrow().is_some() {
+            writer.refuse("a request of IndexedDB that is under way");
+        }
+        let still_valid = |cached: &CachedKeyValue, key: Option<Rc<Key>>| {
+            let is_of_key = cached
+                .key
+                .as_ref()
+                .zip(key)
+                .is_some_and(|(cached, key)| Rc::ptr_eq(cached, &key));
+            is_of_key.then_some(cached.value)
+        };
+        let saved_key = |key: &RefCell<Option<Rc<Key>>>| key.borrow().clone().map(SavedKey);
+        SavedIDBCursor {
+            key: saved_key(key),
+            value: value.get(),
+            position: saved_key(position),
+            object_store_position: saved_key(object_store_position),
+            direction: *direction,
+            got_value: got_value.get(),
+            source_handle: *source_handle,
+            range: *range,
+            request: request.get(),
+            key_only: *key_only,
+            key_value: still_valid(&cached_key_value.borrow(), self.current_key()),
+            primary_key_value: still_valid(&cached_primary_key_value.borrow(), self.effective_key()),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let [key, position, object_store_position] =
+            [saved.key, saved.position, saved.object_store_position].map(|key| key.map(|key| key.0));
+        let effective_key = match saved.source_handle {
+            CursorSourceHandle::ObjectStore(_) => position.clone(),
+            CursorSourceHandle::Index(_) => object_store_position.clone(),
+        };
+        let cached = |key: Option<Rc<Key>>, value: Option<StoredValue>| {
+            GcRefCell::new(CachedKeyValue {
+                key: key.filter(|_| value.is_some()),
+                value: value.unwrap_or(StoredValue::UNDEFINED),
+            })
+        };
+        Ok(Self {
+            cached_key_value: cached(key.clone(), saved.key_value),
+            cached_primary_key_value: cached(effective_key, saved.primary_key_value),
+            key: RefCell::new(key),
+            value: RecordedCell::new(saved.value),
+            position: RefCell::new(position),
+            object_store_position: RefCell::new(object_store_position),
+            direction: saved.direction,
+            got_value: Cell::new(saved.got_value),
+            source_handle: saved.source_handle,
+            range: saved.range,
+            request: RecordedCell::new(saved.request),
+            key_only: saved.key_only,
+            this: RecordedCell::new(None),
+            remote_id: Cell::new(0),
+            found: RefCell::new(None),
+            found_value: RecordedCell::new(None),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.this.set(Some(AnyIDBCursor::IDBCursor(this)));
+        Ok(())
+    }
+}
+
+impl SavedInterface for IDBCursorWithValue {
+    type Saved = SavedIDBCursor;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        IDBCursor::to_saved(self, writer)
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self::new(IDBCursor::from_saved(saved, loader)?))
+    }
+
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        this.this.set(Some(AnyIDBCursor::IDBCursorWithValue(this)));
+        Ok(())
     }
 }

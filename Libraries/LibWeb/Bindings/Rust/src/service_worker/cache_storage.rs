@@ -266,6 +266,7 @@ fn perform_name_operation(
     cache_name: Option<&Utf16String>,
 ) {
     let callback = add_pending_request(vm, promise, kind);
+    callback.cache_name.replace(cache_name.cloned());
     let cache_name = cache_name.map(Utf16String::to_utf16);
     let (cache_name_pointer, cache_name_length) = cache_name.as_ref().map_or((core::ptr::null(), 0), |cache_name| {
         (cache_name.as_ptr(), cache_name.len())

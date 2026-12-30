@@ -16,6 +16,8 @@ use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::indexed_db::internal::algorithms::{convert_a_key_to_a_value, convert_a_value_to_a_key};
 use crate::indexed_db::internal::key::Key;
+use crate::snapshot::databases::SavedKey;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/IndexedDB/#keyrange
 #[derive(Trace)]
@@ -235,4 +237,50 @@ pub(crate) fn key_range_from_value(value: Value) -> Option<Ref<IDBKeyRange>> {
         return None;
     }
     Some(implementation_of(object))
+}
+
+/// https://w3c.github.io/IndexedDB/#keyrange
+#[derive(Snapshot)]
+pub(crate) struct SavedIDBKeyRange {
+    #[snapshot("lower bound")]
+    lower_bound: Option<SavedKey>,
+    #[snapshot("upper bound")]
+    upper_bound: Option<SavedKey>,
+    #[snapshot("lower open flag")]
+    lower_open: bool,
+    #[snapshot("upper open flag")]
+    upper_open: bool,
+}
+
+impl SavedInterface for IDBKeyRange {
+    type Saved = SavedIDBKeyRange;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            lower_bound,
+            upper_bound,
+            lower_open,
+            upper_open,
+        } = self;
+        SavedIDBKeyRange {
+            lower_bound: lower_bound.clone().map(SavedKey),
+            upper_bound: upper_bound.clone().map(SavedKey),
+            lower_open: *lower_open,
+            upper_open: *upper_open,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            lower_bound: saved.lower_bound.map(|key| key.0),
+            upper_bound: saved.upper_bound.map(|key| key.0),
+            lower_open: saved.lower_open,
+            upper_open: saved.upper_open,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Nothing else knows of a new one.
+        Ok(())
+    }
 }

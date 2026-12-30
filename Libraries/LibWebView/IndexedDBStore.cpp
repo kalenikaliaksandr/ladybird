@@ -44,7 +44,7 @@ ErrorOr<NonnullOwnPtr<IndexedDBStore>> IndexedDBStore::create(Database::Database
 {
     Statements statements {};
 
-    statements.select_databases = TRY(database.prepare_statement("SELECT name, metadata FROM IndexedDBDatabases WHERE storage_key = ?;"sv));
+    statements.select_databases = TRY(database.prepare_statement("SELECT name, metadata, last_write FROM IndexedDBDatabases WHERE storage_key = ?;"sv));
     statements.select_records = TRY(database.prepare_statement("SELECT database_name, store, key, OCTET_LENGTH(value), CASE WHEN OCTET_LENGTH(value) <= ? THEN value END, index_keys FROM IndexedDBRecords WHERE storage_key = ?;"sv));
     statements.select_value = TRY(database.prepare_statement("SELECT value FROM IndexedDBRecords WHERE storage_key = ? AND database_name = ? AND store = ? AND key = ?;"sv));
     // Keep last_write when updating the metadata. A write after a clock rollback
@@ -88,6 +88,7 @@ bool IndexedDBStore::load(StringView storage_key_view, size_t largest_value, OnD
     struct DatabaseRow {
         ByteBuffer name;
         ByteBuffer metadata;
+        u64 last_write { 0 };
     };
     struct RecordRow {
         ByteBuffer database;
@@ -106,7 +107,11 @@ bool IndexedDBStore::load(StringView storage_key_view, size_t largest_value, OnD
         TRY(m_database->try_execute_statement(
             m_statements.select_databases,
             [&](auto statement_id) -> ErrorOr<void> {
-                databases.append({ m_database->result_column<ByteBuffer>(statement_id, 0), m_database->result_column<ByteBuffer>(statement_id, 1) });
+                databases.append({
+                    m_database->result_column<ByteBuffer>(statement_id, 0),
+                    m_database->result_column<ByteBuffer>(statement_id, 1),
+                    static_cast<u64>(max<i64>(m_database->result_column<i64>(statement_id, 2), 0)),
+                });
                 return {};
             },
             storage_key));
@@ -139,7 +144,7 @@ bool IndexedDBStore::load(StringView storage_key_view, size_t largest_value, OnD
     }
 
     for (auto const& database : databases)
-        on_database(database.name, database.metadata);
+        on_database(database.name, database.metadata, database.last_write);
     for (auto const& record : records)
         on_record(record.database, record.store, record.key, record.value.map([](auto const& value) { return value.bytes(); }), record.value_length, record.index_keys);
     return true;
@@ -207,7 +212,7 @@ void IndexedDBStore::delete_database()
     m_pending_writes.append({ .type = PendingWrite::Type::DeleteDatabase });
 }
 
-bool IndexedDBStore::end_write(bool durable)
+bool IndexedDBStore::end_write(u64 last_write, bool durable)
 {
     auto writes = move(m_pending_writes);
     auto write = [&]() -> ErrorOr<void> {
@@ -232,7 +237,7 @@ bool IndexedDBStore::end_write(bool durable)
                 break;
             }
         }
-        TRY(m_database->try_execute_statement(m_statements.set_last_write, {}, UnixDateTime::now().milliseconds_since_epoch(), m_storage_key, database_name));
+        TRY(m_database->try_execute_statement(m_statements.set_last_write, {}, static_cast<i64>(last_write), m_storage_key, database_name));
         return {};
     };
     auto result = durable ? m_database->durable_transaction(move(write)) : m_database->transaction(move(write));

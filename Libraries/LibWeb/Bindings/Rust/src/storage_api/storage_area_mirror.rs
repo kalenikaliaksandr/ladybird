@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use ak::{Utf16String, Utf16StringUnits};
+use libjs_rust::api::Utf16View;
 
 use crate::storage_api::storage_key::StorageKey;
 
@@ -122,6 +123,25 @@ pub(crate) fn set_storage_area_mirror_client(client: Option<Rc<dyn StorageAreaMi
 fn client() -> Option<Rc<dyn StorageAreaMirrorClient>> {
     // NB: A mirror that dies as the thread exits finds no client to disconnect through.
     CLIENT.try_with(|client| client.borrow().clone()).ok().flatten()
+}
+
+/// The relevant name to cache map of the requester, https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map: the
+/// names, and the numbers of the request response lists.
+pub(crate) fn name_to_cache_map(requester: &Requester<'_>) -> Vec<(Utf16String, u64)> {
+    let Some(client) = client() else {
+        return Vec::new();
+    };
+    let connection = client.connect_to_storage_area(requester, StorageEndpointType::Caches);
+    let numbers = connection
+        .values
+        .iter()
+        .map(|number| Utf16View::of_string(number).to_utf8().parse().ok());
+    connection
+        .keys
+        .into_iter()
+        .zip(numbers)
+        .filter_map(|(name, number)| Some((name, number?)))
+        .collect()
 }
 
 fn registry_key_for(endpoint_type: StorageEndpointType, session_page: Option<u64>, storage_key: &StorageKey) -> String {
@@ -583,6 +603,35 @@ impl StorageAreaMirror {
             .iter()
             .map(|(key, _)| key.clone())
             .collect()
+    }
+
+    /// The entries as the pages of this process see them. None if none of them has looked yet.
+    pub(crate) fn entries_that_were_seen(&self) -> Option<Vec<(Utf16String, Utf16String)>> {
+        let state = self.state.borrow();
+        let entries = || {
+            state
+                .map
+                .entries
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.value.clone()))
+        };
+        state.primed.then(|| entries().collect())
+    }
+
+    /// What became of the entries that a page saw before it was written to a file. None if the owner cannot be asked.
+    pub(crate) fn changes_since_entries(
+        self: &Rc<Self>,
+        requester: &Requester<'_>,
+        seen: Vec<(Utf16String, Utf16String)>,
+    ) -> Option<Vec<RemoteChange>> {
+        if !self.ensure_primed(requester) {
+            return None;
+        }
+        let mut old_entries = OrderedEntries::default();
+        for (key, value) in seen {
+            old_entries.set(key, Entry { value, quota_size: 0 });
+        }
+        Some(self.changes_since(&old_entries))
     }
 
     pub(crate) fn contains_key(self: &Rc<Self>, requester: &Requester<'_>, key: &Utf16String) -> bool {

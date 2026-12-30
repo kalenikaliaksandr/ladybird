@@ -24,6 +24,7 @@ struct Row {
 struct Rows {
     Vector<ByteBuffer> database_names;
     Vector<ByteBuffer> metadata;
+    Vector<u64> last_writes;
     Vector<Row> records;
 };
 
@@ -40,9 +41,10 @@ static Rows load(WebView::IndexedDBStore& store, StringView storage_key, size_t 
     store.load(
         storage_key,
         largest_value,
-        [&](ReadonlyBytes name, ReadonlyBytes metadata) {
+        [&](ReadonlyBytes name, ReadonlyBytes metadata, u64 last_write) {
             rows.database_names.append(MUST(ByteBuffer::copy(name)));
             rows.metadata.append(MUST(ByteBuffer::copy(metadata)));
+            rows.last_writes.append(last_write);
         },
         [&](ReadonlyBytes database, u64 object_store, ReadonlyBytes key, Optional<ReadonlyBytes> value, size_t value_length, ReadonlyBytes index_keys) {
             rows.records.append({ MUST(ByteBuffer::copy(database)), object_store, MUST(ByteBuffer::copy(key)), value.map([](auto bytes) { return MUST(ByteBuffer::copy(bytes)); }), value_length, MUST(ByteBuffer::copy(index_keys)) });
@@ -57,7 +59,7 @@ static void write_database(WebView::IndexedDBStore& store, StringView storage_ke
     store.put_record(1, bytes("a"sv), bytes("first"sv), bytes("index keys"sv));
     store.put_record(1, bytes("b"sv), bytes("second"sv), bytes(""sv));
     store.put_record(2, bytes("a"sv), bytes("other store"sv), bytes(""sv));
-    store.end_write(false);
+    store.end_write(static_cast<u64>(UnixDateTime::now().milliseconds_since_epoch()), false);
 }
 
 TEST_CASE(rows_outlive_the_store_that_wrote_them)
@@ -73,7 +75,7 @@ TEST_CASE(rows_outlive_the_store_that_wrote_them)
         store->begin_write("https://example.com"sv, bytes("db"sv));
         store->put_record(1, bytes("a"sv), bytes("replaced"sv), bytes(""sv));
         store->delete_record(1, bytes("b"sv));
-        store->end_write(false);
+        store->end_write(4'000'000'000'000, false);
     }
 
     auto store = TRY_OR_FAIL(WebView::IndexedDBStore::create(*database));
@@ -81,6 +83,7 @@ TEST_CASE(rows_outlive_the_store_that_wrote_them)
     EXPECT_EQ(rows.database_names.size(), 1u);
     EXPECT_EQ(rows.database_names[0].bytes(), bytes("db"sv));
     EXPECT_EQ(rows.metadata[0].bytes(), bytes("shape"sv));
+    EXPECT_EQ(rows.last_writes[0], 4'000'000'000'000u);
     EXPECT_EQ(rows.records.size(), 2u);
     for (auto const& record : rows.records) {
         EXPECT_EQ(record.key.bytes(), bytes("a"sv));
@@ -126,7 +129,7 @@ TEST_CASE(deleting_an_object_store_or_a_database_drops_its_rows)
 
     store->begin_write("https://example.com"sv, bytes("db"sv));
     store->delete_store(1);
-    store->end_write(false);
+    store->end_write(static_cast<u64>(UnixDateTime::now().milliseconds_since_epoch()), false);
     auto rows = load(*store, "https://example.com"sv);
     EXPECT_EQ(rows.records.size(), 4u);
     for (auto const& record : rows.records)
@@ -134,7 +137,7 @@ TEST_CASE(deleting_an_object_store_or_a_database_drops_its_rows)
 
     store->begin_write("https://example.com"sv, bytes("db"sv));
     store->delete_database();
-    store->end_write(false);
+    store->end_write(static_cast<u64>(UnixDateTime::now().milliseconds_since_epoch()), false);
     rows = load(*store, "https://example.com"sv);
     EXPECT_EQ(rows.database_names.size(), 1u);
     EXPECT_EQ(rows.database_names[0].bytes(), bytes("kept"sv));
@@ -191,10 +194,10 @@ TEST_CASE(a_durable_write_is_stored_like_any_other)
     auto store = TRY_OR_FAIL(WebView::IndexedDBStore::create(*database));
     store->begin_write("https://example.com"sv, bytes("db"sv));
     store->put_metadata(bytes("shape"sv));
-    EXPECT(store->end_write(true));
+    EXPECT(store->end_write(static_cast<u64>(UnixDateTime::now().milliseconds_since_epoch()), true));
 
     size_t databases = 0;
-    EXPECT(store->load("https://example.com"sv, 1024, [&](ReadonlyBytes, ReadonlyBytes metadata) { EXPECT_EQ(StringView { metadata }, "shape"sv); ++databases; }, [&](auto...) { }));
+    EXPECT(store->load("https://example.com"sv, 1024, [&](ReadonlyBytes, ReadonlyBytes metadata, u64) { EXPECT_EQ(StringView { metadata }, "shape"sv); ++databases; }, [&](auto...) { }));
     EXPECT_EQ(databases, 1u);
 }
 

@@ -26,13 +26,13 @@ Backend::Backend()
 }
 
 static bool load_rows(void* context, u8 const* storage_key, size_t storage_key_length, size_t largest_value, void* sink,
-    void (*on_database)(void*, u8 const*, size_t, u8 const*, size_t),
+    void (*on_database)(void*, u8 const*, size_t, u8 const*, size_t, u64),
     void (*on_record)(void*, u8 const*, size_t, u64, u8 const*, size_t, bool, u8 const*, size_t, u8 const*, size_t))
 {
     return static_cast<BackendPersistence*>(context)->load(
         StringView { storage_key, storage_key_length }, largest_value,
-        [&](ReadonlyBytes name, ReadonlyBytes metadata) {
-            on_database(sink, name.data(), name.size(), metadata.data(), metadata.size());
+        [&](ReadonlyBytes name, ReadonlyBytes metadata, u64 last_write) {
+            on_database(sink, name.data(), name.size(), metadata.data(), metadata.size(), last_write);
         },
         [&](ReadonlyBytes database, u64 store, ReadonlyBytes key, Optional<ReadonlyBytes> value, size_t value_length, ReadonlyBytes index_keys) {
             on_record(sink, database.data(), database.size(), store, key.data(), key.size(), value.has_value(), value.value_or({}).data(), value_length, index_keys.data(), index_keys.size());
@@ -60,7 +60,7 @@ static FFI::IndexedDbPersistenceCallbacks callbacks_for(BackendPersistence& pers
         .delete_record = [](void* context, u64 store, u8 const* key, size_t key_length) { static_cast<BackendPersistence*>(context)->delete_record(store, { key, key_length }); },
         .delete_store = [](void* context, u64 store) { static_cast<BackendPersistence*>(context)->delete_store(store); },
         .delete_database = [](void* context) { static_cast<BackendPersistence*>(context)->delete_database(); },
-        .end_write = [](void* context, bool durable) { return static_cast<BackendPersistence*>(context)->end_write(durable); },
+        .end_write = [](void* context, u64 last_write, bool durable) { return static_cast<BackendPersistence*>(context)->end_write(last_write, durable); },
         .delete_storage_key = [](void* context, u8 const* storage_key, size_t length) { return static_cast<BackendPersistence*>(context)->delete_storage_key(StringView { storage_key, length }); },
     };
 }

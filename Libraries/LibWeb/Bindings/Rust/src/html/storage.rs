@@ -10,8 +10,7 @@
 //! Storage, https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
 
 use ak::Utf16String;
-use libgc_api::visitor::EdgeStores;
-use libjs_rust::api::{EmbedderClass, EmbedderValue, Gc, MarkedVec, Realm, Throw, Trace, Value, Visitor, Vm};
+use libjs_rust::api::{EmbedderClass, EmbedderValue, Gc, MarkedVec, Realm, Throw, Trace, Value, Vm};
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::event_target::EventTargetCell;
 
@@ -25,26 +24,18 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::EventInit;
 use crate::html::storage_event::{StorageEvent, StorageEventInit};
 use crate::html::window::active_windows;
+use crate::snapshot::prelude::*;
+use crate::storage_api::storage_area_mirror::RemoteChange;
 use crate::storage_api::storage_bottle::StorageBottle;
 use crate::storage_api::storage_key::{StorageKey, obtain_a_storage_key};
 use crate::webidl::quota_exceeded_error;
 
 /// https://html.spec.whatwg.org/multipage/webstorage.html#concept-storage-type
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Trace)]
 #[repr(u8)]
 pub(crate) enum StorageType {
     Local = 0,
     Session = 1,
-}
-
-// SAFETY: A storage type holds no cells.
-unsafe impl Trace for StorageType {
-    fn trace(&self, _: &mut Visitor) {}
-
-    fn edge_stores() -> EdgeStores {
-        // SAFETY: The value holds no cells.
-        unsafe { EdgeStores::assume_no_edges() }
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
@@ -170,18 +161,29 @@ pub(crate) fn dispatch_storage_events(
         return;
     }
 
-    let change = STORAGE_CHANGE_CLASS.allocate(vm, |_| StorageChange {
+    let change = RemoteChange {
         key,
         old_value,
         new_value,
-        url: UsvString::from_utf8(url),
+        url: url.to_owned(),
+    };
+    queue_storage_events(vm, &remote_storages.values(), change);
+}
+
+/// Step 4 of https://html.spec.whatwg.org/multipage/webstorage.html#concept-storage-broadcast
+fn queue_storage_events(vm: &Vm, remote_storages: &[Ref<Storage>], change: RemoteChange) {
+    let change = STORAGE_CHANGE_CLASS.allocate(vm, |_| StorageChange {
+        key: change.key,
+        old_value: change.old_value,
+        new_value: change.new_value,
+        url: UsvString::from_utf8(&change.url),
     });
 
     // 4. For each remoteStorage of remoteStorages: queue a global task on the DOM manipulation task source given
     //    remoteStorage's relevant global object to fire an event named storage at remoteStorage's relevant global
     //    object, using StorageEvent, with key initialized to key, oldValue initialized to oldValue, newValue
     //    initialized to newValue, url initialized to url, and storageArea initialized to remoteStorage.
-    for &remote_storage in remote_storages.values().iter() {
+    for &remote_storage in remote_storages {
         let global: &Storage = &remote_storage;
         queue_a_global_task(
             vm,
@@ -402,4 +404,61 @@ impl Storage {
         // map.
         self.map.keys()
     }
+}
+
+named_values!(StorageType {
+    StorageType::Local => "local",
+    StorageType::Session => "session",
+});
+
+/// A storage area that the page looked at. https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
+#[derive(Snapshot)]
+pub(crate) struct SavedStorage {
+    #[snapshot("type")]
+    storage_type: StorageType,
+    /// As the page saw it.
+    #[snapshot("map")]
+    map: Vec<(Utf16String, Utf16String)>,
+}
+
+pub(crate) fn saved_storages(window: &CppWindow) -> Vec<SavedStorage> {
+    let document = window.associated_document();
+    let areas = [StorageType::Local, StorageType::Session]
+        .into_iter()
+        .filter_map(|storage_type| {
+            let map = document.storage_holder(storage_type)?.map().entries_that_were_seen()?;
+            Some(SavedStorage { storage_type, map })
+        });
+    areas.collect()
+}
+
+/// Has the page of a snapshot hear what became of a storage area since it was written, as if another window had made
+/// the changes.
+pub(crate) fn restore_storage(loader: &mut Loader<'_>, window: &CppWindow, saved: SavedStorage) -> Result<(), Refusal> {
+    let SavedStorage { storage_type, map } = saved;
+    let no_access = || Refusal::new("the page has no access to its storage area any more");
+    let storage = window_storage(loader.vm(), window, storage_type).ok_or_else(no_access)?;
+
+    // NB: The area of a tab goes with the tab. A tab that starts anew with the page gets it from the page.
+    if storage_type == StorageType::Session && storage.map().size() == 0 {
+        let url = storage.document_url();
+        return map
+            .iter()
+            .try_for_each(|(key, value)| storage.map().set(key, value, &url).map(|_| ()))
+            .map_err(|_| Refusal::new("the browser does not take the session storage of the page"));
+    }
+
+    let changes = storage.map().changes_since_entries(map).ok_or_else(no_access)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let window = window.clone();
+    once_loaded(loader, move |vm| {
+        if let Some(storage) = window_storage(vm, &window, storage_type) {
+            changes
+                .into_iter()
+                .for_each(|change| queue_storage_events(vm, &[storage], change));
+        }
+    });
+    Ok(())
 }

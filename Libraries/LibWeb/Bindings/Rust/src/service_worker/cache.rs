@@ -22,7 +22,7 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::environment_settings_object::settings_object_of_realm;
-use crate::bindings::global_object::is_service_worker_global_scope;
+use crate::bindings::global_object::{is_service_worker_global_scope, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks, wrap};
 use crate::bindings::promise::{deferred_invoke, get_promise_for_wait_for_all};
 use crate::bindings::world::BrandedCallContext;
@@ -44,6 +44,8 @@ use crate::fetch::response::Response;
 use crate::service_worker::service_worker_container::{
     ServiceWorkerRequestKind, add_pending_request, answered_request,
 };
+use crate::snapshot::prelude::*;
+use crate::storage_api::storage_area_mirror::{Requester, name_to_cache_map};
 use crate::streams::readable_stream::{ReadableStream, is_readable_stream_locked};
 use crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader;
 use crate::webidl::quota_exceeded_error;
@@ -66,6 +68,13 @@ unsafe extern "C" {
         operations: *const FfiCacheBatchOperation<'_>,
         operation_count: usize,
     );
+    /// Has the Hub count an object that came back with its page, and answers its number.
+    fn web_service_worker_cache_object_was_loaded(
+        settings_object: *mut c_void,
+        cache_id: u64,
+        cache_name: *const u16,
+        cache_name_length: usize,
+    ) -> u64;
     /// Has the Hub told that the Cache object is gone, so that it can let go of a request response list that no name
     /// and no Cache object represents.
     safe fn web_service_worker_cache_object_was_collected(object_id: u64);
@@ -196,6 +205,9 @@ pub(crate) struct Cache {
     cache_id: u64,
     #[gc(untraced)]
     object_id: u64,
+    /// The key of the list in the name to cache map when the object was made.
+    #[gc(untraced)]
+    name: Utf16String,
 }
 
 impl Wrappable for Cache {
@@ -207,8 +219,12 @@ impl Wrappable for Cache {
 }
 
 impl Cache {
-    pub(crate) fn new(cache_id: u64, object_id: u64) -> Self {
-        Self { cache_id, object_id }
+    pub(crate) fn new(cache_id: u64, object_id: u64, name: Utf16String) -> Self {
+        Self {
+            cache_id,
+            object_id,
+            name,
+        }
     }
 
     // https://w3c.github.io/ServiceWorker/#cache-match
@@ -1083,7 +1099,8 @@ pub unsafe extern "C" fn web_rust_service_worker_cache_operation_finished_with_c
     with_temporary_execution_context_and_callbacks(realm, || {
         // https://w3c.github.io/ServiceWorker/#cache-storage-open
         // 2.4. Resolve promise with a new Cache object that represents cache.
-        let cache_object = allocate(vm, |_| Cache::new(cache_id, object_id));
+        let name = request.cache_name.take().unwrap_or_default();
+        let cache_object = allocate(vm, |_| Cache::new(cache_id, object_id, name));
         with_call_context(vm, realm, |cx| {
             request.promise.resolve(vm, Value::from_object(wrap(cx, cache_object)));
         });
@@ -1331,5 +1348,76 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for B
         let Self { job } = self;
         job.promise.reject(cx.vm(), reason);
         Ok(world::Value::UNDEFINED)
+    }
+}
+
+/// https://w3c.github.io/ServiceWorker/#cache-interface
+#[derive(Snapshot)]
+pub(crate) struct SavedCache {
+    #[snapshot("name")]
+    name: Utf16String,
+    /// The number of the request response list, which the browser keeps in its own files with the list.
+    #[snapshot("relevant request response list")]
+    cache_id: u64,
+}
+
+/// Whether the name to cache map of the realm has the request response list under the name.
+fn is_in_name_to_cache_map(realm: Gc<Realm>, name: &Utf16String, cache_id: u64) -> bool {
+    let environment = settings_object_of_realm(Vm::of_this_thread(), realm);
+    let environment_id = environment.id();
+    let requester = Requester {
+        page_id: window_from_global_object(realm.global_object()).map_or(0, |window| window.page_id()),
+        environment_id: &environment_id,
+        environment: environment.as_ptr(),
+    };
+    let caches = name_to_cache_map(&requester);
+    caches.iter().any(|(other, id)| other == name && *id == cache_id)
+}
+
+impl SavedInterface for Cache {
+    type Saved = SavedCache;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            cache_id,
+            // NB: The number of the object for this process.
+            object_id: _,
+            name,
+        } = self;
+        // NB: The browser forgets such a list with the last object of a page that is for it.
+        if !writer.is_searching() && !is_in_name_to_cache_map(writer.realm(), name, *cache_id) {
+            writer.refuse("a Cache object whose cache was deleted");
+        }
+        SavedCache {
+            name: name.clone(),
+            cache_id: *cache_id,
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let SavedCache { name, cache_id } = saved;
+        if !is_in_name_to_cache_map(loader.realm(), &name, cache_id) {
+            return Err(Refusal::new(format!("the cache \"{}\" is gone", to_utf8(&name))));
+        }
+        let units = name.to_utf16();
+        // SAFETY: The settings object is live, and the name is lent for the call.
+        let object_id = unsafe {
+            web_service_worker_cache_object_was_loaded(
+                settings_object_of_realm(loader.vm(), loader.realm()).as_ptr(),
+                cache_id,
+                units.as_ptr(),
+                units.len(),
+            )
+        };
+        Ok(Self {
+            cache_id,
+            object_id,
+            name,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: The browser knows of it already.
+        Ok(())
     }
 }

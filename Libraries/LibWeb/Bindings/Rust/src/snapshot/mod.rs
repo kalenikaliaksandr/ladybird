@@ -21,7 +21,7 @@ mod animations;
 mod browser;
 mod canvas;
 mod channels;
-mod databases;
+pub(crate) mod databases;
 mod elements;
 mod events;
 mod fetch;
@@ -74,7 +74,7 @@ pub(crate) mod prelude {
     pub(crate) use super::interfaces::SavedInterface;
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor, Wire,
-        Writer, after_insertion, document_of_page, note_loss, to_utf8,
+        Writer, after_insertion, document_of_page, note_loss, once_loaded, to_utf8,
     };
 }
 
@@ -196,7 +196,6 @@ pub(crate) fn after_insertion(
 }
 
 /// Runs `steps` once the page is loaded, when tasks can be queued and things fetched again. They must not run script.
-#[expect(dead_code, reason = "for the kinds that reach another process")]
 pub(crate) fn once_loaded(loader: &mut Loader<'_>, steps: impl FnOnce(&Vm) + 'static) {
     page_loader(loader).once_loaded.push(Box::new(steps));
 }

@@ -15,27 +15,34 @@ use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Vm}
 
 use crate::indexed_db::internal::algorithms::KeyPath;
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
+use crate::snapshot::prelude::*;
 
 // https://w3c.github.io/IndexedDB/#index-construct
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct Index {
     // An index [...] has a referenced object store.
+    #[snapshot("referenced object store")]
     object_store: ObjectStoreRef,
 
     // An index has a name, which is a name. At any one time, the name is unique within index’s referenced object store.
     #[gc(untraced)]
+    #[snapshot("name")]
     name: RefCell<Utf16String>,
 
     // An index has a unique flag. When true, the index enforces that no two records in the index has the same key.
+    #[snapshot("unique flag")]
     unique: bool,
 
     // An index has a multiEntry flag. This flag affects how the index behaves when the result of evaluating the index’s key path yields an array key.
+    #[snapshot("multiEntry flag")]
     multi_entry: bool,
 
     // The keys are derived from the referenced object store’s values using a key path.
     #[gc(untraced)]
+    #[snapshot("key path")]
     key_path: KeyPath,
 
+    #[snapshot("deleted")]
     deleted: Cell<bool>,
 }
 

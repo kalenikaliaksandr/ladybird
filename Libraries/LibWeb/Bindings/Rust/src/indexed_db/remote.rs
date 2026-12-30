@@ -14,10 +14,11 @@ use std::hash::Hash;
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Realm, Trace, Visitor, Vm};
 use libwebcommon_rust::indexed_db::Name;
+use libwebcommon_rust::indexed_db::backend::inspection::{Inspection, InspectionResult};
 use libwebcommon_rust::indexed_db::backend::store::KeyPath as BackendKeyPath;
 use libwebcommon_rust::indexed_db::backend::{
-    DatabaseInfo, DatabaseMetadata, Error as BackendError, ErrorKind, Event, Operation as BackendOperation,
-    OperationResult, Request,
+    DatabaseInfo, DatabaseMetadata, Error as BackendError, ErrorKind, Event, IndexMetadata, ObjectStoreMetadata,
+    Operation as BackendOperation, OperationResult, Request,
 };
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
@@ -32,9 +33,10 @@ use crate::indexed_db::internal::algorithms::{
 };
 use crate::indexed_db::internal::database::{Database, DatabaseRef};
 use crate::indexed_db::internal::function::{Function, FunctionWith, NoCells, create_function};
-use crate::indexed_db::internal::index::Index;
-use crate::indexed_db::internal::object_store::ObjectStore;
+use crate::indexed_db::internal::index::{Index, IndexRef};
+use crate::indexed_db::internal::object_store::{ObjectStore, ObjectStoreRef};
 use crate::indexed_db::internal::storage::storage;
+use crate::snapshot::prelude::*;
 use crate::webidl::dom_exception::AnyDOMException;
 
 pub(crate) struct CellMap<K, V>(HashMap<K, V>);
@@ -65,6 +67,10 @@ impl<K: Eq + Hash, V> CellMap<K, V> {
 
     fn get(&self, key: &K) -> Option<&V> {
         self.0.get(key)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -881,4 +887,131 @@ pub(crate) fn for_each_transaction(vm: &Vm, mut steps: impl FnMut(Ref<IDBTransac
             steps(transaction);
         }
     }
+}
+
+impl Remote {
+    /// What of this agent waits for the backend, which no page snapshot has.
+    pub(crate) fn what_is_under_way(&self) -> Option<&'static str> {
+        let Self {
+            clients: _,
+            opens,
+            deletes,
+            database_lists,
+            connections: _,
+            transactions,
+            results,
+            commits,
+            unloaded: _,
+            next_id: _,
+        } = self;
+        [
+            (
+                opens.borrow().is_empty(),
+                "the opening of a database of IndexedDB that is under way",
+            ),
+            (
+                deletes.borrow().is_empty(),
+                "the deletion of a database of IndexedDB that is under way",
+            ),
+            (
+                database_lists.borrow().is_empty(),
+                "a list of the databases of IndexedDB that is under way",
+            ),
+            (
+                transactions.borrow().is_empty() && results.borrow().is_empty() && commits.borrow().is_empty(),
+                "a transaction of IndexedDB that is under way",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(is_done, what)| (!is_done).then_some(what))
+    }
+}
+
+/// When a change of the database that the connection is open to was last committed. None if the backend has none.
+pub(crate) fn last_write_of(connection: &IDBDatabase, name: &Utf16String) -> Option<u64> {
+    let question = Inspection::LastWrite {
+        database: name_from(name),
+    };
+    match client::inspect(connection.remote_client(), &question)? {
+        InspectionResult::LastWrite(last_write) => last_write,
+        _ => None,
+    }
+}
+
+/// Opens a database for a connection of a page snapshot, whose object then joins the ones of the agent with
+/// connected_again(). Refuses if the database is another one than the page knew, or was written since.
+pub(crate) fn open_again(
+    loader: &mut Loader<'_>,
+    name: &Utf16String,
+    version: u64,
+    last_write: u64,
+) -> Result<(u64, u64), Refusal> {
+    let refused =
+        |name: &Utf16String, why: &str| Refusal::new(format!("the IndexedDB database \"{}\" {why}", to_utf8(name)));
+    let client_id = client_for(loader.vm(), loader.realm()).ok_or_else(|| refused(name, "cannot be reached"))?;
+    let question = Inspection::OpenAgain {
+        database: name_from(name),
+        version,
+        last_write,
+    };
+    let (connection_id, metadata) = match client::inspect(client_id, &question) {
+        Some(InspectionResult::OpenedAgain { connection, metadata }) => (connection, metadata),
+        Some(InspectionResult::NotOpenedAgain(why)) => return Err(refused(name, &why)),
+        _ => return Err(refused(name, "cannot be reached")),
+    };
+    let name = name.clone();
+    after_insertion(loader, Stage::Elements, move |loader| {
+        let storage = remote(loader.vm());
+        let connections = storage.remote().connections.borrow();
+        let connection = connections.get(&(client_id, connection_id)).and_then(GcWeak::get);
+        let known = connection.map(|connection| metadata_from_database(loader.vm(), connection.associated_database()));
+        if known != Some(in_order_of_names(metadata)) {
+            return Err(refused(&name, "has other object stores or indexes"));
+        }
+        Ok(())
+    });
+    Ok((client_id, connection_id))
+}
+
+pub(crate) fn connected_again(vm: &Vm, connection: Ref<IDBDatabase>) {
+    let key = (connection.remote_client(), connection.remote_id());
+    remote(vm)
+        .remote()
+        .connections
+        .borrow_mut(vm)
+        .insert(key, GcWeak::new(vm.heap(), connection));
+}
+
+/// What database_from_metadata() was made from, in the order of the names.
+fn metadata_from_database(vm: &Vm, database: DatabaseRef) -> DatabaseMetadata {
+    let metadata_from_index = |index: &IndexRef| IndexMetadata {
+        name: name_from(&index.name()),
+        key_path: backend_key_path(index.key_path()),
+        unique: index.unique(),
+        multi_entry: index.multi_entry(),
+    };
+    let metadata_from_store = |store: &ObjectStoreRef| ObjectStoreMetadata {
+        name: name_from(&store.name()),
+        key_path: store.key_path().map(backend_key_path),
+        auto_increment: store.uses_a_key_generator(),
+        indexes: store.indexes(vm).values().iter().map(metadata_from_index).collect(),
+    };
+    in_order_of_names(DatabaseMetadata {
+        name: name_from(&database.name()),
+        version: database.version(),
+        object_stores: database
+            .object_stores(vm)
+            .values()
+            .iter()
+            .map(metadata_from_store)
+            .collect(),
+    })
+}
+
+fn in_order_of_names(mut metadata: DatabaseMetadata) -> DatabaseMetadata {
+    metadata.object_stores.sort_by(|a, b| a.name.0.cmp(&b.name.0));
+    for store in &mut metadata.object_stores {
+        store.indexes.sort_by(|a, b| a.name.0.cmp(&b.name.0));
+    }
+    metadata
 }

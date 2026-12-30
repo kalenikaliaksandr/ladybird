@@ -18,6 +18,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::indexed_db::idb_cursor::{CursorSourceHandle, IDBCursorDirection};
 use crate::indexed_db::idb_object_store::{IDBGetAllOptions, IDBObjectStore, request_of};
+use crate::indexed_db::idb_object_store::{key_path_arrays_of, saved_key_path_array};
 use crate::indexed_db::idb_request::IDBRequest;
 use crate::indexed_db::idb_transaction::IDBTransaction;
 use crate::indexed_db::internal::algorithms::{
@@ -26,6 +27,7 @@ use crate::indexed_db::internal::algorithms::{
 };
 use crate::indexed_db::internal::index::{Index, IndexRef};
 use crate::indexed_db::remote;
+use crate::snapshot::prelude::*;
 use libwebcommon_rust::indexed_db::backend::Operation as BackendOperation;
 
 // https://w3c.github.io/IndexedDB/#index-interface
@@ -306,5 +308,51 @@ impl IDBIndex {
             &options,
         )
         .map(request_of)
+    }
+}
+
+/// https://w3c.github.io/IndexedDB/#index-handle
+#[derive(Snapshot)]
+pub(crate) struct SavedIDBIndex {
+    #[snapshot("index")]
+    index: IndexRef,
+    #[snapshot("object store handle")]
+    object_store_handle: Ref<IDBObjectStore>,
+    #[snapshot("name")]
+    name: Utf16String,
+    #[snapshot("keyPath")]
+    key_path_array: Option<StoredValue>,
+}
+
+impl SavedInterface for IDBIndex {
+    type Saved = SavedIDBIndex;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            index,
+            object_store_handle,
+            name,
+            key_path_arrays,
+        } = self;
+        SavedIDBIndex {
+            index: *index,
+            object_store_handle: *object_store_handle,
+            name: name.borrow().clone(),
+            key_path_array: saved_key_path_array(writer, &key_path_arrays.borrow()),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            index: saved.index,
+            object_store_handle: saved.object_store_handle,
+            name: RefCell::new(saved.name),
+            key_path_arrays: GcRefCell::new(key_path_arrays_of(loader, saved.key_path_array)),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: Its transaction and its object store handle have it in their own records.
+        Ok(())
     }
 }

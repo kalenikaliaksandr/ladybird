@@ -27,6 +27,8 @@ use crate::indexed_db::idb_index::IDBIndex;
 use crate::indexed_db::idb_object_store::IDBObjectStore;
 use crate::indexed_db::idb_open_db_request::IDBOpenDBRequest;
 use crate::indexed_db::idb_transaction::IDBTransaction;
+use crate::snapshot::databases::SavedException;
+use crate::snapshot::prelude::*;
 use crate::webidl::dom_exception::AnyDOMException;
 
 /// The enumeration IDBRequestReadyState of IndexedDB/IDBRequest.idl.
@@ -48,11 +50,15 @@ pub(crate) enum IDBObjectStoreOrIDBIndexOrIDBCursor {
 }
 
 /// The source of a request: an object store handle, an index handle, or a cursor, or none for an open request.
-#[derive(Clone, Copy, PartialEq, Trace)]
+#[derive(Clone, Copy, PartialEq, Snapshot, Trace)]
 pub(crate) enum IDBRequestSource {
+    #[snapshot("null")]
     Empty,
+    #[snapshot("object store handle")]
     ObjectStore(Ref<IDBObjectStore>),
+    #[snapshot("index handle")]
     Index(Ref<IDBIndex>),
+    #[snapshot("cursor")]
     Cursor(AnyIDBCursor),
 }
 
@@ -286,5 +292,71 @@ impl WeakIDBRequest {
             Self::IDBRequest(request) => request.get().map(AnyIDBRequest::IDBRequest),
             Self::IDBOpenDBRequest(request) => request.get().map(AnyIDBRequest::IDBOpenDBRequest),
         }
+    }
+}
+
+/// A request that is done, https://w3c.github.io/IndexedDB/#request-construct
+#[derive(Snapshot)]
+pub(crate) struct SavedIDBRequest {
+    #[snapshot("processed flag")]
+    processed: bool,
+    #[snapshot("result")]
+    result: StoredValue,
+    #[snapshot("error")]
+    error: Option<SavedException>,
+    #[snapshot("source")]
+    source: IDBRequestSource,
+    #[snapshot("transaction")]
+    transaction: Option<Ref<IDBTransaction>>,
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+}
+
+impl SavedInterface for IDBRequest {
+    type Saved = SavedIDBRequest;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            processed,
+            done,
+            result,
+            error,
+            source,
+            transaction,
+            // NB: Only the steps of a request that is under way look at it.
+            aborted: _,
+            iterated_cursor,
+        } = self;
+        if !done.get() || iterated_cursor.get().is_some() {
+            writer.refuse("a request of IndexedDB that is under way");
+        }
+        SavedIDBRequest {
+            processed: processed.get(),
+            result: result.get(),
+            error: error.borrow().clone().map(SavedException::from),
+            source: source.get(),
+            transaction: transaction.get(),
+            event_target: event_target.clone(),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            event_target: saved.event_target,
+            processed: Cell::new(saved.processed),
+            done: Cell::new(true),
+            result: RecordedCell::new(saved.result),
+            error: GcRefCell::new(saved.error.map(AnyDOMException::from)),
+            source: RecordedCell::new(saved.source),
+            transaction: RecordedCell::new(saved.transaction),
+            aborted: Cell::new(false),
+            iterated_cursor: RecordedCell::new(None),
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        // NB: What it is of refers to it.
+        Ok(())
     }
 }

@@ -39,8 +39,8 @@ pub enum Write {
     DeleteDatabase,
 }
 
-/// What receives a database's row as it loads: its name, and its shape.
-pub type DatabaseRowSink<'a> = dyn FnMut(&[u8], &[u8]) + 'a;
+/// What receives a database's row as it loads: its name, its shape, and when it was last written.
+pub type DatabaseRowSink<'a> = dyn FnMut(&[u8], &[u8], u64) + 'a;
 
 /// The value of a record's row as it loads: its bytes, or only how many there are.
 #[derive(Clone, Copy)]
@@ -71,8 +71,10 @@ pub trait Persistence {
     /// Deletes the databases and records of a storage key in one transaction.
     fn delete_storage_key(&mut self, storage_key: &str) -> bool;
 
-    /// Applies the changes to one database's rows, all or none, and returns whether it did.
-    fn write(&mut self, storage_key: &str, database: &[u8], writes: Vec<Write>, durable: bool) -> bool;
+    /// Applies the changes to one database's rows, all or none, and returns whether it did. `last_write` is their time,
+    /// in milliseconds since the epoch, which is later than that of every write before.
+    fn write(&mut self, storage_key: &str, database: &[u8], writes: Vec<Write>, last_write: u64, durable: bool)
+    -> bool;
 }
 
 /// A persistence that the values which are only in the profile are read from, too.
@@ -247,12 +249,15 @@ impl Backend {
         let loaded = persistence.borrow_mut().load(
             storage_key,
             LARGEST_VALUE_IN_MEMORY,
-            &mut |name, metadata| {
+            &mut |name, metadata, last_write| {
                 let Some(name_value) = decode::<Name>(name) else {
                     return;
                 };
                 match database_from_metadata(name_value.clone(), metadata) {
-                    Some(database) => databases.push((name.to_vec(), database)),
+                    Some(mut database) => {
+                        database.last_write = last_write;
+                        databases.push((name.to_vec(), database));
+                    }
                     // NB: A database that another version of Ladybird wrote, in a format this one can't read, stays
                     //     where it is: Opening it fails, so nothing here replaces it, though deleting it removes its rows.
                     None => unreadable.push(name_value),
@@ -330,7 +335,14 @@ impl Backend {
     }
 
     /// Hands the writes to the persistence, and returns whether they were made: always, without a persistence.
-    fn persist(&mut self, storage_key: &str, database: &Name, writes: Vec<Write>, durable: bool) -> bool {
+    fn persist(
+        &mut self,
+        storage_key: &str,
+        database: &Name,
+        writes: Vec<Write>,
+        last_write: u64,
+        durable: bool,
+    ) -> bool {
         if writes.is_empty() {
             return true;
         }
@@ -338,12 +350,14 @@ impl Backend {
             return false;
         };
         match self.persistence.as_ref() {
-            Some(persistence) => persistence.borrow_mut().write(storage_key, &database, writes, durable),
+            Some(persistence) => persistence
+                .borrow_mut()
+                .write(storage_key, &database, writes, last_write, durable),
             None => true,
         }
     }
 
-    pub(super) fn persist_commit(&mut self, transaction: &Transaction) -> bool {
+    pub(super) fn persist_commit(&mut self, transaction: &Transaction, last_write: u64) -> bool {
         if self.persistence.is_none() || transaction.mode == super::Mode::ReadOnly {
             return true;
         }
@@ -367,7 +381,7 @@ impl Backend {
             return false;
         };
         let (storage_key, name) = (transaction.storage_key.clone(), transaction.database.clone());
-        if !self.persist(&storage_key, &name, writes, transaction.strict) {
+        if !self.persist(&storage_key, &name, writes, last_write, transaction.strict) {
             return false;
         }
         self.leave_large_values_in_profile(transaction);
@@ -446,7 +460,7 @@ impl Backend {
         Some(writes)
     }
 
-    pub(super) fn persist_records(&mut self, storage_key: &str, name: &Name, undo: &[Undo]) -> bool {
+    pub(super) fn persist_records(&mut self, storage_key: &str, name: &Name, undo: &[Undo], last_write: u64) -> bool {
         if self.persistence.is_none() {
             return true;
         }
@@ -457,10 +471,11 @@ impl Backend {
         if touched_record_writes(database, undo, &HashSet::new(), &mut writes).is_none() {
             return false;
         }
-        self.persist(storage_key, name, writes, false)
+        self.persist(storage_key, name, writes, last_write, false)
     }
 
     pub(super) fn persist_deletion(&mut self, storage_key: &str, name: &Name) -> bool {
-        self.persist(storage_key, name, vec![Write::DeleteDatabase], false)
+        let last_write = self.time_of_next_write(storage_key, name);
+        self.persist(storage_key, name, vec![Write::DeleteDatabase], last_write, false)
     }
 }

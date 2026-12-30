@@ -7,7 +7,7 @@
 use libipc_rust::wire::{Decode, Encode};
 
 use super::store::Undo;
-use super::{Backend, ClientId, DatabaseMetadata};
+use super::{Backend, ClientId, ConnectionId, DatabaseMetadata};
 use crate::indexed_db::Name;
 use crate::indexed_db::key::Key;
 use crate::indexed_db::key_range::KeyRange;
@@ -15,10 +15,32 @@ use crate::indexed_db::key_range::KeyRange;
 #[derive(Clone, Encode, Decode)]
 pub enum Inspection {
     Databases,
-    Records { database: Name, store: Name },
-    DeleteDatabase { database: Name },
-    ClearObjectStore { database: Name, store: Name },
-    DeleteRecord { database: Name, store: Name, key: Key },
+    Records {
+        database: Name,
+        store: Name,
+    },
+    DeleteDatabase {
+        database: Name,
+    },
+    ClearObjectStore {
+        database: Name,
+        store: Name,
+    },
+    DeleteRecord {
+        database: Name,
+        store: Name,
+        key: Key,
+    },
+    /// Asked for a page that is written to a file: when a change of the database was last committed.
+    LastWrite {
+        database: Name,
+    },
+    /// Asked for a page that comes back from a file: a connection to the database, if it is still the one of the page.
+    OpenAgain {
+        database: Name,
+        version: u64,
+        last_write: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
@@ -43,6 +65,13 @@ pub enum InspectionResult {
     Databases(Vec<DatabaseMetadata>),
     Records(Vec<InspectedRecord>),
     Status(InspectionStatus),
+    LastWrite(Option<u64>),
+    OpenedAgain {
+        connection: ConnectionId,
+        metadata: DatabaseMetadata,
+    },
+    /// Why the database is not the one that the page knew.
+    NotOpenedAgain(String),
 }
 
 impl Backend {
@@ -99,6 +128,18 @@ impl Backend {
             Inspection::DeleteRecord { database, store, key } => {
                 InspectionResult::Status(self.change_records_for_inspection(&storage_key, &database, &store, Some(key)))
             }
+            Inspection::LastWrite { database } => InspectionResult::LastWrite(
+                self.database(&storage_key, &database)
+                    .map(|database| database.last_write),
+            ),
+            Inspection::OpenAgain {
+                database,
+                version,
+                last_write,
+            } => match self.open_again(client, &storage_key, &database, version, last_write) {
+                Ok((connection, metadata)) => InspectionResult::OpenedAgain { connection, metadata },
+                Err(why) => InspectionResult::NotOpenedAgain(why.to_owned()),
+            },
         }
     }
 
@@ -174,7 +215,8 @@ impl Backend {
         };
         let mut undo = Vec::new();
         object_store.delete_records(&range, &mut undo);
-        if !self.persist_records(storage_key, database_name, &undo) {
+        let last_write = self.time_of_next_write(storage_key, database_name);
+        if !self.persist_records(storage_key, database_name, &undo, last_write) {
             // NB: The profile still has the records, so they come back.
             let database = self
                 .database_mut(storage_key, database_name)
@@ -197,6 +239,7 @@ impl Backend {
             }
             return InspectionStatus::Failed;
         }
+        self.note_write(storage_key, database_name, last_write);
         InspectionStatus::Done
     }
 }

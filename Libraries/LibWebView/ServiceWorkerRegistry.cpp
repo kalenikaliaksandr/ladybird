@@ -2639,6 +2639,15 @@ void ServiceWorkerRegistry::cache_objects_were_released(Web::HTML::EnvironmentId
     m_cache_storage.client_released_cache_objects(client, caches);
 }
 
+// https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map
+ServiceWorkerCacheStorage::NameToCacheMap ServiceWorkerRegistry::name_to_cache_map(ServiceWorkerClientEnvironment const& client)
+{
+    auto partition = partition_of(client.settings);
+    if (!partition.has_value())
+        return {};
+    return MUST(m_cache_storage.name_to_cache_map(*partition).clone());
+}
+
 // https://w3c.github.io/ServiceWorker/#cachestorage-interface
 void ServiceWorkerRegistry::cache_storage_operation(ServiceWorkerClientEnvironment const& client, Web::ServiceWorker::CacheStorageRequest const& request, IPC::Reply<Web::ServiceWorker::CacheStorageResult> reply)
 {

@@ -211,6 +211,9 @@ unsafe impl Trace for ServiceWorkerRequestKind {
 pub(crate) struct PendingRequest {
     pub(crate) promise: StoredPromise,
     kind: ServiceWorkerRequestKind,
+    /// The name that CacheStorage.open() was called with.
+    #[gc(untraced)]
+    pub(crate) cache_name: RefCell<Option<Utf16String>>,
 }
 
 impl PendingRequest {
@@ -232,7 +235,11 @@ pub(crate) fn add_pending_request(
     promise: StoredPromise,
     kind: ServiceWorkerRequestKind,
 ) -> PendingRequestRef {
-    let request = PENDING_REQUEST_CLASS.allocate(vm, |_| PendingRequest { promise, kind });
+    let request = PENDING_REQUEST_CLASS.allocate(vm, |_| PendingRequest {
+        promise,
+        kind,
+        cache_name: RefCell::new(None),
+    });
 
     realm_data(vm, promise.realm())
         .service_worker_pending_requests
@@ -240,6 +247,15 @@ pub(crate) fn add_pending_request(
         .push(request);
 
     request
+}
+
+/// Whether the request still waits for the Hub.
+pub(crate) fn is_under_way(request: PendingRequestRef) -> bool {
+    let Some(data) = request.promise.realm().embedder_data::<RealmData>() else {
+        return false;
+    };
+    let requests = data.service_worker_pending_requests.borrow();
+    requests.iter().any(|other| other.as_ptr() == request.as_ptr())
 }
 
 /// Has the realm of an answered request's promise let go of the request. The realm would otherwise keep the promise,
