@@ -448,9 +448,10 @@ fn number_of_function(writer: &mut Writer<'_>, shared: Gc<SharedFunctionInstance
         };
         writer.write_optional_reference(script_or_module);
     });
-    if writer.is_searching() || writer.is_refused() {
+    if writer.is_searching() {
         return 0;
     }
+    // NB: Also in a file that is refused already, or the template objects of the function would be one more reason.
     let number = writer.js_mut().code.functions_met.len() as u32;
     writer.js_mut().code.functions.raw(&entry.bytes);
     writer.js_mut().code.function_numbers.insert(key, number);
