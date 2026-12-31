@@ -14,7 +14,7 @@
 
 use core::cell::Cell;
 use core::ptr::NonNull;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -1418,29 +1418,51 @@ pub fn restore_element_scroll_offset(cx: impl OnMainThread, element: &NodeCell, 
 /// The raw values of the last remembered inline and block size of an element.
 pub type SavedRememberedSize = (Option<i32>, Option<i32>);
 
-/// The last remembered sizes of the elements of a document.
+/// What the layout of a document keeps of its elements from one time to the next.
 #[derive(Default)]
-pub struct RememberedSizes(HashMap<StyleNodeID, SavedRememberedSize>);
+pub struct LayoutMemory {
+    remembered_sizes: HashMap<StyleNodeID, SavedRememberedSize>,
+    elements_relevant_to_the_user: HashSet<StyleNodeID>,
+}
 
-impl RememberedSizes {
+impl LayoutMemory {
     pub fn of_document(cx: impl OnMainThread, document: &NodeCell) -> Self {
         let (main_thread, document) = main_thread_and_node(cx, document);
         let Some(host) = cssom_view::host_of(&main_thread, document) else {
             return Self::default();
         };
         let raw = |size: Option<CssPixels>| size.map(|size| size.raw_value());
-        Self(host.ask(cssom_view::forced_read(), |state| {
-            let sizes = state.arena_mut().last_remembered_sizes();
-            sizes
-                .map(|(element, size)| (element, (raw(size.inline_size), raw(size.block_size))))
-                .collect()
-        }))
+        host.ask(cssom_view::forced_read(), |state| {
+            let arena = state.arena_mut();
+            Self {
+                remembered_sizes: arena
+                    .last_remembered_sizes()
+                    .map(|(element, size)| (element, (raw(size.inline_size), raw(size.block_size))))
+                    .collect(),
+                elements_relevant_to_the_user: arena.elements_relevant_to_the_user().collect(),
+            }
+        })
     }
 
-    pub fn of_element(&self, element: NodeRef) -> Option<SavedRememberedSize> {
-        self.0.get(&element.style_node_id()?).copied()
+    pub fn remembered_size(&self, element: NodeRef) -> Option<SavedRememberedSize> {
+        self.remembered_sizes.get(&element.style_node_id()?).copied()
+    }
+
+    pub fn is_relevant_to_the_user(&self, element: NodeRef) -> bool {
+        let style_node = element.style_node_id();
+        style_node.is_some_and(|style_node| self.elements_relevant_to_the_user.contains(&style_node))
     }
 }
+
+/// Has an element that has a style show its contents where it has content-visibility: auto, before the first layout.
+pub fn restore_relevance_to_the_user(cx: impl OnMainThread, element: &NodeCell) {
+    let (main_thread, element) = main_thread_and_node(cx, element);
+    if let (Some(host), Some(style_node)) = (cssom_view::host_of(&main_thread, element), element.style_node_id()) {
+        layout_changes::set_elements_relevant_to_the_user(host, vec![(style_node, true)]);
+    }
+}
+
+pub use super::element_visibility::{is_close_to_the_viewport, restore_proximity_to_the_viewport};
 
 /// Gives an element that has a style the size back, before the first layout.
 pub fn restore_remembered_size(cx: impl OnMainThread, element: &NodeCell, size: SavedRememberedSize) {

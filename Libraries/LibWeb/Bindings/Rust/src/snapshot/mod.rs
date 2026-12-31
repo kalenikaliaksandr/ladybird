@@ -127,7 +127,7 @@ pub(crate) struct PageWriter<'a> {
     pub(crate) fetch: fetch::FetchWriter<'a>,
     images: images::ImageWriter,
     /// Those of each document, once an element of it was written.
-    remembered_sizes: HashMap<*const NodeCell, dom_snapshot::RememberedSizes>,
+    layout_memories: HashMap<*const NodeCell, dom_snapshot::LayoutMemory>,
     web_assembly: web_assembly::WriterState<'a>,
     navigations: Navigations,
 }
@@ -140,7 +140,7 @@ impl<'a> PageWriter<'a> {
             known_cells: OnceCell::new(),
             fetch: fetch::FetchWriter::new(defer_gc),
             images: images::ImageWriter::default(),
-            remembered_sizes: HashMap::new(),
+            layout_memories: HashMap::new(),
             web_assembly: web_assembly::WriterState::new(defer_gc),
             navigations,
         }
@@ -183,6 +183,7 @@ pub(crate) struct PageLoader<'a> {
     once_loaded: Vec<StepsOnceLoaded>,
     /// Layout knows an element by what it gets with its first style, and needs its size for the first layout.
     remembered_sizes: Vec<(NodeRef, dom_snapshot::SavedRememberedSize)>,
+    elements_relevant_to_the_user: Vec<NodeRef>,
     /// The style of the elements makes the animations, so they come last.
     css_animations: Vec<(NodeRef, SavedCssAnimations)>,
     pub(crate) fetch: fetch::FetchLoader<'a>,
@@ -525,6 +526,7 @@ static EMBEDDER: Embedder = Embedder {
             after_insertion: Vec::new(),
             once_loaded: Vec::new(),
             remembered_sizes: Vec::new(),
+            elements_relevant_to_the_user: Vec::new(),
             css_animations: Vec::new(),
             fetch: fetch::FetchLoader::new(defer_gc),
             web_assembly: web_assembly::LoaderState::default(),
@@ -561,18 +563,27 @@ static EMBEDDER: Embedder = Embedder {
             .filter_map(|window| window.document.clone())
             .collect();
         let remembered_sizes = core::mem::take(&mut page_loader(loader).remembered_sizes);
+        let elements_relevant_to_the_user = core::mem::take(&mut page_loader(loader).elements_relevant_to_the_user);
         let cx = on_main_thread(loader.vm());
         for document in &documents {
+            let is_of_document = |element: &NodeRef| core::ptr::eq(element.document().cell(), document.cell());
             let mut sizes = remembered_sizes
                 .iter()
-                .filter(|(element, _)| core::ptr::eq(element.document().cell(), document.cell()))
+                .filter(|(element, _)| is_of_document(element))
                 .peekable();
-            if sizes.peek().is_some() {
+            let mut relevant = elements_relevant_to_the_user
+                .iter()
+                .filter(|element| is_of_document(element))
+                .peekable();
+            if sizes.peek().is_some() || relevant.peek().is_some() {
                 // SAFETY: The document is live.
                 unsafe { web_page_snapshot_update_style(document.as_ptr()) };
             }
             for (element, size) in sizes {
                 dom_snapshot::restore_remembered_size(cx, element.cell(), *size);
+            }
+            for element in relevant {
+                dom_snapshot::restore_relevance_to_the_user(cx, element.cell());
             }
             // SAFETY: The document is live.
             unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
@@ -591,7 +602,10 @@ static EMBEDDER: Embedder = Embedder {
 };
 
 static IMAGE: Kind = kind_by_hand::<images::RequestKind>();
-static NODE: Kind = kind_by_hand::<nodes::NodeKind>();
+static NODE: Kind = Kind {
+    meaning: 2,
+    ..kind_by_hand::<nodes::NodeKind>()
+};
 static WINDOW: Kind = kind_by_hand::<window::WindowKind>();
 static CLASSIC_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ClassicScriptKind>();
 static MODULE_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ModuleScriptKind>();

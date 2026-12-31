@@ -84,6 +84,7 @@ pub(super) const fn part<P: NodePart>() -> Part {
 
 /// The parts that belong to no group of their own.
 pub(super) const PARTS: &[Part] = &[
+    part::<ContentVisibility>(),
     part::<CustomElement>(),
     part::<DocumentMetadata>(),
     part::<DocumentState>(),
@@ -977,17 +978,62 @@ impl NodePart for RememberedSize {
         if !node.is_element() || !node.is_connected() {
             return None;
         }
-        let cx = on_main_thread(writer.vm());
-        let document = node.document();
-        let sizes = page_writer(writer)
-            .remembered_sizes
-            .entry(core::ptr::from_ref(document.cell()))
-            .or_insert_with(|| dom_snapshot::RememberedSizes::of_document(cx, document.cell()));
-        sizes.of_element(node).map(|size| Self { size })
+        layout_memory_around(writer, node)
+            .remembered_size(node)
+            .map(|size| Self { size })
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let (inline_size, block_size) = self.size;
+        if inline_size.is_some_and(i32::is_negative) || block_size.is_some_and(i32::is_negative) {
+            return Err(Refusal::damaged("an element remembers a size below zero"));
+        }
         page_loader(loader).remembered_sizes.push((node, self.size));
+        Ok(())
+    }
+}
+
+fn layout_memory_around<'a>(writer: &'a mut Writer<'_>, node: NodeRef) -> &'a dom_snapshot::LayoutMemory {
+    let cx = on_main_thread(writer.vm());
+    let document = node.document();
+    page_writer(writer)
+        .layout_memories
+        .entry(core::ptr::from_ref(document.cell()))
+        .or_insert_with(|| dom_snapshot::LayoutMemory::of_document(cx, document.cell()))
+}
+
+/// What an element with content-visibility: auto knows of being seen, of which no event told the page yet.
+/// https://drafts.csswg.org/css-contain-2/#relevant-to-the-user
+#[derive(Snapshot)]
+struct ContentVisibility {
+    #[snapshot("whether it is close to the viewport")]
+    is_close_to_the_viewport: Option<bool>,
+    #[snapshot("whether its contents are laid out")]
+    is_relevant_to_the_user: bool,
+}
+
+impl NodePart for ContentVisibility {
+    const NAME: &'static str = "content visibility";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_element() {
+            return None;
+        }
+        let this = Self {
+            is_close_to_the_viewport: dom_snapshot::is_close_to_the_viewport(node),
+            is_relevant_to_the_user: node.is_connected()
+                && layout_memory_around(writer, node).is_relevant_to_the_user(node),
+        };
+        (this.is_close_to_the_viewport.is_some() || this.is_relevant_to_the_user).then_some(this)
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if let Some(is_close_to_the_viewport) = self.is_close_to_the_viewport {
+            dom_snapshot::restore_proximity_to_the_viewport(node, is_close_to_the_viewport);
+        }
+        if self.is_relevant_to_the_user {
+            page_loader(loader).elements_relevant_to_the_user.push(node);
+        }
         Ok(())
     }
 }

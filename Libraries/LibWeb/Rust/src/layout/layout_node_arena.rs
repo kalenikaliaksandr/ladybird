@@ -7705,6 +7705,10 @@ impl LayoutNodeArena {
         sizes.map(|(&element, &size)| (element, size))
     }
 
+    pub(crate) fn elements_relevant_to_the_user(&self) -> impl Iterator<Item = StyleNodeID> + '_ {
+        self.style_node_tables.elements_relevant_to_the_user.iter().copied()
+    }
+
     pub(crate) fn restore_last_remembered_size(&mut self, element: StyleNodeID, size: LastRememberedSize) {
         self.style_node_tables.last_remembered_sizes.insert(element, size);
     }

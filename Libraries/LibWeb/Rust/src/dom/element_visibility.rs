@@ -718,6 +718,23 @@ fn set_content_visibility_auto_state(main_thread: &mut MainThread<'_>, element: 
         .set(state);
 }
 
+/// None if the proximity to the viewport of the element is not determined.
+pub fn is_close_to_the_viewport(element: NodeRef) -> Option<bool> {
+    match proximity_to_the_viewport(element) {
+        ProximityToTheViewport::NotDetermined => None,
+        proximity => Some(proximity == ProximityToTheViewport::CloseToTheViewport),
+    }
+}
+
+pub fn restore_proximity_to_the_viewport(element: NodeRef, is_close_to_the_viewport: bool) {
+    let proximity = if is_close_to_the_viewport {
+        ProximityToTheViewport::CloseToTheViewport
+    } else {
+        ProximityToTheViewport::FarAwayFromTheViewport
+    };
+    set_proximity_to_the_viewport(element, proximity);
+}
+
 /// Answers whether a contentvisibilityautostatechange event whose skipped attribute is `skipped` would tell something
 /// new, given the CONTENT_VISIBILITY_AUTO_* flags `state` of its target.
 fn content_visibility_auto_state_changed(state: u8, skipped: bool) -> bool {
