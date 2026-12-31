@@ -69,7 +69,7 @@ pub(crate) struct DocumentEditing {
     pub(crate) focused_control_selection_set_by_script: Cell<bool>,
     #[snapshot(lost = "what the user could undo and redo")]
     pub(crate) history: EditingHistory,
-    #[snapshot(made_again = "the text is checked again")]
+    #[snapshot(made_again = "a field is checked when the user goes into it again")]
     pub(crate) spelling: Spelling,
     #[snapshot(made_again = "typing asks for them again")]
     pub(crate) suggestions: WritingSuggestions,
