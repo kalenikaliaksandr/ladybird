@@ -705,8 +705,7 @@ fn restore_event_target(
 ) -> Result<(), Refusal> {
     if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
         after_insertion(loader, Stage::Listeners, move |loader| {
-            state.restore_to(loader, event_target().cell());
-            Ok(())
+            state.restore_to(loader, event_target().cell())
         });
     }
     Ok(())

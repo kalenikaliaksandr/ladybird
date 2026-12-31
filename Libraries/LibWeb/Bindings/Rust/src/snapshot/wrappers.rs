@@ -512,8 +512,7 @@ impl KindByHand for WrapperKind {
                 .ok_or_else(|| Refusal::damaged("listeners of something that has none"))?;
             after_insertion(loader, Stage::Listeners, move |loader| {
                 // SAFETY: The object, which the loader has, keeps its event target alive.
-                state.restore_to(loader, unsafe { target.as_ref() });
-                Ok(())
+                state.restore_to(loader, unsafe { target.as_ref() })
             });
         }
         Ok(())

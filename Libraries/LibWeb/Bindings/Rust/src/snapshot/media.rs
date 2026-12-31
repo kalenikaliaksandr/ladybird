@@ -646,8 +646,7 @@ impl<L: TrackList> KindByHand for TrackListKind<L> {
             TrackList::restore(&***list, loader.vm(), loader.defer_gc(), saved);
         } else if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
             after_insertion(loader, Stage::Listeners, move |loader| {
-                state.restore_to(loader, TrackList::event_target(&***list).cell());
-                Ok(())
+                state.restore_to(loader, TrackList::event_target(&***list).cell())
             });
         }
         Ok(())

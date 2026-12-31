@@ -351,8 +351,7 @@ impl SnapshotField for CppEventTarget {
         if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
             let target = target.clone();
             after_insertion(loader, Stage::Listeners, move |loader| {
-                state.restore_to(loader, target.cell());
-                Ok(())
+                state.restore_to(loader, target.cell())
             });
         }
         Ok(target)

@@ -214,8 +214,7 @@ impl KindByHand for EventTargetKind {
             let target: NonNull<EventTargetCell> = cell.as_non_null().cast();
             after_insertion(loader, Stage::Listeners, move |loader| {
                 // SAFETY: The loader keeps the cells that it made alive.
-                state.restore_to(loader, unsafe { target.as_ref() });
-                Ok(())
+                state.restore_to(loader, unsafe { target.as_ref() })
             });
         }
         Ok(())

@@ -174,8 +174,7 @@ pub(super) const PARTS: &[WindowPart] = &[
             if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
                 after_insertion(loader, Stage::Listeners, move |loader| {
                     let window = window_of(loader.realm());
-                    state.restore_to(loader, window.event_target_cell());
-                    Ok(())
+                    state.restore_to(loader, window.event_target_cell())
                 });
             }
             Ok(())
@@ -448,7 +447,7 @@ fn restore_event_targets(loader: &mut Loader<'_>, saved: Vec<OwnedEventTarget>) 
             .find(|(other, _)| *other == owner)
             .ok_or_else(|| Refusal::new("an object of the window is no event target in this build"))?;
         // SAFETY: The target is live, as its owner is.
-        state.restore_to(loader, unsafe { &**target });
+        state.restore_to(loader, unsafe { &**target })?;
     }
     Ok(())
 }

@@ -263,8 +263,15 @@ impl EventTargetState {
         })
     }
 
-    pub(crate) fn restore_to(self, loader: &mut Loader<'_>, target: &EventTargetCell) {
+    pub(crate) fn restore_to(self, loader: &mut Loader<'_>, target: &EventTargetCell) -> Result<(), Refusal> {
         let (vm, realm) = (loader.vm(), loader.realm());
+        let cx = on_main_thread(vm);
+        let can_have_content_attributes =
+            dom_bindings::event_target_is_node(cx, target) || dom_bindings::event_target_is_window(cx, target);
+        Refusal::damaged_unless(
+            can_have_content_attributes || self.handlers.iter().all(|handler| handler.uncompiled.is_none()),
+            "the event handler of an attribute is where no attribute is",
+        )?;
         let settings_object = settings_object_of_realm(vm, realm);
         let mut handlers: Vec<SavedEventHandler> = self
             .handlers
@@ -308,6 +315,7 @@ impl EventTargetState {
         let of_engine = of_engine.filter(|listener| DomEventListener::of_ref(*listener).is_of_engine());
         let listeners = of_engine.chain(listeners).collect();
         dom_snapshot::restore_event_target(on_main_thread(vm), target, SavedEventTarget { listeners, handlers });
+        Ok(())
     }
 }
 
@@ -338,8 +346,7 @@ impl NodePart for EventTargetState {
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         // NB: What a list keeps of its listeners it reads from their records, which may still be to come.
         after_insertion(loader, Stage::Listeners, move |loader| {
-            self.restore_to(loader, event_target_of(&node));
-            Ok(())
+            self.restore_to(loader, event_target_of(&node))
         });
         Ok(())
     }

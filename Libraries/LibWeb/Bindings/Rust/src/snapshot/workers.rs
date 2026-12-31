@@ -997,8 +997,7 @@ const PARTS: &[WindowPart] = &[
             if let Some(state) = Option::<EventTargetState>::read(loader, wire)? {
                 after_insertion(loader, Stage::Listeners, move |loader| {
                     let global_scope = global_scope_of(loader.realm());
-                    state.restore_to(loader, global_scope.event_target().cell());
-                    Ok(())
+                    state.restore_to(loader, global_scope.event_target().cell())
                 });
             }
             Ok(())
