@@ -137,6 +137,12 @@ bool contains_cache_control_directive(StringView cache_control, StringView direc
     return FFI::http_contains_cache_control_directive(cache_control.bytes(), directive.bytes());
 }
 
+bool has_no_store_directive(HeaderList const& headers)
+{
+    auto cache_control = headers.get("Cache-Control"sv);
+    return cache_control.has_value() && contains_cache_control_directive(*cache_control, "no-store"sv);
+}
+
 Optional<StringView> extract_cache_control_directive(StringView cache_control, StringView directive)
 {
     auto value = FFI::http_extract_cache_control_directive(cache_control.bytes(), directive.bytes());

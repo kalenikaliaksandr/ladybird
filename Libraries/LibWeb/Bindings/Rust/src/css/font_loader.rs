@@ -17,7 +17,7 @@ use libfetch_rust::infrastructure::http::request::{Destination, Mode};
 use libgfx_rust::font_data::FontData;
 use libgfx_rust::font_database::FontDatabase;
 use libgfx_rust::typeface::Typeface;
-use libhttp_rust::cache::contains_cache_control_directive;
+use libhttp_rust::cache::has_no_store_directive;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use libweb_rust::fonts::LoadableFontSource;
@@ -326,11 +326,9 @@ impl ProcessResponseConsumeBody for ProcessFontResponse {
         };
         loader.has_received_font_data.set(true);
         let response = response.describe_without_body();
-        let forbids_storing = response.header_list.borrow().headers().iter().any(|header| {
-            header.name.eq_ignore_ascii_case(b"cache-control")
-                && contains_cache_control_directive(&header.value, b"no-store")
-        });
-        loader.response_forbids_storing.set(forbids_storing);
+        loader
+            .response_forbids_storing
+            .set(has_no_store_directive(&*response.header_list.borrow()));
         load_font(vm, data, loader.font_computer.document(), loader);
     }
 }

@@ -373,10 +373,7 @@ pub fn is_cacheable_request(method: &[u8], request_headers: &(impl HeaderListVie
     // https://httpwg.org/specs/rfc9111.html#cache-request-directive.no-store
     // The no-store request directive indicates that a cache MUST NOT store any part of either this request or any
     // response to it.
-    if request_headers
-        .get(b"Cache-Control")
-        .is_some_and(|cache_control| contains_cache_control_directive(&cache_control, b"no-store"))
-    {
+    if has_no_store_directive(request_headers) {
         return false;
     }
 
@@ -1075,6 +1072,13 @@ pub fn update_header_fields(
 
 pub fn contains_cache_control_directive(cache_control: &[u8], directive: &[u8]) -> bool {
     extract_cache_control_directive(cache_control, directive).is_some()
+}
+
+/// Whether the request or the response with these headers forbids to store it.
+pub fn has_no_store_directive(headers: &(impl HeaderListView + ?Sized)) -> bool {
+    headers
+        .get(b"Cache-Control")
+        .is_some_and(|cache_control| contains_cache_control_directive(&cache_control, b"no-store"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

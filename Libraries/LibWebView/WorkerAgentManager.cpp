@@ -1141,11 +1141,8 @@ void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgen
     auto storage_key = key.storage_key.to_string();
     auto url_of_origin = URL::Parser::basic_parse(storage_key);
     // NB: A later run makes the key from its text.
-    auto may_outlive_the_run = url_of_origin.has_value() && Web::StorageAPI::StorageKey { url_of_origin->origin() } == key.storage_key;
-    for (auto const& header : result.environment->response_headers) {
-        if (header.name.equals_ignoring_ascii_case("Cache-Control"sv) && HTTP::contains_cache_control_directive(header.value, "no-store"sv))
-            may_outlive_the_run = false;
-    }
+    auto may_outlive_the_run = url_of_origin.has_value() && Web::StorageAPI::StorageKey { url_of_origin->origin() } == key.storage_key
+        && !HTTP::has_no_store_directive(HTTP::HeaderList::create(result.environment->response_headers));
     auto had_session_cookies = url_of_origin.has_value() && session->cookie_jar->has_session_cookies_of_site(*url_of_origin);
     SavedSharedWorker saved {
         .file = being_saved.file,

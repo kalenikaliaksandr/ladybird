@@ -19,8 +19,7 @@ use std::rc::Rc;
 use ak::Utf16String;
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libfetch_rust::infrastructure::http::request::{CredentialsMode, Mode, ServiceWorkersMode};
-use libhttp_rust::cache::contains_cache_control_directive;
-use libhttp_rust::header_list::HeaderListView;
+use libhttp_rust::cache::has_no_store_directive;
 use libimagedecoderclient_rust::client::{DecodeFailure, DecodedImage, share_encoded_data};
 use libimagedecoderclient_rust::image::IntSize;
 use libjs_rust::api::{
@@ -759,10 +758,9 @@ impl ProcessResponse for ProcessImageResponse {
         //        https://github.com/whatwg/html/issues/9355
         let response = response.unsafe_response();
         let fields = response.describe_without_body();
-        let cache_control = fields.header_list.borrow().get(b"Cache-Control");
         request
             .response_forbids_storing
-            .set(cache_control.is_some_and(|value| contains_cache_control_directive(&value, b"no-store")));
+            .set(has_no_store_directive(&*fields.header_list.borrow()));
         let Some(body) = response.body() else {
             return SharedResourceRequest::did_fail(request, vm);
         };

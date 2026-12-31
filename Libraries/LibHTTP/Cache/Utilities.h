@@ -50,6 +50,8 @@ bool can_freshen_stored_response(HeaderList const& stored_headers, HeaderList co
 void update_header_fields(HeaderList&, HeaderList const&);
 
 bool contains_cache_control_directive(StringView cache_control, StringView directive);
+// Whether the request or the response with these headers forbids to store it.
+bool has_no_store_directive(HeaderList const&);
 Optional<StringView> extract_cache_control_directive(StringView cache_control, StringView directive);
 
 }

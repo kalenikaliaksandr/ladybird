@@ -18,8 +18,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
-use libhttp_rust::cache::{contains_cache_control_directive, vary_field_names};
-use libhttp_rust::header_list::HeaderListView;
+use libhttp_rust::cache::{has_no_store_directive, vary_field_names};
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
 use libweb_rust::dom::bindings::{self as dom_bindings, KeptObject, OnMainThreadByContract};
 
@@ -148,11 +147,8 @@ impl SharedResponse {
         }
 
         let header_list = response.unsafe_response().header_list.borrow();
-        let is_no_store = header_list
-            .get(b"Cache-Control")
-            .is_some_and(|cache_control| contains_cache_control_directive(&cache_control, b"no-store"));
         // NB: As for a speculative fetch, a response that varies on cookies has no field names.
-        let varied_names = vary_field_names(&*header_list).filter(|_| !is_no_store);
+        let varied_names = vary_field_names(&*header_list).filter(|_| !has_no_store_directive(&*header_list));
         let Some(mut varied_names) = varied_names else {
             self.give_up(vm, State::NotShareable);
             return;
