@@ -39,6 +39,7 @@
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionTheme.h>
 #include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/RequestServerManager.h>
@@ -524,6 +525,18 @@ static void send_changed_successors()
         if (*s_ui_tab_successor_handler)
             (*s_ui_tab_successor_handler)(tab_id, successor ? Optional<u64> { successor } : Optional<u64> {});
     });
+}
+
+void keep_tab_links(u64 tab_id)
+{
+    FFI::web_extensions_window_model_keep_tab_links(&window_model(), tab_id);
+}
+
+void release_tab_links(u64 tab_id, Optional<u64> replacement)
+{
+    FFI::web_extensions_window_model_release_tab_links(&window_model(), tab_id, replacement.value_or(0));
+    send_changed_successors();
+    send_changed_openers();
 }
 
 // What the Hub does as the placement of tabs changes, with the events of the change.
@@ -1048,6 +1061,11 @@ void play_ui_for_testing(ViewImplementation& view, StringView action, StringView
         auto tab = id.has_value() ? ViewImplementation::find_view_by_id(*id) : Optional<ViewImplementation&> {};
         if (!tab.has_value() || !tab->has_traversable() || &*tab == &view) {
             answer("No such background tab"_string);
+            return;
+        }
+        // NB: Only the UI unloads a tab whose view goes with its page.
+        if (!ViewImplementation::keeps_view_after_unloading(ViewImplementation::DiscardReason::UserRequest)) {
+            answer("The browser does not save pages"_string);
             return;
         }
         tab->request_discard(ViewImplementation::DiscardReason::UserRequest, [answer = move(answer)] { answer({}); });
@@ -1744,7 +1762,7 @@ private:
 
     void start()
     {
-        m_view->end_discard_request();
+        m_view->end_extension_discard();
         if (m_view->page_keeper().has_to_ask_page_that_is_away()) {
             m_view->page_keeper().ask_page_that_is_away_whether_to_close([self = NonnullRefPtr { *this }](PageKeeper::AnswerOfPageThatWasAway answer) {
                 if (!self->m_view)
@@ -2304,7 +2322,7 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
             FFI::web_extensions_window_model_set_opener(&window_model(), view->view_id(), *action.opener_tab_id);
         bool restored_history = false;
         if (function_name == "duplicate"sv) {
-            view->copy_tab_state_from(action.tab_id);
+            view->copy_tab_state_from(action.tab_id, false);
             auto& source = *view_of_tab(action.tab_id);
             if (!source.deferred_first_load().has_value())
                 restored_history = view->copy_session_history_from(source);

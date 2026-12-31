@@ -4687,8 +4687,7 @@ TEST_CASE(hub_answers_history_queries_relative_to_the_current_step)
     EXPECT(!hub.view_history_step_at_delta(id, 1).has_value());
     EXPECT(!hub.view_history_step_at_delta(id, NumericLimits<i32>::min()).has_value());
     EXPECT(!hub.view_history_step_at_delta(id, NumericLimits<i32>::max()).has_value());
-    hub.async_view_unload_by_user(id);
-    EXPECT(hub.view_description(id).presence == WebView::ViewImplementation::PagePresence::Live);
+    EXPECT(!hub.view_keep_state_for_discarding(id, 0).has_value());
 
     hub.async_view_traverse_the_history_by_delta(id, -1);
     EXPECT(QTest::qWaitFor([&] { return window.view().can_navigate_forward(); }));
@@ -4781,8 +4780,7 @@ TEST_CASE(hub_ignores_late_commands_and_answers_queries_for_a_closed_view)
     EXPECT(!hub.view_session_history_snapshot(id).has_value());
     EXPECT(!hub.view_needs_beforeunload_check(id));
     EXPECT(!hub.view_history_step_at_delta(id, 0).has_value());
-    EXPECT(!hub.view_unload_by_user_check(id).has_value());
-    EXPECT(hub.view_description(id).presence == WebView::ViewImplementation::PagePresence::Live);
+    EXPECT(!hub.view_keep_state_for_discarding(id, 0).has_value());
 }
 
 TEST_CASE(hub_rejects_unknown_suggestion_engines_and_unrelated_report_destinations)
@@ -6959,28 +6957,40 @@ TEST_CASE(a_picker_closes_when_the_frame_that_opened_it_is_removed)
         check_picker(type, "127.0.0.1"sv);
 }
 
-TEST_CASE(unloading_keeps_the_view_and_restores_it_on_selection)
+TEST_CASE(an_unloaded_tab_comes_back_once_it_is_selected)
 {
-    auto& window = new_window_with_blank_tabs(2);
-    auto cleanup = delete_after_test(window);
-    auto* tab = window.current_tab();
-    auto index = window.tab_index(tab);
-    Test::PageServer server { [](StringView) {
-        return Test::PageResponse { .body = "<title>Loaded</title>"sv };
-    } };
-    tab->view().load(server.url("127.0.0.1"sv, "/unload"sv));
-    VERIFY(QTest::qWaitFor([&] { return tab->title() == "Loaded" && !tab->view().is_loading(); }));
-    auto id = tab->view().view_id();
-    window.activate_tab(1 - index);
-    VERIFY(window.other_tabs_to_unload_with(*tab).has_value());
-    window.unload_tab(*tab);
-    VERIFY(QTest::qWaitFor([&] { return window.tab_at(index)->is_unloaded(); }));
-    VERIFY(window.tab_at(index) == tab);
-    EXPECT_EQ(tab->view().view_id(), id);
-    EXPECT(!window.other_tabs_to_unload_with(*tab).has_value());
-    window.activate_tab(index);
-    VERIFY(QTest::qWaitFor([&] { return !tab->is_unloaded() && tab->title() == "Loaded"; }));
-    EXPECT_EQ(tab->view().view_id(), id);
+    auto pages_are_saved = qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES");
+    {
+        auto& window = new_window_with_blank_tabs(2);
+        auto cleanup = delete_after_test(window);
+        auto* tab = window.current_tab();
+        auto index = window.tab_index(tab);
+        Test::PageServer server { [](StringView) {
+            return Test::PageResponse { .body = "<title>Loaded</title>"sv };
+        } };
+        tab->view().load(server.url("127.0.0.1"sv, "/unload"sv));
+        VERIFY(QTest::qWaitFor([&] { return tab->title() == "Loaded" && !tab->view().is_loading(); }));
+        auto id = tab->view().view_id();
+        window.activate_tab(1 - index);
+        VERIFY(window.other_tabs_to_unload_with(*tab).has_value());
+        window.unload_tab(*tab);
+        VERIFY(QTest::qWaitFor([&] { return window.tab_at(index)->is_unloaded(); }));
+        // Only a tab whose page is to be saved keeps its view.
+        EXPECT_EQ(window.tab_at(index)->is_loaded(), pages_are_saved);
+        EXPECT(!window.other_tabs_to_unload_with(*window.tab_at(index)).has_value());
+
+        window.activate_tab(index);
+        VERIFY(QTest::qWaitFor([&] {
+            auto* restored_tab = window.tab_at(index);
+            return !restored_tab->is_unloaded() && !restored_tab->view().is_loading() && restored_tab->title() == "Loaded";
+        }));
+        EXPECT_EQ(window.tab_at(index)->view().view_id() == id, pages_are_saved);
+    }
+    if (pages_are_saved)
+        return;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    EXPECT_EQ(run_test_in_new_process("an_unloaded_tab_comes_back_once_it_is_selected", environment), QProcess::NormalExit);
 }
 
 TEST_CASE(a_hidden_tab_awaiting_a_close_decision_cannot_be_unloaded)

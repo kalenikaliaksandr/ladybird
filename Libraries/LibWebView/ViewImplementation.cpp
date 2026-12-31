@@ -615,7 +615,7 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
     m_permissions_requested_by_page.clear();
     // NB: Extensions hear of the new URL only together with the title and favicon that no longer are the old document's.
     ExtensionTabs::change_view(*this, [&] {
-        m_page_presence = PagePresence::Live;
+        m_document_discarded = false;
         // NB: A page that comes back is the one that the tab shows already.
         if (!m_page_keeper->shows_returning_page()) {
             // The next document inherits its host's zoom, even when the previous one had a zoom of its own.
@@ -952,7 +952,33 @@ bool ViewImplementation::may_be_discarded(DiscardReason reason, AK::Duration min
 {
     if (m_discard_requested || !m_hidden_since.has_value() || now - *m_hidden_since < minimum_time_hidden)
         return false;
-    return discard_blockers(reason, now) == DiscardBlockers::None;
+    return page_if_unloaded(reason, now).has_value();
+}
+
+ViewImplementation::PageAfterUnloading ViewImplementation::page_after_unloading()
+{
+    return Application::the().saved_page_store() ? PageAfterUnloading::IsSaved : PageAfterUnloading::IsLoadedAgain;
+}
+
+bool ViewImplementation::keeps_view_after_unloading(DiscardReason reason)
+{
+    return reason == DiscardReason::Extension || page_after_unloading() == PageAfterUnloading::IsSaved;
+}
+
+Optional<ViewImplementation::PageAfterUnloading> ViewImplementation::page_if_unloaded(DiscardReason reason, MonotonicTime now) const
+{
+    if (discard_blockers(reason, now) != DiscardBlockers::None)
+        return {};
+    return page_after_unloading();
+}
+
+// Both discard steps wait for history loads in every frame. The extension itself can be holding up the request
+// for a document until its call to tabs.discard() returns.
+static bool history_is_loading_a_document(CanonicalTraversable const& traversable)
+{
+    return traversable.for_each_in_inclusive_subtree([](CanonicalNavigable const& navigable) {
+        return navigable.ongoing_navigation().has<OngoingTraversal>() ? IterationDecision::Break : IterationDecision::Continue;
+    }) == IterationDecision::Break;
 }
 
 bool ViewImplementation::is_closing() const
@@ -963,15 +989,25 @@ bool ViewImplementation::is_closing() const
 
 DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, MonotonicTime now) const
 {
-    if (!m_top_level_traversable || (!supports_discarding() && reason != DiscardReason::Extension && Application::web_content_options().is_test_mode != IsTestMode::Yes))
+    auto page_is_saved_for_test = page_after_unloading() == PageAfterUnloading::IsSaved && Application::web_content_options().is_test_mode == IsTestMode::Yes;
+    if (!m_top_level_traversable || (!supports_discarding() && reason != DiscardReason::Extension && !page_is_saved_for_test))
         return DiscardBlockers::NotATab;
 
     auto blockers = DiscardBlockers::None;
-    // Other tabs in the group can still address this document through their WindowProxies.
-    auto group = traversable().active_browsing_context().group();
-    auto is_navigating = traversable().is_checking_if_unloading_is_canceled() || traversable().has_uncommitted_navigation();
-    if (is_discarded() || !page().is_open() || is_closing() || is_navigating || traversable().has_open_dialog() || (group && group->browsing_context_set().size() > 1))
+    auto keeps_view = keeps_view_after_unloading(reason);
+    // NB: The UI brings a discarded tab back from the session history it keeps for the tab, which it only keeps for the
+    //     tabs that report it.
+    if ((!m_reports_session_history && !keeps_view) || is_discarded())
         blockers |= DiscardBlockers::NotRestorable;
+    if (keeps_view) {
+        // Other tabs in the group can still address this document through their WindowProxies.
+        // A dialog can keep waiting for the user's answer even after the page has saved its state.
+        auto group = traversable().active_browsing_context().group();
+        // The tab has yet to show what it was asked to load.
+        auto is_navigating = traversable().is_checking_if_unloading_is_canceled() || traversable().has_uncommitted_navigation();
+        if (!page().is_open() || is_closing() || is_navigating || traversable().has_open_dialog() || (group && group->browsing_context_set().size() > 1))
+            blockers |= DiscardBlockers::NotRestorable;
+    }
     if (traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden)
         blockers |= DiscardBlockers::Visible;
 
@@ -1034,6 +1070,7 @@ static constexpr auto time_to_save_session_history_entry_states = AK::Duration::
 
 // An extension needs the latest state. A busy history queue can take longer than a second to drain, and a page
 // can answer IPC without running history tasks while it waits for a synchronous request.
+// NB: So does a page that is to be saved, as its history has to be the one in its file.
 static constexpr auto extension_discard_timeout = AK::Duration::from_seconds(30);
 
 // NB: A process may host pages of several tabs, such as tabs of one origin, or the cross-site frames of one site in
@@ -1138,7 +1175,7 @@ void ViewImplementation::unload_by_user()
 
 void ViewImplementation::discard_for_extension(Function<void()> on_complete)
 {
-    if (m_discard_requested || !url().scheme().is_one_of("http"sv, "https"sv) || discard_blockers(DiscardReason::Extension, MonotonicTime::now()) != DiscardBlockers::None)
+    if (m_discard_requested || !url().scheme().is_one_of("http"sv, "https"sv) || !page_if_unloaded(DiscardReason::Extension, MonotonicTime::now()).has_value())
         return on_complete();
     request_discard(DiscardReason::Extension, move(on_complete));
 }
@@ -1147,9 +1184,9 @@ void ViewImplementation::end_discard_request()
 {
     if (!m_discard_requested)
         return;
-    if (m_save_session_history_entry_states_timer)
-        m_save_session_history_entry_states_timer->stop();
     ++m_discard_generation;
+    if (m_discard_timer)
+        m_discard_timer->stop();
     m_discard_requested = false;
     m_documents_to_discard.clear();
     did_change_activity();
@@ -1158,6 +1195,13 @@ void ViewImplementation::end_discard_request()
         m_page_keeper->let_page_go_on();
     if (auto on_complete = move(m_on_discard_complete))
         on_complete();
+}
+
+// A traversal or a close waits in the history queue, and would find the page gone if the discard got there first.
+void ViewImplementation::end_extension_discard()
+{
+    if (m_discard_requested && keeps_view_after_unloading(m_discard_reason))
+        end_discard_request();
 }
 
 void ViewImplementation::request_discard(DiscardReason reason, Function<void()> on_complete)
@@ -1169,11 +1213,30 @@ void ViewImplementation::request_discard(DiscardReason reason, Function<void()> 
     m_discard_reason = reason;
     m_on_discard_complete = move(on_complete);
     ++m_discard_generation;
-    m_documents_to_discard = traversable().active_document_ids();
+
+    auto keeps_view = keeps_view_after_unloading(reason);
+    auto timeout = keeps_view ? extension_discard_timeout : time_to_save_session_history_entry_states;
+    if (!m_discard_timer) {
+        m_discard_timer = Core::Timer::create_single_shot(timeout, [this] {
+            if (keeps_view_after_unloading(m_discard_reason))
+                return did_decline_discard(m_discard_generation);
+            finish_discard_request();
+        });
+    }
+    m_discard_timer->restart(timeout);
     did_change_activity();
+
     // NB: The UI has unloaded the page of a tab that is only awake in the background, as far as it knows.
-    if (supports_discarding() && !m_is_awake_in_background)
-        return did_request_discard(m_discard_generation);
+    if (keeps_view)
+        m_documents_to_discard = traversable().active_document_ids();
+    if (keeps_view && !m_is_awake_in_background) {
+        // The view stays, so the UI can give its answer before we take the snapshot.
+        // A hidden page can still scroll itself while the UI decides.
+        if (supports_discarding())
+            return did_request_discard(m_discard_generation);
+        if (Application::web_content_options().is_test_mode == IsTestMode::Yes && ExtensionTabs::request_discard_for_testing(*this, m_discard_generation))
+            return;
+    }
     save_history_for_discard();
 }
 
@@ -1190,12 +1253,13 @@ void ViewImplementation::save_history_for_discard()
         if (!--weak_this->m_pending_history_saves)
             weak_this->did_save_history_for_discard();
     };
+    auto keeps_view = keeps_view_after_unloading(m_discard_reason);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
-        if (&page == &this->page())
+        if (keeps_view && &page == &this->page())
             return;
         ++m_pending_history_saves;
         auto on_reply = [saved](IPC::ReplyOr<void> reply) { saved(!reply.is_error()); };
-        if (m_discard_reason == DiscardReason::Extension)
+        if (keeps_view)
             page.async_save_session_history_entry_states(page.history_requests().track(move(on_reply)));
         else
             page.async_save_session_history_entry_states(move(on_reply));
@@ -1207,13 +1271,11 @@ void ViewImplementation::did_save_history_for_discard()
 {
     if (!m_discard_requested)
         return;
-    if (m_history_save_failed)
+    if (!keeps_view_after_unloading(m_discard_reason) || m_history_save_failed)
         return finish_discard_request();
 
-    // Let the history changes the pages have made so far finish first, within
-    // the original timeout, so a reload never waits for a reply from a discarded page. Then take the top-level viewport
-    // snapshot last.
-    m_pending_history_saves = 1;
+    // The tab keeps its traversable. Let earlier history changes finish before taking the top-level viewport
+    // snapshot, so a reload never waits for a reply from a discarded page.
     run_after_queued_history_steps_of_discard([this] {
         auto on_reply = [weak_this = make_weak_ptr(), generation = m_discard_generation](IPC::ReplyOr<void> reply) {
             if (!weak_this || generation != weak_this->m_discard_generation)
@@ -1244,14 +1306,10 @@ void ViewImplementation::run_after_queued_history_steps_of_discard(Function<void
 
 // NB: The UI keeps the tab for something that only it knows of, which may take a while to end. The tab is asked about
 //     again once it was hidden as long again, so that the UI isn't asked about it at each check meanwhile.
-void ViewImplementation::did_answer_discard(u64 generation, bool accepted)
+void ViewImplementation::did_decline_discard(u64 generation)
 {
     if (!m_discard_requested || generation != m_discard_generation)
         return;
-    if (accepted) {
-        ++m_discard_generation;
-        return save_history_for_discard();
-    }
     end_discard_request();
     // NB: A tab the user asked to unload was not asked about by the TabDiscarder, which may still ask about it as usual.
     if (m_hidden_since.has_value() && m_discard_reason != DiscardReason::UserRequest) {
@@ -1271,10 +1329,12 @@ void ViewImplementation::finish_discard_request()
     if (!m_discard_requested || traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden)
         return end_discard_request();
 
-    // The last reply can arrive after the deadline but before the timer callback runs.
-    if (m_pending_history_saves || m_history_save_failed || MonotonicTime::now() >= m_history_save_deadline)
-        return did_answer_discard(m_discard_generation, false);
-    commit_discard();
+    if (!keeps_view_after_unloading(m_discard_reason))
+        return did_request_discard(m_discard_generation);
+
+    if (m_history_save_failed)
+        return did_decline_discard(m_discard_generation);
+    (void)commit_discard();
 }
 
 // One-time grants last only while some view shows their site, so each view tells the permission manager what it shows.
@@ -1360,7 +1420,7 @@ void ViewImplementation::load_if_deferred()
         load_for_extension(*m_deferred_first_load);
         return;
     }
-    if (!has_discarded_document() || is_loading() || m_waiting_to_restore_discarded_document)
+    if (!m_document_discarded || is_loading() || m_waiting_to_restore_discarded_document)
         return;
     // NB: The windows of a browser that quits select one tab after the other as they close.
     if (auto* store = Application::the().saved_page_store(); store && store->is_left_to_next_run())
@@ -5367,7 +5427,7 @@ void ViewImplementation::set_loading_state(bool is_loading)
     m_is_loading = is_loading;
     if (is_loading) {
         // Don't unload a page that took the place of the one the extension asked about.
-        end_discard_request();
+        end_extension_discard();
         m_finished_loading_time.clear();
     } else {
         m_finished_loading_time = MonotonicTime::now();
@@ -5382,7 +5442,7 @@ void ViewImplementation::run_webdriver_content_command(u64 command_id, Web::WebD
 {
     // Discarding the document leaves the top-level traversable open. The browser can answer
     // these commands without waking the tab or consulting its closed page.
-    if (has_discarded_document()) {
+    if (m_document_discarded) {
         if (name == "ensure_top_level_browsing_context_is_open"sv)
             return Application::the().complete_webdriver_content_command(command_id, JsonValue {});
         if (name == "get_current_url"sv)
@@ -6001,7 +6061,7 @@ void ViewImplementation::run_webdriver_user_prompt_handling(Function<void(Web::W
 {
     // Neither a crashed nor a discarded document can have a user prompt. In the latter case the
     // page is already closed and the navigation itself will create its replacement.
-    if (m_crash_state.has_value() || has_discarded_document()) {
+    if (m_crash_state.has_value() || m_document_discarded) {
         on_complete(JsonValue {});
         return;
     }
@@ -6229,20 +6289,67 @@ bool ViewImplementation::copy_session_history_from(ViewImplementation const& sou
     return true;
 }
 
-// Both the UI's Duplicate Tab and tabs.duplicate() copy the source's state before loading its history.
-void ViewImplementation::copy_tab_state_from(u64 source_id)
+namespace {
+
+struct DiscardedTabState {
+    u64 session_id;
+    // NB: sessionStorage lasts as long as the tab, so a page must find it again when the tab is loaded again.
+    NonnullOwnPtr<StorageJar> session_storage;
+    Web::HTML::MuteState mute_state { Web::HTML::MuteState::Unmuted };
+    Optional<String> last_mute_extension_id;
+    bool auto_discardable { true };
+};
+
+}
+
+static HashMap<u64, DiscardedTabState>& discarded_tab_states()
 {
+    static NeverDestroyed<HashMap<u64, DiscardedTabState>> states;
+    return *states;
+}
+
+void ViewImplementation::for_each_session_storage(BrowsingSession const& session, Function<void(StorageJar&)> const& callback)
+{
+    for_each_view([&](ViewImplementation& view) {
+        if (&view.session() == &session && view.has_traversable())
+            callback(view.traversable().session_storage());
+        return IterationDecision::Continue;
+    });
+    // The copy kept for a discarded tab would otherwise bring the data back on activation.
+    for (auto& [_, state] : discarded_tab_states()) {
+        if (state.session_id == session.id())
+            callback(*state.session_storage);
+    }
+}
+
+// Both the UI's Duplicate Tab and tabs.duplicate() copy the source's state before loading its history.
+// A discarded tab can be duplicated from the tab strip without loading the original.
+void ViewImplementation::copy_tab_state_from(u64 source_id, bool discarded)
+{
+    auto copy = [&](Web::HTML::MuteState mute_state, Optional<String> const& muted_by) {
+        if (mute_state == Web::HTML::MuteState::Muted)
+            set_page_mute_state(mute_state, muted_by.value_or(String {}));
+        // Copy each extension's session values on a best-effort basis. If the copy would exceed
+        // its quota, the tab still opens and the other extensions still get their values.
+        if (Application::has_extension_registry()) {
+            for (auto const& extension : Application::extension_registry().extensions())
+                extension->duplicate_tab_values(source_id, view_id());
+        }
+    };
+    if (discarded) {
+        auto state = discarded_tab_states().get(source_id);
+        if (!state.has_value() || state->session_id != session().id())
+            return;
+        traversable().session_storage().clone_from(*state->session_storage);
+        copy(state->mute_state, state->last_mute_extension_id);
+        return;
+    }
     auto source = find_view_by_id(source_id);
     // Resetting private browsing leaves the old views alive while the new session opens.
     if (!source.has_value() || &*source == this || source->is_private() != is_private() || source->session().id() != session().id())
         return;
     traversable().clone_session_storage_from(source->traversable());
-    if (source->page_mute_state() == Web::HTML::MuteState::Muted)
-        set_page_mute_state(source->page_mute_state(), source->last_mute_extension_id().value_or(String {}));
-    if (Application::has_extension_registry()) {
-        for (auto const& extension : Application::extension_registry().extensions())
-            extension->duplicate_tab_values(source_id, view_id());
-    }
+    copy(source->page_mute_state(), source->last_mute_extension_id());
 }
 
 // Keep the tab and its traversable, including the session history and sessionStorage, but
@@ -6256,7 +6363,7 @@ void ViewImplementation::discard_document()
     // Remove the children while the document hosting their containers can still be found.
     tab.remove_child_navigables_of(tab, tab.active_document());
     tab.set_page_standing_in_for_lost_document({}, old_page);
-    m_page_presence = PagePresence::Unloaded;
+    m_document_discarded = true;
     m_is_awake_in_background = false;
     old_page.client().close_page_of_closed_tab(old_page.id());
     cancel_page_requests();
@@ -6267,20 +6374,82 @@ void ViewImplementation::discard_document()
     did_change_state();
 }
 
-// NB: A page can always have something under way, such as a request that is never answered, and would keep its tab.
-static constexpr size_t maximum_discards_to_put_off = 10;
+// The UI agrees to discard this tab. A discard for an extension, or of a page that is to be saved, leaves the view in
+// place.
+Optional<u64> ViewImplementation::keep_state_for_discarding(u64 generation)
+{
+    if (!m_discard_requested || generation != m_discard_generation)
+        return {};
+    if (keeps_view_after_unloading(m_discard_reason)) {
+        // Ignore repeated UI answers, including a refusal while the pages are saving.
+        ++m_discard_generation;
+        save_history_for_discard();
+        return {};
+    }
+    return commit_discard();
+}
 
-void ViewImplementation::commit_discard()
+Optional<u64> ViewImplementation::commit_discard()
 {
     // A child frame can finish navigating while the UI decides or the pages save
     // their history, even if the history queue is already empty again.
-    auto documents_changed = traversable().active_document_ids() != m_documents_to_discard;
-    if (documents_changed || discard_blockers(m_discard_reason, MonotonicTime::now()) != DiscardBlockers::None) {
+    auto documents_changed = keeps_view_after_unloading(m_discard_reason) && traversable().active_document_ids() != m_documents_to_discard;
+    auto what_happens_to_page = page_if_unloaded(m_discard_reason, MonotonicTime::now());
+    if (documents_changed || !what_happens_to_page.has_value()) {
         end_discard_request();
         TabDiscarder::did_hide_a_tab();
-        return;
+        return {};
+    }
+    if (*what_happens_to_page == PageAfterUnloading::IsSaved) {
+        save_page_to_discard();
+        return {};
     }
 
+    retire_request_servers_of_discarded_tab();
+
+    // A tab discarded by an extension stays in place. The UI leaves its view alone when it gets
+    // no saved state to restore.
+    if (m_discard_reason == DiscardReason::Extension) {
+        discard_document();
+        end_discard_request();
+        return {};
+    }
+
+    auto session_storage = StorageJar::create();
+    session_storage->clone_from(traversable().session_storage());
+    DiscardedTabState state {
+        .session_id = session().id(),
+        .session_storage = move(session_storage),
+        .mute_state = m_mute_state,
+        .last_mute_extension_id = m_last_mute_extension_id,
+        .auto_discardable = m_auto_discardable,
+    };
+    // View IDs are never reused. Keeping the state under this ID also lets the UI find a
+    // successor tab while it has no view.
+    discarded_tab_states().set(view_id(), move(state));
+    ExtensionTabs::keep_tab_links(view_id());
+    return view_id();
+}
+
+void ViewImplementation::retire_request_servers_of_discarded_tab()
+{
+    // A RequestServer that served only this tab keeps the connections and cache entries a page of the tab would use
+    // again soon. The tab doesn't load its pages again until the user comes back to it, so the server can go with the
+    // processes of the tab.
+    for_each_process_that_discarding_ends([](WebContentClient& client) {
+        auto const& bindings = client.request_server_site_bindings();
+        for (auto const& top_level_site : bindings.top_level_sites()) {
+            if (auto client_id = bindings.client_id_for(top_level_site); client_id.has_value())
+                RequestServerManager::the().retire_without_delay_once_disconnected(*client_id);
+        }
+    });
+}
+
+// NB: A page can always have something under way, such as a request that is never answered, and would keep its tab.
+static constexpr size_t maximum_discards_to_put_off = 10;
+
+void ViewImplementation::save_page_to_discard()
+{
     // The page runs nothing from the moment when it is saved, so what is in the file stays right.
     m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, generation = m_discard_generation](PageKeeper::SavingOutcome outcome, StringView) {
         if (!m_discard_requested || generation != m_discard_generation)
@@ -6330,17 +6499,7 @@ void ViewImplementation::discard_page_unless_changed(DiscardBlockers blockers_to
 
 void ViewImplementation::close_page_to_discard()
 {
-    // A RequestServer that served only this tab keeps the connections and cache entries a page of the tab would use
-    // again soon. The tab doesn't load its pages again until the user comes back to it, so the server can go with the
-    // processes of the tab.
-    for_each_process_that_discarding_ends([](WebContentClient& client) {
-        auto const& bindings = client.request_server_site_bindings();
-        for (auto const& top_level_site : bindings.top_level_sites()) {
-            if (auto client_id = bindings.client_id_for(top_level_site); client_id.has_value())
-                RequestServerManager::the().retire_without_delay_once_disconnected(*client_id);
-        }
-    });
-
+    retire_request_servers_of_discarded_tab();
     m_page_keeper->take_over_blob_urls();
     discard_document();
     end_discard_request();
@@ -6389,7 +6548,32 @@ void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
 
 void ViewImplementation::unregister_view()
 {
-    all_views().remove(m_view_id);
+    if (!all_views().remove(m_view_id))
+        return;
+
+    // Pages can write to sessionStorage until they close. Take the final copy while leaving the live views.
+    // A clear after that visits only the saved copy, so the destructor must not overwrite it again.
+    if (auto state = discarded_tab_states().get(view_id()); state.has_value())
+        state.value().session_storage->clone_from(traversable().session_storage());
+}
+
+void ViewImplementation::restore_state_of_discarded_tab(u64 discarded_tab_state_id)
+{
+    auto state = discarded_tab_states().take(discarded_tab_state_id);
+    if (!state.has_value())
+        return;
+    traversable().session_storage().clone_from(*state->session_storage);
+    m_mute_state = state->mute_state;
+    m_last_mute_extension_id = move(state->last_mute_extension_id);
+    m_auto_discardable = state->auto_discardable;
+    ExtensionTabs::release_tab_links(discarded_tab_state_id, view_id());
+    apply_page_mute_state();
+}
+
+void ViewImplementation::forget_state_of_discarded_tab(u64 discarded_tab_state_id)
+{
+    if (discarded_tab_states().remove(discarded_tab_state_id))
+        ExtensionTabs::release_tab_links(discarded_tab_state_id, {});
 }
 
 bool ViewImplementation::capture_session_history_snapshot_for_testing(Badge<WebContentPage>)
@@ -6469,7 +6653,7 @@ void ViewImplementation::set_reports_session_history(bool reports_session_histor
 
 void ViewImplementation::notify_session_history_changed()
 {
-    if (m_on_extension_discard_complete && history_is_loading_a_document(traversable()))
+    if (m_discard_requested && m_discard_reason == DiscardReason::Extension && history_is_loading_a_document(traversable()))
         end_extension_discard();
 
     if (!m_reports_session_history)
@@ -6654,7 +6838,7 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
 
     if (recovery_mode == RecoveryMode::LeaveUnloaded) {
         traversable().abandon_history_operations();
-        m_page_presence = PagePresence::Unloaded;
+        m_document_discarded = true;
         m_is_awake_in_background = false;
         m_page_keeper->could_not_wake_page("its process ended while it was awake in the background"sv);
         PageWaker::the().tab_is_like_any_other(*this);
@@ -6741,10 +6925,10 @@ void ViewImplementation::retry_navigation(NavigationToRetry retry, Web::Bindings
 
 bool ViewImplementation::ensure_page_for_discarded_tab()
 {
-    end_discard_request();
+    end_extension_discard();
     // A history traversal can have nowhere to go. Reuse the stand-in until a
     // document actually becomes active, so selecting the tab can still load it.
-    return !has_discarded_document() || page().is_open() || create_page_for_lost_document();
+    return !m_document_discarded || page().is_open() || create_page_for_lost_document();
 }
 
 bool ViewImplementation::prepare_for_navigation()
@@ -7886,7 +8070,7 @@ void ViewImplementation::request_close()
     // NB: The page can be one that stands in for a document that another process is about to show.
     m_was_asked_to_close = true;
     if (needs_beforeunload_check()) {
-        end_discard_request();
+        end_extension_discard();
         did_change_activity();
         page().async_request_close();
         return;
@@ -7897,7 +8081,7 @@ void ViewImplementation::request_close()
 
 void ViewImplementation::force_close()
 {
-    end_discard_request();
+    end_extension_discard();
     m_was_asked_to_close = true;
     did_change_activity();
     page().async_force_close();

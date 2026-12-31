@@ -287,6 +287,8 @@ void Tab::initialize(Optional<u64> hub_view_id, InitialTabState state)
         update_tab_icon();
     });
 
+    // NB: A tab that was discarded keeps its view until the event loop deletes it, and messages from the view that were
+    //     on their way still arrive, but the tab is no longer one of the window's tabs.
     view().on_activate_tab = [this] {
         if (auto index = tab_index(); index >= 0)
             m_window->activate_tab(index);
@@ -300,8 +302,8 @@ void Tab::initialize(Optional<u64> hub_view_id, InitialTabState state)
         m_window->bring_to_front();
     };
 
-    view().on_discard = [this] {
-        return tab_index() >= 0 && m_window->current_tab() != this && may_be_discarded();
+    view().on_discard = [this](u64 generation) {
+        m_window->discard_tab(*this, generation);
     };
     view().set_pinned(m_is_pinned);
     view().set_current_tab_of_window(m_window->current_tab() == this);
@@ -653,6 +655,8 @@ void Tab::create_tab_context_menu()
 // The window's toolbar can hold the address field while the tab goes away with the window.
 Tab::~Tab()
 {
+    if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
+        WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
     if (m_deferred_tab.has_value()) {
         if (auto const* navigation = m_deferred_tab->first_load.get_pointer<Web::HTML::PreparedNavigationDescriptor>())
             WebContentView::release_held_navigation(navigation->navigation_id);
@@ -668,6 +672,15 @@ void Tab::park_location_editing()
     m_location_edit->park_editing_session();
 }
 
+bool Tab::is_unloaded() const
+{
+    if (!is_loaded())
+        return true;
+    // NB: Without saved pages only an extension unloads a page whose tab keeps its view, and such a tab looks loaded.
+    return Application::the().hub_saves_pages()
+        && (m_is_loaded_without_being_shown || view().presence() == WebView::ViewImplementation::PagePresence::Unloaded);
+}
+
 void Tab::ensure_loaded(IsShown is_shown)
 {
     if (is_loaded()) {
@@ -679,8 +692,11 @@ void Tab::ensure_loaded(IsShown is_shown)
     // The view starts out blank. Keep the destination URL through loaded() so the window can lay out the tab for it.
     auto deferred_url = m_deferred_tab->url;
     auto history = AK::move(m_deferred_tab->history);
+    auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
     auto first_load = AK::move(m_deferred_tab->first_load);
     initialize({}, { .extension_values = AK::move(m_deferred_tab->extension_values) });
+    if (m_deferred_tab->allow_scripts_to_close)
+        view().allow_scripts_to_close();
     m_favicon_shrunk_until_loaded = true;
     m_is_loaded_without_being_shown = is_shown == IsShown::No;
     // NB: The view tells that its load started only later. Should no load start by then, the favicon grows back.
@@ -690,6 +706,9 @@ void Tab::ensure_loaded(IsShown is_shown)
         m_favicon_shrunk_until_loaded = false;
         emit loading_changed();
     });
+
+    if (discarded_tab_state_id.has_value())
+        view().restore_state_of_discarded_tab(*discarded_tab_state_id);
 
     if (m_session_tab_id.has_value())
         view().set_session_tab_id(*m_session_tab_id);
@@ -946,6 +965,12 @@ void Tab::enter_report_review(Tab* tab_to_activate_on_close, Optional<QString> t
     };
     listener.on_load_finish = [this](URL::URL const&) { m_has_loaded_report_review_page = true; };
     m_report_review_navigation_listener = view().add_navigation_listener(AK::move(listener));
+}
+
+void Tab::did_replace_tab(Tab const& old_tab, Tab& new_tab)
+{
+    if (m_tab_to_activate_on_close == &old_tab)
+        m_tab_to_activate_on_close = &new_tab;
 }
 
 // A report on its way keeps being sent, as it does when the tab closes.

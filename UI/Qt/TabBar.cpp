@@ -2284,6 +2284,30 @@ HorizontalTabEndRoom TabBar::horizontal_tab_end_room(int index) const
     return { start->left + ((settled.left - start->left) * p), start->right + ((settled.right - start->right) * p) };
 }
 
+void TabBar::did_replace_tab(Tab const& old_tab, Tab& new_tab)
+{
+    for (auto* tab : { &m_previously_selected_tab, &m_pressed_tab }) {
+        if (*tab == &old_tab)
+            *tab = &new_tab;
+    }
+
+    // The tab that stands in for the old one is where the old one was, so the next change of the strip doesn't animate
+    // it as a new tab.
+    auto move_entry = [&](auto& map) {
+        if (auto value = map.take(&old_tab); value.has_value())
+            map.set(&new_tab, value.release_value());
+    };
+    move_entry(m_settled_tab_rects);
+    move_entry(m_settled_tab_end_rooms);
+    move_entry(m_layout_animation_start_rects);
+    move_entry(m_layout_animation_start_end_rooms);
+    if (m_opening_tabs.remove(&old_tab))
+        m_opening_tabs.set(&new_tab);
+
+    // The old tab's indicators go with it, which no removal or insertion of a tab reports here.
+    update_capture_indicators();
+}
+
 void TabBar::prepare_for_tab_removal(int index)
 {
     m_closing_tab.clear();
@@ -3757,6 +3781,35 @@ void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
 
     // A tab moved here from another window can already be loading.
     m_tab_bar->update_loading_ring_animation();
+}
+
+Tab* TabWidget::replace_tab(int index, Tab* widget)
+{
+    auto* old_widget = as_if<Tab>(m_stacked_widget->widget(index));
+    if (!old_widget)
+        return nullptr;
+
+    update_all_tabs_entries_soon();
+
+    m_stacked_widget->removeWidget(old_widget);
+    forget_view_of(*old_widget);
+    m_toolbar->release_location_edit(*old_widget);
+
+    m_stacked_widget->insertWidget(index, widget);
+    if (m_tab_bar->currentIndex() >= 0)
+        m_stacked_widget->setCurrentIndex(m_tab_bar->currentIndex());
+    if (widget->is_loaded())
+        did_get_view_of(*widget);
+    else
+        connect(widget, &Tab::loaded, this, [this, widget] { did_get_view_of(*widget); }, Qt::SingleShotConnection);
+    watch_url_of(*widget);
+    hold_sidebar_on_new_tab_page();
+    m_tab_bar->did_replace_tab(*old_widget, *widget);
+    emit tab_replaced(*old_widget, *widget);
+
+    m_tab_bar->update();
+    m_tab_bar->update_loading_ring_animation();
+    return old_widget;
 }
 
 void TabWidget::remove_tab(int index)

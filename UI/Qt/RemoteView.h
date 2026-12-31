@@ -101,6 +101,7 @@ public:
     void set_window_size(Gfx::IntSize size) { HubConnection::the().async_view_set_window_size(view_id(), size); }
     void set_system_visibility_state(Web::HTML::VisibilityState visibility_state) { HubConnection::the().async_view_set_system_visibility_state(view_id(), move(visibility_state)); }
     void allow_scripts_to_close();
+    bool allows_scripts_to_close() const { return m_allow_scripts_to_close; }
     void set_pinned(bool pinned);
     void set_current_tab_of_window(bool);
     void set_presents_from_cpu_memory(bool presents_from_cpu_memory) { HubConnection::the().async_view_set_presents_from_cpu_memory(view_id(), presents_from_cpu_memory); }
@@ -239,10 +240,19 @@ public:
     // None if the history is too big to send.
     Optional<WebView::SessionHistorySnapshot> session_history_snapshot() const;
     ErrorOr<void> restore_session_history_from_snapshot(WebView::SessionHistorySnapshot);
+    Optional<u64> keep_state_for_discarding(u64 generation);
+    void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
+    void decline_discard(u64 generation) { HubConnection::the().async_view_decline_discard(view_id(), generation); }
     // If the user may unload the tab, the views of the other tabs they unload along with it, so that its process can
     // exit.
     Optional<Vector<u64>> other_tabs_to_unload_with();
     void unload_by_user() { HubConnection::the().async_view_unload_by_user(view_id()); }
+    // NB: A tab may go away after the connection to the Hub, which takes the state along with it then.
+    static void forget_state_of_discarded_tab(u64 discarded_tab_state_id)
+    {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_forget_state_of_discarded_tab(discarded_tab_state_id);
+    }
     static void release_held_navigation(Utf16String const& navigation_id)
     {
         if (auto* hub = HubConnection::the_if_connected())
@@ -348,6 +358,7 @@ private:
     bool m_allow_scripts_to_close { false };
     bool m_pinned { false };
     bool m_current_tab_of_window { false };
+    Optional<u64> m_discarded_tab_state_id_once_opened;
     Optional<WebView::SessionHistorySnapshot> m_session_history_snapshot_once_opened;
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     double m_device_pixel_ratio { 1.0 };
@@ -397,7 +408,7 @@ public:
     decltype(Hub::View::on_activate_tab_and_window) on_activate_tab_and_window;
     decltype(Hub::View::on_close) on_close;
     // The Hub asks to discard the tab of the view, which the tab may decline.
-    Function<bool()> on_discard;
+    Function<void(u64)> on_discard;
     decltype(Hub::View::on_link_hover) on_link_hover;
     decltype(Hub::View::on_link_unhover) on_link_unhover;
     decltype(Hub::View::on_title_change) on_title_change;

@@ -236,6 +236,23 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
+    fn view_restore_state_of_discarded_tab(
+        &mut self,
+        message: messages::ViewRestoreStateOfDiscardedTab,
+    ) -> Result<(), Misbehavior> {
+        let id = message.view_id;
+        if let Some(view) = self.browser.find(id) {
+            message.apply(view);
+            self.browser.push_state(id);
+        } else {
+            messages::ForgetStateOfDiscardedTab {
+                discarded_tab_state_id: message.discarded_tab_state_id,
+            }
+            .apply();
+        }
+        Ok(())
+    }
+
     fn view_load_held_navigation(&mut self, message: messages::ViewLoadHeldNavigation) -> Result<(), Misbehavior> {
         // LibWebView releases the held navigation if the view has gone away.
         let view = self.browser.find(message.view_id);
@@ -449,6 +466,17 @@ impl Handler for Rc<Service> {
         Ok(message.apply(view))
     }
 
+    fn view_keep_state_for_discarding(
+        &mut self,
+        message: messages::ViewKeepStateForDiscarding,
+    ) -> Result<messages::ViewKeepStateForDiscardingResponse, Misbehavior> {
+        let discarded_tab_state_id = self
+            .browser
+            .with_traversable(message.view_id)
+            .and_then(|view| view.keep_state_for_discarding(message.generation));
+        Ok(messages::ViewKeepStateForDiscardingResponse { discarded_tab_state_id })
+    }
+
     fn view_unload_by_user_check(
         &mut self,
         message: messages::ViewUnloadByUserCheck,
@@ -555,6 +583,7 @@ impl Handler for Rc<Service> {
         launch_devtools_client => LaunchDevtoolsClient,
         reset_private_browsing_session => ResetPrivateBrowsingSession,
         ui_info_changed => UiInfoChanged,
+        forget_state_of_discarded_tab => ForgetStateOfDiscardedTab,
         release_held_navigation => ReleaseHeldNavigation,
         extension_sidebar_opened => ExtensionSidebarOpened,
         set_extension_pinned => SetExtensionPinned,
@@ -586,12 +615,11 @@ impl Handler for Rc<Service> {
         history_page_visited => HistoryPageVisited,
         history_title_changed => HistoryTitleChanged,
         history_pages_removed => HistoryPagesRemoved,
-        closed_tabs_changed => ClosedTabsChanged,
+        closed_sessions_changed => ClosedSessionsChanged,
         session_tabs_of_last_run => SessionTabsOfLastRun,
         session_tab_did_close => SessionTabDidClose,
         browser_is_about_to_quit => BrowserIsAboutToQuit,
         browser_does_not_quit => BrowserDoesNotQuit,
-        extension_keep_session_values => ExtensionKeepSessionValues,
         extension_release_session_values => ExtensionReleaseSessionValues,
         update_settings => UpdateSettings,
         set_private_force_dark_for_host => SetPrivateForceDarkForHost,
@@ -604,6 +632,7 @@ impl Handler for Rc<Service> {
     }
 
     view_commands! { find {
+        view_decline_discard => ViewDeclineDiscard,
         view_unload_by_user => ViewUnloadByUser,
         view_did_show_permission_prompt => ViewDidShowPermissionPrompt,
         view_did_choose_permission_prompt_device => ViewDidChoosePermissionPromptDevice,

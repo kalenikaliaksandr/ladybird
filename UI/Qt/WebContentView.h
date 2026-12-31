@@ -104,7 +104,7 @@ struct WebContentViewInitialState {
     bool is_tab { true };
     bool wait_for_window_report { false };
     Optional<u64> restore_extension_values_from {};
-    Optional<u64> duplicate {};
+    Optional<Hub::TabToDuplicate> duplicate {};
 };
 
 class WebContentView final

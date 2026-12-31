@@ -288,6 +288,18 @@ public:
     };
     bool may_be_discarded(DiscardReason, AK::Duration minimum_time_hidden, MonotonicTime now) const;
     DiscardBlockers discard_blockers(DiscardReason, MonotonicTime now) const;
+    enum class PageAfterUnloading : u8 {
+        // It is closed, and loaded again once the user comes back. Unless an extension asked for that, the view goes as
+        // well, and the UI makes a new one for the tab then.
+        IsLoadedAgain,
+        // It waits in a file and comes back as it was, for which the view stays. If it can't be saved after all, the view
+        // stays as well, and loads it again.
+        IsSaved,
+    };
+    // Nothing if the tab may not be unloaded now.
+    Optional<PageAfterUnloading> page_if_unloaded(DiscardReason, MonotonicTime now) const;
+    static PageAfterUnloading page_after_unloading();
+    static bool keeps_view_after_unloading(DiscardReason);
     // Whether discarding the view would let a process exit, which is how its memory comes back.
     bool discarding_ends_a_process() const;
     // If the user may unload this tab, the views of the other tabs that the process hosting its top-level document
@@ -306,15 +318,17 @@ public:
     // How often the tab was kept since it was hidden, as its page could not be saved right then.
     size_t discards_put_off() const { return m_discards_put_off; }
     bool discard_requested() const { return m_discard_requested; }
+    // NB: Nobody hears that the discard is over if the view goes with the page.
     void request_discard(DiscardReason, Function<void()> on_complete = {});
     void discard_for_extension(Function<void()> on_complete);
+    // Whether others see the tab as one with a page.
     enum class PagePresence : u8 {
         Live,
         Unloaded,
     };
     // NB: Nobody hears of a page that is only awake to hear of what others did.
     PagePresence presence() const { return is_discarded() || m_is_awake_in_background ? PagePresence::Unloaded : PagePresence::Live; }
-    bool has_discarded_document() const { return m_page_presence == PagePresence::Unloaded; }
+    bool has_discarded_document() const { return m_document_discarded; }
     bool is_discarded() const { return m_deferred_first_load.has_value() || has_discarded_document(); }
     // Whether the user came back to a document that is still to be loaded.
     bool is_restoring_discarded_document() const { return has_discarded_document() && (m_is_loading || m_waiting_to_restore_discarded_document); }
@@ -329,7 +343,7 @@ public:
     // For the same reason as before.
     void unload_again(Function<void()> on_complete);
     // The UI may keep a tab that the Hub asked it to discard, such as one with an unfinished edit of its address.
-    void did_answer_discard(u64 generation, bool accepted);
+    void did_decline_discard(u64 generation);
 
     // Whether the view shows its frames from CPU memory for now, so that the Compositor shares them there rather than
     // in GPU memory that the view would have to read back for every frame.
@@ -421,7 +435,13 @@ public:
     // Gives the view a copy of another view's session history, and loads its current entry. Returns false, and changes
     // nothing, if no document was ever loaded for that entry.
     [[nodiscard]] bool copy_session_history_from(ViewImplementation const&);
-    void copy_tab_state_from(u64 source_id);
+    void copy_tab_state_from(u64 source_id, bool discarded);
+
+    // The UI keeps the session history of a discarded tab. The Hub keeps what else the tab should have once it is
+    // loaded again, until the UI restores or forgets it. The UI asks the Hub to keep it as it discards the tab.
+    Optional<u64> keep_state_for_discarding(u64 generation);
+    void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
+    static void forget_state_of_discarded_tab(u64 discarded_tab_state_id);
 
     // A view whose windows and tabs the application keeps tells it of each change to its session history.
     void set_reports_session_history(bool);
@@ -754,8 +774,9 @@ public:
     bool was_asked_to_close() const { return m_was_asked_to_close; }
     // Whether the page of the tab is on its way out, by the browser's word or its own.
     bool is_closing() const;
+    // Ends the discard only if the view was to stay, which goes for a page that is to be saved as well.
+    void end_extension_discard();
 
-    void end_discard_request();
     bool tab_indicator_visible(TabIndicator indicator) const { return m_tab_indicators.is_visible(indicator); }
     Vector<TabIndicator> visible_tab_indicators() const { return m_tab_indicators.visible_indicators(); }
     Vector<bool> const& playing_audio_indicator_transitions() const { return m_playing_audio_indicator_transitions; }
@@ -1089,7 +1110,10 @@ protected:
     void did_save_history_for_discard();
     void run_after_queued_history_steps_of_discard(Function<void()>);
     void finish_discard_request();
-    void commit_discard();
+    void end_discard_request();
+    Optional<u64> commit_discard();
+    void retire_request_servers_of_discarded_tab();
+    void save_page_to_discard();
     void discard_saved_page(DiscardBlockers blockers_to_ignore);
     void discard_page_unless_changed(DiscardBlockers blockers_to_ignore);
     void close_page_to_discard();
@@ -1759,7 +1783,7 @@ protected:
     // The UI was asked to discard the view, so it isn't asked again until the user has seen it.
     bool m_discard_requested { false };
     Function<void()> m_on_discard_complete;
-    PagePresence m_page_presence { PagePresence::Live };
+    bool m_document_discarded { false };
     bool m_waiting_to_restore_discarded_document { false };
     bool m_is_awake_in_background { false };
     DiscardReason m_discard_reason { DiscardReason::Inactivity };

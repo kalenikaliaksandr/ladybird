@@ -198,6 +198,7 @@ public:
     void restart();
     Optional<RestartCommand> take_restart_command();
     bool is_finishing_quit() const { return m_quit_is_finishing; }
+    bool hub_saves_pages() const { return m_hub_saves_pages; }
     bool is_deciding_on_downloads() const { return m_download_prompt; }
     void last_page_closed_during_download_prompt(Function<void()> on_cancel) { m_download_prompt->on_cancel = move(on_cancel); }
     Function<void()> prepare_to_stop_active_downloads(HubWindow* = nullptr);
