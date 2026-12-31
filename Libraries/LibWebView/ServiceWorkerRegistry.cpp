@@ -20,6 +20,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/FrameReport.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
@@ -2350,6 +2351,8 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
                     return IterationDecision::Continue;
                 target_connection = ServiceWorkerClientConnection { client };
                 target_client = settings.id();
+                if (auto navigable = page.navigable_of_hosted_environment(settings.id()); FrameReport::is_on() && navigable.has_value())
+                    FrameReport::note_message("service worker"sv, navigable->active_document(), message);
                 return IterationDecision::Break;
             });
             return target_client.has_value() ? IterationDecision::Break : IterationDecision::Continue;

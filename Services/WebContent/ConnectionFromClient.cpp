@@ -3625,6 +3625,20 @@ void ConnectionFromClient::find_traces_of_user(Web::PageId page_id, IPC::Reply<S
     reply(page.has_value() ? Web::traces_of_user(page->page()) : "a frame that is gone"_string);
 }
 
+void ConnectionFromClient::try_to_save_frame(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply)
+{
+    auto page = this->page(page_id);
+    auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (!document) {
+        reply({ .report = "refused\nthe frame is gone\n"_string });
+        return;
+    }
+    Web::save_page(*document, move(file), key, {}, Web::AfterSavingPage::GoOn, limit, [reply = move(reply)](Web::PageSavingResult result) mutable {
+        reply(move(result));
+    });
+}
+
 void ConnectionFromClient::set_system_visibility_state(Web::PageId page_id, Web::HTML::VisibilityState system_visibility_state)
 {
     if (auto page = this->page(page_id); page.has_value())

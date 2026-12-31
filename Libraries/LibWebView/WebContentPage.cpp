@@ -63,6 +63,7 @@
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FileSystemStore.h>
+#include <LibWebView/FrameReport.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/NavigationLoader.h>
@@ -921,6 +922,8 @@ void WebContentPage::did_post_message_to_navigable(Web::HTML::CrossProcessId nav
     traversable().find(navigable_id)->set_has_exchanged_messages_across_processes();
     if (source_navigable_id.has_value())
         client().hosted_navigable(*source_navigable_id)->set_has_exchanged_messages_across_processes();
+    if (FrameReport::is_on() && source_navigable_id.has_value())
+        FrameReport::note_message(client().hosted_navigable(*source_navigable_id)->active_document(), traversable().find(navigable_id)->active_document(), message.serialize_with_transfer_result);
     endpoint->async_deliver_posted_message(navigable_id, move(message));
 }
 
@@ -5187,6 +5190,8 @@ Messages::WebContentClient::StartWorkerAgentResponse WebContentPage::start_worke
     auto outside_settings = hosted_environment(request.outside_settings.id);
     if (!outside_settings.has_value())
         return { 0, {}, false };
+    if (auto navigable = navigable_of_hosted_environment(request.outside_settings.id); FrameReport::is_on() && navigable.has_value())
+        FrameReport::note_port(navigable->active_document(), "shared worker"sv);
     auto started_agent = WorkerAgentManager::the().start_worker_agent(client(), m_id, *outside_settings, move(request));
     return { started_agent.agent_id, move(started_agent.worker_end), started_agent.is_hosted_in_owner_process };
 }
@@ -5324,6 +5329,8 @@ void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::Serv
         client().did_misbehave("did_post_message_to_service_worker"sv, "a page sent a message from a client that is not a window"sv);
         return;
     }
+    if (auto navigable = navigable_of_hosted_environment(source.id); FrameReport::is_on() && navigable.has_value())
+        FrameReport::note_message(navigable->active_document(), "service worker"sv, message);
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { client() },
         .settings = *settings,

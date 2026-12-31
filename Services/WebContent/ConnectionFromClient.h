@@ -261,6 +261,7 @@ private:
     virtual void save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, Web::AfterSavingPage after_saving, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply) override;
     virtual void let_saved_page_go_on(Web::PageId page_id) override;
     virtual void find_traces_of_user(Web::PageId page_id, IPC::Reply<String> reply) override;
+    virtual void try_to_save_frame(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply) override;
     virtual void start_sending_console_output(Web::PageId page_id, bool messages, bool errors) override;
     virtual void log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message) override;
     virtual void get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<String> reply) override;

@@ -22,6 +22,7 @@
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/ExtensionContentScripts.h>
+#include <LibWebView/FrameReport.h>
 #include <LibWebView/FramesThatLoadAgain.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/NotificationManager.h>
@@ -179,7 +180,7 @@ void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(bool)> on
         if (Application::the().saved_page_store())
             dbgln("The page {} is not saved: {}", page_for_log(), ByteString::join(", "sv, refusals));
         forget_older_page();
-        return on_done(false);
+        return FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(on_done)] { on_done(false); });
     }
     start_saving(after_saving, 1, move(on_done));
 }
@@ -420,7 +421,9 @@ void PageKeeper::finish_saving(bool is_saved, StringView report)
         store().remove_page(saving.page);
         forget_older_page();
     }
-    saving.on_done(is_saved);
+    if (is_saved)
+        return saving.on_done(true);
+    FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(saving.on_done)] { on_done(false); });
 }
 
 void PageKeeper::let_page_go_on()

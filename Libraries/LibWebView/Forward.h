@@ -62,6 +62,7 @@ class ExternalURLHandler;
 class FaviconStore;
 class FetchController;
 class FileSystemStore;
+class FrameReport;
 class HelperOutputRelay;
 class HistoryStore;
 class HSTSStore;
