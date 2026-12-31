@@ -2286,9 +2286,9 @@ void PageClient::page_did_set_navigable_target_name(Web::HTML::CrossProcessId na
     client().async_did_set_navigable_target_name(m_id, navigable_id, document_id, navigable_target_name);
 }
 
-void PageClient::page_did_take_snapshot(Vector<Web::RestrictedFrame> restricted_frames)
+void PageClient::page_did_take_snapshot(Vector<Web::RestrictedFrame> restricted_frames, Web::EventsThatPageListensTo const& listens_to)
 {
-    client().async_did_take_page_snapshot(m_id, move(restricted_frames));
+    client().async_did_take_page_snapshot(m_id, move(restricted_frames), listens_to, client().number_of_received_events());
 }
 
 void PageClient::page_did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, String report)
@@ -2299,6 +2299,7 @@ void PageClient::page_did_load_saved_page(Web::HTML::CrossProcessId document_id,
     if (is_loaded && may_go_on)
         return;
     // NB: Objects of the page may have no state, so nothing can run or be freed here any more, not even to close the page.
+    //     A page that may not go on stays in its file, so nothing of it may happen here either.
     //     The browser process ends this one now that it has heard of it.
     (void)Core::System::sleep_ms(1000);
     client().die();

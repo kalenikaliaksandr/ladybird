@@ -31,15 +31,10 @@ pub enum Inspection {
         store: Name,
         key: Key,
     },
-    /// Asked for a page that is written to a file: when a change of the database was last committed.
-    LastWrite {
-        database: Name,
-    },
     /// Asked for a page that comes back from a file: a connection to the database, if it is still the one of the page.
     OpenAgain {
         database: Name,
         version: u64,
-        last_write: u64,
     },
 }
 
@@ -65,7 +60,6 @@ pub enum InspectionResult {
     Databases(Vec<DatabaseMetadata>),
     Records(Vec<InspectedRecord>),
     Status(InspectionStatus),
-    LastWrite(Option<u64>),
     OpenedAgain {
         connection: ConnectionId,
         metadata: DatabaseMetadata,
@@ -128,18 +122,12 @@ impl Backend {
             Inspection::DeleteRecord { database, store, key } => {
                 InspectionResult::Status(self.change_records_for_inspection(&storage_key, &database, &store, Some(key)))
             }
-            Inspection::LastWrite { database } => InspectionResult::LastWrite(
-                self.database(&storage_key, &database)
-                    .map(|database| database.last_write),
-            ),
-            Inspection::OpenAgain {
-                database,
-                version,
-                last_write,
-            } => match self.open_again(client, &storage_key, &database, version, last_write) {
-                Ok((connection, metadata)) => InspectionResult::OpenedAgain { connection, metadata },
-                Err(why) => InspectionResult::NotOpenedAgain(why.to_owned()),
-            },
+            Inspection::OpenAgain { database, version } => {
+                match self.open_again(client, &storage_key, &database, version) {
+                    Ok((connection, metadata)) => InspectionResult::OpenedAgain { connection, metadata },
+                    Err(why) => InspectionResult::NotOpenedAgain(why.to_owned()),
+                }
+            }
         }
     }
 

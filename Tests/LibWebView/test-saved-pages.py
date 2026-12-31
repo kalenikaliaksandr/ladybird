@@ -82,7 +82,7 @@ const commands = {
         return { title: tab.title, discarded: tab.discarded };
     },
     async open({ path }) {
-        await browser.tabs.create({ active: true, url: server + path });
+        await browser.tabs.create({ active: true, url: address_of(path) });
     },
     async go({ path, to }) {
         await browser.tabs.update((await tab_at(path)).id, { url: server + to });
@@ -94,8 +94,8 @@ const commands = {
     async reload({ path }) {
         await browser.tabs.reload((await tab_at(path)).id);
     },
-    async pin({ path }) {
-        await browser.tabs.update((await tab_at(path)).id, { pinned: true });
+    async pin({ path, pinned = true }) {
+        await browser.tabs.update((await tab_at(path)).id, { pinned });
     },
     async close({ path }) {
         const { id } = await tab_at(path);
@@ -173,6 +173,7 @@ PAGE = """<!doctype html>
             performance.timing.unloadEventEnd > 0,
         ],
         heard: heard.splice(0),
+        ...window.describe_worker?.(),
     });
     (async () => {
         for (let turn = 1; ; ++turn) {
@@ -897,6 +898,33 @@ WRITES_DATABASE = {
 WRITES_STORAGE = {"more": 'localStorage.setItem("key", "another value");', "types_text": False}
 
 
+def opens_database(steps):
+    more = f"""
+        const open_database = version => new Promise(resolve => {{
+            const request = indexedDB.open("database", version);
+            request.onupgradeneeded = () => request.result.createObjectStore(`store of version ${{version}}`);
+            request.onsuccess = () => resolve(request.result);
+        }});
+        ({steps}).then(() => tell("done"));
+        return;
+    """
+    return {"more": more, "types_text": False}
+
+
+HOLDS_DATABASE_AND_CHANNEL = """
+    window.channel = new BroadcastChannel("news");
+    channel.onmessage = () => {};
+    await new Promise(resolve => {
+        const request = indexedDB.open("database");
+        request.onupgradeneeded = () => request.result.createObjectStore("store of version 1");
+        request.onsuccess = () => {
+            window.database = request.result;
+            resolve();
+        };
+    });
+"""
+
+
 def damage(path):
     contents = bytearray(path.read_bytes())
     contents[len(contents) // 2] ^= 1
@@ -910,25 +938,36 @@ def test_page_that_cannot_come_back_is_loaded_again(binary):
     def remove_page(browser, server):
         browser.files()[0].unlink()
 
-    def write_to_storage(browser, server):
-        server.run("open", "/writes-storage")
-        server.report("/writes-storage", "loaded")
+    def upgrade_database(browser, server):
+        server.run("open", "/upgrades-database")
+        server.report("/upgrades-database", "done")
 
-    def write_to_database(browser, server):
-        server.run("open", "/writes-database")
-        server.report("/writes-database", "stored")
+    def make_database_again(browser, server):
+        server.run("open", "/makes-database-again")
+        server.report("/makes-database-again", "done")
 
-    def send_message(browser, server):
-        server.run("open", "/sends-message")
-        server.report("/sends-message", "loaded")
+    def send_too_much(browser, server):
+        server.run("open", "/sends-too-much")
+        server.report("/sends-too-much", "done")
 
     pages = {
-        "/page": {},
-        "/writes-storage": WRITES_STORAGE,
-        "/writes-database": WRITES_DATABASE,
-        "/sends-message": {"more": 'new BroadcastChannel("news").postMessage("");', "types_text": False},
+        "/page": {"more": HOLDS_DATABASE_AND_CHANNEL},
+        "/upgrades-database": opens_database("open_database(2)"),
+        "/makes-database-again": opens_database("""
+            new Promise(resolve => indexedDB.deleteDatabase("database").onsuccess = resolve).then(() => open_database(1))
+        """),
+        "/sends-too-much": {
+            "more": """
+                const channel = new BroadcastChannel("news");
+                for (let i = 0; i < 20; ++i)
+                    channel.postMessage("x".repeat(1024 * 1024));
+                tell("done");
+                return;
+            """,
+            "types_text": False,
+        },
     }
-    for change in (damage_page, remove_page, write_to_storage, write_to_database, send_message):
+    for change in (damage_page, remove_page, upgrade_database, make_database_again, send_too_much):
         with running_browser(binary, "/page", pages=pages) as (browser, server):
             before = server.report("/page", "loaded")
             assert server.run("unload", "/page#pushed") is True
@@ -943,6 +982,200 @@ def test_page_that_cannot_come_back_is_loaded_again(binary):
             assert page not in browser.files(), change.__name__
             if change is damage_page:
                 browser.wait_until_renderer_of_failed_load_ended()
+
+
+# Two pages hear of the same things: one that is in a file meanwhile, and one that is only frozen.
+HEARS_OF_OTHERS = """
+    const log = [];
+    const note = (...what) => log.push(what.join(" "));
+    const send = report => new Image().src = `/report?${encodeURIComponent(JSON.stringify({ life, path: location.pathname, ...report }))}`;
+    localStorage.setItem("read before", "as it was");
+    addEventListener("storage", event => note("storage", event.key, event.oldValue, event.newValue, event.url));
+    cookieStore.addEventListener("change", ({ changed, deleted }) => {
+        note("cookies", ...changed.map(({ name, value }) => `${name}=${value}`), "-", ...deleted.map(({ name }) => name));
+    });
+    const channel = new BroadcastChannel("news");
+    channel.onmessage = ({ data }) => note("message", data instanceof Uint8Array ? `bytes ${data}` : JSON.stringify(data));
+    new BroadcastChannel("silent").onmessage = () => note("a message that nobody sent");
+    document.addEventListener("resume", () => {
+        note("resume");
+        setTimeout(() => {
+            note("then", localStorage.getItem("typed"), localStorage.getItem("signal"), document.cookie);
+            send({ why: "heard", log: log.splice(0) });
+        }, 300);
+    });
+"""
+FREEZES_ITSELF = """
+    new BroadcastChannel("control").onmessage = () => {
+        send({ why: "freezes" });
+        setTimeout(() => internals.freezePage(3000), 100);
+    };
+"""
+TELLS_OTHERS = """
+    new BroadcastChannel("control").postMessage("freeze");
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const channel = new BroadcastChannel("news");
+    for (let i = 0; i < 10; ++i)
+        localStorage.setItem("typed", `text ${i}`);
+    channel.postMessage({ text: "cloned", list: [1, 2] });
+    localStorage.setItem("signal", "now");
+    channel.postMessage(new Uint8Array([1, 2, 3]));
+    localStorage.removeItem("signal");
+    await cookieStore.set("flavor", "oat");
+    await cookieStore.delete("flavor");
+    channel.postMessage("the last one");
+    localStorage.setItem("typed", "the last text");
+    // The browser process has heard of all once it has answered.
+    await cookieStore.getAll();
+    tell("told");
+    return;
+"""
+
+
+def next_report(server, path, why):
+    # The pages also tell that they are shown.
+    while (report := server.reports.get(timeout=TIMEOUT))["why"] in ("shown", "resumed"):
+        pass
+    assert (report["path"], report["why"]) == (path, why), report
+    return report
+
+
+def what_teller_did(server):
+    writer = f"http://127.0.0.1:{server.server_port}/teller#pushed"
+    texts = ["", *(f"text {number}" for number in range(10)), "the last text"]
+    return [
+        "resume",
+        *(f"storage typed {old} {new} {writer}" for old, new in zip(texts, texts[1:])),
+        f"storage signal  now {writer}",
+        f"storage signal now  {writer}",
+        'message {"text":"cloned","list":[1,2]}',
+        "message bytes 1,2,3",
+        'message "the last one"',
+        "cookies flavor=oat -",
+        "cookies - flavor",
+        "then the last text  ",
+    ]
+
+
+def test_page_hears_of_what_others_did_while_it_was_away(binary):
+    pages = {
+        "/page": {"more": HEARS_OF_OTHERS},
+        "/frozen": {"more": HEARS_OF_OTHERS + FREEZES_ITSELF},
+        "/teller": {"more": TELLS_OTHERS, "types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("open", "/frozen")
+        server.report("/frozen", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        (page,) = browser.files()
+        server.run("open", "/teller")
+        next_report(server, "/frozen", "freezes")
+        next_report(server, "/teller", "told")
+        log_of_frozen_page = next_report(server, "/frozen", "heard")["log"]
+        assert page in browser.files()
+        assert page.with_suffix(".record") not in browser.files("record"), "a later run would not know what was missed"
+
+        server.run("show", "/page#pushed")
+        after = next_report(server, "/page", "heard")
+        assert after["life"] == before["life"], after
+        assert sorted(after["log"]) == sorted(what_teller_did(server)), after["log"]
+        assert after["log"] == log_of_frozen_page, (after["log"], log_of_frozen_page)
+        assert server.requests_for_pages() == ["/page", "/frozen", "/teller"]
+
+
+def test_frame_of_another_origin_hears_of_what_others_did_while_it_was_away(binary):
+    adds_frame = """
+        const frame = document.createElement("iframe");
+        frame.src = `http://other.site.localhost:${location.port}/frame`;
+        document.body.append(frame);
+        return;
+    """
+    frame = """<!doctype html>
+        <script>
+            const life = Math.random();
+            const heard = [];
+            const tell = why => {
+                const report = { life, path: "/frame", why, heard };
+                new Image().src = `/report?${encodeURIComponent(JSON.stringify(report))}`;
+            };
+            addEventListener("storage", ({ key, newValue }) => heard.push(`${key} is ${newValue}`));
+            const channel = new BroadcastChannel("news");
+            channel.onmessage = ({ data }) => heard.push(data);
+            document.addEventListener("resume", () => setTimeout(() => tell("heard"), 300));
+            onload = () => tell("loaded");
+        </script>
+    """
+    tells_others = """
+        localStorage.setItem("key", `from ${location.hostname}`);
+        new BroadcastChannel("news").postMessage(`hello from ${location.hostname}`);
+        // The browser process has heard of all once it has answered.
+        await cookieStore.getAll();
+        tell("told");
+        return;
+    """
+    pages = {
+        "/page": {"more": adds_frame},
+        "/frame": {"contents": frame},
+        "/teller": {"more": tells_others, "types_text": False},
+    }
+    with running_browser(binary, pages=pages) as (browser, server):
+        page = f"http://app.site.localhost:{server.server_port}/page"
+        browser.start(page)
+        before = server.report("/frame", "loaded")
+        assert server.run("unload", f"{page}#pushed") is True
+        assert len(browser.files()) == 1
+        assert browser.files("record") == [], "a later run could not tell whether the storage of the frame has changed"
+        for host in ("app", "other"):
+            server.run("open", f"http://{host}.site.localhost:{server.server_port}/teller")
+            server.report("/teller", "told")
+        server.run("show", f"{page}#pushed")
+        after = server.wait_for_report("/frame", "heard")
+        assert after["life"] == before["life"], after
+        assert sorted(after["heard"]) == ["hello from other.site.localhost", "key is from other.site.localhost"], after
+        assert server.requests_for_pages() == ["/page", "/frame", "/teller", "/teller"]
+
+
+def unload_and_tell(browser, server):
+    before = server.report("/page", "loaded")
+    assert server.run("unload", "/page#pushed") is True
+    server.run("pin", "/page#pushed")
+    browser.wait_for_session("/page#pushed", "pinned")
+    assert len(browser.files("record")) == 1
+    server.run("open", "/teller")
+    next_report(server, "/teller", "told")
+    server.requests_for_pages()
+    return before
+
+
+def test_page_that_has_something_to_hear_is_loaded_again_after_a_kill(binary):
+    pages = {"/page": {"more": HEARS_OF_OTHERS}, "/teller": {"more": TELLS_OTHERS, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_and_tell(browser, server)
+        browser.kill()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = next_report(server, "/page", "loaded")
+        assert after["life"] != before["life"], after
+
+
+def test_page_goes_on_after_others_wrote_what_it_does_not_listen_to(binary):
+    pages = {
+        "/page": {"more": "new BroadcastChannel('other news').onmessage = () => {};"},
+        "/writes-storage": WRITES_STORAGE,
+        "/writes-database": WRITES_DATABASE,
+        "/sends-message": {"more": 'new BroadcastChannel("news").postMessage("");', "types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        (record,) = browser.files("record")
+        for path, why in (("/writes-storage", "loaded"), ("/writes-database", "stored"), ("/sends-message", "loaded")):
+            server.run("open", path)
+            server.report(path, why)
+        assert record in browser.files("record")
+        server.run("show", "/page#pushed")
+        check_that_page_went_on(before, server.report("/page", "shown"))
 
 
 # A page does not come back without the caches that it has, which shows once some of its objects are there.
@@ -1532,8 +1765,10 @@ def test_what_the_user_does_during_a_failed_load_is_not_lost(binary):
 
 def test_page_hears_of_what_happens_while_it_comes_back(binary):
     hears_of_others = """
-        new BroadcastChannel("news").onmessage = () => tell("heard");
-        addEventListener("storage", () => tell("heard"));
+        let times = 0;
+        const hear = () => tell(`heard ${++times}`);
+        new BroadcastChannel("news").onmessage = hear;
+        addEventListener("storage", hear);
         next_frame(() => next_frame(() => tell("listens")));
         return;
     """
@@ -1544,22 +1779,62 @@ def test_page_hears_of_what_happens_while_it_comes_back(binary):
     ):
         other_page = {"more": f'fetch("/act").then(() => {action});', "types_text": False}
         with running_browser(binary, "/page", pages={"/page": page, "/other": other_page}) as (browser, server):
-            server.report("/page", "listens")
-            for delay_in_milliseconds in range(0, 200, 10):
+            life = server.report("/page", "listens")["life"]
+            for number, delay_in_milliseconds in enumerate(range(0, 200, 10), start=1):
                 assert server.run("unload", "/page#pushed") is True
                 server.run("open", "/other")
                 server.wait_for_report("/other", "loaded")
                 server.run("show", "/page#pushed")
                 time.sleep(delay_in_milliseconds / 1000)
                 server.permissions_to_act.put(None)
-                while server.reports.get(timeout=TIMEOUT)["why"] not in ("listens", "heard"):
-                    pass
+                # Each time once, whether it was still in its file or there already.
+                assert server.wait_for_report("/page", f"heard {number}")["life"] == life, action
                 server.run("close", "/other#pushed")
                 server.run("wait_for_tabs", None, paths=["/page#pushed"])
-                server.lives_that_reported()
-            # The page was loaded again at least once, since it can't be told of anything before it is there.
-            log = browser.log.read_text(errors="replace")
-            assert "is loaded again: something changed while it was on its way back" in log, action
+
+
+# These get their listeners back after the page has its storage.
+MANY_LISTENERS = """
+    window.many = Array.from({ length: 200000 }, () => new EventTarget());
+    many.forEach(target => target.addEventListener("event", () => {}));
+"""
+
+
+def test_page_reads_what_others_stored_while_it_came_back(binary):
+    # Nobody tells the page of these, as it listens to no changes of the storage.
+    stores = """
+        tell("ready");
+        await fetch("/act");
+        let count = 0;
+        for (const end = performance.now() + 2000; performance.now() < end; ++count) {
+            localStorage.setItem(`number ${count}`, "");
+            for (const next = performance.now() + 0.1; performance.now() < next;);
+        }
+        localStorage.setItem("count", count);
+        return;
+    """
+    reads = """
+        localStorage.getItem("number 0");
+        document.addEventListener("resume", async () => {
+            while (localStorage.getItem("count") === null)
+                await new Promise(resolve => setTimeout(resolve, 10));
+            const numbers = Array.from({ length: Number(localStorage.getItem("count")) }, (_, number) => number);
+            const missing = numbers.filter(number => localStorage.getItem(`number ${number}`) === null);
+            window.describe_worker = () => ({ count: numbers.length, missing });
+            tell("read");
+        });
+    """
+    pages = {"/page": {"more": MANY_LISTENERS + reads}, "/stores": {"more": stores, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        server.run("open", "/stores")
+        server.wait_for_report("/stores", "ready")
+        server.permissions_to_act.put(None)
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "read")
+        assert after["life"] == before["life"], after
+        assert after["count"] > 0 and after["missing"] == [], after
 
 
 HOLDS_WHAT_NO_FILE_HAS = 'window.drop = new DragEvent("drop", { dataTransfer: new DataTransfer() });'

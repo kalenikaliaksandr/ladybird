@@ -5,6 +5,7 @@
  */
 
 #include "HeadlessTest.h"
+#include "PageServer.h"
 #include <AK/LexicalPath.h>
 #include <AK/Random.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -16,6 +17,8 @@
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
+#include <LibWebCommon/Page/SavedPage.h>
+#include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
@@ -24,6 +27,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/Utilities.h>
@@ -713,6 +717,58 @@ TEST_CASE(renderer_blob_url_entries_of_other_origins)
     VERIFY(own_url.origin().is_same_origin(own_origin));
 
     outln("PASS: renderers cannot obtain or keep the blob URL entries of origins they do not host");
+}
+
+TEST_CASE(renderer_broadcast_channel_claims)
+{
+    Test::HeadlessTestEnvironment environment { "TestRendererBroadcastChannelClaims"sv };
+
+    Array arguments { "--enable-page-snapshots"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>(arguments));
+
+    Test::PageServer server { [](StringView path) -> Test::PageResponse {
+        if (path == "/post"sv)
+            return { .body = "<!DOCTYPE html><script>new BroadcastChannel('news').postMessage('text'); document.title = 'posted';</script>"sv };
+        return { .body = "<!DOCTYPE html><script>const channel = new BroadcastChannel('news'); document.title = 'listens';</script>"sv };
+    } };
+
+    auto load_page = [&](StringView host, StringView path, StringView title) {
+        auto view = Test::create_view();
+        bool has_run = false;
+        view->on_title_change = [&](auto const& new_title) { has_run |= new_title == title; };
+        view->load_from_browser_ui(server.url(host, path));
+        spin_until("the page is loaded"sv, [&] { return has_run && !view->is_loading(); });
+        view->on_title_change = nullptr;
+        return view;
+    };
+
+    auto count_messages_kept_for_saved_page = [&](Vector<Web::OpenBroadcastChannel> claimed_channels) -> size_t {
+        auto view = load_page("127.0.0.1"sv, "/"sv, "listens"sv);
+        auto& stub = static_cast<WebContentClientStub&>(view->page().client());
+        Web::HTML::PendingSessionHistoryEntryDescriptor history_entry;
+        history_entry.navigation_api_id = view->traversable().active_session_history_entry()->navigation_api_id;
+
+        bool finished = false;
+        view->page_keeper().save(Web::AfterSavingPage::StayFrozen, [&](auto, auto) { finished = true; });
+        VERIFY(view->page_keeper().is_saving());
+        Web::EventsThatPageListensTo claims;
+        claims.broadcast_channels = move(claimed_channels);
+        stub.did_take_page_snapshot(view->page().id(), {}, move(claims), 0);
+        spin_until("the page is saved or refused"sv, [&] { return finished; });
+
+        auto poster_of_the_same_site = load_page("127.0.0.1"sv, "/post"sv, "posted"sv);
+        auto poster_of_the_other_site = load_page("localhost"sv, "/post"sv, "posted"sv);
+
+        auto saved_page = view->page_keeper().take_page_of(history_entry);
+        return saved_page.has_value() ? saved_page->page->events.events().size() : 0;
+    };
+
+    VERIFY(count_messages_kept_for_saved_page({}) == 1);
+
+    Web::StorageAPI::StorageKey victim_storage_key { server.url("localhost"sv, "/"sv).origin() };
+    VERIFY(count_messages_kept_for_saved_page({ { victim_storage_key.to_string(), "news"_utf16 } }) == 0);
+
+    outln("PASS: renderers cannot have what a site posts kept for a page of another site");
 }
 
 TEST_CASE(certificate_warning_is_for_the_current_entry)

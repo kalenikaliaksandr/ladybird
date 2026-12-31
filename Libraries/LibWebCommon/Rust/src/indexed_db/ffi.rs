@@ -453,6 +453,27 @@ pub unsafe extern "C" fn rust_indexed_db_backend_storage_keys_written_since(
     });
 }
 
+/// Calls `callback` with the storage key and the name of each database that was upgraded or deleted since the last call.
+///
+/// # Safety
+///
+/// `backend` must be live, and `callback` must not reenter the backend.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_indexed_db_backend_take_replaced_databases(
+    backend: *mut IndexedDbBackend,
+    context: *mut c_void,
+    callback: unsafe extern "C" fn(context: *mut c_void, storage_key: ak::Span<'_, u8>, name: ak::Span<'_, u16>),
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends a live backend.
+        let backend = unsafe { &mut *backend };
+        for (storage_key, name) in backend.0.take_replaced_databases() {
+            // SAFETY: The callback borrows the text for the call.
+            unsafe { callback(context, ak::Span::new(storage_key.as_bytes()), ak::Span::new(&name.0)) };
+        }
+    });
+}
+
 /// Calls `callback` with a text that is another one after each change of a database of the storage key.
 ///
 /// # Safety

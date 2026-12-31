@@ -537,8 +537,8 @@ impl StorageAreaMirror {
     }
 
     /// Loads the map now rather than on first access, so changes other processes make start arriving.
-    pub(crate) fn connect(self: &Rc<Self>, requester: &Requester<'_>) {
-        self.ensure_primed(requester);
+    pub(crate) fn connect(self: &Rc<Self>, requester: &Requester<'_>) -> bool {
+        self.ensure_primed(requester)
     }
 
     // False when the owner couldn't resolve the requester's area; that requester is then not asked about again, but
@@ -616,22 +616,6 @@ impl StorageAreaMirror {
                 .map(|(key, entry)| (key.clone(), entry.value.clone()))
         };
         state.primed.then(|| entries().collect())
-    }
-
-    /// What became of the entries that a page saw before it was written to a file. None if the owner cannot be asked.
-    pub(crate) fn changes_since_entries(
-        self: &Rc<Self>,
-        requester: &Requester<'_>,
-        seen: Vec<(Utf16String, Utf16String)>,
-    ) -> Option<Vec<RemoteChange>> {
-        if !self.ensure_primed(requester) {
-            return None;
-        }
-        let mut old_entries = OrderedEntries::default();
-        for (key, value) in seen {
-            old_entries.set(key, Entry { value, quota_size: 0 });
-        }
-        Some(self.changes_since(&old_entries))
     }
 
     pub(crate) fn contains_key(self: &Rc<Self>, requester: &Requester<'_>, key: &Utf16String) -> bool {

@@ -1695,7 +1695,26 @@ static void split_items(Vector<StorageItem> const& items, Vector<Utf16String>& k
 
 void WebContentClient::storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url)
 {
+    if (m_waits_for_saved_page) {
+        m_storage_areas_changed_while_waiting.set(area_id);
+        return;
+    }
+    will_send_event();
     async_storage_area_changed(area_id, key, old_value, new_value, url);
+}
+
+bool WebContentClient::did_receive_events(u64 number_of_received_events)
+{
+    if (number_of_received_events > m_number_of_sent_events || number_of_received_events < m_number_of_received_events)
+        return false;
+    m_number_of_received_events = number_of_received_events;
+    return true;
+}
+
+HashTable<Web::StorageAPI::StorageAreaId> WebContentClient::stop_waiting_for_saved_page()
+{
+    m_waits_for_saved_page = false;
+    return exchange(m_storage_areas_changed_while_waiting, {});
 }
 
 void WebContentClient::storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId area_id)
@@ -1718,9 +1737,14 @@ void WebContentClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId 
 
 void WebContentClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<StorageItem> items)
 {
+    if (m_waits_for_saved_page) {
+        m_storage_areas_changed_while_waiting.set(area_id);
+        return;
+    }
     Vector<Utf16String> keys;
     Vector<Utf16String> values;
     split_items(items, keys, values);
+    will_send_event();
     async_storage_area_reset(area_id, move(keys), move(values));
 }
 

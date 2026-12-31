@@ -10,6 +10,19 @@ struct Web::SavedPageBuild {
 }
 
 [ExistingCpp]
+struct Web::EventsThatPageListensTo::BroadcastChannel {
+    String storage_key;
+    Utf16String name;
+}
+
+[ExistingCpp]
+struct Web::EventsThatPageListensTo {
+    bool storage_events;
+    bool cookie_changes;
+    Vector<Web::EventsThatPageListensTo::BroadcastChannel> broadcast_channels;
+}
+
+[ExistingCpp]
 struct Web::PageSavingResult {
     bool is_saved;
     bool may_be_saved_later;

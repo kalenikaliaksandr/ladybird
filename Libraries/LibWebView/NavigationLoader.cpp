@@ -643,6 +643,9 @@ void NavigationLoader::populate_document(Web::HTML::NavigationDocumentContent co
         auto const& response = m_result->navigation_params.get<NavigationParams>().response;
         placed.document->set_favicon_redirect_sources(favicon_redirect_sources(m_requested_url, response->url_list()));
     }
+    // NB: The page can hear of what others do as soon as the process has its file.
+    if (m_document_content->has<Web::HTML::NavigationSavedPage>())
+        placed.host->client().start_waiting_for_saved_page();
     did_place_document(placed.document, move(placed.initialization));
     choose_page_to_populate(placed.host);
     hand_response_body_to_document_host();

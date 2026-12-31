@@ -5,6 +5,7 @@
  */
 
 #include <AK/QuickSort.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/StorageAreaRegistry.h>
 
 namespace WebView {
@@ -232,8 +233,28 @@ void StorageAreaRegistry::did_change(Badge<StorageJar>, StorageJar& jar, Storage
         }
     }
 
+    PageKeeper::storage_was_changed(jar, { change, writer_url.value_or(change.storage_key) }, writer);
+
     if (on_change_for_devtools)
         on_change_for_devtools(jar, change);
+}
+
+void StorageAreaRegistry::tell_of_earlier_change(StorageAreaListener& listener, StorageJar& jar, StorageChange const& change, String const& url)
+{
+    auto* area = area_for(jar, { change.storage_endpoint, change.storage_key });
+    if (!area)
+        return;
+    if (auto id = area->listener_ids.get(&listener); id.has_value())
+        listener.storage_area_changed(*id, change.key, change.old_value, change.new_value, url);
+}
+
+void StorageAreaRegistry::tell_of_all_items(StorageAreaListener& listener, Web::StorageAPI::StorageAreaId id)
+{
+    auto* area = connected_area(listener, id);
+    if (!area)
+        return;
+    if (auto items = area->jar->get_all_items(area->storage_endpoint, area->storage_key); !items.is_error())
+        listener.storage_area_reset(id, items.release_value());
 }
 
 }

@@ -53,6 +53,12 @@ enum class LoadOutcome : u8 {
 using AppendToReport = void (*)(void* context, u8 const* text, size_t length);
 using AddRestrictedFrame = void (*)(void* frames, u32 window_number, HTML::CrossProcessId const& navigable_id, HTML::CrossProcessId const& document_id);
 
+// NB: Laid out as WindowListenersAbi there.
+struct WindowListenersABI {
+    bool storage_events;
+    bool cookie_changes;
+};
+
 extern "C" {
 // Implemented in Bindings/Rust/src/snapshot/mod.rs. Nothing further up the stack may hold a cell that is not rooted.
 void web_page_snapshot_collect_garbage();
@@ -66,6 +72,8 @@ LoadOutcome web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, 
 // For Bindings/Rust/src/snapshot/restrictions.rs.
 void web_page_snapshot_origin_of_restricted_frame(u32 window_number, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 bool web_page_snapshot_restrict_document_of_frame(DOM::Document&, u32 window_number, HTML::SandboxingFlagSet& sandboxing_flags, void* ancestor_origins, void (*on_ancestor_origin)(void*, URL::FFI::FfiOrigin const*));
+WindowListenersABI web_page_snapshot_listeners_of_window(HTML::Window&);
+void web_page_snapshot_open_broadcast_channels(void* context, void (*append)(void* context, ReadonlyBytes storage_key, FlatPtr name));
 }
 
 static void append_to_report(void* context, u8 const* text, size_t length)
@@ -91,6 +99,25 @@ bool event_loop_is_quiet()
 {
     auto& event_loop = HTML::main_thread_event_loop();
     return event_loop.microtask_queue_empty() && event_loop.task_queue().is_empty() && !event_loop.running_rendering_task();
+}
+
+static EventsThatPageListensTo events_that_page_listens_to(DOM::Document& document)
+{
+    EventsThatPageListensTo listens_to;
+    for (auto& hosted_document : document.page().fully_active_hosted_documents()) {
+        if (auto window = hosted_document->window())
+            listens_to.storage_events |= web_page_snapshot_listeners_of_window(*window).storage_events;
+    }
+    // NB: Only the document of the tab hears of changes of its cookies.
+    if (auto window = document.window())
+        listens_to.cookie_changes = web_page_snapshot_listeners_of_window(*window).cookie_changes;
+    web_page_snapshot_open_broadcast_channels(&listens_to.broadcast_channels, [](void* context, ReadonlyBytes storage_key, FlatPtr name) {
+        auto& channels = *static_cast<Vector<EventsThatPageListensTo::BroadcastChannel>*>(context);
+        EventsThatPageListensTo::BroadcastChannel channel { MUST(String::from_utf8(StringView { storage_key })), Utf16String::from_raw(name) };
+        if (!channels.contains_slow(channel))
+            channels.append(move(channel));
+    });
+    return listens_to;
 }
 
 class PageSaver final : public RefCounted<PageSaver> {
@@ -200,7 +227,7 @@ private:
         auto outcome = web_page_snapshot_write(*m_document, is_last_try(), &body, &report, append_to_report, &m_restricted_frames, add_restricted_frame);
         if (outcome == WriteOutcome::Written) {
             page().did_enter_or_leave_file();
-            page().client().page_did_take_snapshot(m_restricted_frames);
+            page().client().page_did_take_snapshot(m_restricted_frames, events_that_page_listens_to(*m_document));
         }
         if (outcome != WriteOutcome::Written || m_after_saving == AfterSavingPage::GoOn)
             thaw();
@@ -452,10 +479,14 @@ private:
             return;
         page.did_enter_or_leave_file();
 
-        // NB: The page hears that it goes on before anything else, so no task of it may come first.
+        // NB: The page hears that it goes on before anything else, so no task of it may come first. What happened while it was
+        //     away has come from the browser process by now, and the event that hands it out comes before those from here.
         page.tell_documents_to_resume();
-        page.tell_of_change_of_system_focus_since(m_saved_page.had_system_focus);
-        page.tell_documents_of_visibility_state();
+        Core::deferred_invoke([document = m_document, had_system_focus = m_saved_page.had_system_focus] {
+            auto& page = document->page();
+            page.tell_of_change_of_system_focus_since(had_system_focus);
+            page.tell_documents_of_visibility_state();
+        });
     }
 
     // Each frame was made before its element was in the document, and a script in another process sees only frames whose

@@ -1743,6 +1743,7 @@ void ConnectionFromClient::clear_storage_area(Web::StorageAPI::StorageAreaId are
 
 void ConnectionFromClient::storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url)
 {
+    ++m_number_of_received_events;
     Web::StorageAPI::storage_area_did_change(area_id, key, old_value, new_value, url);
 }
 
@@ -1763,6 +1764,7 @@ void ConnectionFromClient::storage_area_write_failed(Web::StorageAPI::StorageAre
 
 void ConnectionFromClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values)
 {
+    ++m_number_of_received_events;
     Web::StorageAPI::storage_area_did_reset(area_id, move(keys), move(values));
 }
 
@@ -3953,6 +3955,7 @@ void ConnectionFromClient::set_document_cookie_version_index(Web::PageId page_id
 
 void ConnectionFromClient::cookies_changed(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie> cookies)
 {
+    ++m_number_of_received_events;
     if (auto page = this->page(page_id); page.has_value()) {
         // Cookie notifications can arrive after a process switch has made this page's traversable remote.
         if (!page->page().has_local_traversable())
@@ -3977,6 +3980,7 @@ void ConnectionFromClient::web_lock_notice(Web::WebLocks::Notice notice)
 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
 {
+    ++m_number_of_received_events;
     Web::HTML::deliver_broadcast_channel_message_locally(move(message));
 }
 
@@ -4009,6 +4013,7 @@ void ConnectionFromClient::navigate_service_worker_client(Web::HTML::Environment
 
 void ConnectionFromClient::service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message)
 {
+    ++m_number_of_received_events;
     Web::ServiceWorker::service_worker_message_to_client(client_id, move(source), origin, move(message));
 }
 

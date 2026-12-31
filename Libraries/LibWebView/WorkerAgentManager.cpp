@@ -1025,7 +1025,6 @@ void WorkerAgentManager::post_broadcast_channel_message(Web::HTML::PostedBroadca
     //    settings object.
     // NB: The process posting the message names this's relevant settings object.
     auto source_storage_key = obtain_a_storage_key_for_non_storage_purposes(source_settings);
-    PageKeeper::broadcast_message_was_posted(source_storage_key.to_string());
     Web::HTML::BroadcastChannelMessage message {
         .storage_key = source_storage_key,
         .channel_name = move(posted_message.channel_name),
@@ -1037,10 +1036,15 @@ void WorkerAgentManager::post_broadcast_channel_message(Web::HTML::PostedBroadca
     WebContentClient::for_each_client([&](auto& client) {
         if (&client == &source_connection || client.is_private() != is_private)
             return IterationDecision::Continue;
-        if (client.hosts_an_environment_with_storage_key(source_storage_key))
+        if (!client.waits_for_saved_page() && client.hosts_an_environment_with_storage_key(source_storage_key)) {
+            client.will_send_event();
             client.async_broadcast_channel_message(message);
+        }
         return IterationDecision::Continue;
     });
+
+    if (is_private == IsPrivate::No)
+        PageKeeper::broadcast_message_was_posted(message, source_connection);
 
     for_each_client_with_inside_settings([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& inside_settings) {
         if (&client != &source_connection && client.is_private() == is_private && obtain_a_storage_key_for_non_storage_purposes(inside_settings) == source_storage_key)

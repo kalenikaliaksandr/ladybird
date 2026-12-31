@@ -1103,6 +1103,10 @@ impl CookieStore {
         Ok(promise.load(cx))
     }
 
+    pub(crate) fn listens_to_changes(&self) -> bool {
+        self.event_target.has_event_listener("change")
+    }
+
     // https://cookiestore.spec.whatwg.org/#process-cookie-changes
     pub(crate) fn process_cookie_changes(this: Ref<Self>, vm: &Vm, all_changes: Vec<Cookie>) {
         // 1. Let url be window’s relevant settings object’s creation URL.

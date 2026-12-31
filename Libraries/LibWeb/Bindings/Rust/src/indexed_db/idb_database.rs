@@ -536,10 +536,8 @@ pub(crate) struct SavedIDBDatabase {
     object_store_set: Vec<ObjectStoreRef>,
     #[snapshot("connected database")]
     associated_database: DatabaseRef,
-    /// When a change of the database was last committed, in milliseconds since the epoch. None if the connection is
-    /// closed.
-    #[snapshot("last write of the database that the connection is open to")]
-    last_write: Option<u64>,
+    #[snapshot("is open")]
+    is_open: bool,
     #[snapshot("event target")]
     event_target: CppEventTarget,
 }
@@ -569,26 +567,20 @@ impl SavedInterface for IDBDatabase {
         {
             writer.refuse("a transaction of IndexedDB that is under way");
         }
-        // NB: This waits for the browser, so it is not done again while the writer only looks for a way.
-        let asks = is_open && !writer.is_searching();
-        let last_write = asks.then(|| remote::last_write_of(self, name)).flatten();
-        if asks && last_write.is_none() {
-            writer.refuse("a connection to a database that the browser does not have");
-        }
         SavedIDBDatabase {
             name: name.clone(),
             version: version.get(),
             object_store_set: object_store_set.borrow().clone(),
             associated_database: *associated_database,
-            last_write,
+            is_open,
             event_target: event_target.clone(),
         }
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
         let connection = saved
-            .last_write
-            .map(|last_write| remote::open_again(loader, &saved.name, saved.version, last_write))
+            .is_open
+            .then(|| remote::open_again(loader, &saved.name, saved.version))
             .transpose()?;
         let (remote_client, remote_id) = connection.unwrap_or((0, 0));
         let state = match connection {

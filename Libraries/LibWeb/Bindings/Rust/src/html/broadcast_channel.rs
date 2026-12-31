@@ -154,6 +154,24 @@ thread_local! {
     };
 }
 
+/// The channels of the thread's agent on which it can hear from others, each by its storage key and its name. Nobody else
+/// is of its opaque origins, whose keys have the same text as those of all others.
+pub(crate) fn open_channels_of_agent() -> Vec<(StorageKey, Utf16String)> {
+    BROADCAST_CHANNELS.with_borrow(|channels| {
+        channels
+            .channels
+            .iter()
+            .filter_map(GcWeak::get)
+            .filter(|channel| {
+                !channel.closed_flag.get()
+                    && channel.is_eligible_for_messaging()
+                    && !channel.storage_key.origin.is_opaque()
+            })
+            .map(|channel| (channel.storage_key.clone(), channel.channel_name.clone()))
+            .collect()
+    })
+}
+
 /// When an agent of the process last posted a message, which goes to other agents by way of the browser process.
 static LAST_MESSAGE_TO_OTHER_AGENTS: Mutex<Option<Instant>> = Mutex::new(None);
 

@@ -35,6 +35,7 @@ set(SOURCES
     DisplayCaptureManager.cpp
     DownloadRequestContext.cpp
     DownloadStore.cpp
+    EventsWhileAway.cpp
     Extension.cpp
     ExtensionActions.cpp
     ExtensionBackgroundPage.cpp

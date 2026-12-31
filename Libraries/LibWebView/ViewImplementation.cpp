@@ -2948,8 +2948,13 @@ void ViewImplementation::notify_cookies_changed(HashTable<String> const& changed
             Core::increment_shared_version(m_document_cookie_version_buffer, *document_index);
     }
 
-    if (!page_cookies.is_empty())
-        page().async_cookies_changed(traversable().active_document().id(), page_cookies);
+    if (!page_cookies.is_empty()) {
+        if (page().is_open() && !page().client().waits_for_saved_page()) {
+            page().client().will_send_event();
+            page().async_cookies_changed(traversable().active_document().id(), page_cookies);
+        }
+        m_page_keeper->cookies_were_changed(page_cookies);
+    }
     if (m_on_host_cookie_change)
         m_on_host_cookie_change(Vector<HTTP::Cookie::Cookie> { host_cookies });
 }

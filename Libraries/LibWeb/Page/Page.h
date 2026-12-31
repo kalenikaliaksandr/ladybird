@@ -269,6 +269,7 @@ public:
     // rendering update.
     void tell_documents_to_freeze();
     // Holds the tasks of those documents until the thaw. Returns false if there are none.
+    GC::RootVector<GC::Ref<DOM::Document>> fully_active_hosted_documents();
     bool freeze_documents();
     bool has_frozen_documents() const { return !m_frozen_documents.is_empty(); }
     void thaw_documents();
@@ -640,7 +641,6 @@ private:
     GC::Ref<GC::ForeignCell> m_state;
 
     GC::Weak<HTML::Navigable> m_focused_navigable;
-    GC::RootVector<GC::Ref<DOM::Document>> fully_active_hosted_documents();
 
     Optional<bool> m_focus_before_freeze_change;
     Vector<GC::Ref<DOM::Document>> m_frozen_documents;
@@ -934,7 +934,7 @@ public:
     virtual void page_did_update_session_history_entry_scroll_restoration_mode([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::SessionHistoryEntryIdentity const& entry_identity, [[maybe_unused]] HTML::ScrollRestorationMode scroll_restoration_mode) { }
     virtual void page_did_set_navigable_target_name([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] Utf16String const& navigable_target_name) { }
     virtual void page_did_change_focused_navigable([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
-    virtual void page_did_take_snapshot([[maybe_unused]] Vector<RestrictedFrame> restricted_frames) { }
+    virtual void page_did_take_snapshot([[maybe_unused]] Vector<RestrictedFrame> restricted_frames, [[maybe_unused]] EventsThatPageListensTo const& listens_to) { }
     virtual void page_did_load_saved_page([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] bool is_loaded, [[maybe_unused]] String report) { }
     virtual void page_did_request_key_event_for_testing([[maybe_unused]] Web::KeyEvent event) { }
     virtual void page_did_request_spelling_menu_action_for_testing([[maybe_unused]] SpellingMenuActionForTesting action, [[maybe_unused]] u32 guess_index) { }

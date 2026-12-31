@@ -17,7 +17,7 @@ use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Vis
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::global_object::window_from_global_object;
 pub(crate) use crate::storage_api::storage_area_mirror::QuotaExceeded;
-use crate::storage_api::storage_area_mirror::{RemoteChange, Requester, StorageAreaMirror, StorageEndpointType};
+use crate::storage_api::storage_area_mirror::{Requester, StorageAreaMirror, StorageEndpointType};
 use crate::storage_api::storage_endpoint::StorageEndpoint;
 use crate::storage_api::storage_key::{StorageKey, obtain_a_storage_key};
 
@@ -80,18 +80,15 @@ impl StorageBottle {
         }
     }
 
-    /// Loads the map now rather than on first access, so changes other processes make start arriving.
-    pub(crate) fn connect(&self) {
-        self.mirror.connect(&self.requester());
+    /// Loads the map now rather than on first access, so changes other processes make start arriving. Returns whether the
+    /// owner has it.
+    pub(crate) fn connect(&self) -> bool {
+        self.mirror.connect(&self.requester())
     }
 
     /// The entries as the page sees them. None if it has not looked yet.
     pub(crate) fn entries_that_were_seen(&self) -> Option<Vec<(Utf16String, Utf16String)>> {
         self.mirror.entries_that_were_seen()
-    }
-
-    pub(crate) fn changes_since_entries(&self, seen: Vec<(Utf16String, Utf16String)>) -> Option<Vec<RemoteChange>> {
-        self.mirror.changes_since_entries(&self.requester(), seen)
     }
 
     pub(crate) fn size(&self) -> usize {

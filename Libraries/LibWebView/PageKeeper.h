@@ -17,6 +17,8 @@
 #include <AK/Weakable.h>
 #include <AK/kmalloc.h>
 #include <LibCore/Forward.h>
+#include <LibHTTP/Cookie/Cookie.h>
+#include <LibIPC/Connection.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebCommon/Page/SavedPage.h>
@@ -56,7 +58,7 @@ public:
     //     something in the page: from then on the older page could undo what they did.
     void save(Web::AfterSavingPage, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void let_page_go_on();
-    void did_take_snapshot(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>);
+    void did_take_snapshot(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>, Web::EventsThatPageListensTo, u64 number_of_received_events);
     // NB: The processes of the tab stay out of the background for as long as this is so.
     bool needs_processes_of_tab() const { return is_saving() || m_rests_for_testing; }
 
@@ -82,8 +84,15 @@ public:
     void page_went_on(StringView why);
     void did_change_document_of_frame();
     void will_tell_page_of_its_navigations();
-    // A page that heard the message, or would have, is no longer the one in the file.
-    static void broadcast_message_was_posted(String const& storage_key);
+    // What others of its site do waits for a page that is in a file alone. A living page hears of it by itself, and is no
+    // longer the one in its file then.
+    // NB: These are called right after the pages that are awake were sent the event.
+    static void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
+    static void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
+    void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
+    // A page that has the database open would have been asked to let go of it before it was upgraded or deleted. Without a
+    // name, it is about every database of the storage key.
+    static void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
     // Saves the page of a tab that the user hasn't seen for a while, in case the browser is cut off.
     void save_if_hidden_for_a_while(MonotonicTime now);
 
@@ -112,11 +121,15 @@ private:
         NonnullRefPtr<SavedPage> page;
         Web::AfterSavingPage after_saving;
         Function<void(SavingOutcome, StringView why_not_saved)> on_done;
-        SharedDataState shared_data_at_start;
-        HashMap<String, SharedDataState> shared_data_of_frames_at_start;
         size_t round { 0 };
         bool snapshot_is_taken { false };
         Vector<StringView> refusals_at_snapshot {};
+        // Each with its number among those that the renderer was sent.
+        EventsWhileAway events_before_snapshot;
+        Vector<u64> numbers_of_events_before_snapshot {};
+        bool has_to_start_over { false };
+        bool renderer_miscounts { false };
+        bool renderer_names_what_it_does_not_host { false };
         bool is_outdated { false };
         bool has_frame_with_new_document { false };
         NonnullRefPtr<Core::Timer> timer;
@@ -142,11 +155,14 @@ private:
     void forget_older_page();
     String page_for_log() const;
     void stop_returning();
+    void forget_copy_of_living_page(StringView why);
     bool page_may_be_stored() const;
     static bool make_room_for(SavedPage const&, Web::AfterSavingPage, u64 size_of_all_files);
-    Optional<SharedDataState> shared_data_of(String const& storage_key) const;
-    Optional<HashMap<String, SharedDataState>> shared_data_of_frames(String const& storage_key_of_page) const;
-    bool has_same_shared_data_as_saved_page() const;
+    static bool any_page_is_in_a_file();
+    // Where the event is among those that the renderer of the page was sent.
+    void note_event(EventsWhileAway::Event const&, u64 number);
+    u64 number_of_last_event_sent() const;
+    void tell_page_what_it_missed(Web::HTML::CrossProcessId document_id);
     SavedPageStore& store() const;
 
     ViewImplementation& m_view;

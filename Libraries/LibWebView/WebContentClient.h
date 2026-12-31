@@ -9,6 +9,7 @@
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/NonnullRawPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
@@ -161,6 +162,20 @@ public:
     Optional<i32> compositor_connection_id(Badge<Application>) const { return m_compositor_connection_id; }
 
     virtual void did_misbehave(StringView message_name, StringView reason) override;
+    // What a page misses while it is on its way back to a process waits for it, and comes once it is there. Until then
+    // the process hears of nothing that the page would.
+    void start_waiting_for_saved_page() { m_waits_for_saved_page = true; }
+    bool waits_for_saved_page() const { return m_waits_for_saved_page; }
+    // Returns the storage areas that others changed meanwhile, of which the process has copies.
+    HashTable<Web::StorageAPI::StorageAreaId> stop_waiting_for_saved_page();
+
+    // What others of its site do is counted on both sides. So once the process says how many of these events it has received,
+    // it is known which of them its page heard of.
+    void will_send_event() { ++m_number_of_sent_events; }
+    u64 number_of_sent_events() const { return m_number_of_sent_events; }
+    // Returns false for a number that can't be right.
+    [[nodiscard]] bool did_receive_events(u64 number_of_received_events);
+
     // The process is about to be ended for using more memory than the limit.
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
     // A tab that a page of this process belongs to was shown or hidden.
@@ -406,6 +421,10 @@ private:
     bool m_rejected_ipc { false };
     RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
     bool m_exceeded_memory_limit { false };
+    bool m_waits_for_saved_page { false };
+    u64 m_number_of_sent_events { 0 };
+    u64 m_number_of_received_events { 0 };
+    HashTable<Web::StorageAPI::StorageAreaId> m_storage_areas_changed_while_waiting;
     // The site of the documents this process hosts, if it has only hosted those of one.
     Optional<Utf16String> m_site_of_hosted_documents;
     Optional<u64> m_image_decoder_client_generation;

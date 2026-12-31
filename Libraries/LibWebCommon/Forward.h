@@ -18,6 +18,7 @@ class CSSPixels;
 enum class ScrollGesturePhase : u8;
 enum class WheelDeltaPrecision : u8;
 
+struct EventsThatPageListensTo;
 struct InitiatorSourceSnapshot;
 struct KeyEvent;
 struct LoaderConfig;

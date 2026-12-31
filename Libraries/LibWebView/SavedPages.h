@@ -27,7 +27,9 @@
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebView/EventsWhileAway.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/Forward.h>
 #include <LibWebView/StorageJar.h>
 
 namespace WebView {
@@ -38,11 +40,13 @@ struct Store;
 
 }
 
-// The data that a page shares with others of its origin, as it was at one moment. A page that comes back to other data
-// could write its older copy over it, so it doesn't.
+// The data that a page shares with others of its origin, as it was at one moment. A page that nobody told of a change could
+// write its older copy over the newer one, so it does not come back in a later run if there was one.
 struct SharedDataState {
     String indexed_db;
     String local_storage;
+
+    static Optional<SharedDataState> of(BrowsingSession&, String const& storage_key);
 
     bool operator==(SharedDataState const&) const = default;
 };
@@ -76,8 +80,6 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // Whose shared data the page uses.
     String storage_key;
     Optional<SharedDataState> shared_data;
-    // The same for the frames of other origins, by storage key. A page that has any comes back in this run only.
-    HashMap<String, SharedDataState> shared_data_of_frames;
     // What the history entry of a frame has from the navigation to its document, and a reload of the frame goes by.
     struct EntryOfFrame {
         // The navigation API ID of the entry, which it has again from the file.
@@ -91,6 +93,26 @@ struct SavedPage final : public RefCounted<SavedPage> {
     };
     Vector<EntryOfFrame> entries_of_frames;
 
+    // Something of a site that has a name.
+    struct OfSite {
+        String storage_key;
+        Utf16String name;
+
+        bool operator==(OfSite const&) const = default;
+    };
+    // What a page of an earlier run listens to, its record does not tell. Any change of its site may be news to it.
+    bool is_of_earlier_run { false };
+    // The storage keys of the local storage areas whose changes the page listens to.
+    Vector<String> observed_local_storage;
+    bool observes_cookies { false };
+    Vector<OfSite> open_broadcast_channels;
+    Vector<OfSite> open_databases;
+    // What the page still has to hear, if it is in this file alone.
+    EventsWhileAway events;
+
+    bool hears_of(EventsWhileAway::Event const&) const;
+    bool has_open(String const& storage_key, Optional<Utf16String> const& database) const;
+
     // What the tab keeps for the page in this run.
     Vector<StorageItem> session_storage;
     // The frames that the renderer named, with what the Hub had of them. A page that has any comes back in this run only.
@@ -100,11 +122,12 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool had_system_focus { false };
     bool had_user_edits { false };
 
-    bool uses_storage_key(String const& key) const { return key == storage_key || shared_data_of_frames.contains(key); }
-
     // Leaves out the headers that did their work when the page was loaded, or that say how the response came.
     static Vector<HTTP::Header> headers_to_keep(HTTP::HeaderList const&);
 };
+
+// Nothing for an environment of an opaque origin: nobody else is of it, and its text is that of all other opaque origins.
+void append_storage_key_shared_with_others(Vector<String>&, CanonicalEnvironmentSettingsObject const&);
 
 // The files of saved pages, and what an earlier run of the browser left of them.
 class WEBVIEW_API SavedPageStore {
@@ -148,6 +171,8 @@ public:
     // The browser quits. The tabs that close from now on have their pages in the next run.
     void leave_to_next_run(Function<void()> on_done);
     bool is_left_to_next_run() const { return m_is_left_to_the_next_run; }
+    // This run knows something of the page that its record does not have, so that no later run may bring it back.
+    void outdate_record(SavedPage&);
     // If the browser ends while a page is on its way back, the page may be why, and no later run tries it again.
     void did_start_to_return(SavedPage const&);
     void did_return(SavedPage const&);

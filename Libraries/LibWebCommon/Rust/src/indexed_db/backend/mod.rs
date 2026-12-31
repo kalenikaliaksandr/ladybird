@@ -445,7 +445,7 @@ struct Database {
     object_stores: Vec<ObjectStore>,
 
     // When a change of the database was last committed, in milliseconds since the epoch. No two commits have the same
-    // time, so that a page which comes back from a file can tell whether the database is the one it knew.
+    // time, so that a later run can tell whether the databases are as they were.
     last_write: u64,
 
     next_id: u64,
@@ -627,6 +627,8 @@ pub struct Backend {
     limits: Limits,
     written: HashMap<String, u64>,
     latest_write: u64,
+    // The databases that got another version, or went, since these were last taken.
+    replaced: Vec<(String, Name)>,
     clearing: Option<String>,
 }
 
@@ -958,6 +960,12 @@ impl Backend {
     /// The events since the last call, each with the client it is for, in the order they happened.
     pub fn take_events(&mut self) -> Vec<(ClientId, Event)> {
         core::mem::take(&mut self.events)
+    }
+
+    /// The databases that were upgraded or deleted since the last call, by their storage keys. A page that had one of
+    /// them open, and heard nothing of it, no longer has the database it knew.
+    pub fn take_replaced_databases(&mut self) -> Vec<(String, Name)> {
+        core::mem::take(&mut self.replaced)
     }
 
     pub fn handle(&mut self, client: ClientId, request: Request) {
@@ -1403,7 +1411,6 @@ impl Backend {
         storage_key: &str,
         name: &Name,
         version: u64,
-        last_write: u64,
     ) -> Result<(ConnectionId, DatabaseMetadata), &'static str> {
         let key = (storage_key.to_owned(), name.clone());
         if self.unavailable.contains(storage_key) || self.unreadable.contains(&key) {
@@ -1420,9 +1427,6 @@ impl Backend {
         let database = self.database(storage_key, name).ok_or("is gone")?;
         if database.version != version {
             return Err("has another version");
-        }
-        if database.last_write != last_write {
-            return Err("was written since");
         }
         let metadata = database.metadata();
         let connection = self.next_connection_id.checked_add(1).ok_or("cannot be reached")?;
@@ -1969,6 +1973,10 @@ impl Backend {
         if transaction.snapshot.is_some() || !transaction.undo.is_empty() {
             self.mark_written(&transaction.storage_key);
             self.note_write(&transaction.storage_key, &transaction.database, last_write);
+        }
+        if transaction.mode == Mode::VersionChange {
+            self.replaced
+                .push((transaction.storage_key.clone(), transaction.database.clone()));
         }
         // NB: The agent queues and runs the completion task in step 2.5.
         self.events

@@ -129,8 +129,9 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_destroy_child_frame(Web::PageId page_id, Web::HTML::CrossProcessId frame_id, Optional<Web::HTML::CrossProcessId> parent_document_state_id) =|
     did_finish_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) =|
     // The page stands still while it is written, and all that it did before is on its way ahead of this.
-    did_take_page_snapshot(Web::PageId page_id, Vector<Web::RestrictedFrame> restricted_frames) =|
-    // Nothing of the page may run before the answer.
+    did_take_page_snapshot(Web::PageId page_id, Vector<Web::RestrictedFrame> restricted_frames, Web::EventsThatPageListensTo listens_to, u64 number_of_received_events) =|
+    // Nothing of the page may run before the answer. Once it is there, what happened while the page was away is there too,
+    // ahead of anything that the page does.
     [NotRouted] did_load_saved_page(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_loaded, String report) => (bool may_go_on)
     did_request_hyperlink_download(Web::PageId page_id, Web::HTML::SerializedEnvironmentSettingsObject fetch_client, URL::URL url, Optional<ByteString> proposed_filename, Web::ReferrerPolicy::ReferrerPolicy referrer_policy) =|
     did_request_certificate_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_state_id) =|

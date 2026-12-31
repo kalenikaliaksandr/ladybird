@@ -476,6 +476,10 @@ impl Backend {
 
     pub(super) fn persist_deletion(&mut self, storage_key: &str, name: &Name) -> bool {
         let last_write = self.time_of_next_write(storage_key, name);
-        self.persist(storage_key, name, vec![Write::DeleteDatabase], last_write, false)
+        let is_deleted = self.persist(storage_key, name, vec![Write::DeleteDatabase], last_write, false);
+        if is_deleted {
+            self.replaced.push((storage_key.to_owned(), name.clone()));
+        }
+        is_deleted
     }
 }

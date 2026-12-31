@@ -9,7 +9,12 @@
 
 use std::fs::File;
 
+use ak::Utf16FlyString;
+
 use super::*;
+use crate::bindings::global_object::CppWindow;
+use crate::html::broadcast_channel::open_channels_of_agent;
+use crate::html::window_or_worker_global_scope::global_scope_objects_if_any;
 
 /// Takes a part of a report, which is lent for the call.
 type AppendToReport = unsafe extern "C" fn(context: *mut c_void, text: *const u8, length: usize);
@@ -214,6 +219,42 @@ pub unsafe extern "C" fn web_page_snapshot_response(
         append,
         &response_to_load_with(&CppDocument::from_lent(document)),
     );
+}
+
+/// What a window has event listeners for that only other pages, or the browser process, bring about.
+#[repr(C)]
+pub struct WindowListenersAbi {
+    storage_events: bool,
+    cookie_changes: bool,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_page_snapshot_listeners_of_window(window: &LentCppCell<cpp_class::Window>) -> WindowListenersAbi {
+    let vm = window.vm();
+    let window = CppWindow::from_lent(window);
+    let storage = Utf16FlyString::from_utf8("storage");
+    let cookie_store = global_scope_objects_if_any(vm, window.realm()).and_then(|objects| objects.cookie_store.get());
+    WindowListenersAbi {
+        storage_events: dom_bindings::has_event_listener(on_main_thread(vm), window.event_target_cell(), &storage),
+        cookie_changes: cookie_store.is_some_and(|cookie_store| cookie_store.listens_to_changes()),
+    }
+}
+
+/// Passes on the storage key and the name of each open BroadcastChannel of this thread's agent, whose strings are lent.
+///
+/// # Safety
+///
+/// `append` must be a function that takes `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_open_broadcast_channels(
+    context: *mut c_void,
+    append: unsafe extern "C" fn(context: *mut c_void, storage_key: ak::Span<'_, u8>, name: usize),
+) {
+    for (storage_key, name) in open_channels_of_agent() {
+        let storage_key = storage_key.origin.serialize();
+        // SAFETY: Guaranteed by the caller.
+        unsafe { append(context, ak::Span::new(storage_key.as_bytes()), name.raw_identity()) };
+    }
 }
 
 fn read_file(file: &mut File, key: &[u8; 32]) -> Result<Vec<u8>, Refusal> {

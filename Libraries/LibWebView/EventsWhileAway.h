@@ -1,0 +1,72 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/ByteBuffer.h>
+#include <AK/Error.h>
+#include <AK/String.h>
+#include <AK/Types.h>
+#include <AK/Utf16FlyString.h>
+#include <AK/Variant.h>
+#include <AK/Vector.h>
+#include <LibHTTP/Cookie/Cookie.h>
+#include <LibURL/Origin.h>
+#include <LibWebCommon/StorageAPI/StorageKey.h>
+#include <LibWebView/StorageJar.h>
+
+namespace WebView {
+
+// How much waits for one page that is in a file. With more than that it is loaded again, instead of taking the memory now
+// and going through all of it once the user comes back.
+class RoomForWaitingMessages {
+public:
+    // Returns whether there was room for the message.
+    bool add(size_t size);
+
+private:
+    size_t m_size { 0 };
+};
+
+// What the others of its site did while a page was in a file, in the order in which it happened. The page hears of it once
+// it is back, just as one does that only stood still.
+class EventsWhileAway {
+public:
+    struct StorageChanged {
+        StorageChange change;
+        // As the document URL of whoever changed it, or the storage key.
+        String url;
+    };
+    struct CookiesChanged {
+        Vector<HTTP::Cookie::Cookie> cookies;
+    };
+    // NB: The page comes back in a process of its own, so nothing that agents of one process share can reach it.
+    struct BroadcastMessagePosted {
+        Web::StorageAPI::StorageKey storage_key;
+        Utf16FlyString channel_name;
+        URL::Origin source_origin;
+        // NB: Not an IPC::MessageDataType, which takes a kilobyte for the smallest message.
+        ByteBuffer serialized_message;
+    };
+    using Event = Variant<StorageChanged, CookiesChanged, BroadcastMessagePosted>;
+
+    // The form that goes between processes, which only another process of the same build can read.
+    static ErrorOr<ByteBuffer> encode(Variant<CookiesChanged, BroadcastMessagePosted> const&);
+    static ErrorOr<Event> decode(ReadonlyBytes);
+
+    void add(Event const&);
+    bool are_complete() const { return m_are_complete; }
+    bool is_empty() const { return m_events.is_empty(); }
+
+    Vector<Event> const& events() const { return m_events; }
+
+private:
+    Vector<Event> m_events;
+    RoomForWaitingMessages m_room;
+    bool m_are_complete { true };
+};
+
+}

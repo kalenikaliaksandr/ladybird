@@ -927,32 +927,15 @@ impl Remote {
     }
 }
 
-/// When a change of the database that the connection is open to was last committed. None if the backend has none.
-pub(crate) fn last_write_of(connection: &IDBDatabase, name: &Utf16String) -> Option<u64> {
-    let question = Inspection::LastWrite {
-        database: name_from(name),
-    };
-    match client::inspect(connection.remote_client(), &question)? {
-        InspectionResult::LastWrite(last_write) => last_write,
-        _ => None,
-    }
-}
-
 /// Opens a database for a connection of a page snapshot, whose object then joins the ones of the agent with
-/// connected_again(). Refuses if the database is another one than the page knew, or was written since.
-pub(crate) fn open_again(
-    loader: &mut Loader<'_>,
-    name: &Utf16String,
-    version: u64,
-    last_write: u64,
-) -> Result<(u64, u64), Refusal> {
+/// connected_again(). Refuses if the database has another version or shape than the page knew.
+pub(crate) fn open_again(loader: &mut Loader<'_>, name: &Utf16String, version: u64) -> Result<(u64, u64), Refusal> {
     let refused =
         |name: &Utf16String, why: &str| Refusal::new(format!("the IndexedDB database \"{}\" {why}", to_utf8(name)));
     let client_id = client_for(loader.vm(), loader.realm()).ok_or_else(|| refused(name, "cannot be reached"))?;
     let question = Inspection::OpenAgain {
         database: name_from(name),
         version,
-        last_write,
     };
     let (connection_id, metadata) = match client::inspect(client_id, &question) {
         Some(InspectionResult::OpenedAgain { connection, metadata }) => (connection, metadata),

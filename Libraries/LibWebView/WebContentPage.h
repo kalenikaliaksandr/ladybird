@@ -385,7 +385,7 @@ private:
     Optional<u64> connect_to_indexed_db(Web::HTML::EnvironmentId const& environment_id);
     virtual void did_change_needs_beforeunload_check(bool needs_beforeunload_check) override;
     virtual void did_change_had_user_edits(bool had_user_edits) override;
-    virtual void did_take_page_snapshot(Vector<Web::RestrictedFrame>) override;
+    virtual void did_take_page_snapshot(Vector<Web::RestrictedFrame>, Web::EventsThatPageListensTo listens_to, u64 number_of_received_events) override;
     bool did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report);
     virtual void did_edit_saved_page() override;
     virtual void did_save_session_history_entry_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state) override;

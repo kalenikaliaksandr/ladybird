@@ -98,6 +98,7 @@ class SettingsUI;
 class SpellChecker;
 class Translator;
 class SavedPageStore;
+class StorageAreaListener;
 class StorageJar;
 class TabDiscarder;
 class SystemProbeClient;

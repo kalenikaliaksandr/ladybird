@@ -91,6 +91,8 @@ public:
 
     Queue<Web::QueuedInputEvent>& input_event_queue() { return m_input_event_queue; }
     void finish_key_events_for_closed_page(Web::PageId);
+    // Of what others of its site did. Each of them has been handed to the page, or waits for it as a task.
+    u64 number_of_received_events() const { return m_number_of_received_events; }
     void update_input_method_state(Web::PageId page_id);
 
     void pump_and_dispatch_gamepad_events();
@@ -441,6 +443,7 @@ private:
     u64 m_last_key_before_compositor_connection { 0 };
     u64 m_last_keyboard_scroll_result_id { 0 };
     u64 m_next_extension_content_injection_id { 0 };
+    u64 m_number_of_received_events { 0 };
 
     void finish_keyboard_scroll(u64 dispatch_id, KeyboardScrollResult);
     void dispatch_ready_input();

@@ -20,7 +20,10 @@
 #include <LibThreading/ThreadPool.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/BuildInformation.h>
+#include <LibWebView/CanonicalEnvironmentSettingsObject.h>
+#include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/SavedPages.h>
 #include <LibWebView/StringFFI.h>
 
@@ -52,6 +55,48 @@ Vector<HTTP::Header> SavedPage::headers_to_keep(HTTP::HeaderList const& headers)
             kept.append(header);
     }
     return kept;
+}
+
+bool SavedPage::hears_of(EventsWhileAway::Event const& event) const
+{
+    if (is_of_earlier_run) {
+        return event.visit(
+            [&](EventsWhileAway::StorageChanged const& changed) { return changed.change.storage_key == storage_key; },
+            [&](EventsWhileAway::CookiesChanged const&) { return true; },
+            [&](EventsWhileAway::BroadcastMessagePosted const& message) { return message.storage_key.to_string() == storage_key; });
+    }
+    return event.visit(
+        [&](EventsWhileAway::StorageChanged const& changed) {
+            return changed.change.storage_endpoint == StorageEndpointType::LocalStorage && observed_local_storage.contains_slow(changed.change.storage_key);
+        },
+        [&](EventsWhileAway::CookiesChanged const&) { return observes_cookies; },
+        [&](EventsWhileAway::BroadcastMessagePosted const& message) {
+            return open_broadcast_channels.contains_slow(OfSite { message.storage_key.to_string(), Utf16String::from_utf16(message.channel_name.view()) });
+        });
+}
+
+bool SavedPage::has_open(String const& storage_key, Optional<Utf16String> const& database) const
+{
+    if (is_of_earlier_run)
+        return storage_key == this->storage_key;
+    return any_of(open_databases, [&](auto const& open) { return open.storage_key == storage_key && (!database.has_value() || open.name == *database); });
+}
+
+void append_storage_key_shared_with_others(Vector<String>& storage_keys, CanonicalEnvironmentSettingsObject const& environment)
+{
+    if (auto storage_key = obtain_a_storage_key_for_non_storage_purposes(environment); !storage_key.origin.is_opaque())
+        storage_keys.append(storage_key.to_string());
+}
+
+Optional<SharedDataState> SharedDataState::of(BrowsingSession& session, String const& storage_key)
+{
+    auto local_storage = session.storage_jar->digest_of_items(StorageEndpointType::LocalStorage, storage_key);
+    if (local_storage.is_error())
+        return {};
+    return SharedDataState {
+        .indexed_db = IndexedDBRegistry::the().state_of_writes(session, storage_key),
+        .local_storage = local_storage.release_value(),
+    };
 }
 
 Web::SavedPageBuild const& SavedPageStore::build()
@@ -131,6 +176,7 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
             ReadonlyBytes { record->page_key.data, record->page_key.length }.copy_to(page->key.span());
             page->may_outlive_the_run = true;
             page->has_record = true;
+            page->is_of_earlier_run = true;
             page->file_size = record->page_file_size;
             page->saved_at = UnixDateTime::from_seconds_since_epoch(static_cast<i64>(saved_at));
             page->session_tab_id = record->tab;
@@ -245,7 +291,8 @@ bool SavedPageStore::outlives_the_run(SavedPage const& page) const
 
 void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool is_kept)> on_done)
 {
-    if (!outlives_the_run(page) || !page->shared_data.has_value())
+    page->has_record = false;
+    if (!outlives_the_run(page) || !page->shared_data.has_value() || !page->events.is_empty())
         return on_done(false);
     Vector<FFI::FfiResponseHeader> headers;
     for (auto const& header : page->response_headers)
@@ -333,6 +380,12 @@ void SavedPageStore::leave_to_next_run(Function<void()> on_done)
         return on_done();
     // NB: A record that is being written may be that of a page that has to go.
     m_on_last_record_written = move(on_done);
+}
+
+void SavedPageStore::outdate_record(SavedPage& page)
+{
+    if (exchange(page.has_record, false))
+        did_start_to_return(page);
 }
 
 void SavedPageStore::did_start_to_return(SavedPage const& page)

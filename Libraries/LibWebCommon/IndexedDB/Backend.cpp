@@ -150,6 +150,14 @@ void Backend::take_events(Function<void(u64 client_id, ReadonlyBytes events)> co
     });
 }
 
+void Backend::take_replaced_databases(Function<void(String const& storage_key, ReadonlySpan<u16> name)> const& callback)
+{
+    FFI::rust_indexed_db_backend_take_replaced_databases(m_backend, const_cast<void*>(static_cast<void const*>(&callback)), [](void* context, ReadonlyBytes storage_key, ReadonlySpan<u16> name) {
+        auto const& callback = *static_cast<Function<void(String const&, ReadonlySpan<u16>)> const*>(context);
+        callback(MUST(String::from_utf8(StringView { storage_key })), name);
+    });
+}
+
 Vector<String> Backend::storage_keys_written_since(UnixDateTime since) const
 {
     Vector<String> storage_keys;

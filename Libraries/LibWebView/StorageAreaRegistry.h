@@ -87,6 +87,9 @@ public:
     Function<void(StorageJar&, StorageChange const&)> on_change_for_devtools;
 
     void did_change(Badge<StorageJar>, StorageJar&, StorageChange const&);
+    // Tells a listener, if it has the area, of a change that it has not heard of yet.
+    void tell_of_earlier_change(StorageAreaListener&, StorageJar&, StorageChange const&, String const& url);
+    void tell_of_all_items(StorageAreaListener&, Web::StorageAPI::StorageAreaId);
     void remove_areas_of(Badge<StorageJar>, StorageJar&);
 
 private:

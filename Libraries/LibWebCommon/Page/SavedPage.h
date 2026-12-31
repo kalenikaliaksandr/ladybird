@@ -9,6 +9,7 @@
 #include <AK/Array.h>
 #include <AK/String.h>
 #include <AK/Types.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibIPC/File.h>
 #include <LibIPC/Forward.h>
@@ -32,6 +33,21 @@ enum class AfterSavingPage : u8 {
     // The page runs nothing until the Hub closes it, or lets it go on.
     StayFrozen,
     GoOn,
+};
+
+// What a page would hear of from others of its site while it is in a file. The Hub keeps that until the page is back.
+struct EventsThatPageListensTo {
+    struct BroadcastChannel {
+        String storage_key;
+        Utf16String name;
+
+        bool operator==(BroadcastChannel const&) const = default;
+    };
+
+    bool storage_events { false };
+    bool cookie_changes { false };
+    // The channels that it has open, whether or not it has a listener yet.
+    Vector<BroadcastChannel> broadcast_channels;
 };
 
 struct PageSavingResult {

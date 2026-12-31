@@ -416,7 +416,7 @@ named_values!(StorageType {
 pub(crate) struct SavedStorage {
     #[snapshot("type")]
     storage_type: StorageType,
-    /// As the page saw it.
+    /// As the page saw it, if it is that of the tab. The one that it shares with others is in the browser process.
     #[snapshot("map")]
     map: Vec<(Utf16String, Utf16String)>,
 }
@@ -426,14 +426,17 @@ pub(crate) fn saved_storages(window: &CppWindow) -> Vec<SavedStorage> {
     let areas = [StorageType::Local, StorageType::Session]
         .into_iter()
         .filter_map(|storage_type| {
-            let map = document.storage_holder(storage_type)?.map().entries_that_were_seen()?;
+            let mut map = document.storage_holder(storage_type)?.map().entries_that_were_seen()?;
+            if storage_type != StorageType::Session {
+                map.clear();
+            }
             Some(SavedStorage { storage_type, map })
         });
     areas.collect()
 }
 
-/// Has the page of a snapshot hear what became of a storage area since it was written, as if another window had made
-/// the changes.
+/// Gives the page of a snapshot the storage area as it is by now. What became of it while the page was away, the page
+/// hears from the browser process, as it does of any other change.
 pub(crate) fn restore_storage(loader: &mut Loader<'_>, window: &CppWindow, saved: SavedStorage) -> Result<(), Refusal> {
     let SavedStorage { storage_type, map } = saved;
     let no_access = || Refusal::new("the page has no access to its storage area any more");
@@ -448,17 +451,5 @@ pub(crate) fn restore_storage(loader: &mut Loader<'_>, window: &CppWindow, saved
             .map_err(|_| Refusal::new("the browser does not take the session storage of the page"));
     }
 
-    let changes = storage.map().changes_since_entries(map).ok_or_else(no_access)?;
-    if changes.is_empty() {
-        return Ok(());
-    }
-    let window = window.clone();
-    once_loaded(loader, move |vm, _| {
-        if let Some(storage) = window_storage(vm, &window, storage_type) {
-            changes
-                .into_iter()
-                .for_each(|change| queue_storage_events(vm, &[storage], change));
-        }
-    });
-    Ok(())
+    storage.map().connect().then_some(()).ok_or_else(no_access)
 }

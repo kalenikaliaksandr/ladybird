@@ -8,6 +8,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
+#include <LibWebView/PageKeeper.h>
 
 namespace WebView {
 
@@ -187,6 +188,13 @@ bool IndexedDBRegistry::clear_storage_keys(BrowsingSession& session, ReadonlySpa
 
 void IndexedDBRegistry::deliver_events(Web::IndexedDB::Backend& backend)
 {
+    backend.take_replaced_databases([&](String const& storage_key, ReadonlySpan<u16> name) {
+        for (auto const& [session_id, other_backend] : m_backends) {
+            if (other_backend.ptr() == &backend)
+                PageKeeper::database_was_replaced(session_id, storage_key, Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(name.data()), name.size() }));
+        }
+    });
+
     backend.take_events([&](u64 client_id, ReadonlyBytes bytes) {
         auto client = m_clients.get(client_id);
         if (!client.has_value())

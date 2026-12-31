@@ -91,6 +91,9 @@ public:
     // Hands over each client's events since the last call, as one encoded list per client.
     void take_events(Function<void(u64 client_id, ReadonlyBytes events)> const&);
 
+    // Hands over the databases that were upgraded or deleted since the last call.
+    void take_replaced_databases(Function<void(String const& storage_key, ReadonlySpan<u16> name)> const&);
+
     Vector<String> storage_keys_written_since(UnixDateTime) const;
     // Another one after each change of a database of the storage key. It knows only the databases that were used in this
     // run, which are all if nothing persists them.
