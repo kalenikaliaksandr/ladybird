@@ -125,25 +125,25 @@ pub(crate) struct RealmData {
     pub(crate) has_no_decoded_svg_documents: Cell<bool>,
     /// The clones in the realm of the values that objects store once for every wrapper world, keyed by the value, if
     /// the realm is of a world that read such a value of another world, see crate::bindings::world_value.
-    #[snapshot(refused = "a copy of a value that an object keeps for a script of another world")]
+    #[snapshot(in_part = "window: copies of values of other worlds")]
     pub(crate) world_value_clones: RecordedCell<Option<Gc<WeakMap>>>,
     #[gc(untraced)]
     #[snapshot(refused = "a script of a browser extension")]
     pub(crate) page_access_active: Cell<bool>,
-    #[snapshot(refused = "a script of a browser extension")]
+    #[snapshot(in_part = "window: where requests of an extension were made")]
     pub(crate) extension_request_sites: RecordedCell<Option<Gc<WeakMap>>>,
     /// The arrays of the realm that view the adoptedStyleSheets of the main world, keyed by its array, if the realm is
     /// of a world that read such an array, see crate::dom::adopted_style_sheets.
-    #[snapshot(refused = "adoptedStyleSheets that a script of another world asked for")]
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) adopted_style_sheets_views: RecordedCell<Option<Gc<WeakMap>>>,
     /// The arrays of other worlds that view the observable arrays of adoptedStyleSheets of the realm, an internal Array
     /// keyed by the array of the realm, if script of another world read one, see crate::dom::adopted_style_sheets.
-    #[snapshot(refused = "adoptedStyleSheets that a script of another world asked for")]
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) adopted_style_sheets_world_views: RecordedCell<Option<Gc<WeakMap>>>,
     /// The promises of the realm that mirror the promises that objects store once for every wrapper world, keyed by the
     /// stored promise, if the realm is of a world that read such a promise of another world, see
     /// crate::bindings::world_value.
-    #[snapshot(refused = "a promise that a script of another world got from an object")]
+    #[snapshot(in_part = "window: promises that mirror those of other worlds")]
     pub(crate) world_promise_mirrors: RecordedCell<Option<Gc<WeakMap>>>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-global-import-map
     #[gc(untraced)]

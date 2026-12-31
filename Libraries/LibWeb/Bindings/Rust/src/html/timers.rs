@@ -1216,6 +1216,11 @@ struct SavedTimer {
     remaining: f64,
     #[snapshot("initiating script")]
     initiating_script: Option<ReferenceToScript>,
+    #[snapshot(
+        "realm of another world",
+        absent_before = "no page with a script of another world was saved"
+    )]
+    world_realm: Option<NumberedRealm>,
 }
 
 /// A wait of run steps after a timeout for another specification.
@@ -1272,9 +1277,6 @@ impl GlobalTimers {
                 id: in_part!("SavedTimer: id"),
                 initiating_script,
             } = &***task;
-            if world_realm.is_some() {
-                writer.refuse("a timer of an extension");
-            }
             let (function, string) = match handler {
                 TaskHandler::Function(function) => (Some(function.clone()), None),
                 TaskHandler::String(string) => (None, Some(string.clone())),
@@ -1292,6 +1294,7 @@ impl GlobalTimers {
                     nesting_level: *nesting_level,
                     remaining: left_of_wait,
                     initiating_script: initiating_script.clone().map(ReferenceToScript),
+                    world_realm: world_realm.map(NumberedRealm),
                 },
             ));
         }
@@ -1337,7 +1340,7 @@ impl GlobalTimers {
                 handler,
                 timeout: timer.timeout,
                 arguments: timer.arguments.map(|values| TimerArguments::create(vm, &values)),
-                world_realm: None,
+                world_realm: timer.world_realm.map(|NumberedRealm(realm)| realm),
                 repeat: timer.repeat,
                 id: timer.id,
                 initiating_script: timer.initiating_script.map(|ReferenceToScript(script)| script),

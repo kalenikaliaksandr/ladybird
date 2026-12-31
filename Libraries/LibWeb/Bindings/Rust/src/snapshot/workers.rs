@@ -1657,7 +1657,11 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
 
 /// The parts of a window that no worker of a file has something of, so that a worker which has is refused.
 // FIXME: Only a page can tell the browser process of a blob URL that it had.
-const PARTS_THAT_ARE_EMPTY_IN_WORKERS: &[&str] = &["blob URL store"];
+const PARTS_THAT_ARE_EMPTY_IN_WORKERS: &[&str] = &[
+    "blob URL store",
+    "copies of values of other worlds",
+    "promises that mirror those of other worlds",
+];
 
 /// Refuses what the worker has of parts that its record has no place for.
 fn check_other_parts(writer: &mut Writer<'_>, data: &RealmData) {

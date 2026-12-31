@@ -24,7 +24,6 @@ use crate::bindings::world::on_main_thread;
 use crate::css::font_face_set::FontFaceSet;
 use crate::dom::dom_event_listener::DomEventListener;
 use crate::page::state::PageState;
-use libweb_rust::dom::page_snapshot::SavedEventTarget;
 
 unsafe extern "C" {
     fn web_page_snapshot_for_each_way_to(
@@ -334,9 +333,7 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
         let target = unsafe { cell.as_non_null().cast::<EventTargetCell>().as_ref() };
         let saved = dom_snapshot::saved_event_target(on_main_thread(writer.vm()), target);
         let is_of_script = |listener| !DomEventListener::of_ref(listener).is_of_engine();
-        let has_something =
-            |saved: SavedEventTarget| !saved.handlers.is_empty() || saved.listeners.into_iter().any(is_of_script);
-        if saved.is_none_or(has_something) {
+        if !saved.handlers.is_empty() || saved.listeners.into_iter().any(is_of_script) {
             let owner = dom_snapshot::owner_of_event_target(on_main_thread(writer.vm()), target);
             // SAFETY: An event target keeps its owner alive.
             let owner = owner.map(|owner| unsafe { Gc::from_non_null(owner.cast()) });

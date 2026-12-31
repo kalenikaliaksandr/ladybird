@@ -624,6 +624,39 @@ fn a_record_inside_a_field_can_change_for_a_reason() {
     );
 }
 
+#[test]
+fn a_field_that_had_at_most_one_value_can_become_a_list() {
+    #[derive(Snapshot)]
+    struct Older {
+        #[snapshot("array")]
+        array: Option<Utf16String>,
+        #[snapshot("other array")]
+        other_array: Option<Utf16String>,
+        #[snapshot("number")]
+        number: Option<u32>,
+    }
+    #[derive(Snapshot, Debug, PartialEq)]
+    struct Later {
+        #[snapshot("array")]
+        arrays: Vec<Utf16String>,
+        #[snapshot("other array")]
+        other_arrays: Vec<Utf16String>,
+        #[snapshot("number")]
+        number: Option<u32>,
+    }
+    let older = Older {
+        array: Some(Utf16String::from_utf8("a")),
+        other_array: None,
+        number: Some(7),
+    };
+    let later = Later {
+        arrays: vec![Utf16String::from_utf8("a")],
+        other_arrays: Vec::new(),
+        number: Some(7),
+    };
+    assert_eq!(sent_to_a_later_build::<_, Later>(&older), Ok(later));
+}
+
 /// The order of the fields in a type is not in the file.
 #[test]
 fn a_record_can_be_written_in_another_order() {

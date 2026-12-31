@@ -1033,8 +1033,10 @@ pub extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(event_target: 
     erase_all_event_listeners_and_handlers(&mut main_thread, event_target);
 }
 
-/// An event handler of the main world as page snapshots have it.
+/// An event handler as page snapshots have it.
 pub struct SavedEventHandler {
+    /// The wrapper world whose script set it, unless that is the main world.
+    pub other_world: Option<NonNull<c_void>>,
     pub name: Utf16FlyString,
     pub value: SavedEventHandlerValue,
     pub listener: Option<super::event_listeners::EventListenerRef>,
@@ -1047,15 +1049,16 @@ pub enum SavedEventHandlerValue {
     Callback(Option<NonNull<c_void>>),
 }
 
-/// The event handler map of `target`, for a page snapshot, or None if script of another world set one.
-pub(super) fn saved_event_handlers(target: &EventTargetRef) -> Option<Vec<SavedEventHandler>> {
+/// The event handlers of `target` that script of each world set, for a page snapshot. Those of the main world come first.
+pub(super) fn saved_event_handlers(target: &EventTargetRef) -> Vec<SavedEventHandler> {
     let Some(maps) = event_handler_maps(target) else {
-        return Some(Vec::new());
+        return Vec::new();
     };
-    if !maps.other_worlds().is_empty() {
-        return None;
-    }
-    let handlers = maps.main.handlers().iter().map(|handler| SavedEventHandler {
+    let of_other_worlds = maps.other_worlds().iter().map(|other| (other.world.get(), &other.map));
+    let maps = core::iter::once((None, &maps.main)).chain(of_other_worlds);
+    let handlers = maps.flat_map(|(world, map)| map.handlers().iter().map(move |handler| (world, handler)));
+    let handlers = handlers.map(|(other_world, handler)| SavedEventHandler {
+        other_world,
         name: handler.name.clone(),
         // SAFETY: See EventHandler::callback().
         value: match unsafe { &*handler.value.get() } {
@@ -1064,24 +1067,34 @@ pub(super) fn saved_event_handlers(target: &EventTargetRef) -> Option<Vec<SavedE
         },
         listener: handler.listener.get(),
     });
-    Some(handlers.collect())
+    handlers.collect()
 }
 
-/// Makes `handlers` the event handler map of `target`, without any steps.
+/// Makes `handlers` the event handlers of `target`, without any steps.
 pub(super) fn restore_event_handlers(target: &EventTargetRef, handlers: Vec<SavedEventHandler>) {
     if handlers.is_empty() && event_handler_maps(target).is_none() {
         return;
     }
-    let map = &ensure_event_handler_maps(target).main;
+    let maps = ensure_event_handler_maps(target);
     // SAFETY: See EventHandlerMap::handlers().
-    unsafe { (*map.0.get()).clear() };
-    for SavedEventHandler { name, value, listener } in handlers {
+    unsafe { (*maps.main.0.get()).clear() };
+    maps.clear_other_worlds();
+    for SavedEventHandler {
+        other_world,
+        name,
+        value,
+        listener,
+    } in handlers
+    {
         let value = match value {
             SavedEventHandlerValue::Uncompiled(body) => EventHandlerValue::Uncompiled(body),
             SavedEventHandlerValue::Callback(callback) => EventHandlerValue::Callback(CellMember::new(callback)),
         };
         let handler = EventHandler::new(name, value);
         handler.listener.set(listener);
-        map.push(handler);
+        match other_world {
+            None => maps.main.push(handler),
+            Some(world) => maps.ensure_other_world(world).push(handler),
+        }
     }
 }

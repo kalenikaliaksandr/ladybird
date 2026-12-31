@@ -20,7 +20,7 @@ use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, create
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue, with_call_context};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::crypto_algorithms::hybrid_kem_kind_from_name;
@@ -947,21 +947,24 @@ fn is_form_of_keys_for(form: HandleTag, algorithm: &InternalAlgorithmData) -> bo
     has_its_dictionary && forms.contains(&form)
 }
 
-#[derive(Snapshot)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct SavedCryptoKey {
     #[snapshot("[[type]]")]
+    #[gc(untraced)]
     r#type: KeyType,
     #[snapshot("[[extractable]]")]
     extractable: bool,
     #[snapshot("[[algorithm]]")]
+    #[gc(untraced)]
     algorithm: SavedKeyAlgorithm,
     #[snapshot("[[algorithm_cached]]")]
-    algorithm_object: Option<StoredValue>,
+    algorithm_objects: Vec<StoredValue>,
     #[snapshot("[[usages]]")]
     usages: Vec<KeyUsage>,
     #[snapshot("[[usages_cached]]")]
-    usages_object: WorldEntries<Object>,
+    usages_objects: WorldEntries<Object>,
     #[snapshot("[[handle]]")]
+    #[gc(untraced)]
     handle: SavedKeyHandle,
 }
 
@@ -978,50 +981,45 @@ impl SavedInterface for CryptoKey {
             cached_algorithm_objects,
             cached_usages_objects,
         } = self;
-        let world = wrapper_world_of(writer.vm(), writer.realm());
-        let algorithm_objects = cached_algorithm_objects.borrow();
-        if algorithm_objects.iter().any(|entry| entry.world != world) {
-            writer.refuse("a CryptoKey that script of another world has looked at");
-        }
-        let usages_object = WorldEntries::default();
-        with_call_context(writer.vm(), writer.realm(), |cx| {
-            usages_object.set(cx, cached_usages_objects.get(cx));
-        });
         SavedCryptoKey {
             r#type: self.key_type(),
             extractable: extractable.get(),
             algorithm: algorithm.borrow().clone().into(),
-            algorithm_object: algorithm_objects.first().map(|entry| entry.object),
+            algorithm_objects: cached_algorithm_objects
+                .borrow()
+                .iter()
+                .map(|entry| entry.object)
+                .collect(),
             usages: key_usages.borrow().clone(),
-            usages_object,
+            usages_objects: cached_usages_objects.copy_of_field(writer.defer_gc()),
             handle: SavedKeyHandle::of(handle),
         }
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
-        let (vm, realm) = (loader.vm(), loader.realm());
+        let vm = loader.vm();
         let algorithm = InternalAlgorithmData::from(saved.algorithm);
         let handle = saved
             .handle
             .to_handle(saved.r#type, &algorithm)
             .ok_or_else(|| Refusal::new("this build cannot make a CryptoKey of the file"))?;
-        let world = wrapper_world_of(vm, realm);
-        if let Some(object) = &saved.algorithm_object
-            && !object.raw_for_snapshot().is_object()
-        {
-            return Err(Refusal::damaged("the algorithm of a CryptoKey is not an object"));
-        }
-        let cached_algorithm_objects = saved
-            .algorithm_object
-            .map(|object| CachedAlgorithmObject { world, object });
+        let algorithm_objects = saved.algorithm_objects.into_iter().map(|object| {
+            let raw_object = object.raw_for_snapshot();
+            if !raw_object.is_object() {
+                return Err(Refusal::damaged("the algorithm of a CryptoKey is not an object"));
+            }
+            let world = wrapper_world_of(vm, raw_object.as_object().shape().realm());
+            Ok(CachedAlgorithmObject { world, object })
+        });
+        let algorithm_objects = algorithm_objects.collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             r#type: Cell::new(Some(saved.r#type)),
             extractable: Cell::new(saved.extractable),
             algorithm: RefCell::new(algorithm),
             key_usages: RefCell::new(saved.usages),
             handle,
-            cached_algorithm_objects: GcRefCell::new(cached_algorithm_objects.into_iter().collect()),
-            cached_usages_objects: saved.usages_object,
+            cached_algorithm_objects: GcRefCell::new(algorithm_objects),
+            cached_usages_objects: saved.usages_objects,
         })
     }
 

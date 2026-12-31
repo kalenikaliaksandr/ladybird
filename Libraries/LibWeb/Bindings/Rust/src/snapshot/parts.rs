@@ -31,7 +31,8 @@ use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
 use super::{
-    as_document, before_page_is_back, document_for, note_loss, once_loaded, page_loader, page_writer, realm_of_document,
+    as_document, before_page_is_back, document_for, is_of_other_world, note_loss, once_loaded, page_loader,
+    page_writer, realm_of_document,
 };
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
@@ -39,11 +40,15 @@ use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::{StoredValue, on_main_thread};
 use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper_and_allow_cached_additions, wrapper_is_preserved};
+use crate::bindings::wrapper_world::WrapperWorld;
 use crate::dom::document::CppDocument;
 use crate::dom::dom_event_listener::{DomEventListener, DomEventListenerInit, event_listener_ref};
-use crate::dom::event_handler_processing::create_event_handler_listener_function;
+use crate::dom::event_handler_processing::{
+    create_event_handler_listener_function, create_other_world_event_handler_listener_function,
+};
 use crate::dom::mutation_observer::MutationObserver;
 use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::element_internals::ElementInternals;
@@ -201,6 +206,9 @@ enum ListEntry {
     /// The one that calls an event handler, https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-listener
     #[snapshot("event handler")]
     Handler { name: Utf16FlyString },
+    /// The same for one that script of another world set, with its place among those.
+    #[snapshot("event handler of another world")]
+    HandlerOfOtherWorld { index: u32 },
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
@@ -214,6 +222,38 @@ struct HandlerState {
     callback: Option<CallbackFunction>,
 }
 
+impl HandlerState {
+    fn of(handler: &SavedEventHandler) -> Self {
+        let (uncompiled, callback) = match &handler.value {
+            SavedEventHandlerValue::Uncompiled(body) => (Some(body.clone()), None),
+            SavedEventHandlerValue::Callback(callback) => {
+                // SAFETY: The value of a handler is a live WebIDL::CallbackType.
+                let callback = callback.map(|callback| unsafe { CallbackFunction::from_raw(callback.as_ptr()) });
+                (None, callback)
+            }
+        };
+        Self {
+            name: handler.name.clone(),
+            uncompiled,
+            callback,
+        }
+    }
+
+    fn into_handler(self, other_world: Option<WrapperWorld>) -> SavedEventHandler {
+        SavedEventHandler {
+            other_world: other_world.map(WrapperWorld::cell),
+            name: self.name,
+            value: match (self.uncompiled, self.callback) {
+                (Some(body), _) => SavedEventHandlerValue::Uncompiled(body),
+                (None, callback) => {
+                    SavedEventHandlerValue::Callback(callback.and_then(|callback| NonNull::new(callback.as_ptr())))
+                }
+            },
+            listener: None,
+        }
+    }
+}
+
 /// What script added to an event target, whether it is a node or not.
 #[derive(Snapshot, Trace)]
 pub(crate) struct EventTargetState {
@@ -221,50 +261,44 @@ pub(crate) struct EventTargetState {
     listeners: Vec<ListEntry>,
     #[snapshot("event handler map")]
     handlers: Vec<HandlerState>,
+    /// Those that script of other worlds set. The realm of a callback says which world that is.
+    #[snapshot(
+        "event handlers of other worlds",
+        absent_before = "no page with a script of another world was saved"
+    )]
+    handlers_of_other_worlds: Vec<HandlerState>,
 }
 
 impl EventTargetState {
     pub(crate) fn of_target(writer: &mut Writer<'_>, target: &EventTargetCell) -> Option<Self> {
-        let Some(saved) = dom_snapshot::saved_event_target(on_main_thread(writer.vm()), target) else {
-            writer.refuse("event handlers of an extension");
-            return None;
-        };
+        let saved = dom_snapshot::saved_event_target(on_main_thread(writer.vm()), target);
         // NB: The engine adds its own, such as those of media controls, again with what they are for.
         let is_of_script = |listener: &&_| !DomEventListener::of_ref(**listener).is_of_engine();
         let listeners: Vec<_> = saved.listeners.iter().filter(is_of_script).collect();
         if listeners.is_empty() && saved.handlers.is_empty() {
             return None;
         }
+        let (handlers, handlers_of_other_worlds): (Vec<_>, Vec<_>) =
+            saved.handlers.iter().partition(|handler| handler.other_world.is_none());
         let entry_of = |listener| {
-            let of_handler = saved.handlers.iter().find(|handler| handler.listener == Some(listener));
-            match of_handler {
-                Some(handler) => ListEntry::Handler {
+            let calls = |handler: &&SavedEventHandler| handler.listener == Some(listener);
+            if let Some(handler) = handlers.iter().copied().find(calls) {
+                return ListEntry::Handler {
                     name: handler.name.clone(),
-                },
+                };
+            }
+            match handlers_of_other_worlds.iter().position(calls) {
+                Some(index) => ListEntry::HandlerOfOtherWorld { index: index as u32 },
                 None => ListEntry::Listener {
                     listener: DomEventListener::of_ref(listener),
                 },
             }
         };
         let listeners = listeners.into_iter().map(|listener| entry_of(*listener)).collect();
-        let handlers = saved.handlers.iter().map(|handler| {
-            let (uncompiled, callback) = match &handler.value {
-                SavedEventHandlerValue::Uncompiled(body) => (Some(body.clone()), None),
-                SavedEventHandlerValue::Callback(callback) => {
-                    // SAFETY: The value of a handler is a live WebIDL::CallbackType.
-                    let callback = callback.map(|callback| unsafe { CallbackFunction::from_raw(callback.as_ptr()) });
-                    (None, callback)
-                }
-            };
-            HandlerState {
-                name: handler.name.clone(),
-                uncompiled,
-                callback,
-            }
-        });
         Some(Self {
-            handlers: handlers.collect(),
             listeners,
+            handlers: handlers.into_iter().map(HandlerState::of).collect(),
+            handlers_of_other_worlds: handlers_of_other_worlds.into_iter().map(HandlerState::of).collect(),
         })
     }
 
@@ -278,46 +312,59 @@ impl EventTargetState {
             "the event handler of an attribute is where no attribute is",
         )?;
         let settings_object = settings_object_of_realm(vm, realm);
-        let mut handlers: Vec<SavedEventHandler> = self
+        let create_listener = |function, name: &Utf16FlyString| {
+            let init = DomEventListenerInit {
+                r#type: name.clone(),
+                callback_cell: None,
+                capture: false,
+                passive: None,
+                once: false,
+            };
+            event_listener_ref(DomEventListener::create(vm, function, &settings_object, init))
+        };
+        let mut handlers: Vec<_> = self
             .handlers
             .into_iter()
-            .map(|handler| SavedEventHandler {
-                name: handler.name,
-                value: match (handler.uncompiled, handler.callback) {
-                    (Some(body), _) => SavedEventHandlerValue::Uncompiled(body),
-                    (None, callback) => {
-                        SavedEventHandlerValue::Callback(callback.and_then(|callback| NonNull::new(callback.as_ptr())))
-                    }
-                },
-                listener: None,
-            })
+            .map(|handler| handler.into_handler(None))
             .collect();
-        let listeners = self
-            .listeners
-            .into_iter()
-            .map(|entry| match entry {
+        let mut handlers_of_other_worlds = Vec::new();
+        for handler in self.handlers_of_other_worlds {
+            // NB: Setting a handler to null removes it from the map of such a world.
+            let callback = handler.callback.as_ref();
+            let world_realm = callback.map(|callback| callback.callback_object().shape().realm());
+            let world_realm = world_realm.filter(|realm| is_of_other_world(*realm));
+            let world_realm = world_realm.ok_or_else(|| Refusal::damaged("an event handler is of no other world"))?;
+            let world = wrapper_world_of(vm, world_realm);
+            handlers_of_other_worlds.push((handler.into_handler(Some(world)), world_realm));
+        }
+        let mut listeners = Vec::new();
+        for entry in self.listeners {
+            listeners.push(match entry {
                 ListEntry::Listener { listener } => event_listener_ref(listener),
                 ListEntry::Handler { name } => {
-                    let function = create_event_handler_listener_function(vm, realm);
-                    let init = DomEventListenerInit {
-                        r#type: name.clone(),
-                        callback_cell: None,
-                        capture: false,
-                        passive: None,
-                        once: false,
-                    };
-                    let listener = event_listener_ref(DomEventListener::create(vm, function, &settings_object, init));
+                    let listener = create_listener(create_event_handler_listener_function(vm, realm), &name);
                     if let Some(handler) = handlers.iter_mut().find(|handler| handler.name == name) {
                         handler.listener = Some(listener);
                     }
                     listener
                 }
-            })
-            .collect::<Vec<_>>();
+                ListEntry::HandlerOfOtherWorld { index } => {
+                    let (handler, world_realm) = handlers_of_other_worlds
+                        .get_mut(index as usize)
+                        .ok_or_else(|| Refusal::damaged("a listener is of no event handler"))?;
+                    let function = create_other_world_event_handler_listener_function(vm, *world_realm);
+                    let listener = create_listener(function, &handler.name);
+                    handler.listener = Some(listener);
+                    listener
+                }
+            });
+        }
+        handlers.extend(handlers_of_other_worlds.into_iter().map(|(handler, _)| handler));
         // NB: The engine has added its own to the new one, such as those of media controls.
-        let of_new_one = dom_snapshot::saved_event_target(on_main_thread(vm), target);
-        let of_engine = of_new_one.into_iter().flat_map(|target| target.listeners);
-        let of_engine = of_engine.filter(|listener| DomEventListener::of_ref(*listener).is_of_engine());
+        let of_new_one = dom_snapshot::saved_event_target(on_main_thread(vm), target).listeners;
+        let of_engine = of_new_one
+            .into_iter()
+            .filter(|listener| DomEventListener::of_ref(*listener).is_of_engine());
         let listeners = of_engine.chain(listeners).collect();
         dom_snapshot::restore_event_target(on_main_thread(vm), target, SavedEventTarget { listeners, handlers });
         Ok(())

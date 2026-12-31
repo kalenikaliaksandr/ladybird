@@ -9,8 +9,8 @@
 use core::cell::RefCell;
 
 use libjs_rust::api::{
-    Attribute, ErrorKind, ErrorType, Gc, GcWeak, MarkedVec, Object, PropertyAttributes, PropertyKey, PropertyKind,
-    RawNativeFunctionPointer, Realm, Set, SetIterator, ThrowCompletionOr, Trace, Value, Vm, call,
+    Attribute, DeferGc, ErrorKind, ErrorType, Gc, GcWeak, MarkedVec, Object, PropertyAttributes, PropertyKey,
+    PropertyKind, RawNativeFunctionPointer, Realm, Set, SetIterator, ThrowCompletionOr, Trace, Value, Vm, call,
 };
 
 use crate::bindings::CallContext;
@@ -19,7 +19,7 @@ use crate::bindings::interface::{
 };
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::wrapper_world::{WeakWrapperWorld, WrapperWorld, WrapperWorldType};
+use crate::bindings::wrapper_world::{WeakWrapperWorld, WrapperWorldType};
 
 /// The JS collection of an object in each wrapper world that asked for it, as the entries of a collection hold the
 /// wrappers of one world. Nothing keeps a collection alive here, so the next use creates it again if it is collected.
@@ -49,13 +49,30 @@ impl<T> WorldEntries<T> {
             .and_then(|(_, entries)| entries.get())
     }
 
-    /// Whether a script of another world than that of the realm has a collection of its own.
-    pub(crate) fn has_entries_of_other_world(&self, vm: &Vm, realm: Gc<Realm>) -> bool {
-        let wrapper_world = wrapper_world_of(vm, realm);
-        let is_other = |world: WrapperWorld| world != wrapper_world && world.r#type() != WrapperWorldType::PageSnapshot;
+    /// The collections of a page snapshot, each of a realm of its world.
+    pub(crate) fn of_snapshot(
+        vm: &Vm,
+        _: &DeferGc<'_>,
+        collections: Vec<Gc<T>>,
+        realm_of: impl Fn(Gc<T>) -> Gc<Realm>,
+    ) -> Self {
+        let this = Self::default();
+        for collection in collections {
+            CallContext::new(vm, realm_of(collection)).with_brand(|cx| this.set(cx, Some(collection)));
+        }
+        this
+    }
+
+    /// The collections of the worlds that nothing collected so far, for a page snapshot.
+    pub(crate) fn live_entries_for_snapshot(&self, _: &DeferGc<'_>) -> Vec<Gc<T>> {
+        let is_of_page = |world: &WeakWrapperWorld| {
+            world
+                .get()
+                .is_some_and(|world| world.r#type() != WrapperWorldType::PageSnapshot)
+        };
         let entries = self.entries.borrow();
-        let mut live_entries = entries.iter().filter(|(_, entries)| entries.get().is_some());
-        live_entries.any(|(world, _)| world.get().is_some_and(is_other))
+        let entries = entries.iter().filter(|(world, _)| is_of_page(world));
+        entries.filter_map(|(_, entries)| entries.get()).collect()
     }
 
     /// The collection of the wrapper world of the call, which `create` makes if there is none.

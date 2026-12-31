@@ -8,7 +8,7 @@
 
 use core::ffi::c_void;
 
-use libjs_rust::api::{CellHeader, DeferGc, Gc, GcWeak, Promise, Realm, Trace, Vm};
+use libjs_rust::api::{CellHeader, DeferGc, Gc, GcWeak, Promise, Realm, Trace, Vm, WeakMap};
 use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::dom::bindings::EventTargetCell;
 
@@ -99,7 +99,16 @@ const fn count_of_window_parts() -> usize {
 
 /// Parts of the window or of a worker that files of older builds do not have, and why the global object of a new realm is
 /// right about them.
-const PARTS_ABSENT_BEFORE: &[(&str, &str)] = &[];
+const PARTS_ABSENT_BEFORE: &[(&str, &str)] = &[
+    (
+        COPIES_OF_VALUES.name,
+        "no page with a script of another world was saved",
+    ),
+    (
+        MIRRORS_OF_PROMISES.name,
+        "no page with a script of another world was saved",
+    ),
+];
 
 pub(super) struct WindowKind;
 
@@ -137,59 +146,72 @@ impl KindByHand for WindowKind {
     }
 }
 
+/// A WeakMap of the realm that something in it asks for the first time that it needs it.
+macro_rules! weak_map_of_realm {
+    ($field:ident) => {
+        WindowPart {
+            name: "",
+            wire: Option::<Gc<WeakMap>>::wire,
+            write: |writer, data| data.$field.get().write(writer),
+            read: |loader, wire| {
+                let map = Option::<Gc<WeakMap>>::read(loader, wire)?;
+                realm_data(loader.vm(), loader.realm()).$field.set(map);
+                Ok(())
+            },
+        }
+    };
+}
+
+// NB: Script of the main world reads values and promises of other worlds as well, such as the detail of an event that
+//     script of another world made.
+const COPIES_OF_VALUES: WindowPart = WindowPart {
+    name: "copies of values of other worlds",
+    ..weak_map_of_realm!(world_value_clones)
+};
+const MIRRORS_OF_PROMISES: WindowPart = WindowPart {
+    name: "promises that mirror those of other worlds",
+    ..weak_map_of_realm!(world_promise_mirrors)
+};
+const SITES_OF_REQUESTS: WindowPart = WindowPart {
+    name: "where requests of an extension were made",
+    ..weak_map_of_realm!(extension_request_sites)
+};
+
 /// What a window keeps for its script in a world other than the main one. The rest is of its realm in the main world,
 /// whichever world asked for it.
 pub(super) struct WindowInOtherWorldKind;
 
 impl KindByHand for WindowInOtherWorldKind {
     const NAME: &'static str = "window in another world";
-    const FIELD_COUNT: usize = 1;
+    const FIELD_COUNT: usize = PARTS_IN_OTHER_WORLD.len();
 
     fn fields(fields: &mut Vec<Field>) {
-        fields.push(MODULE_MAP.field());
+        fields.extend(PARTS_IN_OTHER_WORLD.iter().map(WindowPart::field));
     }
 
     fn write(writer: &mut Writer<'_>, _: Gc<CellHeader>) {
         let data = realm_data(writer.vm(), writer.realm());
-        check_other_world(writer, &data);
-        writer.enter_field(MODULE_MAP.name);
-        (MODULE_MAP.write)(writer, &data);
+        if data.page_access_active.get() {
+            writer.refuse(SCRIPT_OF_AN_EXTENSION);
+        }
+        for part in PARTS_IN_OTHER_WORLD {
+            writer.enter_field(part.name);
+            (part.write)(writer, &data);
+        }
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         Ok(realm_data(loader.vm(), loader.realm()).upcast())
     }
 
-    fn read_field(_: Gc<CellHeader>, _: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
-        (MODULE_MAP.read)(loader, wire)
+    fn read_field(_: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        (PARTS_IN_OTHER_WORLD[index].read)(loader, wire)
     }
 }
 
-/// Refuses what the realm of a window in a world other than the main one keeps that has no place in a file yet.
-fn check_other_world(writer: &mut Writer<'_>, data: &RealmData) {
-    for (is_there, what) in [
-        (
-            data.world_value_clones.get().is_some(),
-            "a copy of a value that an object keeps for a script of another world",
-        ),
-        (
-            data.world_promise_mirrors.get().is_some(),
-            "a promise that a script of another world got from an object",
-        ),
-        (
-            data.adopted_style_sheets_views.get().is_some(),
-            "adoptedStyleSheets that a script of another world asked for",
-        ),
-        (
-            data.extension_request_sites.get().is_some() || data.page_access_active.get(),
-            SCRIPT_OF_AN_EXTENSION,
-        ),
-    ] {
-        if is_there {
-            writer.refuse(what);
-        }
-    }
-}
+/// What the realm of a window in a world other than the main one keeps for the script there. The maps have weak keys,
+/// which are values of the main world and errors of the script.
+const PARTS_IN_OTHER_WORLD: &[WindowPart] = &[MODULE_MAP, COPIES_OF_VALUES, MIRRORS_OF_PROMISES, SITES_OF_REQUESTS];
 
 pub(super) fn is_worker(realm: Gc<Realm>) -> bool {
     window_from_global_object(realm.global_object()).is_none()
@@ -216,6 +238,8 @@ const MODULE_MAP: WindowPart = WindowPart {
 
 /// The parts that belong to no group of their own.
 pub(super) const PARTS: &[WindowPart] = &[
+    COPIES_OF_VALUES,
+    MIRRORS_OF_PROMISES,
     WindowPart {
         name: "animation frame callbacks",
         wire: || Wire::optional(SavedAnimationFrameCallbacks::wire()),

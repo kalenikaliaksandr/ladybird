@@ -1738,28 +1738,23 @@ impl WorldArrays {
         self.0.borrow_mut(vm).clear();
     }
 
-    /// The array of the world of the realm, for a page snapshot.
-    pub(crate) fn array_for_snapshot(&self, vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Object>> {
-        let world = wrapper_world_of(vm, realm);
+    /// The arrays of the worlds, each of a realm of its world, for a page snapshot.
+    pub(crate) fn arrays_for_snapshot(&self, _: &DeferGc<'_>) -> Vec<Gc<Object>> {
         let arrays = self.0.borrow();
-        let entry = arrays.iter().find(|entry| entry.world == world)?;
-        Some(entry.array.0.raw_for_snapshot().as_object())
+        let arrays = arrays
+            .iter()
+            .filter(|entry| entry.world.r#type() != WrapperWorldType::PageSnapshot);
+        arrays
+            .map(|entry| entry.array.0.raw_for_snapshot().as_object())
+            .collect()
     }
 
-    /// Whether a script of another world than that of the realm has an array of its own.
-    pub(crate) fn has_array_of_other_world(&self, vm: &Vm, realm: Gc<Realm>) -> bool {
-        let world = wrapper_world_of(vm, realm);
-        let arrays = self.0.borrow();
-        let mut worlds = arrays.iter().map(|entry| entry.world);
-        worlds.any(|other| other != world && other.r#type() != WrapperWorldType::PageSnapshot)
-    }
-
-    pub(crate) fn of_snapshot(vm: &Vm, _: &DeferGc<'_>, realm: Gc<Realm>, array: Option<Gc<Object>>) -> Self {
-        let world = wrapper_world_of(vm, realm);
-        let array = array.map(FrozenArray::from_frozen_object);
-        Self(GcRefCell::new(
-            array.into_iter().map(|array| WorldArray { world, array }).collect(),
-        ))
+    pub(crate) fn of_snapshot(vm: &Vm, _: &DeferGc<'_>, arrays: Vec<Gc<Object>>) -> Self {
+        let arrays = arrays.into_iter().map(|array| WorldArray {
+            world: wrapper_world_of(vm, array.shape().realm()),
+            array: FrozenArray::from_frozen_object(array),
+        });
+        Self(GcRefCell::new(arrays.collect()))
     }
 }
 

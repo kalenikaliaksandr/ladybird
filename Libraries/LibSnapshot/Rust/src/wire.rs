@@ -438,7 +438,8 @@ fn compare(path: &str, saved: &Wire, own: &Wire, refuse: &mut dyn FnMut(&str, St
     };
     match (saved, own) {
         (Wire::Optional(saved), Wire::Optional(own)) => Wire::optional(unless_missing(saved, own, path)),
-        (Wire::List(saved), Wire::List(own)) => Wire::list(unless_missing(saved, own, path)),
+        // NB: Whether there is a value is written as the count of the values.
+        (Wire::List(saved) | Wire::Optional(saved), Wire::List(own)) => Wire::list(unless_missing(saved, own, path)),
         (Wire::Choice(saved), Wire::Choice(own)) => {
             let plan = saved.iter().map(|choice| {
                 let Some(own) = own.iter().find(|own| own.name == choice.name) else {

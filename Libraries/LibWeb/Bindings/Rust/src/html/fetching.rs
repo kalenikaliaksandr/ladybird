@@ -67,7 +67,7 @@ use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::scripts::{
     create_a_classic_script, create_a_classic_script_from_compilation, create_a_css_module_script,
     create_a_javascript_module_script, create_a_javascript_module_script_from_compilation, create_a_json_module_script,
-    create_a_text_module_script, create_a_webassembly_module_script,
+    create_a_text_module_script, create_a_webassembly_module_script, javascript_state_of,
 };
 use crate::html::worklet::AddModule;
 
@@ -624,8 +624,9 @@ pub(crate) fn resolve_a_module_specifier(
 
 /// The URL of a module that the script of a page snapshot has imported.
 pub(crate) fn url_of_resolved_module(vm: &Vm, script: NonNull<c_void>, specifier: Utf16View<'_>) -> Option<Url> {
+    let world_realm = javascript_state_of(script).world_realm();
     let purpose = PurposeOfResolution::ModuleInTheResolvedModuleSet;
-    resolve_a_module_specifier_for(vm, Some(script), specifier, None, purpose).ok()
+    resolve_a_module_specifier_for(vm, Some(script), specifier, world_realm, purpose).ok()
 }
 
 #[derive(PartialEq)]

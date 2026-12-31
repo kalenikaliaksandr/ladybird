@@ -30,6 +30,7 @@ use crate::bindings::realm_data::{is_of_another_world, realm_data, weak_map_in};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
+use crate::snapshot::prelude::*;
 
 #[cfg(web_idl_bindings)]
 use crate::bindings::generated::wrapper_of_rust_interface_object_in_realm;
@@ -218,8 +219,9 @@ fn settle_mirror(vm: &Vm, mirror: WebIdlPromise, state: PromiseState, result: Va
 }
 
 /// Reject the promise in the other wrapper world.
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct MirrorRejected {
+    #[snapshot("mirror")]
     mirror: WebIdlPromise,
 }
 
@@ -232,8 +234,9 @@ impl NativeClosure for MirrorRejected {
 }
 
 /// Fulfill the promise in the other wrapper world.
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct MirrorFulfilled {
+    #[snapshot("mirror")]
     mirror: WebIdlPromise,
 }
 

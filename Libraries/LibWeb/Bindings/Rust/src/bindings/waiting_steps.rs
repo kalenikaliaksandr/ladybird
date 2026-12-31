@@ -69,8 +69,8 @@ libjs_rust::api::native_steps! {
     "mediacapture-main/getUserMedia()/camera list" = crate::media_capture::media_devices::CameraListReady: refused "UserIsAsked";
     "mediacapture-main/getUserMedia()/fresh camera list" = crate::media_capture::media_devices::FreshCameraListReady: refused "UserIsAsked";
     "mediacapture-main/getUserMedia()/microphone list" = crate::media_capture::media_devices::MicrophoneListReady: refused "UserIsAsked";
-    "mirror of a promise in another world" = crate::bindings::world::MirrorFulfilled: refused "ExtensionWorld";
-    "mirror of a promise in another world/rejected" = crate::bindings::world::MirrorRejected: refused "ExtensionWorld";
+    "mirror of a promise in another world" = crate::bindings::world::MirrorFulfilled: written function;
+    "mirror of a promise in another world/rejected" = crate::bindings::world::MirrorRejected: written function;
     "notifications/icon fetch" = crate::notifications_api::notification::IconFetchTimeout: waited_for;
     "requestidlecallback/invoke idle callback timeout algorithm" = crate::request_idle_callback::idle_callbacks::IdleCallbackTimeout: written once;
     "service-workers/Cache.add()" = crate::service_worker::cache::CacheAddSettled: waited_for;

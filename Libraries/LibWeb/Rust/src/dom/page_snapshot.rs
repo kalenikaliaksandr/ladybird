@@ -567,19 +567,19 @@ pub fn pointer_to(node: NodeRef) -> NonNull<NodeCell> {
     NonNull::from(node.cell())
 }
 
-/// The event listener list and the event handler map of an event target.
+/// The event listener list and the event handlers of an event target.
 pub struct SavedEventTarget {
     pub listeners: Vec<EventListenerRef>,
     pub handlers: Vec<SavedEventHandler>,
 }
 
-/// What script added to an event target, or None if script of another world did.
-pub fn saved_event_target(cx: impl OnMainThread, target: &EventTargetCell) -> Option<SavedEventTarget> {
+/// What script added to an event target.
+pub fn saved_event_target(cx: impl OnMainThread, target: &EventTargetCell) -> SavedEventTarget {
     let target = event_target(cx, target);
-    Some(SavedEventTarget {
+    SavedEventTarget {
         listeners: saved_event_listeners(&target),
-        handlers: saved_event_handlers(&target)?,
-    })
+        handlers: saved_event_handlers(&target),
+    }
 }
 
 /// Gives an event target the listeners and handlers of a saved one, in place of those that making it gave it.

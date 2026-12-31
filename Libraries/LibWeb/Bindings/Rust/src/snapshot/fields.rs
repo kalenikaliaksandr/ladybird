@@ -15,7 +15,7 @@ use ak::Utf16String;
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::snapshot::header;
 use libjs_rust::api::{
-    CellHeader, DeferGc, Gc, GcRefCell, Object, PromiseCapability, Realm, RecordedCell, Trace, Visitor,
+    CellHeader, DeferGc, Gc, GcRefCell, Object, PromiseCapability, Realm, RecordedCell, Trace, Visitor, Vm,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::{NodeClass, node_classes};
@@ -91,6 +91,27 @@ impl SnapshotField for CppEnvironmentSettingsObject {
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
         let number = loader.read_index()?;
         Ok(settings_object_of_realm(loader.vm(), loader.realm_with_number(number)?))
+    }
+}
+
+/// A realm as its number, which tells the realms that a window has in several worlds apart. Its settings object is that
+/// of the window in all of them.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct NumberedRealm(pub(crate) Gc<Realm>);
+
+impl SnapshotField for NumberedRealm {
+    fn wire() -> Wire {
+        Wire::Unsigned
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let number = writer.number_of_realm(self.0).unwrap_or(0);
+        writer.write_unsigned(u64::from(number));
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        let number = loader.read_index()?;
+        Ok(Self(loader.realm_with_number(number)?))
     }
 }
 
@@ -268,6 +289,13 @@ impl<T: Clone> CopyOfField for GcRefCell<T> {
 impl<T: Clone> CopyOfField for core::cell::RefCell<T> {
     fn copy_of_field(&self, _: &DeferGc<'_>) -> Self {
         self.clone()
+    }
+}
+
+impl CopyOfField for WorldEntries<Object> {
+    fn copy_of_field(&self, defer_gc: &DeferGc<'_>) -> Self {
+        let objects = self.live_entries_for_snapshot(defer_gc);
+        Self::of_snapshot(Vm::of_this_thread(), defer_gc, objects, |object| object.shape().realm())
     }
 }
 
@@ -754,45 +782,38 @@ impl SnapshotField for CppInterface {
     }
 }
 
-const ARRAY_OF_ANOTHER_WORLD: &str = "an array that a script of another world got from an object";
-
-/// The frozen array that an attribute gives, https://webidl.spec.whatwg.org/#idl-frozen-array, if script asked for it.
+/// The frozen arrays that an attribute gives, https://webidl.spec.whatwg.org/#idl-frozen-array, one in each world whose
+/// script asked for it. The realm of an array says which world that is.
 impl SnapshotField for WorldArrays {
     fn wire() -> Wire {
-        Wire::optional(Wire::Reference)
+        Vec::<Gc<Object>>::wire()
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        if self.has_array_of_other_world(writer.vm(), writer.realm()) {
-            writer.refuse(ARRAY_OF_ANOTHER_WORLD);
-        }
-        self.array_for_snapshot(writer.vm(), writer.realm()).write(writer);
+        self.arrays_for_snapshot(writer.defer_gc()).write(writer);
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
-        let array = Option::<Gc<Object>>::read(loader, wire)?;
-        Ok(Self::of_snapshot(loader.vm(), loader.defer_gc(), loader.realm(), array))
+        let arrays = Vec::<Gc<Object>>::read(loader, wire)?;
+        Ok(Self::of_snapshot(loader.vm(), loader.defer_gc(), arrays))
     }
 }
 
 /// As above, for an attribute that makes its array again when nothing holds it.
 impl SnapshotField for WorldEntries<Object> {
     fn wire() -> Wire {
-        Wire::optional(Wire::Reference)
+        Vec::<Gc<Object>>::wire()
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        if self.has_entries_of_other_world(writer.vm(), writer.realm()) {
-            writer.refuse(ARRAY_OF_ANOTHER_WORLD);
-        }
-        with_call_context(writer.vm(), writer.realm(), |cx| self.get(cx)).write(writer);
+        self.live_entries_for_snapshot(writer.defer_gc()).write(writer);
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
-        let this = Self::default();
-        let array = Option::<Gc<Object>>::read(loader, wire)?;
-        with_call_context(loader.vm(), loader.realm(), |cx| this.set(cx, array));
-        Ok(this)
+        let arrays = Vec::<Gc<Object>>::read(loader, wire)?;
+        Ok(Self::of_snapshot(loader.vm(), loader.defer_gc(), arrays, |array| {
+            array.shape().realm()
+        }))
     }
 }
 

@@ -165,7 +165,7 @@ pub(crate) fn module_map_has_loaded_module(
             url: url_of_resolved_module(vm, script, specifier)?,
             module_type: module_type_from_module_request(module_request),
         };
-        let realm = settings_object_of_script(script).realm();
+        let realm = javascript_state_of(script).realm(&settings_object_of_script(script));
         let module_script = module_script_in_module_map(vm, realm, &location)?;
         javascript_state_of(module_script.non_null()).module_record()
     };
