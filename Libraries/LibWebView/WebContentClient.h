@@ -339,6 +339,7 @@ private:
     virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
     virtual void did_request_open_extension_popup_for_testing(Web::PageId, String extension_id, IPC::Reply<String>) override;
     virtual Messages::WebContentClient::DidRequestExtensionFrameInfoResponse did_request_extension_frame_info(Web::PageId, Web::HTML::CrossProcessId) override;
+    virtual Messages::WebContentClient::DidRequestNavigationsOfPageResponse did_request_navigations_of_page(Web::PageId) override;
     virtual Messages::WebContentClient::DidRequestExtensionPopupStateForTestingResponse did_request_extension_popup_state_for_testing(Web::PageId) override;
     virtual void did_request_extension_popup_state_change_for_testing(Web::PageId, String state, IPC::Reply<String>) override;
     virtual void did_request_extension_change_for_testing(Web::PageId, String action, String argument, IPC::Reply<String>) override;

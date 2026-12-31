@@ -2447,6 +2447,17 @@ Optional<Web::PageClient::ExtensionFrameInfo> PageClient::page_did_request_exten
     return ExtensionFrameInfo { *response->frame_id(), response->document_id() };
 }
 
+Optional<Web::PageClient::NavigationsAnswer> PageClient::page_did_request_navigations_of_page(AK::Duration limit)
+{
+    auto response = client().send_sync_until<Messages::WebContentClient::DidRequestNavigationsOfPage>(MonotonicTime::now() + limit, m_id);
+    if (!response || !response->navigations().has_value())
+        return {};
+    return NavigationsAnswer {
+        .navigations = response->take_navigations().release_value(),
+        .came_after_unhandled_messages = client().has_unprocessed_messages(),
+    };
+}
+
 void PageClient::page_did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, String namespace_name, String function_name, String arguments_json, IPC::ReplyScope& scope, Function<void(Optional<String> error, Optional<String> result_json)> on_reply)
 {
     client().async_did_send_extension_api_request(m_id, document_id, move(content_script_extension_uuid), move(namespace_name), move(function_name), move(arguments_json), scope.track([on_reply = move(on_reply)](IPC::ReplyOr<Messages::WebContentClient::DidSendExtensionApiRequestResponse> response) {

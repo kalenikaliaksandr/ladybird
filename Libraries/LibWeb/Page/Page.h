@@ -82,6 +82,7 @@
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/InputMode.h>
+#include <LibWebCommon/HTML/NavigationsOfPage.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
@@ -968,6 +969,13 @@ public:
         HTML::CrossProcessId document_id;
     };
     virtual Optional<ExtensionFrameInfo> page_did_request_extension_frame_info(HTML::CrossProcessId) { return {}; }
+    struct NavigationsAnswer {
+        HTML::NavigationsOfPage navigations;
+        // Whether the browser process sent something before it answered that nothing here has handled yet.
+        bool came_after_unhandled_messages { false };
+    };
+    // None if the browser process does not answer within the limit.
+    virtual Optional<NavigationsAnswer> page_did_request_navigations_of_page([[maybe_unused]] AK::Duration limit) { return {}; }
     // Sends a request that a page of the WebExtension whose pages this process hosts, or the content scripts of the
     // extension with the UUID in a document, made through its API to the Hub.
     virtual void page_did_send_extension_api_request([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] Optional<String> content_script_extension_uuid, [[maybe_unused]] String namespace_name, [[maybe_unused]] String function_name, [[maybe_unused]] String arguments_json, IPC::ReplyScope&, Function<void(Optional<String> error, Optional<String> result_json)>) { }

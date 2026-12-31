@@ -35,6 +35,7 @@ mod leftovers;
 mod locks;
 mod media;
 pub(crate) mod messages;
+mod navigations;
 pub(crate) mod nodes;
 mod observers;
 mod page_file;
@@ -83,6 +84,7 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
 
 use cells::KnownCells;
+use navigations::Navigations;
 
 /// What a file that defines a kind needs: `use crate::snapshot::prelude::*;`.
 #[allow(unused_imports, reason = "each kind needs some of it")]
@@ -124,10 +126,11 @@ pub(crate) struct PageWriter<'a> {
     /// Those of each document, once an element of it was written.
     remembered_sizes: HashMap<*const NodeCell, dom_snapshot::RememberedSizes>,
     web_assembly: web_assembly::WriterState<'a>,
+    navigations: Navigations,
 }
 
 impl<'a> PageWriter<'a> {
-    fn new(defer_gc: &'a DeferGc<'a>, window: PageWindow) -> Self {
+    fn new(defer_gc: &'a DeferGc<'a>, window: PageWindow, navigations: Navigations) -> Self {
         Self {
             windows: defer_gc.cover(vec![window]),
             event_targets_of_windows: HashSet::new(),
@@ -136,6 +139,7 @@ impl<'a> PageWriter<'a> {
             images: images::ImageWriter::default(),
             remembered_sizes: HashMap::new(),
             web_assembly: web_assembly::WriterState::new(defer_gc),
+            navigations,
         }
     }
 }
@@ -666,9 +670,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
             "a page that went to another document before it was saved",
         )]);
     }
-    let new_realm = make_realm_to_compare_with(vm, realm);
-    // NB: Getters of the new realm say what is found by which way.
-    let write = || {
+    let write = |new_realm: Gc<Realm>, navigations: Navigations| {
         snapshot::write_realm_with(
             vm,
             realm,
@@ -680,7 +682,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
                     new_realm,
                     document: Some(document.clone()),
                 };
-                let state = PageWriter::new(defer_gc, window);
+                let state = PageWriter::new(defer_gc, window, navigations);
                 writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);
                 add_roots_of_window(writer, realm);
                 writer.enter_field("kept alive by a standard");
@@ -695,7 +697,13 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
             },
         )
     };
-    workers::while_workers_rest(vm, realm, || with_temporary_execution_context(new_realm, write))
+    workers::while_workers_rest(vm, realm, || {
+        // NB: The question leaves an event in the queue, so it waits until nobody looks for events of workers any more.
+        let navigations = Navigations::of_page(document).map_err(|reason| vec![Refusal::new(reason)])?;
+        let new_realm = make_realm_to_compare_with(vm, realm);
+        // NB: Getters of the new realm say what is found by which way.
+        with_temporary_execution_context(new_realm, || write(new_realm, navigations))
+    })
 }
 
 /// Another save must not compare the page with realms that this one had a look at.

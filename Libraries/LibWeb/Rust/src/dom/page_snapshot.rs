@@ -86,6 +86,7 @@ use crate::svg::{svg_image_element, use_element};
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
 use liburl_rust::{RustUrl, Url};
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
 pub use crate::html::image::{SavedImageElement, SavedImageRequest};
 pub use crate::html::media_snapshot::{SavedMedia, media_state_of_name};
@@ -150,6 +151,10 @@ pub fn url_of_frame_that_loads_again(element: NodeRef) -> Option<Url> {
 pub fn url_of_frame_of_another_process(element: NodeRef) -> Option<Url> {
     url_of_frame_that_loads_again(element)
         .or_else(|| crate::html::navigable_container::content_navigable(element)?.active_document_url())
+}
+
+pub fn content_navigable_id(element: NodeRef) -> Option<CrossProcessId> {
+    crate::html::navigable_container::content_navigable(element).map(|navigable| navigable.id())
 }
 
 /// Whether another process has the document of an iframe element, or had it and it is still to arrive.

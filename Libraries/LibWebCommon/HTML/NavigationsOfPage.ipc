@@ -1,0 +1,17 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+#include <LibWebCommon/HTML/NavigationsOfPage.h>
+
+[ExistingCpp]
+struct Web::HTML::NavigableOfPage {
+    Web::HTML::CrossProcessId id;
+    URL::URL active_document_url;
+    bool is_navigating;
+    bool active_document_was_requested_by_post;
+}
+
+[ExistingCpp]
+struct Web::HTML::NavigationsOfPage {
+    bool has_pending_history_steps;
+    Vector<Web::HTML::NavigableOfPage> navigables;
+}

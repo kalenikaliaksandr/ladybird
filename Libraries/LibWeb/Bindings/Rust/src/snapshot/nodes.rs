@@ -24,7 +24,7 @@ use libweb_rust::dom::slots::ShadowRootFlags;
 use super::fields::{SavedName, SavedNodeRef, SavedUrl};
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, NODE as NODE_KIND, Refusal, Snapshot, SnapshotField, Wire, Writer,
-    document_for, document_of_page, frame_with_realm, page_loader, parts, realm_of_document,
+    document_for, document_of_page, frame_with_realm, navigations, page_loader, page_writer, parts, realm_of_document,
 };
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
@@ -291,6 +291,17 @@ impl FrameHead {
                 writer.refuse("a frame of another process whose document cannot be loaded again by its URL");
                 return None;
             };
+            let navigable = dom_snapshot::content_navigable_id(node)?;
+            let navigations = &page_writer(writer).navigations;
+            // NB: A frame of a loaded page that is still on its way to the same document takes the same way again.
+            if navigations.is_navigating(navigable) && dom_snapshot::url_of_frame_that_loads_again(node).is_none() {
+                writer.refuse(navigations::IS_UNDER_WAY);
+                return None;
+            }
+            if navigations.has_document_requested_by_post(navigable) {
+                writer.refuse("a frame of another process with the answer to a form that was sent by POST");
+                return None;
+            }
             if window::has_messages_for_frame_that_loads_again(node) {
                 writer.refuse("a message to a frame of another process that is still to arrive: is under way");
                 return None;
@@ -600,11 +611,10 @@ pub(super) fn check_document(writer: &mut Writer<'_>, document: &CppDocument) {
         writer.refuse("DocumentLoads");
     }
     // NB: A frame that was made after the load event shows an empty document until the one that it asked for is there.
-    if document
-        .navigable()
-        .is_some_and(|navigable| navigable.has_ongoing_navigation())
-    {
-        writer.refuse("a navigation to another document that is under way");
+    if document.navigable().is_some_and(|navigable| {
+        navigable.has_ongoing_navigation() || page_writer(writer).navigations.is_navigating(navigable.id())
+    }) {
+        writer.refuse(navigations::IS_UNDER_WAY);
     }
     if let Some(reason) = dom_snapshot::what_keeps_document_from_a_snapshot(cx, document.cell()) {
         writer.refuse(reason);

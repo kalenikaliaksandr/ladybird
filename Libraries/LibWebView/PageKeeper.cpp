@@ -302,11 +302,19 @@ void PageKeeper::did_save(Web::PageSavingResult result)
         m_page_is_frozen = false;
     if (!result.is_saved)
         return finish_saving(false, result.report);
-    if (saving.is_outdated)
+    if (saving.is_outdated || saving.has_frame_with_new_document)
         return finish_saving(false, "the page went on"sv);
+    auto const& traversable = m_view.traversable();
+    // NB: The page stood still since it was written, but the user and the browser can have begun to navigate.
+    auto is_navigating = false;
+    traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        is_navigating |= navigable.is_navigating();
+        return is_navigating ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    if (saving.after_saving == Web::AfterSavingPage::StayFrozen && is_navigating)
+        return finish_saving(false, "a navigation began while it was saved"sv);
     // Somebody else may have changed the data without the page having heard of it yet, and the page may be on another
     // history entry by now.
-    auto const& traversable = m_view.traversable();
     auto history_changed = traversable.has_pending_history_steps() || traversable.session_history().current_entry().navigation_api_id != saving.page->history_entry_id;
     if (history_changed || saving.page->shared_data != saving.shared_data_at_start) {
         if (saving.round == maximum_rounds)
@@ -618,6 +626,21 @@ void PageKeeper::page_went_on(StringView why)
         return;
     dbgln("The saved page {} is gone: {}", page_for_log(), why);
     store().remove_page(*exchange(m_saved_page, nullptr));
+}
+
+void PageKeeper::did_change_document_of_frame()
+{
+    if (m_saving.has_value())
+        m_saving->has_frame_with_new_document = true;
+    page_went_on("a frame has another document"sv);
+}
+
+// NB: The page saves itself only once it has handled all that came before the answer. So the file has the documents that
+//     its frames have now.
+void PageKeeper::will_tell_page_of_its_navigations()
+{
+    if (m_saving.has_value())
+        m_saving->has_frame_with_new_document = false;
 }
 
 void PageKeeper::broadcast_message_was_posted(String const& storage_key)

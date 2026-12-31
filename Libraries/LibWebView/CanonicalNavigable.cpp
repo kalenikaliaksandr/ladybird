@@ -2065,7 +2065,7 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
         if (!document->host())
             document->set_host(host);
         if (auto view = top_level_traversable().view(); view.has_value() && !is_top_level_traversable())
-            view->page_keeper().page_went_on("a frame has another document"sv);
+            view->page_keeper().did_change_document_of_frame();
         // NB: A browsing context group switch discarded the previous document's browsing context. It is removed from
         //     its group once the switch is committed, as the navigation can be canceled until then.
         if (is_top_level_traversable() && &document->browsing_context() != &previous_document->browsing_context()) {

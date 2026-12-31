@@ -220,6 +220,8 @@ class Server(webdriver.LocalHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.pages = {}
+        # The answer for a path that has an event here waits for it.
+        self.held_paths = {}
         self.requests = queue.Queue()
         self.reports = queue.Queue()
         self.commands = queue.Queue()
@@ -300,6 +302,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(204)
         server.requests.put(self.path)
         page, headers = server.pages[self.path]
+        if self.path in server.held_paths:
+            server.held_paths[self.path].wait(timeout=TIMEOUT)
         self.answer(200, page.encode(), headers)
 
     def do_POST(self):
@@ -527,6 +531,67 @@ def test_page_goes_on_with_its_frame(binary):
             assert after["frame"] == before["frame"] + 1, after
             before = after
         assert server.requests_for_pages() == ["/page", "/frame"]
+
+
+def count_from(number):
+    return {"contents": f"<!doctype html><script>let calls = {number}; window.count = () => ++calls;</script>"}
+
+
+def test_page_goes_on_after_navigations_of_its_frame_ended(binary):
+    # The server answers the last navigation with no document.
+    navigates_frame = """
+        const frame = document.createElement("iframe");
+        frame.src = "/frame";
+        frame.onload = () => {
+            frame.onload = () => {
+                frame.contentWindow.location.replace("/nothing");
+                tell("navigated");
+            };
+            frame.contentWindow.location.replace("/other-frame");
+        };
+        document.body.append(frame);
+        return;
+    """
+    pages = {"/page": {"more": navigates_frame}, "/frame": count_from(0), "/other-frame": count_from(100)}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "navigated")
+        assert before["frame"] == 101, before
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files()) == 1
+        server.run("show", "/page#pushed")
+        after = server.report("/page", "shown")
+        check_that_page_went_on(before, after)
+        assert after["frame"] == 102, after
+        assert server.requests_for_pages() == ["/page", "/frame", "/other-frame"]
+
+
+def test_page_waits_for_a_navigation_of_its_frame(binary):
+    navigates_frame = """
+        const frame = document.createElement("iframe");
+        frame.src = "/frame";
+        frame.onload = () => {
+            frame.onload = null;
+            frame.contentWindow.location.replace("/slow-frame");
+            tell("navigates");
+        };
+        document.body.append(frame);
+        return;
+    """
+    pages = {"/page": {"more": navigates_frame}, "/frame": count_from(0), "/slow-frame": count_from(100)}
+    with running_browser(binary, pages=pages) as (browser, server):
+        answer_may_come = server.held_paths["/slow-frame"] = threading.Event()
+        browser.start("/page")
+        before = server.report("/page", "navigates")
+        threading.Timer(0.5, answer_may_come.set).start()
+        # The browser gives a page two seconds to come to rest.
+        assert server.run("unload", "/page#pushed") is True
+        assert answer_may_come.is_set()
+        assert len(browser.files()) == 1
+        server.run("show", "/page#pushed")
+        after = server.report("/page", "shown")
+        check_that_page_went_on(before, after)
+        assert after["frame"] == 101, after
+        assert server.requests_for_pages() == ["/page", "/frame", "/slow-frame"]
 
 
 WRITES_DATABASE = {

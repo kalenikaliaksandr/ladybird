@@ -34,6 +34,7 @@ use libweb_rust::html::environments::EnvironmentSettingsObjectAlgorithms;
 
 use super::fields::SavedBytes;
 use super::groups::{GROUPS, object};
+use super::navigations::Navigations;
 use super::parts::EventTargetState;
 use super::prelude::*;
 use super::window::{self, WindowPart};
@@ -617,7 +618,7 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
                     new_realm,
                     document: None,
                 };
-                let state = PageWriter::new(defer_gc, window);
+                let state = PageWriter::new(defer_gc, window, Navigations::default());
                 writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);
                 writer.enter_field("kept alive by a standard");
                 for cell in leftovers::objects_kept_by_standards(writer) {

@@ -79,6 +79,8 @@ public:
     virtual ~ConnectionBase() override;
 
     [[nodiscard]] bool is_open() const;
+    // Whether messages of the peer were read that nothing has handled yet.
+    [[nodiscard]] bool has_unprocessed_messages() const { return !m_unprocessed_messages.is_empty(); }
     ErrorOr<void> post_message(Message const&);
     ErrorOr<void> post_message(MessageBuffer&);
 

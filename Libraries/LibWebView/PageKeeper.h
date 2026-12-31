@@ -63,6 +63,8 @@ public:
 
     // The living page is another one than in its file, by more than time.
     void page_went_on(StringView why);
+    void did_change_document_of_frame();
+    void will_tell_page_of_its_navigations();
     // A page that heard the message, or would have, is no longer the one in the file.
     static void broadcast_message_was_posted(String const& storage_key);
     // Saves the page of a tab that the user hasn't seen for a while, in case the browser is cut off.
@@ -93,6 +95,7 @@ private:
         size_t round { 0 };
         bool snapshot_is_taken { false };
         bool is_outdated { false };
+        bool has_frame_with_new_document { false };
         NonnullRefPtr<Core::Timer> timer;
     };
 

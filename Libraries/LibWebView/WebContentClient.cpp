@@ -22,6 +22,8 @@
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
+#include <LibWebCommon/HTML/NavigationsOfPage.h>
+#include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebView/Application.h>
@@ -1264,6 +1266,29 @@ Messages::WebContentClient::DidRequestExtensionFrameInfoResponse WebContentClien
     if (!entry || !entry->document_state->document)
         return { {}, {} };
     return { frame->extension_frame_id(), frame->active_document().id() };
+}
+
+Messages::WebContentClient::DidRequestNavigationsOfPageResponse WebContentClient::did_request_navigations_of_page(Web::PageId page_id)
+{
+    auto* page = this->page(page_id);
+    if (!page || !page->view_if_exists())
+        return Optional<Web::HTML::NavigationsOfPage> {};
+    auto const& traversable = page->traversable();
+    Web::HTML::NavigationsOfPage navigations { .has_pending_history_steps = traversable.has_pending_history_steps(), .navigables = {} };
+    traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        auto const& entry = navigable.active_session_history_entry();
+        if (entry) {
+            navigations.navigables.append({
+                .id = navigable.id(),
+                .active_document_url = entry->url,
+                .is_navigating = navigable.is_navigating(),
+                .active_document_was_requested_by_post = entry->document_state->resource.has<Web::HTML::POSTResource>(),
+            });
+        }
+        return IterationDecision::Continue;
+    });
+    page->view().page_keeper().will_tell_page_of_its_navigations();
+    return Optional<Web::HTML::NavigationsOfPage> { move(navigations) };
 }
 
 void WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId page_id, String extension_id, IPC::Reply<String> answer)

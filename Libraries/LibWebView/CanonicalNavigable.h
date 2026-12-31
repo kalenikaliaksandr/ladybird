@@ -279,6 +279,8 @@ public:
     // The navigation the ongoing navigation names, until its finalization is appended.
     RefPtr<CanonicalNavigation> uncommitted_navigation() const;
     bool has_uncommitted_navigation() const { return uncommitted_navigation(); }
+    // Whether another document may still come of a navigation or traversal that began.
+    bool is_navigating() const { return !m_ongoing_navigation.has<Empty>() || !m_navigations.is_empty() || is_being_handed_over(); }
     RefPtr<CanonicalNavigation> navigation_being_finalized() const;
 
     // The navigable moving from the page hosting its active document to the page activating the document replacing it.

@@ -6098,11 +6098,12 @@ void ViewImplementation::commit_discard()
                 return end_discard_request();
             close_page_to_discard();
         };
+        if (!is_saved)
+            return close_page();
+        // NB: The page waited for the navigations of its frames, so what they loaded meanwhile is in its file.
+        m_documents_to_discard = traversable().active_document_ids();
         // NB: The page can have changed its history when it heard that it is to be saved.
-        if (is_saved)
-            run_after_queued_history_steps_of_discard(move(close_page));
-        else
-            close_page();
+        run_after_queued_history_steps_of_discard(move(close_page));
     });
 }
 
