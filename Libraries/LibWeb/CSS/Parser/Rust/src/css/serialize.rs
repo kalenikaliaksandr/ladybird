@@ -30,7 +30,10 @@ mod shorthand;
 use crate::css::css_enums::{keyword, keyword_from_ascii_case_insensitive};
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::display::FfiDisplay;
-pub use declarations::{serialize_a_css_declaration_block, while_serializing_without_loss, written_shorthand_of};
+pub use declarations::{
+    is_serializing_without_loss, serialize_a_css_declaration_block, while_serializing_without_loss,
+    written_shorthand_of,
+};
 pub use declarations::{shorthand_value, shorthand_value_of_longhands};
 
 use crate::css::style_value::{

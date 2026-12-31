@@ -247,7 +247,7 @@ pub fn while_serializing_without_loss<R>(steps: impl FnOnce() -> R) -> R {
     result
 }
 
-pub(super) fn is_serializing_without_loss() -> bool {
+pub fn is_serializing_without_loss() -> bool {
     SERIALIZES_WITHOUT_LOSS.get()
 }
 

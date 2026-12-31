@@ -114,7 +114,7 @@ impl CSSFontFeatureValuesMap {
         self.parent_rule
             .native_rule()
             .set_font_feature_value(self.kind, &feature_value_name, values.clone());
-        self.parent_rule.clear_caches();
+        self.parent_rule.values_changed();
         self.map_entries.for_each_live(cx.vm(), |map| {
             with_context_of_map(cx, map, |cx| set_map_entry(cx, map, &feature_value_name, &values));
         });
@@ -161,7 +161,7 @@ impl WritableMaplike for CSSFontFeatureValuesMap {
     fn map_remove(&self, cx: &BrandedCallContext<'_>, key: &Utf16String) -> bool {
         let removed = self.parent_rule.native_rule().remove_font_feature_value(self.kind, key);
         if removed {
-            self.parent_rule.clear_caches();
+            self.parent_rule.values_changed();
             self.map_entries.for_each_live(cx.vm(), |map| {
                 let key = key.clone().to_js(cx).expect("a string converts to a JS value");
                 map.map_remove(cx.vm(), key);
@@ -172,7 +172,7 @@ impl WritableMaplike for CSSFontFeatureValuesMap {
 
     fn map_clear(&self, cx: &BrandedCallContext<'_>) {
         self.parent_rule.native_rule().clear_font_feature_values(self.kind);
-        self.parent_rule.clear_caches();
+        self.parent_rule.values_changed();
         self.map_entries.for_each_live(cx.vm(), |map| {
             map.map_clear(cx.vm());
         });

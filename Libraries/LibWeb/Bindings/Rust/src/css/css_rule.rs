@@ -125,6 +125,12 @@ impl CSSRule {
         *self.parent_rule.borrow()
     }
 
+    pub(crate) fn text_changed_by_script(&self) {
+        if let Some(sheet) = self.parent_sheet() {
+            libweb_rust::sheet_input::rule_text_changed_by_script(sheet.native());
+        }
+    }
+
     pub(crate) fn parent_sheet(&self) -> Option<Ref<CSSStyleSheet>> {
         *self.parent_style_sheet.borrow()
     }

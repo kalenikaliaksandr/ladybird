@@ -17,7 +17,8 @@ use crate::css::font_computer::{font_computer_of_sheet, synchronize_fonts_after_
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::fonts::FontFaceRuleDescriptors;
-use libweb_rust::{NativeRule, NativeStyleSheet, at_rule_id};
+use libweb_rust::sheet_input::rule_text_changed_by_script;
+use libweb_rust::{NativeRule, NativeStyleSheet, at_rule_id, is_serializing_without_loss};
 use std::rc::Rc;
 
 #[derive(Trace)]
@@ -50,6 +51,14 @@ impl CSSFontFaceRule {
 
     // https://drafts.csswg.org/cssom/#ref-for-cssfontfacerule
     pub(crate) fn serialized(&self, _: &Vm) -> Utf16String {
+        // NB: The steps below have nothing for the descriptors that CSSOM does not list, such as size-adjust.
+        if is_serializing_without_loss() {
+            let mut text = RuleText::new("@font-face { ");
+            text.push(&self.native_rule().descriptors_serialized());
+            text.push_str(" }");
+            return text.finish();
+        }
+
         // The result of concatenating the following:
 
         // 1. The string "@font-face {".
@@ -139,6 +148,7 @@ pub(crate) fn handle_descriptor_change(
     src_changed: bool,
     affects_font_matching: bool,
 ) {
+    rule_text_changed_by_script(sheet);
     let id = sheet.font_face_rule_id(rule.cssom_identity());
     let connected = font_computer_of_sheet(vm, sheet)
         .and_then(|font_computer| Some((font_computer, font_computer.connected_font_face(id)?)));

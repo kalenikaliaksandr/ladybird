@@ -16,7 +16,9 @@ use libweb_rust::computed_style_read::ComputedStyleDeclarations;
 use libweb_rust::dom::inline_style;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::is_accepted_position_try_property;
-use libweb_rust::sheet_input::{flush_deferred_style_change_events, rule_declarations_changed};
+use libweb_rust::sheet_input::{
+    flush_deferred_style_change_events, rule_declarations_changed, rule_text_changed_by_script,
+};
 use libweb_rust::typed_om::{RetainedStyleValue, property_from_name};
 use libweb_rust::{CssomDeclarationContext, NativeDeclarationBlock};
 
@@ -333,6 +335,7 @@ impl CSSStyleDeclaration {
             return;
         };
         let (vm, sheet) = (Vm::of_this_thread(), sheet.native());
+        rule_text_changed_by_script(sheet);
         match rule {
             AnyCSSRule::CSSFontFaceRule(_) => {
                 handle_descriptor_change(vm, sheet, rule.native_rule(), src_changed, affects_font_matching);

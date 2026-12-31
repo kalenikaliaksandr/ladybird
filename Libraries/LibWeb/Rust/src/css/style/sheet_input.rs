@@ -1074,6 +1074,11 @@ fn record_rule_removed(
     });
 }
 
+/// Script changed what a rule of `sheet` says. The other functions about changed rules say so themselves.
+pub fn rule_text_changed_by_script(sheet: &NativeStyleSheet) {
+    sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
+}
+
 /// `rule`, a style rule of `sheet`, kept its place and its declarations, and changed what it selects.
 pub fn style_rule_selector_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
     sheet.set_flag(crate::css::style_sheet::NativeStyleSheetFlag::ChangedByScript, true);
@@ -1177,6 +1182,7 @@ pub fn rules_replaced(_: impl OnMainThread, sheet: &NativeStyleSheet) {
 pub fn media_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule_media: bool) {
     let sheet = &*sheet.retained();
     if rule_media {
+        rule_text_changed_by_script(sheet);
         // SAFETY: The bindings run on the main thread.
         stop_sharing_compiled_style_sheet(&mut unsafe { main_thread() }, sheet);
     }

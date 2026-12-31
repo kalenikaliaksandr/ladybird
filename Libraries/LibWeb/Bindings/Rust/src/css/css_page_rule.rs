@@ -47,6 +47,7 @@ impl CSSPageRule {
         // 2. If the algorithm returns a non-null value replace the associated selector list with the returned value.
         // 3. Otherwise, if the algorithm returns a null value, do nothing.
         self.native_rule().set_page_selector_text(&value);
+        self.text_changed_by_script();
         Ok(())
     }
 
