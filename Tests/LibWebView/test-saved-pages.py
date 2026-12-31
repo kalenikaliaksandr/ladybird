@@ -181,7 +181,6 @@ PAGE = """<!doctype html>
             navigation.activation.from?.url,
         ],
         is_popup: !menubar.visible,
-        is_visible: !document.hidden,
         heard: heard.splice(0),
         ...window.describe_worker?.(),
     });
@@ -193,6 +192,13 @@ PAGE = """<!doctype html>
             new Image().src = `/report?${encodeURIComponent(JSON.stringify(report))}`;
         }
     })();
+    // On a busy machine, the UI shows a tab that opens in front only after its page has begun to run. That is no return.
+    let has_been_away = false;
+    for (const name of ["freeze", "resume", "visibilitychange"])
+        addEventListener(name, event => {
+            has_been_away ||= name !== "visibilitychange" || document.hidden;
+            has_been_away || event.stopPropagation();
+        }, true);
     // A hidden page gets no frames.
     const next_frame = steps => document.hidden ? setTimeout(steps) : requestAnimationFrame(steps);
     window.change = () => {
@@ -4447,18 +4453,17 @@ def test_page_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
 
 
 # Leaves the page alone in its process, which it has to be to be saved.
-def open_page_by_script_of(opener, browser, server):
+def open_page_by_script_of(opener, browser, server, more=""):
+    # The window can be shown only after the page has begun to run. If a later run loads the page again, nobody shows it.
+    waits_until_it_is_shown = """
+        const is_opened_by_script = performance.getEntriesByType("navigation")[0].type === "navigate";
+        while (is_opened_by_script && document.hidden)
+            await new Promise(resolve => addEventListener("visibilitychange", resolve, { capture: true, once: true }));
+    """
+    server.add_page("/page", more=waits_until_it_is_shown + more)
     server.add_page("/opener", contents=opener)
     browser.start("/opener", options=["--allow-popups"])
-    # The window can be shown before the page is loaded, or after.
-    reasons = []
-    heard = []
-    while True:
-        before = server.reports.get(timeout=TIMEOUT)
-        reasons.append(before["why"])
-        heard += before["heard"]
-        if "loaded" in reasons and before["is_visible"] and reasons.count("shown") == heard.count("visible"):
-            break
+    before = server.report("/page", "loaded")
     server.run("close", "/opener")
     return before
 
@@ -4468,14 +4473,14 @@ def test_page_that_a_sandboxed_frame_opened_goes_on_in_the_same_run_only(binary)
         <iframe sandbox="allow-scripts allow-same-origin allow-popups"
                 srcdoc="<script>open('/page', '_blank', 'noopener')</script>"></iframe>
     """
-    with running_browser(binary, pages={"/page": {}}) as (browser, server):
+    with running_browser(binary, pages={}) as (browser, server):
         before = open_page_by_script_of(opener, browser, server)
         check_that_page_goes_on_in_the_same_run_only(browser, server, before)
 
 
 def test_page_in_a_popup_goes_on(binary):
     opener = "<!doctype html><script>open('/page', '_blank', 'popup')</script>"
-    with running_browser(binary, pages={"/page": {}}) as (browser, server):
+    with running_browser(binary, pages={}) as (browser, server):
         before = open_page_by_script_of(opener, browser, server)
         assert before["is_popup"] is True, before
         assert server.run("unload", "/page#pushed") is True
@@ -4488,9 +4493,8 @@ def test_page_may_still_close_its_tab_after_a_kill(binary):
     opener = "<!doctype html><script>open('/page', '_blank', 'noopener')</script>"
     # The report that the page is shown has to get out first.
     closes_once_it_is_back = 'document.addEventListener("resume", () => setTimeout(close, 500));'
-    pages = {"/page": {"more": closes_once_it_is_back}, "/other": {"contents": "<!doctype html>"}}
-    with running_browser(binary, pages=pages) as (browser, server):
-        before = open_page_by_script_of(opener, browser, server)
+    with running_browser(binary, pages={"/other": {"contents": "<!doctype html>"}}) as (browser, server):
+        before = open_page_by_script_of(opener, browser, server, more=closes_once_it_is_back)
         server.run("open", "/other")
         assert server.run("unload", "/page#pushed") is True
         assert len(browser.files("record")) == 1
