@@ -288,6 +288,7 @@ private:
     bool page_may_be_stored() const;
     // These return false if the page had to go since its ports are lost.
     bool park_ports_of_frozen_page(Vector<Web::OutsidePort>);
+    void hear_how_much_waits_at_ports();
     void too_much_waits_for_page();
     bool tell_frozen_page_to_go_on();
     static PageKeeper* keeper_of(SavedPage const&);

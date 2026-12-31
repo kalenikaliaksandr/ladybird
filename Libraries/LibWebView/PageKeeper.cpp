@@ -746,9 +746,7 @@ bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_port
 {
     if (outside_ports.is_empty())
         return true;
-    auto ports = ParkedPorts::create(move(outside_ports), [this] {
-        too_much_waits_for_page();
-    });
+    auto ports = ParkedPorts::create(move(outside_ports), {});
     if (ports.is_error()) {
         // NB: The page can't go on without its ports, and nothing else is left to do than to load it again. The end of its
         //     process ends the save.
@@ -757,10 +755,18 @@ bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_port
         return false;
     }
     m_ports = ports.release_value();
+    hear_how_much_waits_at_ports();
+    return true;
+}
+
+void PageKeeper::hear_how_much_waits_at_ports()
+{
+    m_ports->set_on_too_much([this] {
+        too_much_waits_for_page();
+    });
     m_ports->set_on_half_full([this] {
         PageWaker::the().wake(m_view);
     });
-    return true;
 }
 
 void PageKeeper::too_much_waits_for_page()
@@ -1889,14 +1895,8 @@ void PageKeeper::find_page_of_earlier_run()
         return;
     if (m_ports->have_too_much())
         too_much_waits_for_page();
-    if (!m_ports)
-        return;
-    m_ports->set_on_too_much([this] {
-        too_much_waits_for_page();
-    });
-    m_ports->set_on_half_full([this] {
-        PageWaker::the().wake(m_view);
-    });
+    if (m_ports)
+        hear_how_much_waits_at_ports();
 }
 
 bool PageKeeper::needs_processes_of_tab() const
