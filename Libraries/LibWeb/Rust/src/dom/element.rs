@@ -18,6 +18,7 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
+use libsnapshot_rust::SnapshotInParts;
 
 use super::attributes::fly_string_of;
 use super::attributes::set_an_attribute_value;
@@ -880,18 +881,23 @@ pub fn note_intersection_observer_root(cx: impl OnMainThread, root: &NodeCell) {
 }
 
 /// The style state that few elements have.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct ElementStyleExtras {
     /// The styles of the element's custom highlights, by the atoms of their names.
+    #[snapshot(made_again = "style and layout run again")]
     custom_highlight_styles: RefCell<HashMap<StyleAtomID, Arc<Record>>>,
     /// https://drafts.csswg.org/css-anchor-position-1/#implicit-anchor-element
+    #[snapshot(refused = "a popover that is open")]
     implicit_anchor_element: RefCell<Option<WeakNode>>,
     /// The elements whose implicit anchor element the element is.
+    #[snapshot(refused = "a popover that is open")]
     implicit_anchor_dependents: RefCell<Vec<WeakNode>>,
     /// https://drafts.csswg.org/css-values-5/#random-caching
     /// The random base values of the keys that name the element, while it has no style node.
+    #[snapshot(refused = "a style with random() in it")]
     random_base_values_without_style_node: Cell<Option<ParkedBaseValues>>,
     /// The stamp animation_style_generation() gives, or 0 while nothing has read one.
+    #[snapshot(made_again = "style and layout run again")]
     animation_style_generation: Cell<u64>,
 }
 

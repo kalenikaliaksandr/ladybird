@@ -18,6 +18,7 @@ use core::cell::Cell;
 use core::ptr::NonNull;
 
 use libgc_api::WeakImpl;
+use libsnapshot_rust::SnapshotInParts;
 use libwebcommon_rust::infra::strings::normalize_newlines;
 
 use crate::dom::element::Element;
@@ -90,16 +91,20 @@ pub const VALIDITY_ALL: u16 = (1 << 10) - 1;
 pub const VALIDITY_STOP_AT_FIRST: u16 = 1 << 15;
 
 /// The constraint validation state of an element, in its rarer extras.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct ConstraintValidationState {
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#custom-validity-error-message
+    #[snapshot(in_part = "SmallThings: custom validity error message")]
     custom_validity_error_message: Cell<Option<ak::Utf16String>>,
     /// The validity flags of a form-associated custom element, as VALIDITY_* bits.
     /// https://html.spec.whatwg.org/multipage/custom-elements.html#face-validity-flags
+    #[snapshot(refused = "validity of a form-associated custom element")]
     face_validity_flags: Cell<u16>,
     /// https://html.spec.whatwg.org/multipage/custom-elements.html#face-validation-message
+    #[snapshot(refused = "validity of a form-associated custom element")]
     face_validation_message: Cell<Option<ak::Utf16String>>,
     /// https://html.spec.whatwg.org/multipage/custom-elements.html#face-validation-anchor
+    #[snapshot(refused = "validity of a form-associated custom element")]
     face_validation_anchor: Cell<Option<WeakImpl>>,
 }
 

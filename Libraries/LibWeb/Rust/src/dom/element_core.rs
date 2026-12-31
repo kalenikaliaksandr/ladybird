@@ -18,6 +18,9 @@ use super::node_core::NodePointer;
 use super::node_core::ShadowRootMember;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNDEFINED;
 use super::prefix::HTML_ELEMENT_STATE_OF_NEW_ELEMENT;
+use super::prefix::HtmlElementStateFlags;
+use crate::html::label::LabelFlags;
+use crate::svg::style_references::SvgStyleReferenceFlags;
 use core::alloc::Layout;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
@@ -26,6 +29,7 @@ use core::ptr::NonNull;
 use std::sync::Arc;
 
 use hashbrown::HashTable;
+use libsnapshot_rust::SnapshotInParts;
 
 use libgc_api::visitor::EdgeStores;
 use libgc_api::{Trace, Visitor};
@@ -1471,9 +1475,10 @@ libsnapshot_rust::state_bits! {
         /// Whether the proximity to the viewport of the element is determined.
         /// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
         pub(crate) ELEMENT_STATE_PROXIMITY_TO_THE_VIEWPORT_IS_DETERMINED = 5,
-            made_again "the first rendering update determines it";
+            in_part "ContentVisibility: whether it is close to the viewport";
         /// Whether the element is close to the viewport, where its proximity to the viewport is determined.
-        pub(crate) ELEMENT_STATE_IS_CLOSE_TO_THE_VIEWPORT = 6, made_again "the first rendering update determines it";
+        pub(crate) ELEMENT_STATE_IS_CLOSE_TO_THE_VIEWPORT = 6,
+            in_part "ContentVisibility: whether it is close to the viewport";
         /// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
         pub ELEMENT_STATE_CAPTURED_IN_A_VIEW_TRANSITION = 7, quiet "ViewTransitionRuns";
     }
@@ -1565,59 +1570,78 @@ libsnapshot_rust::state_bits! {
 
 /// The state that names an element, which C++ embeds in DOM::Element as its only storage of it.
 /// https://dom.spec.whatwg.org/#concept-element
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct ElementCore {
     // NB: C++ sets the name as it constructs the element, and only changes its prefix after that.
+    #[snapshot(in_part = "NodeToMake: local name")]
     qualified_name: QualifiedNameField,
     /// The element's attributes, with the element's ID and classes, which the list keeps with them.
     /// https://dom.spec.whatwg.org/#concept-element-attribute
+    #[snapshot(in_part = "AttributeHead: value")]
     data: ElementDataField,
     /// A filter over the local names of the attributes and the classes of this element and its descendants: a name
     /// whose bit is clear is on none of them. It only ever gains bits.
+    #[snapshot(made_again = "a cache")]
     subtree_name_filter: Cell<u64>,
     /// The ELEMENT_STATE_* flags.
+    #[snapshot(flags = ElementStateFlags)]
     state_flags: Cell<u8>,
     /// The ELEMENT_* flags.
+    #[snapshot(flags = ElementFlags)]
     flags: Cell<u8>,
     /// The ELEMENT_EXTRA_* flags: whether the element has the objects that reflect its attributes, and where it is
     /// with respect to the top layer.
+    #[snapshot(flags = ElementExtraFlags)]
     extra_flags: Cell<u8>,
     /// A state of the element that its class keeps here: the type attribute state of an input element or a button
     /// element, see INPUT_TYPE_STATE_* and BUTTON_TYPE_STATE_*, which C++ writes for an input element and Rust for a
     /// button element as the state changes, or the flags of a label element, an option element, see OPTION_*, a datalist
     /// element, a selectedcontent element, a dialog element, see DIALOG_IS_MODAL, or an SVG element, see
     /// svg::style_references, which Rust keeps.
+    #[snapshot(flags_by_class = [OptionFlags, DialogFlags, FormFlags, DataListFlags, SelectedContentFlags, LabelFlags, SvgStyleReferenceFlags])]
     class_state: Cell<u8>,
     /// https://dom.spec.whatwg.org/#concept-element-shadow-root
+    #[snapshot(in_part = "ShadowRootState: closed")]
     shadow_root: ShadowRootMember,
     /// The generation of the parent's child list that `child_index` and `child_index_of_type` were counted in, or 0
     /// for none. See child_index.rs.
+    #[snapshot(made_again = "a cache")]
     parent_child_index_generation: Cell<u32>,
     /// The element's 1-based index among its element siblings, or 0 where it is not counted yet.
+    #[snapshot(made_again = "a cache")]
     child_index: Cell<u32>,
     /// The element's 1-based index among its element siblings with its local name and namespace, or 0 where it is not
     /// counted yet.
+    #[snapshot(made_again = "a cache")]
     child_index_of_type: Cell<u32>,
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
+    #[snapshot(made_again = "slots are assigned as their nodes are inserted")]
     assigned_slot: ElementMember,
     /// The ELEMENT_STYLE_* flags.
+    #[snapshot(flags = ElementStyleFlags)]
     style_flags: Cell<u16>,
     /// A CustomElementState, see element.rs.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
+    #[snapshot(in_part = "CustomElement: custom element state")]
     custom_element_state: Cell<u8>,
     /// The state of an HTML element that fits in bits, see the HTML_ELEMENT_STATE_* masks. Only an HTML element reads
     /// or writes it.
+    #[snapshot(flags = HtmlElementStateFlags)]
     html_element_state: Cell<u8>,
     /// The CSSOM object of the declarations of the element's style attribute, from the first time it is asked for.
     /// https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
+    #[snapshot(in_part = "InlineStyle: declarations")]
     inline_style: InterfaceCellMember,
     /// The cached language of the element, see language.rs.
+    #[snapshot(made_again = "a cache")]
     lang_value: OptionalStringField,
     /// The style C++ installed for the element last.
+    #[snapshot(made_again = "style and layout run again")]
     installed_style: InstalledStyleField,
     /// The generation of the last move of a style in the element's shadow-including subtree, see
     /// note_subtree_style_moved().
+    #[snapshot(made_again = "style and layout run again")]
     animation_subtree_style_generation: Cell<u64>,
 }
 
@@ -1939,11 +1963,6 @@ impl ElementCore {
     #[inline(always)]
     pub(crate) fn set_extra_flags(&self, flags: u8) {
         self.extra_flags.set(flags);
-    }
-
-    /// The ELEMENT_STATE_* flags.
-    pub(super) fn state_flags(&self) -> u8 {
-        self.state_flags.get()
     }
 
     #[inline(always)]

@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 use ak::Utf16View;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::origin::{OpaqueOriginKind, Origin};
 use liburl_rust::{BasicParseOptions, Url, basic_parse};
 use libwebcommon_rust::high_resolution_time::clocks::coarsened_shared_current_time;
@@ -132,15 +133,23 @@ pub struct ReportedContentNavigableViewport {
     pub intersection: [i32; 4],
 }
 
+#[derive(SnapshotInParts)]
 pub(crate) struct NavigableContainerState {
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#content-navigable
+    #[snapshot(in_part = "NodeHead: content navigable")]
     content_navigable: NavigableMember,
     /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event
+    #[snapshot(made_again = "with the frame")]
     potentially_delays_the_load_event: Cell<bool>,
+    #[snapshot(made_again = "with the frame")]
     content_navigable_may_be_restored: Cell<bool>,
+    #[snapshot(made_again = "with the frame")]
     suppresses_viewport_scrolling: Cell<bool>,
+    #[snapshot(made_again = "style and layout run again")]
     used_color_scheme_is_dark: Cell<bool>,
+    #[snapshot(made_again = "style and layout run again")]
     reported_stats_displayed: Cell<Option<bool>>,
+    #[snapshot(made_again = "style and layout run again")]
     reported_viewport: Cell<Option<ReportedContentNavigableViewport>>,
 }
 
@@ -160,8 +169,8 @@ impl Default for NavigableContainerState {
 }
 
 /// The state of a navigable container, from the first time some of it differs from the default.
-#[derive(Default)]
-pub(crate) struct NavigableContainerField(OnceCell<Box<NavigableContainerState>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct NavigableContainerField(#[snapshot(in_parts)] OnceCell<Box<NavigableContainerState>>);
 
 // SAFETY: Visits the content navigable in place, in the allocation the node owns. The other fields hold no cells.
 unsafe impl Trace for NavigableContainerField {

@@ -26,12 +26,9 @@ use super::cssom_view;
 use super::element::{
     CustomElementState, as_element, custom_element_state, inline_style_declarations, set_custom_element_state,
 };
-use super::element_core::{
-    ElementCore, ElementStateFlags, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags,
-};
+use super::element_core::{ElementCore, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
-use super::element_visibility::content_visibility_auto_state;
 use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_event_handlers};
 use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
 use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
@@ -41,12 +38,13 @@ use super::links::{append_loaded_child, finish_element_for_parser};
 use super::mutation_observers;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
-use super::node_core::{DocumentFlags, NodeFlags, NodeType};
+use super::node_core::{DocumentFlags, NodeCore, NodeType};
 use super::node_objects;
 use super::node_ref::NodeRef;
-use super::prefix::{CharacterDataPrefix, HtmlElementStateFlags, prefix_of};
+use super::prefix::{CharacterDataPrefix, prefix_of};
 use super::qualified_name;
 use super::range::{RangeCell, RangeCore};
+use super::rare_extras::RareExtras;
 use super::saved_scroll_offsets::keep_in_range_while_loading;
 use super::shadow_root::{AttachShadowRootOptions, attach_a_shadow_root, core_of};
 use super::slots::{
@@ -86,6 +84,7 @@ use crate::selection::core::{SelectionCore, SelectionDirection};
 use crate::stage::MainThread;
 use crate::svg::{svg_image_element, use_element};
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
+use libsnapshot_rust::SnapshotInParts;
 use libsnapshot_rust::bits::FlagsOf;
 use libsnapshot_rust::field::Answers;
 use liburl_rust::{RustUrl, Url};
@@ -1492,10 +1491,6 @@ fn class_state_of(node: NodeRef, class: NodeClassId) -> Option<u8> {
 
 libsnapshot_rust::flags_at_rest! {
     fn what_is_under_way_by_flags(node: NodeRef) {
-        NodeFlags: Some(node.core().flags()),
-        ElementStateFlags: node.element_core().map(|core| core.state_flags()),
-        HtmlElementStateFlags: node.element_core().map(|core| core.html_element_state()),
-        ContentVisibilityAutoFlags: node.is_element().then(|| content_visibility_auto_state(node)),
         DocumentFlags: node.is_document().then(|| node.document_core().flags()),
         FormFlags: class_state_of(node, NodeClassId::HTMLFormElement),
         LabelFlags: class_state_of(node, NodeClassId::HTMLLabelElement),
@@ -1505,6 +1500,13 @@ libsnapshot_rust::flags_at_rest! {
 /// Names what is under way in a node, as the answers of its fields say.
 fn what_is_under_way(node: NodeRef) -> Vec<&'static str> {
     let mut names = what_is_under_way_by_flags(node);
+    node.core().name_what_is_not_at_rest(&mut names);
+    if let Some(core) = node.element_core() {
+        core.name_what_is_not_at_rest(&mut names);
+    }
+    if let Some(extras) = super::rare_extras::rare_extras(node) {
+        extras.name_what_is_not_at_rest(&mut names);
+    }
     if let Some(payload) = super::element_steps::payload_class(node.class_id()) {
         // SAFETY: The class is that of the element.
         unsafe { (payload.name_what_is_not_at_rest)(node, &mut names) };
@@ -1515,8 +1517,13 @@ fn what_is_under_way(node: NodeRef) -> Vec<&'static str> {
 /// The types whose state no record has as a whole, and what each of their fields says about it. Types that they have as
 /// parts are not listed, as the answers lead to them.
 pub fn types_in_parts() -> Vec<(&'static str, Answers)> {
-    let payloads = super::element_steps::payload_classes();
-    payloads.map(|payload| (payload.name, payload.answers)).collect()
+    let mut types = vec![
+        ("NodeCore", NodeCore::ANSWERS),
+        ("ElementCore", ElementCore::ANSWERS),
+        ("RareExtras", RareExtras::ANSWERS),
+    ];
+    types.extend(super::element_steps::payload_classes().map(|payload| (payload.name, payload.answers)));
+    types
 }
 
 /// Names the state of a node that a page snapshot has no place for.

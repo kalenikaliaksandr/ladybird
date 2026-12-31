@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use ak::Utf16View;
 use libgc_api::{Trace, Visitor};
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::origin::Origin;
 
 use crate::css::state_invalidation::invalidate_after_pseudo_class_state_change;
@@ -73,24 +74,30 @@ unsafe extern "C" {
 const BEFOREMATCH: usize = ak::fly_string_raw!("beforematch");
 
 /// What a document keeps of its fragment besides its target element.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 struct DocumentFragment {
     /// https://wicg.github.io/scroll-to-text-fragment/#document-pending-text-directives
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     pending_text_directives: RefCell<Option<Rc<[TextDirective]>>>,
     /// The ranges that the text directives last indicated.
+    #[snapshot(in_part = "PlaceInDocument: text that the fragment of the URL names")]
     text_fragment_ranges: RefCell<Vec<RangeMember>>,
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     pending_text_directive_scroll_allowed: Cell<bool>,
+    #[snapshot(quiet = "EventIsQueued")]
     parser_progress_search_is_pending: Cell<bool>,
     /// Each Document has a text directive user activation, which is a boolean, initially false.
     /// https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation
+    #[snapshot(lost = "that the next text fragment may scroll the page")]
     text_directive_user_activation: Cell<bool>,
     /// The element that was scrolled to as the document loaded, and where that left the viewport.
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     element_scrolled_to_while_loading: Cell<Option<(WeakNode, (i32, i32))>>,
 }
 
 /// The field of the rare extras of a document that holds its DocumentFragment, once it has one.
-#[derive(Default)]
-pub(crate) struct DocumentFragmentField(OnceCell<Box<DocumentFragment>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct DocumentFragmentField(#[snapshot(in_parts)] OnceCell<Box<DocumentFragment>>);
 
 // SAFETY: Visits the ranges in place, in memory that the document owns, which only the algorithms here grow, write and
 //         free while it lives, never a finalizer or sweep callback.

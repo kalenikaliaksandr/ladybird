@@ -16,6 +16,8 @@
 use core::cell::{Cell, UnsafeCell};
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::AtRest;
 
 use crate::css::css_enums::overflow;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels, FfiCssPixelPoint};
@@ -1816,9 +1818,11 @@ fn resize_element(
 /// What an element has scrolled to, and the edges the most recent relative scroll of its scrolling box went toward, as
 /// scroll-state(scrolled) reads them.
 /// https://drafts.csswg.org/css-conditional-5/#scrolled
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct ElementScrollState {
+    #[snapshot(in_part = "ScrollOffset: scroll position")]
     offset: Cell<CssPixelPoint>,
+    #[snapshot(lost = "in which direction a box was scrolled last")]
     last_relative_scroll_direction: Cell<u8>,
 }
 
@@ -1942,6 +1946,13 @@ pub(crate) struct PendingScrollEvents {
     /// NB: The events the scroll steps took out of the list stay here while they fire, as a target removed from its
     ///     document may be referenced only by them.
     firing: UnsafeCell<Vec<PendingScrollEvent>>,
+}
+
+impl AtRest for PendingScrollEvents {
+    fn is_at_rest(&self) -> bool {
+        // SAFETY: Only the scroll steps write the lists, and none of them runs while a page is saved.
+        unsafe { (*self.events.get()).is_empty() && (*self.firing.get()).is_empty() }
+    }
 }
 
 // SAFETY: Visits the targets in place, in memory that the document owns, which only the algorithms here grow, write

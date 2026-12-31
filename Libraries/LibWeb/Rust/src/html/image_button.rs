@@ -15,6 +15,7 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use super::event_loop::task::{TaskSource, queue_an_element_task};
 use super::image::{CORS_SETTING_NO_CORS, Dimensions, default_size_of_image, determine_the_dimensions};
@@ -40,15 +41,20 @@ use crate::dom::page_snapshot::is_loading_a_page;
 use crate::stage::MainThread;
 
 /// The state that an input element keeps once it was in the Image Button state.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct ImageButtonState {
+    #[snapshot(made_again = "the image loads again")]
     image: ElementImage,
+    #[snapshot(quiet = "DocumentLoads")]
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     /// The value of the src attribute that the element last handled in the Image Button state.
+    #[snapshot(made_again = "from the src attribute")]
     last_src_value: RefCell<ak::Utf16String>,
     /// Whether the page had the event for the image before it was saved.
+    #[snapshot(made_again = "loading sets it")]
     loads_again_in_silence: Cell<bool>,
     /// Whether the event that the page has had is the error event, so that only another one of these is silent.
+    #[snapshot(made_again = "loading sets it")]
     had_failed: Cell<bool>,
 }
 

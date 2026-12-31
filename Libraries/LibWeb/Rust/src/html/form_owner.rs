@@ -27,6 +27,7 @@ use ak::Utf16StringUnits;
 use hashbrown::HashSet;
 use libgc_api::Trace;
 use libgc_api::WeakImpl;
+use libsnapshot_rust::SnapshotInParts;
 use smallvec::SmallVec;
 
 use crate::dom::collection::CollectionAttributeType;
@@ -70,11 +71,13 @@ libsnapshot_rust::state_bits! {
 }
 
 /// The state of a form-associated element that its form owner decides.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct FormAssociation {
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
+    #[snapshot(in_part = "SmallThings: form owner given by the parser")]
     form_owner: Cell<Option<WeakImpl>>,
     /// The FORM_ASSOCIATION_* flags.
+    #[snapshot(flags = FormAssociationFlags)]
     flags: Cell<u8>,
 }
 

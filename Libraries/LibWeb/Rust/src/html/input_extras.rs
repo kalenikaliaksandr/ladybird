@@ -12,6 +12,7 @@ use core::cell::OnceCell;
 use core::cell::RefCell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -23,25 +24,31 @@ use crate::html::input_shadow_tree::InputShadowParts;
 use crate::stage::MainThread;
 
 /// The state of an input element that only inputs of some types keep.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct InputExtras {
     /// https://html.spec.whatwg.org/multipage/input.html#concept-input-type-image-coordinate
+    #[snapshot(lost = "where an image button was clicked last")]
     pub(crate) selected_coordinate: Cell<(i32, i32)>,
     /// The positions of the ticks that a range input shows for the suggestions of its suggestions source element, as
     /// percentages of its range.
+    #[snapshot(made_again = "from the datalist element")]
     pub(crate) slider_tick_positions: RefCell<Vec<f64>>,
+    #[snapshot(in_parts)]
     pub(crate) image_button: ImageButtonState,
+    #[snapshot(made_again = "with the shadow tree of the element")]
     pub(crate) shadow_parts: InputShadowParts,
+    #[snapshot(lost = "the suggestions that are open")]
     pub(crate) shown_suggestions: ShownSuggestions,
     /// The FileList of the selected files, or null while nothing has needed one.
     /// https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
+    #[snapshot(refused = "an input element with chosen files")]
     pub(crate) selected_files: InterfaceObjectMember,
 }
 
 /// The state of an input element that only inputs of some types keep, which an input that never needed any keeps none
 /// of.
-#[derive(Default)]
-pub(crate) struct InputExtrasField(OnceCell<Box<InputExtras>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct InputExtrasField(#[snapshot(in_parts)] OnceCell<Box<InputExtras>>);
 
 // SAFETY: Visits the state of an image button, the parts of the shadow tree and the selected files in place, in memory
 //         that the input owns until it is destroyed. The other fields hold no cells.

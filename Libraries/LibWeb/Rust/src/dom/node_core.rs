@@ -16,6 +16,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
+use libsnapshot_rust::SnapshotInParts;
 use libsnapshot_rust::bits::FlagsOf;
 use libsnapshot_rust::field::AtRest;
 use libweb_html_tokenizer::parser::QuirksMode;
@@ -2748,41 +2749,41 @@ impl StyleNodeField {
 pub struct CppNodeFlags(Cell<u8>);
 
 impl CppNodeFlags {
-    /// Whether the node has a layout box, as DOM::Node::has_layout_box() reads it: the first bit of the flags.
+    fn get(&self) -> u8 {
+        self.0.get()
+    }
+
     #[inline(always)]
     pub(crate) fn has_layout_box(&self) -> bool {
-        self.0.get() & 1 != 0
+        self.has(CPP_NODE_HAS_LAYOUT_BOX)
     }
 
     /// Record the two box flags, as DOM::Node::set_box_presence() does.
     #[inline]
     pub(crate) fn set_box_presence(&self, has_layout_box: bool, has_committed_box: bool) {
-        self.0
-            .set((self.0.get() & !0b11) | u8::from(has_layout_box) | (u8::from(has_committed_box) << 1));
+        self.set(CPP_NODE_HAS_LAYOUT_BOX, has_layout_box);
+        self.set(CPP_NODE_HAS_COMMITTED_BOX, has_committed_box);
     }
 
-    /// Whether the element is in its document's set of elements with rendered text, the last bit of the flags.
-    /// https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
     #[inline(always)]
     pub(crate) fn is_in_set_of_elements_with_rendered_text(&self) -> bool {
-        self.0.get() & 0x80 != 0
+        self.has(CPP_NODE_IN_SET_OF_ELEMENTS_WITH_RENDERED_TEXT)
     }
 
     #[inline(always)]
     pub(crate) fn append_to_set_of_elements_with_rendered_text(&self) {
-        self.0.set(self.0.get() | 0x80);
+        self.set(CPP_NODE_IN_SET_OF_ELEMENTS_WITH_RENDERED_TEXT, true);
     }
 
     /// Takes the element out of the set, as it leaves the document.
     #[inline(always)]
     pub(super) fn remove_from_set_of_elements_with_rendered_text(&self) {
-        self.0.set(self.0.get() & !0x80);
+        self.set(CPP_NODE_IN_SET_OF_ELEMENTS_WITH_RENDERED_TEXT, false);
     }
 
-    /// Whether the node is rendered, as DOM::Node::is_rendered() reads it: the second bit of the flags.
     #[inline(always)]
     pub(crate) fn is_rendered(&self) -> bool {
-        self.0.get() & (1 << 1) != 0
+        self.has(CPP_NODE_HAS_COMMITTED_BOX)
     }
 
     /// Whether the CPP_NODE_* flag `flag` is set.
@@ -2801,6 +2802,10 @@ impl CppNodeFlags {
 
 libsnapshot_rust::state_bits! {
     pub struct CppNodeStateFlags: u8 {
+        /// Whether the node has a layout box, as DOM::Node::has_layout_box() reads it.
+        pub(crate) CPP_NODE_HAS_LAYOUT_BOX = 0, made_again "layout runs again";
+        /// Whether the node is rendered, as DOM::Node::is_rendered() reads it.
+        pub(crate) CPP_NODE_HAS_COMMITTED_BOX = 1, made_again "layout runs again";
         /// Whether an element or Text node holds an assigned slot, see NodeRef::set_assigned_slot().
         pub(crate) CPP_NODE_HAS_ASSIGNED_SLOT = 2, made_again "assign slots in the connecting pass";
         /// Whether the node is inside a blocking wheel event handler, see blocking_wheel_handlers.rs.
@@ -2813,6 +2818,10 @@ libsnapshot_rust::state_bits! {
         /// Whether the children of an element in a display:none subtree wait to arrive after it, see
         /// DOM::Node::child_style_arrivals_wait().
         pub(crate) CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT = 6, made_again "rebuild the style tree";
+        /// Whether the element is in its document's set of elements with rendered text.
+        /// https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
+        pub(crate) CPP_NODE_IN_SET_OF_ELEMENTS_WITH_RENDERED_TEXT = 7,
+            in_part "SavedPaintTiming: set of elements with rendered text";
     }
 }
 
@@ -2878,26 +2887,38 @@ impl NodeType {
 /// The tree state of a node, which C++ embeds in DOM::Node as its only storage of it: the node's type, its node
 /// document, its root, whether it is connected, its tree links, and how it stands in its document's style engine.
 /// https://dom.spec.whatwg.org/#concept-tree
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct NodeCore {
+    #[snapshot(in_part = "NodeHead: number of children")]
     parent: NodeMember,
+    #[snapshot(in_part = "NodeHead: number of children")]
     first_child: NodeMember,
+    #[snapshot(in_part = "NodeHead: number of children")]
     last_child: NodeMember,
+    #[snapshot(in_part = "NodeHead: number of children")]
     next_sibling: NodeMember,
+    #[snapshot(in_part = "NodeHead: number of children")]
     previous_sibling: NodeMember,
+    #[snapshot(in_part = "NodeHead: node document")]
     document: DocumentMember,
+    #[snapshot(made_again = "as the nodes are inserted")]
     root: NodeMember,
     /// The node's identity in its document's style engine. Only an element, a text node, a shadow root or a document
     /// takes one.
+    #[snapshot(made_again = "as the nodes are inserted")]
     style_node_id: StyleNodeField,
     // NB: The type is set as the node is made, and never changes.
+    #[snapshot(in_part = "NodeHead: node")]
     node_type: NodeType,
     /// The NODE_* flags.
+    #[snapshot(flags = NodeFlags)]
     flags: Cell<u8>,
+    #[snapshot(flags = CppNodeStateFlags)]
     cpp_flags: CppNodeFlags,
     /// The generation of the node's child list in which the child indices its element children remember hold, which
     /// is never 0. See child_index.rs.
+    #[snapshot(made_again = "a cache")]
     child_index_generation: Cell<u32>,
 }
 
@@ -2928,11 +2949,6 @@ impl NodeCore {
     #[inline(always)]
     pub fn root(&self) -> NodePointer {
         self.root.get().expect("a node always has a root")
-    }
-
-    /// The NODE_* flags.
-    pub(super) fn flags(&self) -> u8 {
-        self.flags.get()
     }
 
     #[inline(always)]

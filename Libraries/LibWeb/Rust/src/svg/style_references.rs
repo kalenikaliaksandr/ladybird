@@ -285,14 +285,15 @@ fn style_references_differ(element: NodeRef, old: ComputedValuesView<'_>, new: O
         || mask_layer_urls(Some(old)) != mask_layer_urls(new)
 }
 
+libsnapshot_rust::state_bits! {
+    pub struct SvgStyleReferenceFlags: u8 {
+        HAS_PUBLISHED_STYLE_REFERENCES = 0, made_again "publish resources with the first style";
+    }
+}
+
 /// An SVG element that has never published a resource atom has no old atoms to clear. Keep this
 /// bit set once a resource is published, even if the element moves or loses its installed style.
 fn should_publish_style_references(element: NodeRef, atoms: [u32; 7]) -> bool {
-    libsnapshot_rust::state_bits! {
-        pub struct SvgStyleReferenceFlags: u8 {
-            HAS_PUBLISHED_STYLE_REFERENCES = 0, made_again "publish resources with the first style";
-        }
-    }
     let core = element
         .element_core()
         .expect("only an SVG element publishes SVG style references");

@@ -23,6 +23,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use super::custom_element_algorithms::try_to_upgrade;
 use super::custom_element_reactions::{CallbackReactionArguments, enqueue_a_custom_element_upgrade_reaction};
@@ -251,14 +252,19 @@ impl CustomElementDefinition {
 
 /// What an element that is or can become a custom element keeps of its custom elements state beyond the state itself,
 /// in its rare extras. Most elements use the global custom element registry of their document, which a flag says.
+#[derive(SnapshotInParts)]
 pub(crate) struct CustomElementFields {
     /// https://dom.spec.whatwg.org/#element-custom-element-registry
+    #[snapshot(refused = "an element with a scoped custom element registry")]
     registry: CustomElementRegistryMember,
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-definition
+    #[snapshot(in_part = "CustomElement: custom element definition")]
     definition: WrappableMember,
     /// https://dom.spec.whatwg.org/#concept-element-is-value
+    #[snapshot(in_part = "NodeToMake: is value")]
     is_value: RefCell<Option<ak::Utf16FlyString>>,
     /// https://dom.spec.whatwg.org/#element-keep-custom-element-registry-null
+    #[snapshot(refused = "an element with a scoped custom element registry")]
     keep_registry_null: Cell<bool>,
 }
 

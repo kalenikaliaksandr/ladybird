@@ -16,6 +16,7 @@ use core::cell::OnceCell;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use crate::css::css_enums::{overflow, visibility};
@@ -1404,22 +1405,31 @@ pub extern "C" fn rust_html_active_element(document: EntryNode<'_>) -> RawNullab
 }
 
 /// What a document keeps of focus besides its focused area.
+#[derive(SnapshotInParts)]
 struct DocumentFocus {
     /// Whether the focused area of the document is a navigable container that was focused itself rather than through
     /// focus in its contents.
+    #[snapshot(lost = "whether a frame itself or its contents have the focus")]
     focused_container_has_explicit_focus: Cell<bool>,
+    #[snapshot(quiet = "StepRuns FocusUpdate")]
     blurring_for_navigable_change: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-processed-flag
+    #[snapshot(lost = "that no element with autofocus may take the focus any more")]
     autofocus_processed_flag: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-candidates
+    #[snapshot(lost = "the elements with autofocus of a page that was not shown yet")]
     autofocus_candidates: NodeListField,
     /// What last moved focus in the document.
+    #[snapshot(in_part = "DocumentState: what moved the focus last")]
     last_focus_trigger: Cell<FocusTrigger>,
     /// Whether the user last moved focus with a pointing device and hasn't used the keyboard since.
+    #[snapshot(lost = "whether the focus that script moved is shown")]
     last_user_focus_was_by_pointer: Cell<bool>,
     /// The element that the last focus move focused, if that was a focus() call with a focusVisible option.
+    #[snapshot(lost = "whether the focus that script moved is shown")]
     focus_visibility_request_target: NodeMember,
     /// The focusVisible option of that focus() call.
+    #[snapshot(lost = "whether the focus that script moved is shown")]
     requested_focus_visibility: Cell<bool>,
 }
 
@@ -1445,8 +1455,8 @@ impl Drop for DocumentFocus {
 }
 
 /// The field of the rare extras of a document that holds its DocumentFocus, once it has one.
-#[derive(Default)]
-pub(crate) struct DocumentFocusField(OnceCell<Box<DocumentFocus>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct DocumentFocusField(#[snapshot(in_parts)] OnceCell<Box<DocumentFocus>>);
 
 // SAFETY: Visits the elements of the list and the element of the request in place, in memory that the document owns,
 //         which only the algorithms here grow, write and free while it lives, never a finalizer or sweep callback.
