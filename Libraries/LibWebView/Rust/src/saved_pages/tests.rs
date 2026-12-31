@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use ak::Utf16String;
 
 use super::record::Bytes;
+use super::store::RecordOfFile;
 use super::{
     Build, EntryOfFrame, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage,
+    StoredPort, StoredWorker, WorkerRecord,
 };
 
 struct Directory(PathBuf);
@@ -37,6 +39,15 @@ impl Directory {
     }
 
     fn open_as(&self, commit: &str) -> (Store, Vec<StoredPage>) {
+        let (store, pages, _) = self.open_with_workers_as(commit);
+        (store, pages)
+    }
+
+    fn open_with_workers(&self) -> (Store, Vec<StoredPage>, Vec<StoredWorker>) {
+        self.open_with_workers_as("commit")
+    }
+
+    fn open_with_workers_as(&self, commit: &str) -> (Store, Vec<StoredPage>, Vec<StoredWorker>) {
         let build = Build {
             release: "1.0".to_string(),
             commit: commit.to_string(),
@@ -128,16 +139,30 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
         was_visible: false,
         had_system_focus: true,
         had_user_edits: true,
+        ports: vec![port()],
+        shared_workers: vec![],
+    }
+}
+
+fn port() -> StoredPort {
+    StoredPort {
+        number: 3,
+        link: u64::MAX,
+        messages: vec![Bytes(vec![]), Bytes(b"one\xff".to_vec())],
     }
 }
 
 const PAGE: &[u8] = b"a sealed page";
 
+fn write_record<T: RecordOfFile>(store: &mut Store, number: u8, record: &T) {
+    store.record_of(&name(number), record).unwrap().write().unwrap();
+    store.did_write_record(&name(number));
+}
+
 fn keep(directory: &Directory, store: &mut Store, number: u8, tab: i64) -> PageRecord {
     let record = record(tab, PAGE);
     std::fs::write(directory.file(&name(number), "page"), PAGE).unwrap();
-    store.record_of(&name(number), &record).unwrap().write().unwrap();
-    store.did_write_record(&name(number));
+    write_record(store, number, &record);
     record
 }
 
@@ -154,6 +179,86 @@ fn a_later_run_finds_what_was_kept() {
         assert_eq!(pages.len(), 1);
         assert_eq!((&pages[0].name, &pages[0].record), (&name(1), &kept));
     }
+}
+
+fn keep_worker(directory: &Directory, store: &mut Store, number: u8, owners: &[u8]) -> WorkerRecord {
+    let text = Utf16String::from_utf8;
+    let record = WorkerRecord {
+        owners: owners.iter().map(|&owner| Bytes(name(owner).into_bytes())).collect(),
+        file_size: PAGE.len() as u64,
+        key: Bytes(vec![8; 32]),
+        open_broadcast_channels: vec![OfSite {
+            storage_key: text("https://example.com"),
+            name: text("a channel"),
+        }],
+        open_databases: vec![OfSite {
+            storage_key: text("https://example.com"),
+            name: text("a database"),
+        }],
+        storage_key: text("https://example.com"),
+        url: text("https://example.com/worker.js"),
+        name: Utf16String::from_utf16(&[0xD800]),
+        top_level_site: Some(text("https://example.com")),
+        has_cross_site_ancestor: true,
+        is_module: true,
+        credentials: text("same-origin"),
+        extended_lifetime: false,
+        is_secure_context: true,
+        had_session_cookies: true,
+        response_url: text("https://example.com/redirected.js"),
+        response_status: 200,
+        response_headers: vec![],
+        time_origin: 1.5,
+        ports: vec![port()],
+    };
+    std::fs::write(directory.file(&name(number), "page"), PAGE).unwrap();
+    write_record(store, number, &record);
+    record
+}
+
+fn keep_page_with_worker(directory: &Directory, store: &mut Store, number: u8, worker: u8) {
+    let mut record = keep(directory, store, number, i64::from(number));
+    record.shared_workers = vec![Bytes(name(worker).into_bytes())];
+    write_record(store, number, &record);
+}
+
+#[test]
+fn a_shared_worker_is_kept_for_its_pages() {
+    let directory = Directory::new();
+    let (mut store, _) = directory.open();
+    keep_page_with_worker(&directory, &mut store, 1, 9);
+    keep_page_with_worker(&directory, &mut store, 2, 9);
+    let mut kept = keep_worker(&directory, &mut store, 9, &[1, 2, 3]);
+    drop(store);
+
+    // The third page is gone, so it is closed for the worker.
+    kept.owners.pop();
+    let (mut store, pages, workers) = directory.open_with_workers();
+    assert_eq!((pages.len(), workers.len()), (2, 1));
+    assert_eq!((&workers[0].name, &workers[0].record), (&name(9), &kept));
+
+    // A worker without a page is nothing.
+    store.remove(&name(1));
+    store.remove(&name(2));
+    drop(store);
+    assert_eq!(directory.open_with_workers().2.len(), 0);
+    assert_eq!(directory.files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_page_is_nothing_without_its_shared_worker() {
+    let directory = Directory::new();
+    let (mut store, _) = directory.open();
+    keep_page_with_worker(&directory, &mut store, 1, 8);
+    keep_page_with_worker(&directory, &mut store, 2, 9);
+    keep_worker(&directory, &mut store, 8, &[1]);
+    keep_worker(&directory, &mut store, 9, &[2]);
+    store.remove(&name(9));
+    drop(store);
+    let (_, pages, workers) = directory.open_with_workers();
+    assert_eq!(pages.iter().map(|page| page.record.tab).collect::<Vec<_>>(), [1]);
+    assert_eq!(workers.len(), 1);
+    assert_eq!(directory.files().len(), 4);
 }
 
 #[test]

@@ -13,6 +13,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/String.h>
@@ -32,6 +33,7 @@
 #include <LibWebView/EventsWhileAway.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/ParkedPorts.h>
 #include <LibWebView/StorageJar.h>
 
 namespace WebView {
@@ -39,6 +41,7 @@ namespace WebView {
 namespace FFI {
 
 struct Store;
+struct UnwrittenRecord;
 
 }
 
@@ -70,6 +73,7 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // Whether a later run finds it.
     bool has_record { false };
     bool record_is_being_written { false };
+    bool record_is_outdated_once_it_is_written { false };
     bool goes_once_its_record_is_written { false };
     u64 file_size { 0 };
     UnixDateTime saved_at;
@@ -144,6 +148,14 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool had_system_focus { false };
     bool had_user_edits { false };
 
+    // Whether something goes on that has sent to the page, or still can, so that no later run could go on with it.
+    bool waits_for_somebody_to_go_away { false };
+    // The names of the shared workers that are away with the page, which can't come back without them.
+    Vector<ByteString> shared_workers;
+    Vector<StoredPort> ports_for_later_run;
+    // Those that an earlier run left, until the tab has them.
+    OwnPtr<ParkedPorts> ports_of_earlier_run;
+
     // Leaves out the headers that did their work when the page was loaded, or that say how the response came.
     static Vector<HTTP::Header> headers_to_keep(HTTP::HeaderList const&);
 };
@@ -162,8 +174,11 @@ struct SavedSharedWorker {
     // Its own, and those of its dedicated workers.
     Vector<SavedPage::OfSite> open_broadcast_channels;
     Vector<SavedPage::OfSite> open_databases;
+    // The same as for a page.
+    bool had_session_cookies { false };
 
     // What the SharedWorker constructor finds it by.
+    String storage_key;
     URL::URL url;
     Utf16String name;
     Optional<Utf16String> top_level_site;
@@ -222,6 +237,8 @@ public:
     // Has a later run find the page, and tells whether it can. A page that is removed meanwhile goes in the end.
     void keep_page(NonnullRefPtr<SavedPage>, Function<void(bool is_kept)> on_done);
     bool outlives_the_run(SavedPage const&) const;
+    // Whether it does once nothing goes on any more that has something to do with it.
+    bool may_outlive_the_run(SavedPage const&) const;
     // The browser quits. The tabs that close from now on have their pages in the next run.
     void leave_to_next_run(Function<void()> on_done);
     bool is_left_to_next_run() const { return m_is_left_to_the_next_run; }
@@ -245,26 +262,49 @@ public:
     void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
     // Writes the record again if the page has something to hear, or if its shared data changed.
-    void complete_record(SavedPage&, BrowsingSession&);
+    void complete_record(SavedPage&, BrowsingSession&, Function<void()> on_kept = {});
     void complete_records_of_earlier_runs(BrowsingSession&);
+
+    // Has a later run find the worker, if it finds one of its pages. Returns false if it finds none, or an older record.
+    bool keep_shared_worker(SavedSharedWorker const&, ReadonlySpan<ByteString> names_of_pages, ReadonlySpan<StoredPort>);
+
+    struct SharedWorkerOfEarlierRun {
+        SavedSharedWorker worker;
+        Vector<NonnullRefPtr<SavedPage const>> owners;
+        NonnullOwnPtr<ParkedPorts> ports;
+    };
+    Vector<SharedWorkerOfEarlierRun> take_shared_workers_of_earlier_runs() { return move(m_shared_workers_of_earlier_runs); }
+    // Null if a tab has it by now.
+    RefPtr<SavedPage> page_of_earlier_run(SavedPage const&);
+    // Does the same as remove_page_of_tab() for one that is given.
+    void remove_page_of_earlier_run(SavedPage const&);
 
 private:
     bool add_missed_event(SavedPage&, EventsWhileAway::Event const&);
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(ByteString const& name) const;
+    struct RecordBeingWritten;
+    void write_record(RecordBeingWritten, FFI::UnwrittenRecord*);
     void did_write_record(u64 number, bool is_written);
+    void let_go_of_page_of_earlier_run(SavedPage&);
 
     ByteString m_directory;
     // Null for a temporary store, from which nothing outlives the run.
     FFI::Store* m_store { nullptr };
     HashMap<i64, NonnullRefPtr<SavedPage>> m_pages_of_earlier_runs;
     struct RecordBeingWritten {
-        NonnullRefPtr<SavedPage> page;
-        Function<void(bool is_kept)> on_done;
+        // Null for that of a shared worker.
+        RefPtr<SavedPage> page;
+        ByteString name;
+        Function<void(bool is_kept)> on_done {};
+        // There if the page is to be kept again, as it is another one by now.
+        Function<void(bool is_kept)> on_done_again {};
+        bool file_goes_once_it_is_written { false };
     };
     HashMap<u64, RecordBeingWritten> m_records_being_written;
     u64 m_number_of_last_record { 0 };
     Function<void()> m_on_last_record_written;
+    Vector<SharedWorkerOfEarlierRun> m_shared_workers_of_earlier_runs;
     bool m_is_left_to_the_next_run { false };
 };
 

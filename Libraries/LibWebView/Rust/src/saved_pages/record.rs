@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! What the browser process has to know of a saved page to have it come back.
+//! What the browser process has to know of a saved page, or of a shared worker of such pages, to have it come back.
 //!
 //! The fields go by their names in the file, and a later build compares them with its own before it reads any of them, as
 //! it does with those of the page itself. A field that comes or goes needs a reason, or older records are refused.
@@ -107,6 +107,19 @@ pub enum MissedEvent {
     },
 }
 
+/// A port whose other end is away as well.
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+pub struct StoredPort {
+    /// What the file of the page or the worker calls it.
+    #[snapshot("number")]
+    pub number: u64,
+    /// What it has in common with the port at the other end, or 0 if that is gone.
+    #[snapshot("link")]
+    pub link: u64,
+    #[snapshot("waiting messages")]
+    pub messages: Vec<Bytes>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
 #[snapshot(kind = "saved page of a tab")]
 pub struct PageRecord {
@@ -168,41 +181,132 @@ pub struct PageRecord {
     pub had_system_focus: bool,
     #[snapshot("had user edits")]
     pub had_user_edits: bool,
+    #[snapshot("ports that lead out")]
+    pub ports: Vec<StoredPort>,
+    /// The names of the shared workers that the page can't come back without.
+    #[snapshot("shared workers")]
+    pub shared_workers: Vec<Bytes>,
+}
+
+/// A shared worker that is away as all of its owners are.
+#[derive(Clone, Debug, PartialEq, Snapshot)]
+#[snapshot(kind = "saved shared worker")]
+pub struct WorkerRecord {
+    /// The names of the pages.
+    #[snapshot("owners")]
+    pub owners: Vec<Bytes>,
+    #[snapshot("size of the worker file")]
+    pub file_size: u64,
+    #[snapshot("key of the worker file")]
+    pub key: Bytes,
+    #[snapshot("open broadcast channels")]
+    pub open_broadcast_channels: Vec<OfSite>,
+    #[snapshot("open databases")]
+    pub open_databases: Vec<OfSite>,
+    #[snapshot("storage key")]
+    pub storage_key: Utf16String,
+    #[snapshot("constructor URL")]
+    pub url: Utf16String,
+    #[snapshot("name")]
+    pub name: Utf16String,
+    #[snapshot("top-level site")]
+    pub top_level_site: Option<Utf16String>,
+    #[snapshot("has cross-site ancestor")]
+    pub has_cross_site_ancestor: bool,
+    #[snapshot("is module")]
+    pub is_module: bool,
+    #[snapshot("credentials")]
+    pub credentials: Utf16String,
+    #[snapshot("extended lifetime")]
+    pub extended_lifetime: bool,
+    #[snapshot("is secure context")]
+    pub is_secure_context: bool,
+    #[snapshot("had session cookies")]
+    pub had_session_cookies: bool,
+    #[snapshot("response URL")]
+    pub response_url: Utf16String,
+    #[snapshot("response status")]
+    pub response_status: u16,
+    #[snapshot("response headers")]
+    pub response_headers: Vec<ResponseHeader>,
+    /// In milliseconds since the Unix epoch.
+    #[snapshot("time origin")]
+    pub time_origin: f64,
+    #[snapshot("ports that lead out")]
+    pub ports: Vec<StoredPort>,
 }
 
 struct Whole;
 
-impl PlaceOf<PageRecord> for Whole {
-    fn place(cell: AnyCell) -> Option<*mut PageRecord> {
+impl<T> PlaceOf<T> for Whole {
+    fn place(cell: AnyCell) -> Option<*mut T> {
         Some(cell.cast().as_ptr())
     }
 }
 
-static RECORD: Kind = Kind {
-    name: PageRecord::KIND,
-    meaning: PageRecord::MEANING,
-    head: no_head,
-    retired: PageRecord::RETIRED,
-    parts: const { &[Part::of::<PageRecord, Whole>()] },
-    make: |loader| {
-        // NB: from_body() takes it back. A record that is refused halfway leaves it, since not every field has a value.
-        let place = NonNull::from(Box::leak(Box::<PageRecord>::new_zeroed())).cast::<PageRecord>();
-        // SAFETY: The storage is new and zeroed.
-        unsafe { PageRecord::initialize(place.as_ptr(), core::ptr::null(), loader) };
-        Ok(place.cast())
-    },
-    after_load: |_, _| Ok(()),
-};
+/// What a file of the store with such a record is about.
+pub trait Record: Sized + 'static {
+    const RECORD: &'static Kind;
+
+    fn to_body(&self) -> Result<Vec<u8>, String> {
+        let record = OnlyTheRecord(Self::RECORD);
+        Writer::new(&record, &record, &[])
+            .write(&[NonNull::from(self).cast()])
+            .map_err(|refusals| list_of(&refusals))
+    }
+
+    fn from_body(body: &[u8]) -> Result<Self, String> {
+        let find_kind = |name: &str| (name == Self::RECORD.name).then_some(Self::RECORD);
+        let record = OnlyTheRecord(Self::RECORD);
+        let mut loader =
+            Loader::new(&record, core::ptr::null(), body, &find_kind).map_err(|refusals| list_of(&refusals))?;
+        // SAFETY: A record refers to nothing, and nobody sees one that is refused.
+        unsafe { loader.load() }.map_err(|refusal| refusal.to_string())?;
+        let &[record] = loader.cells_of(Self::RECORD) else {
+            return Err("it is not one record".to_string());
+        };
+        // SAFETY: Its kind boxed it, and every field has its value.
+        Ok(*unsafe { Box::from_raw(record.cast::<Self>().as_ptr()) })
+    }
+}
+
+macro_rules! records {
+    ($($type:ty),*) => {$(
+        impl Record for $type {
+            const RECORD: &'static Kind = {
+                static RECORD: Kind = Kind {
+                    name: <$type>::KIND,
+                    meaning: <$type>::MEANING,
+                    retired: <$type>::RETIRED,
+                    parts: const { &[Part::of::<$type, Whole>()] },
+                    head: no_head,
+                    make: |loader| {
+                        // NB: from_body() takes it back. A record that is refused halfway leaves it, since not every field
+                        //     has a value.
+                        let place = NonNull::from(Box::leak(Box::<$type>::new_zeroed())).cast::<$type>();
+                        // SAFETY: The storage is new and zeroed.
+                        unsafe { <$type>::initialize(place.as_ptr(), core::ptr::null(), loader) };
+                        Ok(place.cast())
+                    },
+                    after_load: |_, _| Ok(()),
+                };
+                &RECORD
+            };
+        }
+    )*};
+}
+
+records!(PageRecord, WorkerRecord);
 
 /// A record is written and read as the one cell of a snapshot.
-struct OnlyTheRecord;
+struct OnlyTheRecord(&'static Kind);
 
 // SAFETY: The browser process has no heap that is collected.
 unsafe impl DefersCollections for OnlyTheRecord {}
 
 impl Cells for OnlyTheRecord {
     fn rule_of(&self, _: AnyCell) -> Rule {
-        Rule::Written(&RECORD)
+        Rule::Written(self.0)
     }
 
     fn vm(&self) -> *const c_void {
@@ -213,25 +317,4 @@ impl Cells for OnlyTheRecord {
 fn list_of(refusals: &[Refusal]) -> String {
     let refusals: Vec<_> = refusals.iter().map(ToString::to_string).collect();
     refusals.join(", ")
-}
-
-impl PageRecord {
-    pub fn to_body(&self) -> Result<Vec<u8>, String> {
-        Writer::new(&OnlyTheRecord, &OnlyTheRecord, &[])
-            .write(&[NonNull::from(self).cast()])
-            .map_err(|refusals| list_of(&refusals))
-    }
-
-    pub fn from_body(body: &[u8]) -> Result<Self, String> {
-        let find_kind = |name: &str| (name == RECORD.name).then_some(&RECORD);
-        let mut loader =
-            Loader::new(&OnlyTheRecord, core::ptr::null(), body, &find_kind).map_err(|refusals| list_of(&refusals))?;
-        // SAFETY: A record refers to nothing, and nobody sees one that is refused.
-        unsafe { loader.load() }.map_err(|refusal| refusal.to_string())?;
-        let &[record] = loader.cells_of(&RECORD) else {
-            return Err("it is not one record".to_string());
-        };
-        // SAFETY: make() boxed it, and every field has its value.
-        Ok(*unsafe { Box::from_raw(record.cast::<Self>().as_ptr()) })
-    }
 }

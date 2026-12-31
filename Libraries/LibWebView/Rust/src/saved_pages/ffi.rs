@@ -11,9 +11,10 @@ use std::ffi::c_void;
 use ak::{Utf16String, Utf16View};
 
 use super::record::Bytes;
+use super::store::RecordOfFile;
 use super::{
     Build, EntryOfFrame, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage,
-    UnwrittenRecord,
+    StoredPort, UnwrittenRecord, WorkerRecord,
 };
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
@@ -152,6 +153,212 @@ fn to_utf8(text: &Utf16String) -> String {
 }
 
 #[repr(C)]
+pub struct FfiStoredPort {
+    number: u64,
+    link: u64,
+    messages: *const FfiBytes,
+    message_count: usize,
+}
+
+#[repr(C)]
+pub struct FfiWorkerRecord {
+    owners: *const FfiBytes,
+    owner_count: usize,
+    file_size: u64,
+    key: FfiBytes,
+    open_broadcast_channels: *const FfiOfSite,
+    open_broadcast_channel_count: usize,
+    open_databases: *const FfiOfSite,
+    open_database_count: usize,
+    storage_key: FfiBytes,
+    url: FfiBytes,
+    name: *const Utf16String,
+    /// Null if there is none.
+    top_level_site: *const Utf16String,
+    has_cross_site_ancestor: bool,
+    is_module: bool,
+    credentials: FfiBytes,
+    extended_lifetime: bool,
+    is_secure_context: bool,
+    had_session_cookies: bool,
+    response_url: FfiBytes,
+    response_status: u16,
+    response_headers: *const FfiResponseHeader,
+    response_header_count: usize,
+    time_origin: f64,
+    ports: *const FfiStoredPort,
+    port_count: usize,
+}
+
+/// # Safety
+/// The bytes must be lent for the call.
+unsafe fn text_of(bytes: FfiBytes) -> Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    Utf16String::from_utf8(&unsafe { bytes.to_string_lossy() })
+}
+
+/// # Safety
+/// The pointer must lead to that many, whose bytes are lent for the call.
+unsafe fn all_bytes_of(bytes: *const FfiBytes, count: usize) -> Vec<Bytes> {
+    // SAFETY: Guaranteed by the caller.
+    let bytes = unsafe { ak::slice_from_raw_parts(bytes, count) }.iter();
+    // SAFETY: Guaranteed by the caller.
+    bytes.map(|bytes| Bytes(unsafe { bytes.as_slice() }.to_vec())).collect()
+}
+
+/// # Safety
+/// As for `all_bytes_of()`.
+unsafe fn headers_of(headers: *const FfiResponseHeader, count: usize) -> Vec<ResponseHeader> {
+    // SAFETY: Guaranteed by the caller.
+    let headers = unsafe { ak::slice_from_raw_parts(headers, count) }.iter();
+    headers
+        .map(|header| {
+            // SAFETY: Guaranteed by the caller.
+            let [name, value] = [header.name, header.value].map(|bytes| Bytes(unsafe { bytes.as_slice() }.to_vec()));
+            ResponseHeader { name, value }
+        })
+        .collect()
+}
+
+/// # Safety
+/// As for `all_bytes_of()`.
+unsafe fn ports_of(ports: *const FfiStoredPort, count: usize) -> Vec<StoredPort> {
+    // SAFETY: Guaranteed by the caller.
+    let ports = unsafe { ak::slice_from_raw_parts(ports, count) }.iter();
+    ports
+        .map(|port| StoredPort {
+            number: port.number,
+            link: port.link,
+            // SAFETY: Guaranteed by the caller.
+            messages: unsafe { all_bytes_of(port.messages, port.message_count) },
+        })
+        .collect()
+}
+
+fn lend_all(bytes: &[Bytes]) -> Vec<FfiBytes> {
+    bytes.iter().map(|bytes| FfiBytes::from_slice(&bytes.0)).collect()
+}
+
+fn lend_headers(headers: &[ResponseHeader]) -> Vec<FfiResponseHeader> {
+    headers
+        .iter()
+        .map(|header| FfiResponseHeader {
+            name: FfiBytes::from_slice(&header.name.0),
+            value: FfiBytes::from_slice(&header.value.0),
+        })
+        .collect()
+}
+
+/// Ports as the other side sees them, which lend their messages from the records.
+struct LentPorts {
+    ports: Vec<FfiStoredPort>,
+    _messages: Vec<Vec<FfiBytes>>,
+}
+
+impl LentPorts {
+    fn new(ports: &[StoredPort]) -> Self {
+        let messages: Vec<_> = ports.iter().map(|port| lend_all(&port.messages)).collect();
+        let ports = ports.iter().zip(&messages);
+        let ports = ports.map(|(port, messages)| FfiStoredPort {
+            number: port.number,
+            link: port.link,
+            messages: messages.as_ptr(),
+            message_count: messages.len(),
+        });
+        Self {
+            ports: ports.collect(),
+            _messages: messages,
+        }
+    }
+}
+
+impl FfiWorkerRecord {
+    /// # Safety
+    /// The pointers must lead to what they say.
+    unsafe fn to_record(&self) -> WorkerRecord {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            WorkerRecord {
+                owners: all_bytes_of(self.owners, self.owner_count),
+                file_size: self.file_size,
+                key: Bytes(self.key.as_slice().to_vec()),
+                open_broadcast_channels: to_things_of_sites(
+                    self.open_broadcast_channels,
+                    self.open_broadcast_channel_count,
+                ),
+                open_databases: to_things_of_sites(self.open_databases, self.open_database_count),
+                storage_key: text_of(self.storage_key),
+                url: text_of(self.url),
+                name: (*self.name).clone(),
+                top_level_site: self.top_level_site.as_ref().cloned(),
+                has_cross_site_ancestor: self.has_cross_site_ancestor,
+                is_module: self.is_module,
+                credentials: text_of(self.credentials),
+                extended_lifetime: self.extended_lifetime,
+                is_secure_context: self.is_secure_context,
+                had_session_cookies: self.had_session_cookies,
+                response_url: text_of(self.response_url),
+                response_status: self.response_status,
+                response_headers: headers_of(self.response_headers, self.response_header_count),
+                time_origin: self.time_origin,
+                ports: ports_of(self.ports, self.port_count),
+            }
+        }
+    }
+
+    fn lend(record: &WorkerRecord, name: &str, context: *mut c_void, take: OnStoredWorker) {
+        let owners = lend_all(&record.owners);
+        let headers = lend_headers(&record.response_headers);
+        let ports = LentPorts::new(&record.ports);
+        let keys_of_channels = storage_keys_of(&record.open_broadcast_channels);
+        let channels = lend_things(&record.open_broadcast_channels, &keys_of_channels);
+        let keys_of_databases = storage_keys_of(&record.open_databases);
+        let databases = lend_things(&record.open_databases, &keys_of_databases);
+        let texts = [
+            &record.storage_key,
+            &record.url,
+            &record.credentials,
+            &record.response_url,
+        ]
+        .map(to_utf8);
+        let [storage_key, url, credentials, response_url] =
+            texts.each_ref().map(|text| FfiBytes::from_slice(text.as_bytes()));
+        let lent = Self {
+            owners: owners.as_ptr(),
+            owner_count: owners.len(),
+            file_size: record.file_size,
+            key: FfiBytes::from_slice(&record.key.0),
+            open_broadcast_channels: channels.as_ptr(),
+            open_broadcast_channel_count: channels.len(),
+            open_databases: databases.as_ptr(),
+            open_database_count: databases.len(),
+            storage_key,
+            url,
+            name: &raw const record.name,
+            top_level_site: record
+                .top_level_site
+                .as_ref()
+                .map_or(core::ptr::null(), core::ptr::from_ref),
+            has_cross_site_ancestor: record.has_cross_site_ancestor,
+            is_module: record.is_module,
+            credentials,
+            extended_lifetime: record.extended_lifetime,
+            is_secure_context: record.is_secure_context,
+            had_session_cookies: record.had_session_cookies,
+            response_url,
+            response_status: record.response_status,
+            response_headers: headers.as_ptr(),
+            response_header_count: headers.len(),
+            time_origin: record.time_origin,
+            ports: ports.ports.as_ptr(),
+            port_count: ports.ports.len(),
+        };
+        // SAFETY: The caller of saved_pages_open() gave both.
+        unsafe { take(context, FfiBytes::from_slice(name.as_bytes()), &lent) };
+    }
+}
+
+#[repr(C)]
 pub struct FfiPageRecord {
     tab: i64,
     history_entry: *const Utf16String,
@@ -188,6 +395,10 @@ pub struct FfiPageRecord {
     was_visible: bool,
     had_system_focus: bool,
     had_user_edits: bool,
+    ports: *const FfiStoredPort,
+    port_count: usize,
+    shared_workers: *const FfiBytes,
+    shared_worker_count: usize,
 }
 
 impl FfiPageRecord {
@@ -196,8 +407,6 @@ impl FfiPageRecord {
     unsafe fn to_record(&self) -> PageRecord {
         // SAFETY: Guaranteed by the caller.
         unsafe {
-            let text = |bytes: FfiBytes| Utf16String::from_utf8(&bytes.to_string_lossy());
-            let headers = ak::slice_from_raw_parts(self.response_headers, self.response_header_count);
             let items = ak::slice_from_raw_parts(self.session_storage, self.session_storage_count);
             let entries_of_frames = ak::slice_from_raw_parts(self.entries_of_frames, self.entry_of_frame_count);
             let observed = ak::slice_from_raw_parts(self.observed_local_storage, self.observed_local_storage_count);
@@ -209,21 +418,15 @@ impl FfiPageRecord {
                 page_file_size: self.page_file_size,
                 page_key: Bytes(self.page_key.as_slice().to_vec()),
                 response_status: self.response_status,
-                response_headers: headers
-                    .iter()
-                    .map(|header| ResponseHeader {
-                        name: Bytes(header.name.as_slice().to_vec()),
-                        value: Bytes(header.value.as_slice().to_vec()),
-                    })
-                    .collect(),
-                environment_id: text(self.environment_id),
+                response_headers: headers_of(self.response_headers, self.response_header_count),
+                environment_id: text_of(self.environment_id),
                 is_controlled_by_service_worker: self.is_controlled_by_service_worker,
                 had_session_cookies: self.had_session_cookies,
-                url: text(self.url),
-                creation_url: text(self.creation_url),
-                storage_key: text(self.storage_key),
-                indexed_db: text(self.indexed_db),
-                local_storage: text(self.local_storage),
+                url: text_of(self.url),
+                creation_url: text_of(self.creation_url),
+                storage_key: text_of(self.storage_key),
+                indexed_db: text_of(self.indexed_db),
+                local_storage: text_of(self.local_storage),
                 session_storage: items
                     .iter()
                     .map(|item| SessionStorageItem {
@@ -243,8 +446,8 @@ impl FfiPageRecord {
                         ever_populated: entry.ever_populated,
                     })
                     .collect(),
-                observed_local_storage: observed.iter().map(|&storage_key| text(storage_key)).collect(),
-                usable_blob_urls: blob_urls.iter().map(|&url| text(url)).collect(),
+                observed_local_storage: observed.iter().map(|&storage_key| text_of(storage_key)).collect(),
+                usable_blob_urls: blob_urls.iter().map(|&url| text_of(url)).collect(),
                 observes_cookies: self.observes_cookies,
                 open_broadcast_channels: to_things_of_sites(
                     self.open_broadcast_channels,
@@ -259,20 +462,17 @@ impl FfiPageRecord {
                 was_visible: self.was_visible,
                 had_system_focus: self.had_system_focus,
                 had_user_edits: self.had_user_edits,
+                ports: ports_of(self.ports, self.port_count),
+                shared_workers: all_bytes_of(self.shared_workers, self.shared_worker_count),
             }
         }
     }
 
     fn lend(page: &StoredPage, context: *mut c_void, take: OnStoredPage) {
         let record = &page.record;
-        let headers: Vec<_> = record
-            .response_headers
-            .iter()
-            .map(|header| FfiResponseHeader {
-                name: FfiBytes::from_slice(&header.name.0),
-                value: FfiBytes::from_slice(&header.value.0),
-            })
-            .collect();
+        let headers = lend_headers(&record.response_headers);
+        let ports = LentPorts::new(&record.ports);
+        let shared_workers = lend_all(&record.shared_workers);
         let items: Vec<_> = record
             .session_storage
             .iter()
@@ -367,6 +567,10 @@ impl FfiPageRecord {
             was_visible: record.was_visible,
             had_system_focus: record.had_system_focus,
             had_user_edits: record.had_user_edits,
+            ports: ports.ports.as_ptr(),
+            port_count: ports.ports.len(),
+            shared_workers: shared_workers.as_ptr(),
+            shared_worker_count: shared_workers.len(),
         };
         // SAFETY: The caller of saved_pages_open() gave both.
         unsafe {
@@ -383,11 +587,13 @@ impl FfiPageRecord {
 /// Takes a page that an earlier run left, lent for the call. It was saved at a time in seconds since the Unix epoch.
 pub type OnStoredPage =
     unsafe extern "C" fn(context: *mut c_void, name: FfiBytes, saved_at: u64, record: &FfiPageRecord);
+/// The same for a shared worker. All pages come before the first one, as its owners are among them.
+pub type OnStoredWorker = unsafe extern "C" fn(context: *mut c_void, name: FfiBytes, record: &FfiWorkerRecord);
 
 /// Opens the store, or gives null and says why on the log.
 ///
 /// # Safety
-/// The bytes must be lent for the call, and `on_page` must accept `context`.
+/// The bytes must be lent for the call, and `on_page` and `on_worker` must accept `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn saved_pages_open(
     directory: FfiBytes,
@@ -397,6 +603,7 @@ pub unsafe extern "C" fn saved_pages_open(
     committed_at: u64,
     context: *mut c_void,
     on_page: OnStoredPage,
+    on_worker: OnStoredWorker,
 ) -> *mut Store {
     abort_on_panic(|| {
         // SAFETY: Guaranteed by the caller.
@@ -414,9 +621,12 @@ pub unsafe extern "C" fn saved_pages_open(
             committed_at,
         };
         match Store::open(&directory, &secret, build) {
-            Ok((store, pages)) => {
+            Ok((store, pages, workers)) => {
                 for page in &pages {
                     FfiPageRecord::lend(page, context, on_page);
+                }
+                for worker in &workers {
+                    FfiWorkerRecord::lend(&worker.record, &worker.name, context, on_worker);
                 }
                 Box::into_raw(Box::new(store))
             }
@@ -449,20 +659,41 @@ pub unsafe extern "C" fn saved_pages_record_of(
     abort_on_panic(|| {
         // SAFETY: Guaranteed by the caller.
         let (name, record) = unsafe { (name.to_string_lossy(), record.to_record()) };
-        match store.record_of(&name, &record) {
-            Ok(record) => Box::into_raw(Box::new(record)),
-            Err(error) => {
-                ak::dbgln!("Unable to make the record of a saved page: {error}");
-                core::ptr::null_mut()
-            }
-        }
+        record_of(store, &name, &record)
     })
+}
+
+/// The same for a shared worker.
+///
+/// # Safety
+/// The bytes and the record must be lent for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saved_pages_record_of_shared_worker(
+    store: &Store,
+    name: FfiBytes,
+    record: &FfiWorkerRecord,
+) -> *mut UnwrittenRecord {
+    abort_on_panic(|| {
+        // SAFETY: Guaranteed by the caller.
+        let (name, record) = unsafe { (name.to_string_lossy(), record.to_record()) };
+        record_of(store, &name, &record)
+    })
+}
+
+fn record_of<T: RecordOfFile>(store: &Store, name: &str, record: &T) -> *mut UnwrittenRecord {
+    match store.record_of(name, record) {
+        Ok(record) => Box::into_raw(Box::new(record)),
+        Err(error) => {
+            ak::dbgln!("Unable to make the record of a saved page: {error}");
+            core::ptr::null_mut()
+        }
+    }
 }
 
 /// Writes the record and frees it, on any thread. Returns false if that failed.
 ///
 /// # Safety
-/// `record` must come from `saved_pages_record_of()`, and not be used again.
+/// `record` must come from one of these two, and not be used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn saved_pages_write_record(record: *mut UnwrittenRecord) -> bool {
     abort_on_panic(|| {

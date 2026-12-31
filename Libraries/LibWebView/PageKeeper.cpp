@@ -547,8 +547,8 @@ void PageKeeper::keep_page_once_complete()
         return finish_saving(result.may_be_saved_later ? SavingOutcome::IsRefusedForNow : SavingOutcome::IsRefused, report);
     }
     // NB: No later run has the workers that go on without the page.
-    if (saving.after_saving == Web::AfterSavingPage::StayFrozen && (m_ports || WorkerAgentManager::the().owns_shared_worker(m_view.page())))
-        saving.page->may_outlive_the_run = false;
+    if (saving.after_saving == Web::AfterSavingPage::StayFrozen)
+        saving.page->waits_for_somebody_to_go_away = m_ports || WorkerAgentManager::the().owns_shared_worker(m_view.page());
     if (!saving.what_keeps_frames->is_empty())
         return finish_saving(SavingOutcome::IsRefused, *saving.what_keeps_frames);
     if (!saving.refusals_at_snapshot.is_empty()) {
@@ -772,8 +772,50 @@ PageKeeper* PageKeeper::keeper_of(SavedPage const& page)
 
 void PageKeeper::forget_page_that_is_away(SavedPage const& page, StringView why)
 {
-    if (auto* keeper = keeper_of(page); keeper && !keeper->m_is_returning)
-        keeper->forget_page(why);
+    // NB: No later run may have it either, also if the browser quits already.
+    if (auto* keeper = keeper_of(page)) {
+        keeper->store().outdate_record(*keeper->m_saved_page);
+        if (!keeper->m_is_returning)
+            keeper->forget_page(why);
+    } else if (auto* store = Application::the().saved_page_store()) {
+        if (auto earlier_page = store->page_of_earlier_run(page))
+            store->outdate_record(*earlier_page);
+        store->remove_page_of_earlier_run(page);
+    }
+}
+
+void PageKeeper::shared_workers_are_away(SavedPage const& page, Vector<ByteString> names_of_files)
+{
+    auto* keeper = keeper_of(page);
+    if (keeper && (!keeper->m_is_to_return || keeper->m_is_returning))
+        return;
+    // NB: A tab that the user has not selected in this run has no view yet.
+    auto saved_page = keeper ? keeper->m_saved_page : Application::the().saved_page_store()->page_of_earlier_run(page);
+    if (!saved_page)
+        return;
+    auto const& ports = keeper ? keeper->m_ports : saved_page->ports_of_earlier_run;
+    auto stored_ports = ports ? ports->to_store() : Vector<StoredPort> {};
+    if (!stored_ports.has_value())
+        return;
+    saved_page->waits_for_somebody_to_go_away = false;
+    saved_page->shared_workers = move(names_of_files);
+    saved_page->ports_for_later_run = stored_ports.release_value();
+    // NB: A tab without a view is one of the usual session.
+    auto& session = keeper ? keeper->m_view.session() : Application::the().default_session();
+    Application::the().saved_page_store()->complete_record(*saved_page, session, [] {
+        Application::the().did_keep_page_of_session_tab();
+    });
+}
+
+void PageKeeper::shared_worker_goes_on(SavedPage const& page)
+{
+    auto* keeper = keeper_of(page);
+    // NB: A tab that the user has not selected in this run has no view yet.
+    auto& store = *Application::the().saved_page_store();
+    if (auto saved_page = keeper ? keeper->m_saved_page : store.page_of_earlier_run(page)) {
+        saved_page->waits_for_somebody_to_go_away = true;
+        store.outdate_record(*saved_page);
+    }
 }
 
 void PageKeeper::forget_page(StringView why)
@@ -1002,6 +1044,19 @@ void PageKeeper::stop_returning()
     m_is_returning = false;
     m_restricted_frames_to_return.clear();
     m_return_timer = nullptr;
+    for (auto& steps : exchange(m_steps_once_page_is_back, {})) {
+        Core::deferred_invoke([weak_this = make_weak_ptr(), steps = move(steps)] {
+            if (weak_this)
+                steps();
+        });
+    }
+}
+
+void PageKeeper::run_once_page_is_back(Function<void()> steps)
+{
+    if (!m_is_returning)
+        return steps();
+    m_steps_once_page_is_back.append(move(steps));
 }
 
 void PageKeeper::fail_to_return(StringView why)
@@ -1399,6 +1454,14 @@ void PageKeeper::find_page_of_earlier_run()
         return;
     m_saved_page = move(page);
     m_is_to_return = true;
+    m_ports = move(m_saved_page->ports_of_earlier_run);
+    if (!m_ports)
+        return;
+    if (m_ports->have_too_much())
+        return forget_page("too much waits for it"sv);
+    m_ports->set_on_too_much([this] {
+        forget_page("too much waits for it"sv);
+    });
 }
 
 bool PageKeeper::needs_processes_of_tab() const

@@ -79,6 +79,44 @@ ErrorOr<NonnullOwnPtr<ParkedPorts>> ParkedPorts::create(Vector<Web::OutsidePort>
     return parked_ports;
 }
 
+NonnullOwnPtr<ParkedPorts> ParkedPorts::create(Vector<StoredPort> const& stored_ports)
+{
+    auto parked_ports = adopt_own(*new ParkedPorts({}));
+    for (auto const& stored_port : stored_ports) {
+        auto port = adopt_own(*new Port {
+            .owner = *parked_ports,
+            .number = stored_port.number,
+            .link = stored_port.link,
+            .other_end_is_gone = stored_port.link == 0,
+            .has_everything = stored_port.link != 0,
+        });
+        for (auto const& message : stored_port.messages) {
+            IPC::MessageDataType data;
+            data.append(message.data(), message.size());
+            parked_ports->add(*port, Web::HTML::TransferDataEncoder { IPC::MessageBuffer { move(data), {} } });
+        }
+        parked_ports->m_ports.append(move(port));
+    }
+    return parked_ports;
+}
+
+Optional<Vector<StoredPort>> ParkedPorts::to_store() const
+{
+    Vector<StoredPort> stored_ports;
+    for (auto const& port : m_ports) {
+        if (!port->other_end_is_gone && !port->has_everything)
+            return {};
+        StoredPort stored_port { .number = port->number, .link = port->other_end_is_gone ? 0 : port->link, .messages = {} };
+        for (auto const& message : port->messages) {
+            if (!message.buffer().attachments().is_empty())
+                return {};
+            stored_port.messages.append(MUST(ByteBuffer::copy(message.buffer().data().span())));
+        }
+        stored_ports.append(move(stored_port));
+    }
+    return stored_ports;
+}
+
 ParkedPorts::ParkedPorts(Function<void()> on_too_much)
     : m_on_too_much(move(on_too_much))
 {
@@ -144,6 +182,16 @@ bool ParkedPorts::have_all_other_ends()
             return false;
     }
     return true;
+}
+
+void ParkedPorts::close_channels_to_awake_ends()
+{
+    for (auto& port : m_ports) {
+        if (port->other_end_is_gone || other_end_of(*port))
+            continue;
+        port->other_end_is_gone = true;
+        port->transport = nullptr;
+    }
 }
 
 ErrorOr<void> ParkedPorts::let_go_of_transports()

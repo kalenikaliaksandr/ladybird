@@ -148,6 +148,11 @@ public:
     // As PageKeeper::database_was_replaced(), for the workers that are away.
     void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
 
+    void take_shared_workers_of_earlier_runs(SavedPageStore&, BrowsingSession&);
+    void forget_shared_workers_with_session_cookies();
+    // Saves those that only pages own that are away. Lets go of the function once all are done, or when they are given up.
+    void leave_shared_workers_to_next_run(AK::Duration time_left, Function<void()> on_done);
+
     void close_worker_agent(WebContentClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
 
     void remove_web_content_owner(WebContentClient&);
@@ -274,6 +279,10 @@ private:
         SavedSharedWorker saved {};
         Vector<NonnullRefPtr<SavedPage const>> owners;
         OwnPtr<ParkedPorts> ports {};
+        // Whether a later run has the worker as well.
+        bool may_outlive_the_run { false };
+        // Whether that run finds it as it is now.
+        bool has_record { false };
         // Whether something happened while it was loaded that a worker in a file can't be told of.
         bool missed_something { false };
         // Whether a process that loaded it ended before it could go on. The next one has nothing else in it, and there is no
@@ -308,8 +317,10 @@ private:
         // Whether the worker was away since it was started, so that its owner set lacks those owners that still are.
         bool was_away { false };
         bool is_loading_its_state { false };
-        // What is loaded, for as long as the worker could still be put back.
+        // What is loaded, for as long as the worker could still be put back. Or what is saved, while the worker stands still.
         RefPtr<WorkerThatIsAway> worker_in_file {};
+        Optional<AnswerToSavedWorker> answer_once_all_are_at_rest {};
+        bool is_too_late_for_next_run { false };
         Vector<OwnerThatWaits> owners_that_wait {};
         RefPtr<Core::Timer> timer_to_save {};
         AK::Duration time_until_next_try_to_save {};
@@ -326,7 +337,11 @@ private:
     RefPtr<WorkerThatIsAway> find_worker_that_is_away(SharedWorkerKey const&);
     void forget_worker_that_is_away(WorkerThatIsAway const&, StringView why);
     ErrorOr<Web::SavedWorkerToLoad> bring_back(WorkerThatIsAway&);
+    void keep_for_later_runs(WorkerThatIsAway&);
     void remove_file_of(WorkerThatIsAway const&);
+    Optional<Vector<ByteString>> files_of_all_shared_workers_of(SavedPage const&) const;
+    void have_workers_at_rest_go_away();
+    bool is_still_to_come_to_rest(WorkerAgent const&) const;
 
     static bool has_no_owner(WorkerAgent const&);
     static PageKeeper* page_keeper_of(Owner const&);
@@ -349,6 +364,8 @@ private:
     HashMap<Web::HTML::WorkerAgentId, WorkerAgent> m_agents;
     HashMap<SharedWorkerKey, Web::HTML::WorkerAgentId> m_shared_workers;
     Vector<NonnullRefPtr<WorkerThatIsAway>> m_shared_workers_that_are_away;
+    Function<void()> m_on_left_to_next_run;
+    RefPtr<Core::Timer> m_timer_to_leave_without_the_rest;
 
     // https://html.spec.whatwg.org/multipage/workers.html#extended-lifetime-shared-worker-timeout
     AK::Duration m_extended_lifetime_shared_worker_timeout { AK::Duration::from_seconds(30) };

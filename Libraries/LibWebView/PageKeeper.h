@@ -99,6 +99,11 @@ public:
     // that is not enough.
     static bool make_room_for_file(u64 size_of_file, Web::AfterSavingPage, u64 size_of_all_files, ReadonlySpan<NonnullRefPtr<SavedPage const>> pages_that_need_it);
 
+    // All shared workers of a page that is away are now away as well, in these files, so that a later run can have all of
+    // them. Or one of them goes on again.
+    static void shared_workers_are_away(SavedPage const&, Vector<ByteString> names_of_files);
+    static void shared_worker_goes_on(SavedPage const&);
+
     // The page may stand still already, and never hear of it.
     void did_lose_shared_worker(StringView why);
 
@@ -145,6 +150,8 @@ public:
     bool is_left_to_next_run() const { return m_is_left_to_next_run; }
     // Leaves a page that is on its way back in its file, if the next run may have it.
     bool take_back_returning_page();
+    // At once, unless the page is on its way back. It may turn out not to come.
+    void run_once_page_is_back(Function<void()>);
 
     // Whether the tab shows the document of a page that is on its way back.
     bool shows_returning_page() const;
@@ -228,6 +235,7 @@ private:
     bool m_is_left_to_next_run { false };
     Vector<Web::RestrictedFrameToLoad> m_restricted_frames_to_return;
     bool m_loads_page_once_process_is_gone { false };
+    Vector<Function<void()>> m_steps_once_page_is_back;
     Optional<MonotonicTime> m_time_of_last_save;
     // How long the next try to save the hidden page waits, if the last one was only refused for then.
     Optional<AK::Duration> m_pause_before_next_try;

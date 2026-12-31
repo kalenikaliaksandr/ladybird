@@ -13,6 +13,7 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibFetch/HTML/WorkerScriptRequests.h>
+#include <LibHTTP/Cache/Utilities.h>
 #include <LibIPC/File.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/Parser.h>
@@ -25,6 +26,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalNavigable.h>
+#include <LibWebView/CookieJar.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/PageKeeper.h>
@@ -1076,7 +1078,8 @@ bool WorkerAgentManager::is_page_the_only_owner_of_shared_worker(WebContentClien
 
 void WorkerAgentManager::remove_file_of(WorkerThatIsAway const& worker)
 {
-    if (auto* store = Application::the().saved_page_store())
+    auto* store = Application::the().saved_page_store();
+    if (store && !(worker.may_outlive_the_run && store->is_left_to_next_run()))
         store->remove_file(worker.saved.file.name);
 }
 
@@ -1110,7 +1113,7 @@ void WorkerAgentManager::forget_owner_that_is_away(SavedPage const& saved_page)
     m_shared_workers_that_are_away.remove_all_matching([&](auto& worker) {
         if (!worker->owners.remove_all_matching([&](auto const& away) { return away.ptr() == &saved_page; }) || !worker->owners.is_empty())
             return false;
-        Application::the().saved_page_store()->remove_file(worker->saved.file.name);
+        remove_file_of(*worker);
         return true;
     });
 }
@@ -1131,10 +1134,12 @@ u64 WorkerAgentManager::size_of_files_of_shared_workers() const
 static constexpr auto time_without_awake_owners_before_saving = AK::Duration::from_seconds(1);
 // A worker that always has something to do is not asked all the time.
 static constexpr auto longest_time_between_tries_to_save = AK::Duration::from_seconds(60);
+static constexpr auto time_between_tries_to_save_while_quitting = AK::Duration::from_milliseconds(50);
 
 bool WorkerAgentManager::may_go_away(WorkerAgent const& agent) const
 {
-    return agent.owners.is_empty() && !agent.owners_that_are_away.is_empty();
+    // NB: A page that the next run does not have closes when the browser quits, which nothing can stop any more.
+    return (agent.owners.is_empty() || m_on_left_to_next_run) && !agent.owners_that_are_away.is_empty() && !agent.is_too_late_for_next_run;
 }
 
 void WorkerAgentManager::save_in_a_while(WorkerAgent& agent)
@@ -1144,9 +1149,11 @@ void WorkerAgentManager::save_in_a_while(WorkerAgent& agent)
         agent.time_until_next_try_to_save = {};
         return;
     }
-    if (agent.closing || agent.being_saved.has_value() || agent.timer_to_save)
+    if (agent.closing || agent.being_saved.has_value() || agent.answer_once_all_are_at_rest.has_value() || agent.timer_to_save)
         return;
-    if (agent.time_until_next_try_to_save.is_zero())
+    if (m_on_left_to_next_run)
+        agent.time_until_next_try_to_save = time_between_tries_to_save_while_quitting;
+    else if (agent.time_until_next_try_to_save.is_zero())
         agent.time_until_next_try_to_save = time_without_awake_owners_before_saving;
     else
         agent.time_until_next_try_to_save = min(agent.time_until_next_try_to_save + agent.time_until_next_try_to_save, longest_time_between_tries_to_save);
@@ -1180,8 +1187,11 @@ void WorkerAgentManager::save_shared_worker(WorkerAgent& agent)
     if (!inside_settings || agent.pending_start.has_value() || agent.is_loading_its_state)
         return save_in_a_while(agent);
     auto limits = store->limits();
-    if (has_what_no_file_has(agent) || !limits.has_value())
-        return save_in_a_while(agent);
+    if (has_what_no_file_has(agent) || !limits.has_value()) {
+        save_in_a_while(agent);
+        // NB: Others can have waited for it.
+        return have_workers_at_rest_go_away();
+    }
     auto file = store->create_file();
     if (file.is_error()) {
         warnln("Unable to make a file for a shared worker: {}", file.error());
@@ -1247,6 +1257,15 @@ void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgen
     // NB: The worker ran on since it was asked for its file.
     if (has_what_no_file_has(*agent))
         return have_it_go_on("it has a lock or a blob URL"sv, result.outside_ports);
+    Vector<String> storage_keys;
+    auto add_storage_key_of = [&](WebWorkerClient const& worker) {
+        if (auto const* settings = worker.inside_settings())
+            append_storage_key_shared_with_others(storage_keys, *settings);
+    };
+    add_storage_key_of(agent->client);
+    agent->client->for_each_dedicated_worker([&](WebWorkerClient const& worker) { add_storage_key_of(worker); });
+    if (any_of(result.broadcast_channels, [&](auto const& channel) { return !storage_keys.contains_slow(channel.storage_key); }))
+        return have_it_go_on("it names a channel of a site that it is not of"sv, result.outside_ports);
     auto missed_a_message = any_of(result.broadcast_channels, [&](auto const& channel) { return contains_thing_of_site(being_saved.channels_with_messages, channel.storage_key, channel.name); });
     if (missed_a_message)
         return have_it_go_on("somebody sent it a message meanwhile"sv, result.outside_ports);
@@ -1276,12 +1295,23 @@ void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgen
         return have_it_go_on("NoRoomForItsFile"sv, result.outside_ports);
 
     auto key = agent->shared_worker_key;
+    auto storage_key = key.storage_key.to_string();
+    auto url_of_origin = URL::Parser::basic_parse(storage_key);
+    // NB: A later run makes the key from its text.
+    auto may_outlive_the_run = url_of_origin.has_value() && Web::StorageAPI::StorageKey { url_of_origin->origin() } == key.storage_key;
+    for (auto const& header : result.environment->response_headers) {
+        if (header.name.equals_ignoring_ascii_case("Cache-Control"sv) && HTTP::contains_cache_control_directive(header.value, "no-store"sv))
+            may_outlive_the_run = false;
+    }
+    auto had_session_cookies = url_of_origin.has_value() && session->cookie_jar->has_session_cookies_of_site(*url_of_origin);
     SavedSharedWorker saved {
         .file = being_saved.file,
         .file_size = file_size,
         .environment = result.environment.release_value(),
         .open_broadcast_channels = {},
         .open_databases = move(open_databases),
+        .had_session_cookies = had_session_cookies,
+        .storage_key = move(storage_key),
         .url = key.url,
         .name = key.name,
         .top_level_site = key.top_level_site,
@@ -1294,31 +1324,191 @@ void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgen
     for (auto& channel : result.broadcast_channels)
         saved.open_broadcast_channels.append({ move(channel.storage_key), move(channel.name) });
     auto worker = adopt_ref(*new WorkerThatIsAway(key, move(saved)));
+    worker->may_outlive_the_run = may_outlive_the_run;
     auto ports_or_error = ParkedPorts::create(move(result.outside_ports), [this, worker = worker.ptr()] {
         forget_worker_that_is_away(*worker, "too much waits for it"sv);
     });
     if (ports_or_error.is_error())
         return give_it_up(ports_or_error.error());
-    auto ports = ports_or_error.release_value();
-    auto give_back_ports_and_have_it_go_on = [&](StringView why) {
-        auto given_back = ports->take();
-        if (given_back.is_error())
-            return give_it_up(given_back.error());
-        have_it_go_on(why, given_back.value());
-    };
-    if (ports->have_too_much())
-        return give_back_ports_and_have_it_go_on("too much waits for it"sv);
-    if (!ports->have_all_other_ends())
-        return give_back_ports_and_have_it_go_on("a port of it leads to somebody who is not away"sv);
-    if (auto result = ports->let_go_of_transports(); result.is_error())
-        return give_it_up(result.error());
+    worker->ports = ports_or_error.release_value();
+    agent->worker_in_file = move(worker);
+    agent->answer_once_all_are_at_rest = being_saved.answer.release_value();
+    have_workers_at_rest_go_away();
+}
 
-    worker->owners = move(agent->owners_that_are_away);
-    worker->ports = move(ports);
-    m_shared_workers_that_are_away.append(worker);
-    remove_agent(agent_id, AgentRemovalCause::AgentTerminated);
-    dbgln("Saved the shared worker {}", worker->key.url);
-    (*being_saved.answer)(false, {});
+// NB: When the browser quits, one worker can have a channel to another one that the next run gets as well, and two can have
+//     one to each other. So all of them stand still before the first one goes away.
+void WorkerAgentManager::have_workers_at_rest_go_away()
+{
+    auto have_it_go_on = [&](WorkerAgent& agent, StringView why) {
+        auto worker = agent.worker_in_file.release_nonnull();
+        auto answer = agent.answer_once_all_are_at_rest.release_value();
+        remove_file_of(*worker);
+        auto ports = worker->ports->take();
+        if (ports.is_error()) {
+            // NB: The worker can't go on without its ports.
+            warnln("Unable to give the ports of the shared worker {} back: {}", worker->key.url, ports.error());
+            answer(false, {});
+            return forget_pages_that_are_away(agent, "the ports of its shared worker are lost"sv);
+        }
+        dbgln("The shared worker {} is not saved: {}", worker->key.url, why);
+        save_in_a_while(agent);
+        answer(true, ports.value());
+    };
+    // NB: The end of a worker that has to go on can be that of others, after which each agent is at another place.
+    auto for_each_agent_at_rest = [&](auto steps) {
+        Vector<Web::HTML::WorkerAgentId> agent_ids;
+        for (auto const& entry : m_agents) {
+            if (entry.value.answer_once_all_are_at_rest.has_value())
+                agent_ids.append(entry.key);
+        }
+        for (auto agent_id : agent_ids) {
+            if (auto entry = m_agents.find(agent_id); entry != m_agents.end())
+                steps(entry->value);
+        }
+    };
+
+    for_each_agent_at_rest([&](WorkerAgent& agent) {
+        if (agent.closing || agent.worker_in_file->missed_something)
+            have_it_go_on(agent, "something happened meanwhile"sv);
+        else if (agent.worker_in_file->ports->have_too_much())
+            have_it_go_on(agent, "too much waits for it"sv);
+    });
+    if (m_on_left_to_next_run && any_of(m_agents, [&](auto const& entry) { return is_still_to_come_to_rest(entry.value); }))
+        return;
+
+    if (m_on_left_to_next_run) {
+        for_each_agent_at_rest([&](WorkerAgent& agent) { agent.worker_in_file->ports->close_channels_to_awake_ends(); });
+    }
+    for_each_agent_at_rest([&](WorkerAgent& agent) {
+        if (!agent.worker_in_file->ports->have_all_other_ends())
+            have_it_go_on(agent, "a port of it leads to somebody who is not away"sv);
+    });
+    Vector<NonnullRefPtr<WorkerThatIsAway>> workers;
+    for_each_agent_at_rest([&](WorkerAgent& agent) {
+        auto worker = agent.worker_in_file.release_nonnull();
+        auto answer = agent.answer_once_all_are_at_rest.release_value();
+        if (auto result = worker->ports->let_go_of_transports(); result.is_error()) {
+            warnln("Unable to keep the ports of the shared worker {}: {}", worker->key.url, result.error());
+            remove_file_of(*worker);
+            answer(false, {});
+            return forget_pages_that_are_away(agent, "the ports of its shared worker are lost"sv);
+        }
+        worker->owners = move(agent.owners_that_are_away);
+        m_shared_workers_that_are_away.append(worker);
+        workers.append(worker);
+        remove_agent(agent.id, AgentRemovalCause::AgentTerminated);
+        answer(false, {});
+    });
+    for (auto const& worker : workers) {
+        keep_for_later_runs(*worker);
+        dbgln("Saved the shared worker {}", worker->key.url);
+    }
+
+    if (!m_on_left_to_next_run)
+        return;
+    // NB: The process of an owner can still have had an end of a port when the worker was put back.
+    for (auto const& worker : m_shared_workers_that_are_away) {
+        if (!worker->has_record)
+            keep_for_later_runs(*worker);
+    }
+    m_timer_to_leave_without_the_rest = nullptr;
+    m_on_left_to_next_run = nullptr;
+}
+
+bool WorkerAgentManager::is_still_to_come_to_rest(WorkerAgent const& agent) const
+{
+    return !agent.closing && may_go_away(agent) && !agent.answer_once_all_are_at_rest.has_value() && !has_what_no_file_has(agent);
+}
+
+// NB: The browser process can end before all of these are on the disk. A page whose worker has no record is not used then,
+//     and neither is a worker without a page.
+void WorkerAgentManager::keep_for_later_runs(WorkerThatIsAway& worker)
+{
+    worker.has_record = false;
+    auto ports = worker.ports->to_store();
+    if (!worker.may_outlive_the_run || !ports.has_value())
+        return;
+    auto& store = *Application::the().saved_page_store();
+    Vector<ByteString> names_of_pages;
+    for (auto const& page : worker.owners) {
+        if (auto names_of_files = files_of_all_shared_workers_of(page); names_of_files.has_value())
+            PageKeeper::shared_workers_are_away(page, names_of_files.release_value());
+        if (store.may_outlive_the_run(page))
+            names_of_pages.append(page->name);
+    }
+    if (!names_of_pages.is_empty())
+        worker.has_record = store.keep_shared_worker(worker.saved, names_of_pages, *ports);
+}
+
+// Empty if no later run has all of them.
+Optional<Vector<ByteString>> WorkerAgentManager::files_of_all_shared_workers_of(SavedPage const& page) const
+{
+    auto is_page = [&](auto const& away) { return away.ptr() == &page; };
+    if (any_of(m_agents, [&](auto const& entry) { return any_of(entry.value.owners_that_are_away, is_page); }))
+        return {};
+    Vector<ByteString> names;
+    for (auto const& worker : m_shared_workers_that_are_away) {
+        if (!any_of(worker->owners, is_page))
+            continue;
+        if (!worker->may_outlive_the_run)
+            return {};
+        names.append(worker->saved.file.name);
+    }
+    return names;
+}
+
+void WorkerAgentManager::take_shared_workers_of_earlier_runs(SavedPageStore& store, BrowsingSession& session)
+{
+    for (auto& earlier : store.take_shared_workers_of_earlier_runs()) {
+        auto url_of_origin = URL::Parser::basic_parse(earlier.worker.storage_key);
+        // NB: Its pages find out that it is not there.
+        if (!url_of_origin.has_value() || earlier.owners.is_empty()) {
+            store.remove_file(earlier.worker.file.name);
+            continue;
+        }
+        SharedWorkerKey key {
+            .session_id = session.id(),
+            .storage_key = { url_of_origin->origin() },
+            .url = earlier.worker.url,
+            .name = earlier.worker.name,
+            .top_level_site = earlier.worker.top_level_site,
+            .has_cross_site_ancestor = earlier.worker.has_cross_site_ancestor,
+        };
+        auto worker = adopt_ref(*new WorkerThatIsAway(move(key), move(earlier.worker)));
+        worker->owners = move(earlier.owners);
+        worker->ports = move(earlier.ports);
+        worker->may_outlive_the_run = true;
+        m_shared_workers_that_are_away.append(move(worker));
+    }
+}
+
+void WorkerAgentManager::forget_shared_workers_with_session_cookies()
+{
+    auto workers = m_shared_workers_that_are_away;
+    for (auto const& worker : workers) {
+        if (worker->saved.had_session_cookies)
+            forget_worker_that_is_away(worker, "its session cookies are gone"sv);
+    }
+}
+
+void WorkerAgentManager::leave_shared_workers_to_next_run(AK::Duration time_left, Function<void()> on_done)
+{
+    m_on_left_to_next_run = move(on_done);
+    // NB: One that always has something to do must not keep the others from being left.
+    m_timer_to_leave_without_the_rest = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(max<i64>(time_left.to_milliseconds(), 0) / 2), [this] {
+        for (auto& entry : m_agents)
+            entry.value.is_too_late_for_next_run = is_still_to_come_to_rest(entry.value);
+        // NB: The timer outlives its own handler.
+        Core::deferred_invoke([timer = m_timer_to_leave_without_the_rest] { });
+        have_workers_at_rest_go_away();
+    });
+    m_timer_to_leave_without_the_rest->start();
+    for (auto& entry : m_agents) {
+        entry.value.timer_to_save = nullptr;
+        save_in_a_while(entry.value);
+    }
+    have_workers_at_rest_go_away();
 }
 
 RefPtr<WorkerAgentManager::WorkerThatIsAway> WorkerAgentManager::find_worker_that_is_away(SharedWorkerKey const& key)
@@ -1334,7 +1524,8 @@ void WorkerAgentManager::forget_worker_that_is_away(WorkerThatIsAway const& work
     if (!m_shared_workers_that_are_away.remove_first_matching([&](auto const& other) { return other.ptr() == &worker; }))
         return;
     dbgln("The saved shared worker {} is gone: {}", worker.key.url, why);
-    Application::the().saved_page_store()->remove_file(worker.saved.file.name);
+    if (auto* store = Application::the().saved_page_store())
+        store->remove_file(worker.saved.file.name);
     auto pages = worker.owners;
     for (auto const& page : pages)
         PageKeeper::forget_page_that_is_away(page, "its shared worker is gone"sv);
@@ -1344,6 +1535,8 @@ ErrorOr<Web::SavedWorkerToLoad> WorkerAgentManager::bring_back(WorkerThatIsAway&
 {
     auto& store = *Application::the().saved_page_store();
     auto file = TRY(store.open_file(worker.saved.file.name));
+    for (auto const& page : worker.owners)
+        PageKeeper::shared_worker_goes_on(page);
     return Web::SavedWorkerToLoad {
         .file = move(file),
         .key = worker.saved.file.key,
@@ -1411,6 +1604,7 @@ bool WorkerAgentManager::put_back_worker_whose_process_ended(WorkerAgent& agent)
         remove_file_of(*worker);
     } else {
         m_shared_workers_that_are_away.append(*worker);
+        keep_for_later_runs(*worker);
     }
 
     // NB: The connection of the worker can still be tearing down.
@@ -1895,6 +2089,12 @@ void WorkerAgentManager::remove_agent(Web::HTML::WorkerAgentId agent_id, AgentRe
         Application::the().saved_page_store()->remove_file(agent.being_saved->file.name);
     if (agent.worker_in_file)
         remove_file_of(*agent.worker_in_file);
+    if (m_on_left_to_next_run) {
+        // NB: Others can have waited for it.
+        Core::deferred_invoke([this] {
+            have_workers_at_rest_go_away();
+        });
+    }
 
     // NB: The extended lifetime timer may be what is removing the agent, so it outlives its own handler.
     if (agent.extended_lifetime_timer)

@@ -11,6 +11,7 @@
 //! | `NAME.page` | a page, sealed with a key that is in its record |
 //! | `NAME.record` | the record of the page. It appears whole, by a rename, once the page is on the disk |
 //! | `NAME.returning` | the same record while the page is on its way back. If the browser ends meanwhile, the page may be why, so it is not tried again |
+//! | `NAME.worker` | the record of a shared worker, whose own file is a `NAME.page` as well |
 //!
 //! There is no index: a start reads every record. A name is never used twice.
 
@@ -23,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use libcrypto_rust::{ShaHashKind, hkdf_derive_key};
 use libsnapshot_rust::container::{self, Header};
 
-use super::record::PageRecord;
+use super::record::{PageRecord, Record, WorkerRecord};
 
 /// Older pages come from tabs that nobody missed, and the sites that they belong to have moved on.
 const MAXIMUM_AGE_IN_SECONDS: u64 = 60 * 24 * 60 * 60;
@@ -37,12 +38,38 @@ pub struct Build {
     pub committed_at: u64,
 }
 
-/// A page that an earlier run left.
+/// What an earlier run left.
 #[derive(Debug, PartialEq, Eq)]
-pub struct StoredPage {
+pub struct Stored<T> {
     pub name: String,
     pub saved_at: u64,
-    pub record: PageRecord,
+    pub record: T,
+}
+
+pub type StoredPage = Stored<PageRecord>;
+pub type StoredWorker = Stored<WorkerRecord>;
+
+/// A record that says how large the file is that belongs to it.
+pub trait RecordOfFile: Record {
+    const EXTENSION: &'static str;
+
+    fn file_size(&self) -> u64;
+}
+
+impl RecordOfFile for PageRecord {
+    const EXTENSION: &'static str = "record";
+
+    fn file_size(&self) -> u64 {
+        self.page_file_size
+    }
+}
+
+impl RecordOfFile for WorkerRecord {
+    const EXTENSION: &'static str = "worker";
+
+    fn file_size(&self) -> u64 {
+        self.file_size
+    }
 }
 
 pub struct Store {
@@ -50,7 +77,7 @@ pub struct Store {
     build: Build,
     /// What the keys of records are derived from. It is of the profile, and in a file that only its owner may read.
     secret: [u8; SECRET_SIZE],
-    /// The pages that have a record.
+    /// The pages and the workers that have a record.
     kept: HashSet<String>,
 }
 
@@ -124,7 +151,7 @@ fn is_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The record of a page that is yet to be written, for which any thread will do.
+/// A record that is yet to be written, for which any thread will do.
 pub struct UnwrittenRecord {
     path: PathBuf,
     key: [u8; 32],
@@ -149,7 +176,11 @@ fn failed(error: &container::Error) -> io::Error {
 impl Store {
     /// Opens the directory for the browser that has the profile for itself. What is in there and can't be used goes: files
     /// without their counterpart, pages of another build, old ones, and what a run that ended in the middle left.
-    pub fn open(directory: &Path, secret: &Path, build: Build) -> io::Result<(Self, Vec<StoredPage>)> {
+    pub fn open(
+        directory: &Path,
+        secret: &Path,
+        build: Build,
+    ) -> io::Result<(Self, Vec<StoredPage>, Vec<StoredWorker>)> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -162,17 +193,9 @@ impl Store {
             secret: secret_of_profile(secret)?,
             kept: HashSet::new(),
         };
-        let mut pages = Vec::new();
-        for name in store.names_with("record")? {
-            match store.read_record(&name) {
-                Ok(page) => pages.push(page),
-                Err(why) => ak::dbgln!("A saved page of an earlier run is not used: {why}"),
-            }
-        }
-        for page in &pages {
-            store.kept.insert(page.name.clone());
-        }
-        for extension in ["record", "returning", "page", "partial"] {
+        let mut pages = store.read_records::<PageRecord>()?;
+        let mut workers = store.read_records::<WorkerRecord>()?;
+        for extension in ["record", "returning", "worker", "page", "partial"] {
             for name in store.names_with(extension)? {
                 if !store.kept.contains(&name) || matches!(extension, "returning" | "partial") {
                     remove_file(&store.path(&name, extension))?;
@@ -182,14 +205,42 @@ impl Store {
         // NB: Two pages of one tab mean that the browser ended between writing the newer one and removing the older.
         pages.sort_by_key(|page| core::cmp::Reverse(page.saved_at));
         let mut tabs = HashSet::new();
-        pages.retain(|page| {
-            let is_newest = tabs.insert(page.record.tab);
-            if !is_newest {
-                store.remove(&page.name);
-            }
-            is_newest
+        store.retain(&mut pages, |page| tabs.insert(page.record.tab));
+
+        let names: HashSet<_> = workers.iter().map(|worker| worker.name.clone().into_bytes()).collect();
+        store.retain(&mut pages, |page| {
+            page.record.shared_workers.iter().all(|name| names.contains(&name.0))
         });
-        Ok((store, pages))
+        let names: HashSet<_> = pages.iter().map(|page| page.name.clone().into_bytes()).collect();
+        for worker in &mut workers {
+            worker.record.owners.retain(|name| names.contains(&name.0));
+        }
+        store.retain(&mut workers, |worker| !worker.record.owners.is_empty());
+        Ok((store, pages, workers))
+    }
+
+    fn retain<T>(&mut self, all: &mut Vec<Stored<T>>, mut is_used: impl FnMut(&Stored<T>) -> bool) {
+        all.retain(|one| {
+            let is_used = is_used(one);
+            if !is_used {
+                self.remove(&one.name);
+            }
+            is_used
+        });
+    }
+
+    fn read_records<T: RecordOfFile>(&mut self) -> io::Result<Vec<Stored<T>>> {
+        let mut all = Vec::new();
+        for name in self.names_with(T::EXTENSION)? {
+            match self.read_record::<T>(&name) {
+                Ok(one) => {
+                    self.kept.insert(name);
+                    all.push(one);
+                }
+                Err(why) => ak::dbgln!("A saved page of an earlier run is not used: {why}"),
+            }
+        }
+        Ok(all)
     }
 
     fn path(&self, name: &str, extension: &str) -> PathBuf {
@@ -224,8 +275,8 @@ impl Store {
         .ok_or_else(|| io::Error::other("no key for the record"))
     }
 
-    fn read_record(&self, name: &str) -> Result<StoredPage, String> {
-        let mut file = File::open(self.path(name, "record")).map_err(|error| error.to_string())?;
+    fn read_record<T: RecordOfFile>(&self, name: &str) -> Result<Stored<T>, String> {
+        let mut file = File::open(self.path(name, T::EXTENSION)).map_err(|error| error.to_string())?;
         let key = self.key_of_record(name).map_err(|error| error.to_string())?;
         let mut body = Vec::new();
         let header = container::read(&mut file, &key, |chunk| {
@@ -240,20 +291,20 @@ impl Store {
         if now().saturating_sub(header.saved_at) > MAXIMUM_AGE_IN_SECONDS {
             return Err("it is too old".to_string());
         }
-        let record = PageRecord::from_body(&body)?;
+        let record = T::from_body(&body)?;
         let size = std::fs::metadata(self.path(name, "page")).map(|page| page.len());
-        if size.ok() != Some(record.page_file_size) {
+        if size.ok() != Some(record.file_size()) {
             return Err("its file is not the one that was written".to_string());
         }
-        Ok(StoredPage {
+        Ok(Stored {
             name: name.to_string(),
             saved_at: header.saved_at,
             record,
         })
     }
 
-    /// Makes the record of a page whose file is on the disk. Once it is written, the page lasts beyond this run.
-    pub fn record_of(&self, name: &str, record: &PageRecord) -> io::Result<UnwrittenRecord> {
+    /// Makes the record of a page or a worker whose file is on the disk. Once it is written, that lasts beyond this run.
+    pub fn record_of<T: RecordOfFile>(&self, name: &str, record: &T) -> io::Result<UnwrittenRecord> {
         let body = record.to_body().map_err(io::Error::other)?;
         let header = Header {
             release: self.build.release.clone(),
@@ -263,7 +314,7 @@ impl Store {
             unpacked_size: body.len() as u64,
         };
         Ok(UnwrittenRecord {
-            path: self.path(name, "record"),
+            path: self.path(name, T::EXTENSION),
             key: self.key_of_record(name)?,
             header,
             body,
@@ -293,7 +344,7 @@ impl Store {
     pub fn remove(&mut self, name: &str) {
         self.kept.remove(name);
         // NB: The record goes first, as a page without one is nothing.
-        for extension in ["record", "returning", "page"] {
+        for extension in ["record", "returning", "worker", "page"] {
             if let Err(error) = remove_file(&self.path(name, extension)) {
                 ak::dbgln!("Unable to remove a saved page: {error}");
             }

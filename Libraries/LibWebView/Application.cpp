@@ -3147,6 +3147,8 @@ ErrorOr<void> Application::launch_services()
             warnln("Unable to save the pages of unloaded tabs, so they are loaded again: {}", store.error());
         else
             m_saved_page_store = store.release_value();
+        if (m_saved_page_store)
+            WorkerAgentManager::the().take_shared_workers_of_earlier_runs(*m_saved_page_store, *m_default_session);
     } else if (auto directory = LexicalPath::join(profile().paths().cache, "SavedPages"sv).string(); !might_share_profile && FileSystem::exists(directory)) {
         if (auto result = FileSystem::remove(directory, FileSystem::RecursionMode::Allowed); result.is_error())
             warnln("Unable to remove the saved pages of earlier runs: {}", result.error());
@@ -4653,6 +4655,7 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
         }
 
         Function<void()> on_done;
+        MonotonicTime deadline { MonotonicTime::now() + time_to_leave_pages };
         RefPtr<Core::Timer> timer;
     };
     auto leaving = adopt_ref(*new Leaving);
@@ -4673,6 +4676,19 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
     leaving->timer = Core::Timer::create_single_shot(time_to_leave_pages, [leaving = leaving.ptr()] { leaving->finish(); });
     leaving->timer->start();
 
+    // NB: A shared worker can only be saved once all of its pages are away.
+    struct SharedWorkersAreNext : public RefCounted<SharedWorkersAreNext> {
+        ~SharedWorkersAreNext()
+        {
+            if (leaving->on_done)
+                WorkerAgentManager::the().leave_shared_workers_to_next_run(leaving->deadline - MonotonicTime::now(), [leaving = move(leaving)] { });
+        }
+
+        RefPtr<Leaving> leaving;
+    };
+    auto shared_workers_are_next = adopt_ref(*new SharedWorkersAreNext);
+    shared_workers_are_next->leaving = leaving;
+
     Vector<ViewImplementation&> views;
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         views.append(view);
@@ -4684,7 +4700,7 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
             view.page_keeper().forget_page("the next run does not have the tab"sv);
             continue;
         }
-        view.leave_page_to_next_run([leaving] { });
+        view.leave_page_to_next_run([shared_workers_are_next] { });
     }
 }
 

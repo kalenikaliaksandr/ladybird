@@ -6207,13 +6207,16 @@ void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
     if (m_page_keeper->take_back_returning_page() || !m_page_keeper->later_run_may_have_page())
         return on_done();
     m_is_being_left_to_next_run = true;
-    // NB: The page would hear that it is closed otherwise, and change what it shares with others.
-    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](PageKeeper::SavingOutcome outcome, StringView) {
-        if (outcome == PageKeeper::SavingOutcome::IsSaved)
-            discard_document();
-        else
-            m_page_keeper->let_page_go_on();
-        on_done();
+    // NB: A page that woke its shared worker has no file any more that is right.
+    m_page_keeper->run_once_page_is_back([this, on_done = move(on_done)]() mutable {
+        // NB: The page would hear that it is closed otherwise, and change what it shares with others.
+        m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](PageKeeper::SavingOutcome outcome, StringView) {
+            if (outcome == PageKeeper::SavingOutcome::IsSaved)
+                discard_document();
+            else
+                m_page_keeper->let_page_go_on();
+            on_done();
+        });
     });
 }
 

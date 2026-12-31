@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
 #include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
@@ -21,6 +22,15 @@
 
 namespace WebView {
 
+// A port of a page or a shared worker that is away together with whoever has the other end.
+struct StoredPort {
+    // What the file calls it.
+    u64 number { 0 };
+    // What it has in common with the port at the other end, or 0 if that is gone.
+    u64 link { 0 };
+    Vector<ByteBuffer> messages;
+};
+
 // The ports of a page or a shared worker that is away, or stands still until it is. What the other ends send meanwhile waits
 // here, as it would there. A channel both ends of which are here needs nothing but what waits, and gets a new transport once
 // one of them is taken.
@@ -35,13 +45,23 @@ public:
     static ErrorOr<NonnullOwnPtr<ParkedPorts>> create(Vector<Web::OutsidePort>, Function<void()> on_too_much);
     ~ParkedPorts();
 
+    // What an earlier run left. The other ends are in other pages and workers that it left, or gone.
+    static NonnullOwnPtr<ParkedPorts> create(Vector<StoredPort> const&);
+    // Empty if a later run could not go on with them, since one leads to somebody who is not away or has a message with
+    // something that no file can have.
+    Optional<Vector<StoredPort>> to_store() const;
+
+    void set_on_too_much(Function<void()> on_too_much) { m_on_too_much = move(on_too_much); }
     bool have_too_much() const { return m_has_too_much; }
+
     Vector<u64> numbers() const;
     // Gives them to the page again, with everything that came.
     ErrorOr<Vector<Web::OutsidePort>> take();
 
     // Whether every port whose other end is not gone has that parked as well.
     bool have_all_other_ends();
+    // Closes the channels to the others, which go away for good.
+    void close_channels_to_awake_ends();
     // Does without the transports to the other ends, once all of them are parked. Fails halfway only if the system does.
     ErrorOr<void> let_go_of_transports();
 

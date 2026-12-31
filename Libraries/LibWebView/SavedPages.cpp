@@ -17,6 +17,7 @@
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibIPC/Connection.h>
 #include <LibThreading/ThreadPool.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
@@ -27,6 +28,7 @@
 #include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StringFFI.h>
+#include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
 
@@ -241,77 +243,222 @@ static Vector<FFI::FfiOfSite> lend_things_of_sites(ReadonlySpan<SavedPage::OfSit
     return lent;
 }
 
+static Vector<HTTP::Header> headers_from_ffi(FFI::FfiResponseHeader const* headers, size_t count)
+{
+    Vector<HTTP::Header> result;
+    for (auto const& header : ReadonlySpan<FFI::FfiResponseHeader> { headers, count })
+        result.append({ string_view(header.name), string_view(header.value) });
+    return result;
+}
+
+static Vector<FFI::FfiResponseHeader> headers_to_ffi(Vector<HTTP::Header> const& headers)
+{
+    Vector<FFI::FfiResponseHeader> result;
+    for (auto const& header : headers)
+        result.append({ ffi_bytes(header.name), ffi_bytes(header.value) });
+    return result;
+}
+
+static NonnullOwnPtr<ParkedPorts> ports_from_ffi(FFI::FfiStoredPort const* ports, size_t count)
+{
+    Vector<StoredPort> stored_ports;
+    for (auto const& port : ReadonlySpan<FFI::FfiStoredPort> { ports, count }) {
+        StoredPort stored_port { .number = port.number, .link = port.link, .messages = {} };
+        for (auto message : ReadonlySpan<FFI::FfiBytes> { port.messages, port.message_count })
+            stored_port.messages.append(MUST(ByteBuffer::copy(message.data, message.length)));
+        stored_ports.append(move(stored_port));
+    }
+    return ParkedPorts::create(stored_ports);
+}
+
+// Lends the bytes of the ports that it is made from.
+class FFIPorts {
+public:
+    explicit FFIPorts(ReadonlySpan<StoredPort> ports)
+    {
+        for (auto const& port : ports) {
+            Vector<FFI::FfiBytes> messages;
+            for (auto const& message : port.messages)
+                messages.append({ message.data(), message.size() });
+            m_ports.append({ .number = port.number, .link = port.link, .messages = messages.data(), .message_count = messages.size() });
+            m_messages.append(move(messages));
+        }
+        for (size_t i = 0; i < m_ports.size(); ++i)
+            m_ports[i].messages = m_messages[i].data();
+    }
+
+    FFI::FfiStoredPort const* data() const { return m_ports.data(); }
+    size_t size() const { return m_ports.size(); }
+
+private:
+    Vector<FFI::FfiStoredPort> m_ports;
+    Vector<Vector<FFI::FfiBytes>> m_messages;
+};
+
+static Vector<FFI::FfiBytes> all_ffi_bytes(ReadonlySpan<ByteString> strings)
+{
+    Vector<FFI::FfiBytes> bytes;
+    for (auto const& string : strings)
+        bytes.append(ffi_bytes(string));
+    return bytes;
+}
+
+static StringView name_of(Web::HTML::RequestCredentials credentials)
+{
+    switch (credentials) {
+    case Web::HTML::RequestCredentials::Omit:
+        return "omit"sv;
+    case Web::HTML::RequestCredentials::SameOrigin:
+        return "same-origin"sv;
+    case Web::HTML::RequestCredentials::Include:
+        return "include"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static Optional<Web::HTML::RequestCredentials> credentials_from(StringView name)
+{
+    for (auto credentials : { Web::HTML::RequestCredentials::Omit, Web::HTML::RequestCredentials::SameOrigin, Web::HTML::RequestCredentials::Include }) {
+        if (name_of(credentials) == name)
+            return credentials;
+    }
+    return {};
+}
+
+struct LeftByEarlierRuns {
+    HashMap<i64, NonnullRefPtr<SavedPage>> pages;
+    Vector<SavedPageStore::SharedWorkerOfEarlierRun> shared_workers;
+};
+
+static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 saved_at, FFI::FfiPageRecord const* record)
+{
+    auto page = adopt_ref(*new SavedPage);
+    if (record->page_key.length != page->key.size())
+        return;
+    page->name = string_view(name);
+    ReadonlyBytes { record->page_key.data, record->page_key.length }.copy_to(page->key.span());
+    page->may_outlive_the_run = true;
+    page->has_record = true;
+    page->file_size = record->page_file_size;
+    page->saved_at = UnixDateTime::from_seconds_since_epoch(static_cast<i64>(saved_at));
+    page->session_tab_id = record->tab;
+    page->history_entry_id = *record->history_entry;
+    page->response_status = record->response_status;
+    page->response_headers = headers_from_ffi(record->response_headers, record->response_header_count);
+    page->environment_id = Web::HTML::EnvironmentId::from_string(MUST(String::from_utf8(string_view(record->environment_id))));
+    page->is_controlled_by_service_worker = record->is_controlled_by_service_worker;
+    page->had_session_cookies = record->had_session_cookies;
+    auto url = URL::Parser::basic_parse(string_view(record->url));
+    if (!url.has_value())
+        return;
+    page->url = url.release_value();
+    auto creation_url = URL::Parser::basic_parse(string_view(record->creation_url));
+    if (!creation_url.has_value() || !creation_url->origin().is_same_origin(page->url.origin()))
+        return;
+    page->creation_url = creation_url.release_value();
+    page->storage_key = MUST(String::from_utf8(string_view(record->storage_key)));
+    page->shared_data = SharedDataState {
+        .indexed_db = MUST(String::from_utf8(string_view(record->indexed_db))),
+        .local_storage = MUST(String::from_utf8(string_view(record->local_storage))),
+    };
+    for (auto const& item : ReadonlySpan<FFI::FfiSessionStorageItem> { record->session_storage, record->session_storage_count })
+        page->session_storage.append({ *item.key, *item.value });
+    for (auto const& lent : ReadonlySpan<FFI::FfiEntryOfFrame> { record->entries_of_frames, record->entry_of_frame_count }) {
+        auto entry = entry_of_frame(lent);
+        if (entry.is_error()) {
+            dbgln("A saved page of an earlier run is not used: {}", entry.error());
+            return;
+        }
+        page->entries_of_frames.append(entry.release_value());
+    }
+    for (auto storage_key : ReadonlySpan<FFI::FfiBytes> { record->observed_local_storage, record->observed_local_storage_count })
+        page->observed_local_storage.append(MUST(String::from_utf8(string_view(storage_key))));
+    for (auto url : ReadonlySpan<FFI::FfiBytes> { record->usable_blob_urls, record->usable_blob_url_count })
+        page->usable_blob_urls.append(Utf16String::from_utf8(string_view(url)));
+    page->observes_cookies = record->observes_cookies;
+    page->open_broadcast_channels = things_of_sites({ record->open_broadcast_channels, record->open_broadcast_channel_count });
+    page->open_broadcast_channels_of_workers = things_of_sites({ record->open_broadcast_channels_of_workers, record->open_broadcast_channel_of_workers_count });
+    page->open_databases = things_of_sites({ record->open_databases, record->open_database_count });
+    for (auto const& lent : ReadonlySpan<FFI::FfiMissedEvent> { record->missed_events, record->missed_event_count }) {
+        auto event = missed_event(lent);
+        if (event.is_error()) {
+            dbgln("A saved page of an earlier run is not used: {}", event.error());
+            return;
+        }
+        page->events.add(event.release_value());
+    }
+    page->was_visible = record->was_visible;
+    page->had_system_focus = record->had_system_focus;
+    page->had_user_edits = record->had_user_edits;
+    for (auto shared_worker : ReadonlySpan<FFI::FfiBytes> { record->shared_workers, record->shared_worker_count })
+        page->shared_workers.append(string_view(shared_worker));
+    page->ports_of_earlier_run = ports_from_ffi(record->ports, record->port_count);
+    static_cast<LeftByEarlierRuns*>(context)->pages.set(record->tab, move(page));
+}
+
+static void take_shared_worker_of_earlier_run(void* context, FFI::FfiBytes name, FFI::FfiWorkerRecord const* record)
+{
+    auto& left = *static_cast<LeftByEarlierRuns*>(context);
+    auto url = URL::Parser::basic_parse(string_view(record->url));
+    auto response_url = URL::Parser::basic_parse(string_view(record->response_url));
+    auto credentials = credentials_from(string_view(record->credentials));
+    SavedFile file { .name = string_view(name), .key = {} };
+    // NB: Its pages find out that it is not there.
+    if (!url.has_value() || !response_url.has_value() || !credentials.has_value() || record->key.length != file.key.size())
+        return;
+    ReadonlyBytes { record->key.data, record->key.length }.copy_to(file.key.span());
+
+    Vector<NonnullRefPtr<SavedPage const>> owners;
+    for (auto owner : ReadonlySpan<FFI::FfiBytes> { record->owners, record->owner_count }) {
+        for (auto const& [tab, page] : left.pages) {
+            if (page->name == string_view(owner))
+                owners.append(page);
+        }
+    }
+    left.shared_workers.append({
+        .worker = {
+            .file = move(file),
+            .file_size = record->file_size,
+            .environment = {
+                .url = response_url.release_value(),
+                .response_status = record->response_status,
+                .response_headers = headers_from_ffi(record->response_headers, record->response_header_count),
+                .time_origin = record->time_origin,
+            },
+            .open_broadcast_channels = things_of_sites({ record->open_broadcast_channels, record->open_broadcast_channel_count }),
+            .open_databases = things_of_sites({ record->open_databases, record->open_database_count }),
+            .had_session_cookies = record->had_session_cookies,
+            .storage_key = MUST(String::from_utf8(string_view(record->storage_key))),
+            .url = url.release_value(),
+            .name = *record->name,
+            .top_level_site = record->top_level_site ? Optional<Utf16String> { *record->top_level_site } : Optional<Utf16String> {},
+            .has_cross_site_ancestor = record->has_cross_site_ancestor,
+            .type = record->is_module ? Web::HTML::WorkerType::Module : Web::HTML::WorkerType::Classic,
+            .credentials = *credentials,
+            .extended_lifetime = record->extended_lifetime,
+            .is_secure_context = record->is_secure_context,
+        },
+        .owners = move(owners),
+        .ports = ports_from_ffi(record->ports, record->port_count),
+    });
+}
+
 ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory, ByteString const& path_of_secret)
 {
-    HashMap<i64, NonnullRefPtr<SavedPage>> pages;
+    LeftByEarlierRuns left;
     auto const& build = SavedPageStore::build();
-    auto* store = FFI::saved_pages_open(ffi_bytes(directory), ffi_bytes(path_of_secret), ffi_bytes(build.release), ffi_bytes(build.commit), build.committed_at, &pages,
-        [](void* context, FFI::FfiBytes name, u64 saved_at, FFI::FfiPageRecord const* record) {
-            auto page = adopt_ref(*new SavedPage);
-            if (record->page_key.length != page->key.size())
-                return;
-            page->name = string_view(name);
-            ReadonlyBytes { record->page_key.data, record->page_key.length }.copy_to(page->key.span());
-            page->may_outlive_the_run = true;
-            page->has_record = true;
-            page->file_size = record->page_file_size;
-            page->saved_at = UnixDateTime::from_seconds_since_epoch(static_cast<i64>(saved_at));
-            page->session_tab_id = record->tab;
-            page->history_entry_id = *record->history_entry;
-            page->response_status = record->response_status;
-            for (auto const& header : ReadonlySpan<FFI::FfiResponseHeader> { record->response_headers, record->response_header_count })
-                page->response_headers.append({ string_view(header.name), string_view(header.value) });
-            page->environment_id = Web::HTML::EnvironmentId::from_string(MUST(String::from_utf8(string_view(record->environment_id))));
-            page->is_controlled_by_service_worker = record->is_controlled_by_service_worker;
-            page->had_session_cookies = record->had_session_cookies;
-            auto url = URL::Parser::basic_parse(string_view(record->url));
-            if (!url.has_value())
-                return;
-            page->url = url.release_value();
-            auto creation_url = URL::Parser::basic_parse(string_view(record->creation_url));
-            if (!creation_url.has_value() || !creation_url->origin().is_same_origin(page->url.origin()))
-                return;
-            page->creation_url = creation_url.release_value();
-            page->storage_key = MUST(String::from_utf8(string_view(record->storage_key)));
-            page->shared_data = SharedDataState {
-                .indexed_db = MUST(String::from_utf8(string_view(record->indexed_db))),
-                .local_storage = MUST(String::from_utf8(string_view(record->local_storage))),
-            };
-            for (auto const& item : ReadonlySpan<FFI::FfiSessionStorageItem> { record->session_storage, record->session_storage_count })
-                page->session_storage.append({ *item.key, *item.value });
-            for (auto const& lent : ReadonlySpan<FFI::FfiEntryOfFrame> { record->entries_of_frames, record->entry_of_frame_count }) {
-                auto entry = entry_of_frame(lent);
-                if (entry.is_error()) {
-                    dbgln("A saved page of an earlier run is not used: {}", entry.error());
-                    return;
-                }
-                page->entries_of_frames.append(entry.release_value());
-            }
-            for (auto storage_key : ReadonlySpan<FFI::FfiBytes> { record->observed_local_storage, record->observed_local_storage_count })
-                page->observed_local_storage.append(MUST(String::from_utf8(string_view(storage_key))));
-            for (auto url : ReadonlySpan<FFI::FfiBytes> { record->usable_blob_urls, record->usable_blob_url_count })
-                page->usable_blob_urls.append(Utf16String::from_utf8(string_view(url)));
-            page->observes_cookies = record->observes_cookies;
-            page->open_broadcast_channels = things_of_sites({ record->open_broadcast_channels, record->open_broadcast_channel_count });
-            page->open_broadcast_channels_of_workers = things_of_sites({ record->open_broadcast_channels_of_workers, record->open_broadcast_channel_of_workers_count });
-            page->open_databases = things_of_sites({ record->open_databases, record->open_database_count });
-            for (auto const& lent : ReadonlySpan<FFI::FfiMissedEvent> { record->missed_events, record->missed_event_count }) {
-                auto event = missed_event(lent);
-                if (event.is_error()) {
-                    dbgln("A saved page of an earlier run is not used: {}", event.error());
-                    return;
-                }
-                page->events.add(event.release_value());
-            }
-            page->was_visible = record->was_visible;
-            page->had_system_focus = record->had_system_focus;
-            page->had_user_edits = record->had_user_edits;
-            static_cast<HashMap<i64, NonnullRefPtr<SavedPage>>*>(context)->set(record->tab, move(page));
-        });
+    auto* store = FFI::saved_pages_open(ffi_bytes(directory), ffi_bytes(path_of_secret), ffi_bytes(build.release), ffi_bytes(build.commit), build.committed_at, &left, take_page_of_earlier_run, take_shared_worker_of_earlier_run);
     if (!store)
         return Error::from_string_literal("The store cannot be opened");
     auto pages_store = adopt_own(*new SavedPageStore(move(directory), store));
-    pages_store->m_pages_of_earlier_runs = move(pages);
+    for (auto& [tab, page] : left.pages) {
+        page->ports_of_earlier_run->set_on_too_much([store = pages_store.ptr(), tab] {
+            dbgln("The saved page of a tab of an earlier run is gone: too much waits for it");
+            store->remove_page_of_tab(tab);
+        });
+    }
+    pages_store->m_pages_of_earlier_runs = move(left.pages);
+    pages_store->m_shared_workers_of_earlier_runs = move(left.shared_workers);
     return pages_store;
 }
 
@@ -357,6 +504,12 @@ ErrorOr<IPC::File> SavedPageStore::open_file(ByteString const& name) const
 
 void SavedPageStore::remove_file(ByteString const& name)
 {
+    for (auto& [number, record] : m_records_being_written) {
+        if (record.name == name) {
+            record.file_goes_once_it_is_written = true;
+            return;
+        }
+    }
     if (m_store)
         return FFI::saved_pages_remove(m_store, ffi_bytes(name));
     if (auto result = FileSystem::remove(path_of(name), FileSystem::RecursionMode::Disallowed); result.is_error() && result.error().code() != ENOENT)
@@ -409,17 +562,31 @@ Optional<SavedPageStore::Limits> SavedPageStore::limits() const
 
 bool SavedPageStore::outlives_the_run(SavedPage const& page) const
 {
+    return may_outlive_the_run(page) && !page.waits_for_somebody_to_go_away;
+}
+
+bool SavedPageStore::may_outlive_the_run(SavedPage const& page) const
+{
     return m_store && page.may_outlive_the_run && page.session_tab_id.has_value();
 }
 
 void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool is_kept)> on_done)
 {
+    for (auto& [number, record] : m_records_being_written) {
+        if (record.page != page)
+            continue;
+        // NB: Two threads would write to one file otherwise.
+        outdate_record(page);
+        if (auto replaced = exchange(record.on_done_again, move(on_done)))
+            replaced(false);
+        return;
+    }
     page->has_record = false;
-    if (!outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete() || page->may_get_answer_of_service_worker)
+    if (page->goes_once_its_record_is_written || !outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete() || page->may_get_answer_of_service_worker)
         return on_done(false);
-    Vector<FFI::FfiResponseHeader> headers;
-    for (auto const& header : page->response_headers)
-        headers.append({ ffi_bytes(header.name), ffi_bytes(header.value) });
+    auto headers = headers_to_ffi(page->response_headers);
+    auto shared_workers = all_ffi_bytes(page->shared_workers);
+    FFIPorts ports { page->ports_for_later_run };
     Vector<FFI::FfiSessionStorageItem> session_storage;
     for (auto const& item : page->session_storage)
         session_storage.append({ &item.key, &item.value });
@@ -497,14 +664,24 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .was_visible = page->was_visible,
         .had_system_focus = page->had_system_focus,
         .had_user_edits = page->had_user_edits,
+        .ports = ports.data(),
+        .port_count = ports.size(),
+        .shared_workers = shared_workers.data(),
+        .shared_worker_count = shared_workers.size(),
     };
     auto* unwritten_record = FFI::saved_pages_record_of(m_store, ffi_bytes(page->name), &record);
     if (!unwritten_record)
         return on_done(false);
 
-    auto number = ++m_number_of_last_record;
     page->record_is_being_written = true;
-    m_records_being_written.set(number, { move(page), move(on_done) });
+    auto name = page->name;
+    write_record({ .page = move(page), .name = move(name), .on_done = move(on_done) }, unwritten_record);
+}
+
+void SavedPageStore::write_record(RecordBeingWritten record, FFI::UnwrittenRecord* unwritten_record)
+{
+    auto number = ++m_number_of_last_record;
+    m_records_being_written.set(number, move(record));
     // NB: Nobody waits for another thread any more once the browser quits.
     if (m_is_left_to_the_next_run)
         return did_write_record(number, FFI::saved_pages_write_record(unwritten_record));
@@ -522,16 +699,24 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
 void SavedPageStore::did_write_record(u64 number, bool is_written)
 {
     auto record = m_records_being_written.take(number).release_value();
-    auto& page = *record.page;
-    page.record_is_being_written = false;
-    page.has_record = is_written;
     if (is_written)
-        FFI::saved_pages_did_write_record(m_store, ffi_bytes(page.name));
-    if (page.goes_once_its_record_is_written) {
-        page.has_record = false;
-        remove_page(page);
+        FFI::saved_pages_did_write_record(m_store, ffi_bytes(record.name));
+    if (record.page) {
+        auto& page = *record.page;
+        page.record_is_being_written = false;
+        page.has_record = is_written;
+        if (exchange(page.record_is_outdated_once_it_is_written, false))
+            outdate_record(page);
+        if (page.goes_once_its_record_is_written) {
+            page.has_record = false;
+            remove_page(page);
+        }
+        record.on_done(page.has_record);
+        if (record.on_done_again)
+            keep_page(page, move(record.on_done_again));
+    } else if (record.file_goes_once_it_is_written) {
+        remove_file(record.name);
     }
-    record.on_done(page.has_record);
     if (m_records_being_written.is_empty() && m_on_last_record_written)
         exchange(m_on_last_record_written, {})();
 }
@@ -547,8 +732,56 @@ void SavedPageStore::leave_to_next_run(Function<void()> on_done)
 
 void SavedPageStore::outdate_record(SavedPage& page)
 {
-    if (exchange(page.has_record, false))
+    if (page.record_is_being_written)
+        page.record_is_outdated_once_it_is_written = true;
+    else if (exchange(page.has_record, false))
         did_start_to_return(page);
+}
+
+bool SavedPageStore::keep_shared_worker(SavedSharedWorker const& worker, ReadonlySpan<ByteString> names_of_pages, ReadonlySpan<StoredPort> stored_ports)
+{
+    // NB: Two threads would write to one file otherwise.
+    if (!m_store || any_of(m_records_being_written, [&](auto const& record) { return record.value.name == worker.file.name; }))
+        return false;
+    auto channels = lend_things_of_sites(worker.open_broadcast_channels);
+    auto databases = lend_things_of_sites(worker.open_databases);
+    auto owners = all_ffi_bytes(names_of_pages);
+    auto headers = headers_to_ffi(worker.environment.response_headers);
+    auto url = worker.url.serialize();
+    auto response_url = worker.environment.url.serialize();
+    FFIPorts ports { stored_ports };
+    FFI::FfiWorkerRecord record {
+        .owners = owners.data(),
+        .owner_count = owners.size(),
+        .file_size = worker.file_size,
+        .key = { worker.file.key.data(), worker.file.key.size() },
+        .open_broadcast_channels = channels.data(),
+        .open_broadcast_channel_count = channels.size(),
+        .open_databases = databases.data(),
+        .open_database_count = databases.size(),
+        .storage_key = ffi_bytes(worker.storage_key),
+        .url = ffi_bytes(url),
+        .name = &worker.name,
+        .top_level_site = worker.top_level_site.has_value() ? &*worker.top_level_site : nullptr,
+        .has_cross_site_ancestor = worker.has_cross_site_ancestor,
+        .is_module = worker.type == Web::HTML::WorkerType::Module,
+        .credentials = ffi_bytes(name_of(worker.credentials)),
+        .extended_lifetime = worker.extended_lifetime,
+        .is_secure_context = worker.is_secure_context,
+        .had_session_cookies = worker.had_session_cookies,
+        .response_url = ffi_bytes(response_url),
+        .response_status = worker.environment.response_status,
+        .response_headers = headers.data(),
+        .response_header_count = headers.size(),
+        .time_origin = worker.environment.time_origin,
+        .ports = ports.data(),
+        .port_count = ports.size(),
+    };
+    auto* unwritten_record = FFI::saved_pages_record_of_shared_worker(m_store, ffi_bytes(worker.file.name), &record);
+    if (!unwritten_record)
+        return false;
+    write_record({ .page = {}, .name = worker.file.name }, unwritten_record);
+    return true;
 }
 
 void SavedPageStore::did_start_to_return(SavedPage const& page)
@@ -570,6 +803,13 @@ RefPtr<SavedPage> SavedPageStore::take_page_of_tab(i64 session_tab_id)
     return nullptr;
 }
 
+// NB: No other page goes with it, so that this may be called for each of them.
+void SavedPageStore::let_go_of_page_of_earlier_run(SavedPage& page)
+{
+    WorkerAgentManager::the().forget_owner_that_is_away(page);
+    remove_page(page);
+}
+
 void SavedPageStore::keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids, BrowsingSession& session)
 {
     m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto const& page) {
@@ -578,18 +818,19 @@ void SavedPageStore::keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids, 
                 return false;
             dbgln("The saved page {} is gone: its storage was changed after the last run", page->url);
         }
-        remove_page(page);
+        let_go_of_page_of_earlier_run(page);
         return true;
     });
 }
 
 void SavedPageStore::remove_pages_with_session_cookies()
 {
+    WorkerAgentManager::the().forget_shared_workers_with_session_cookies();
     m_pages_of_earlier_runs.remove_all_matching([&](auto, auto const& page) {
         if (!page->had_session_cookies)
             return false;
         dbgln("A saved page of an earlier run is gone: its session cookies are");
-        remove_page(page);
+        let_go_of_page_of_earlier_run(page);
         return true;
     });
 }
@@ -600,7 +841,7 @@ void SavedPageStore::note_event_for_pages_of_earlier_runs(EventsWhileAway::Event
         if (page->has_worker_that_hears_of(event)) {
             dbgln("A saved page of an earlier run is gone: a worker of it would have heard of something");
             outdate_record(page);
-            remove_page(page);
+            let_go_of_page_of_earlier_run(page);
             return true;
         }
         return page->hears_of(event) && !add_missed_event(page, event);
@@ -625,7 +866,7 @@ bool SavedPageStore::add_missed_event(SavedPage& page, EventsWhileAway::Event co
     if (page.events.are_complete())
         return true;
     dbgln("A saved page of an earlier run is gone: too much happened while it was away");
-    remove_page(page);
+    let_go_of_page_of_earlier_run(page);
     return false;
 }
 
@@ -635,12 +876,12 @@ void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& s
         if (!page->has_open(storage_key, database))
             return false;
         dbgln("A saved page of an earlier run is gone: a database that it has open is another one now");
-        remove_page(page);
+        let_go_of_page_of_earlier_run(page);
         return true;
     });
 }
 
-void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session)
+void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session, Function<void()> on_kept)
 {
     // NB: A page that asked nothing before it was saved waits for nothing, whoever its service worker works for by now.
     if (page.may_get_answer_of_service_worker) {
@@ -652,7 +893,10 @@ void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session)
     if (page.has_record && page.events.is_empty() && shared_data == page.shared_data)
         return;
     page.shared_data = move(shared_data);
-    keep_page(page, [](bool) { });
+    keep_page(page, [on_kept = move(on_kept)](bool is_kept) {
+        if (is_kept && on_kept)
+            on_kept();
+    });
 }
 
 void SavedPageStore::complete_records_of_earlier_runs(BrowsingSession& session)
@@ -664,13 +908,26 @@ void SavedPageStore::complete_records_of_earlier_runs(BrowsingSession& session)
 void SavedPageStore::remove_page_of_tab(i64 session_tab_id)
 {
     if (auto page = take_page_of_tab(session_tab_id))
-        remove_page(*page);
+        let_go_of_page_of_earlier_run(*page);
+}
+
+RefPtr<SavedPage> SavedPageStore::page_of_earlier_run(SavedPage const& page)
+{
+    if (auto earlier_page = m_pages_of_earlier_runs.get(*page.session_tab_id); earlier_page.has_value() && *earlier_page == &page)
+        return *earlier_page;
+    return nullptr;
+}
+
+void SavedPageStore::remove_page_of_earlier_run(SavedPage const& page)
+{
+    if (page_of_earlier_run(page))
+        remove_page_of_tab(*page.session_tab_id);
 }
 
 void SavedPageStore::remove_all_pages_of_earlier_runs()
 {
     for (auto const& page : m_pages_of_earlier_runs)
-        remove_page(page.value);
+        let_go_of_page_of_earlier_run(page.value);
     m_pages_of_earlier_runs.clear();
 }
 

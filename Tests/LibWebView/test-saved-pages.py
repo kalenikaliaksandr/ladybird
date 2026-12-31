@@ -15,6 +15,7 @@ import ctypes
 import functools
 import http.server
 import importlib
+import itertools
 import json
 import os
 import queue
@@ -517,6 +518,18 @@ class Browser:
             yield
         finally:
             os.kill(int(process), signal.SIGCONT)
+
+    # A renderer has the file open for a few milliseconds only, so this can miss it.
+    def stop_renderer_that_reads(self, file):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            for process in self.renderers():
+                with contextlib.suppress(OSError):
+                    files = (os.readlink(entry.path) for entry in os.scandir(f"/proc/{process}/fd"))
+                    if any(name.removesuffix(" (deleted)") == str(file) for name in files):
+                        os.kill(process, signal.SIGSTOP)
+                        return process
+        return None
 
     def files(self, extension="page"):
         return sorted(self.saved_pages.glob(f"*.{extension}"))
@@ -1021,8 +1034,8 @@ def test_page_goes_on_with_its_worker(binary):
 
 
 @contextlib.contextmanager
-def pages_that_share_a_worker(binary, environment=None):
-    pages = {"/page": COUNTS_WITH_SHARED_WORKER, "/other": COUNTS_WITH_SHARED_WORKER, "/worker.js": COUNTING_WORKER}
+def pages_that_share_a_worker(binary, environment=None, worker=COUNTING_WORKER):
+    pages = {"/page": COUNTS_WITH_SHARED_WORKER, "/other": COUNTS_WITH_SHARED_WORKER, "/worker.js": worker}
     with running_browser(binary, pages=pages) as (browser, server):
         browser.start("/page", environment=environment)
         before = {"/page": server.report("/page", "counted")}
@@ -1062,7 +1075,9 @@ def unload_pages_and_wait_for_worker(browser, server, *paths):
         assert server.run("unload", f"{path}#pushed") is True
     # The worker is saved some time after its last page, and tells nobody.
     wait_until(lambda: count_of_saved_shared_workers(browser) > count_before, "the shared worker is saved")
-    return max(browser.files(), key=lambda file: file.stat().st_mtime_ns)
+    wait_until(lambda: browser.files("worker"), "a later run has the shared worker")
+    (record,) = browser.files("worker")
+    return record.with_suffix(".page")
 
 
 def test_shared_worker_is_away_with_all_of_its_pages(binary):
@@ -1070,7 +1085,126 @@ def test_shared_worker_is_away_with_all_of_its_pages(binary):
         for paths in (("/page", "/other"), ("/other", "/page")):
             unload_pages_and_wait_for_worker(browser, server, "/page", "/other")
             show_and_check(server, before, *paths)
+            assert browser.files("worker") == []
         assert server.requests_for_pages() == []
+
+
+def test_shared_worker_goes_on_after_a_kill_and_a_quit(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        unload_pages_and_wait_for_worker(browser, server, "/page", "/other")
+        wait_until(lambda: len(browser.files("record")) == 2, "a later run has both pages")
+        for path in before:
+            server.run("pin", f"{path}#pushed")
+            browser.wait_for_session(f"{path}#pushed", "pinned")
+        browser.kill()
+        browser.forget_that_it_was_killed()
+        browser.start()
+        show_and_check(server, before, "/other", "/page")
+        browser.stop()
+        assert len(browser.files("worker")) == 1
+        browser.start()
+        server.report("/page", "resumed")
+        show_and_check(server, before, "/other", "/page")
+        assert server.requests_for_pages() == []
+
+
+def test_browser_quits_while_a_page_comes_back_to_its_shared_worker(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        for path in before:
+            browser.wait_for_session(f"{path}#pushed", "1")
+        browser.stop()
+        browser.start()
+        # The page that the user saw last wakes the worker, while the other tab is only an entry of the session.
+        server.report("/other", "resumed")
+        (file,) = browser.files()
+        # The browser selects the other tab then.
+        server.commands.put({"name": "close", "path": "/other#pushed"})
+        if renderer := browser.stop_renderer_that_reads(file):
+            threading.Timer(0.2, os.kill, (renderer, signal.SIGCONT)).start()
+        browser.stop()
+        server.lives_that_reported()
+        browser.start()
+        while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/page":
+            pass
+        check_that_page_and_worker_went_on(before["/page"], report)
+        assert server.requests_for_pages() == []
+
+
+def test_shared_workers_that_lead_to_each_other_go_on_after_a_quit(binary):
+    has_two_workers = """
+        const [one, two] = ["one", "two"].map(name => new SharedWorker("/worker.js", name).port);
+        const hears_from = port => new Promise(resolve => { port.onmessage = ({ data }) => resolve(data); });
+    """
+    connects_them = """
+        const ask = async () => {
+            one.postMessage("ask");
+            return (await hears_from(one)).join();
+        };
+        const { port1, port2 } = new MessageChannel();
+        one.postMessage(port1, [port1]);
+        two.postMessage(port2, [port2]);
+        await Promise.all([hears_from(one), hears_from(two)]);
+        let lives = await ask();
+        window.describe_worker = () => ({ worker_life: lives });
+        document.addEventListener("resume", async () => {
+            lives = await ask();
+            tell("asked");
+        });
+    """
+    # No file has a lock, so the next run does not get this page.
+    has_lock = """
+        await Promise.all([one, two].map(port => {
+            port.postMessage("ask");
+            return hears_from(port);
+        }));
+        await new Promise(resolve => navigator.locks.request("lock", () => new Promise(resolve)));
+    """
+    answers_for_both = """
+        const life = Math.random();
+        onconnect = ({ ports: [port] }) => {
+            port.onmessage = ({ data }) => {
+                if (data === "ask") {
+                    other.onmessage = ({ data }) => data === "ask" ? other.postMessage(life) : port.postMessage([life, data]);
+                    return other.postMessage("ask");
+                }
+                self.other = data;
+                other.onmessage = () => other.postMessage(life);
+                port.postMessage("ready");
+            };
+        };
+    """
+    pages = {
+        "/page": {"more": has_two_workers + connects_them, "types_text": False},
+        "/other": {"more": has_two_workers + has_lock, "types_text": False},
+        "/worker.js": {"contents": answers_for_both, "content_type": "text/javascript"},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        # The next run opens a pinned tab without being asked to.
+        server.run("pin", "/page#pushed")
+        browser.wait_for_session("/page#pushed", "pinned")
+        browser.stop()
+        assert len(browser.files("worker")) == 2
+        browser.start()
+        after = server.wait_for_report("/page", "asked")
+        for name in ("life", "worker_life"):
+            assert after[name] == before[name], (name, before, after)
+
+
+def test_new_page_gets_another_worker_if_the_tab_of_the_last_run_is_gone(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        unload_pages_and_wait_for_worker(browser, server, "/page", "/other")
+        browser.kill()
+        with contextlib.closing(sqlite3.connect(browser.session_database)) as database, database:
+            database.execute("DELETE FROM SessionTabs")
+        browser.forget_that_it_was_killed()
+        server.add_page("/new", **COUNTS_WITH_SHARED_WORKER)
+        browser.start("/new")
+        assert server.report("/new", "counted")["worker_life"] != before["/page"]["worker_life"]
+        assert browser.files("worker") == []
 
 
 def test_shared_worker_that_has_no_room_goes_on(binary):
@@ -1120,6 +1254,25 @@ def test_shared_worker_that_leads_to_another_one_leaves_no_file(binary):
         assert browser.files() == files_of_page
         server.run("show", "/page#pushed")
         assert server.report("/page", "shown")["life"] == before["life"]
+
+
+def test_shared_worker_goes_on_with_others_if_a_page_ends_while_it_comes_back(binary):
+    takes_long_to_load = """
+        const much = crypto.getRandomValues(new Uint8Array(65536));
+        self.more = Array.from({ length: 1000 }, () => much.slice());
+    """
+    worker = {**COUNTING_WORKER, "contents": COUNTING_WORKER["contents"] + takes_long_to_load}
+    with pages_that_share_a_worker(binary, worker=worker) as (browser, server, before):
+        renderer = None
+        while not renderer:
+            file = unload_pages_and_wait_for_worker(browser, server, "/page", "/other")
+            server.commands.put({"name": "show", "path": "/other#pushed"})
+            renderer = browser.stop_renderer_that_reads(file)
+            server.answers.get(timeout=TIMEOUT)
+            if not renderer:
+                before["/other"] = server.report("/other", "shown")
+        os.kill(renderer, signal.SIGKILL)
+        show_and_check(server, before, "/page")
 
 
 # The worker is in a process of its own then.
@@ -1267,7 +1420,7 @@ def test_page_whose_worker_would_have_heard_of_others_is_loaded_again(binary):
     }
     dedicated_worker = 'new Worker("/worker.js")'
     shared_worker = 'new SharedWorker("/worker.js").port'
-    for worker, is_another_run in ((dedicated_worker, False), (dedicated_worker, True), (shared_worker, False)):
+    for worker, is_another_run in itertools.product((dedicated_worker, shared_worker), (False, True)):
         for steps, goes_on in steps_of_others.items():
             pages = {
                 "/page": {"more": uses_worker(worker)},
@@ -3293,6 +3446,30 @@ def test_page_whose_login_at_another_host_of_its_site_ended_is_loaded_again(bina
         browser.start()
         server.run("show", f"{page}#pushed")
         assert server.reports.get(timeout=TIMEOUT)["life"] != reports["loaded"]["life"]
+
+
+def test_page_whose_shared_worker_knew_a_login_that_ended_is_loaded_again(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        server.add_page("/login", headers=[("Set-Cookie", "login=1; HttpOnly")], types_text=False)
+        # The first page was saved before the login, but its worker was not.
+        assert server.run("unload", "/page#pushed") is True
+        server.run("open", "/login")
+        server.report("/login", "loaded")
+        assert server.run("unload", "/other#pushed") is True
+        wait_until(lambda: browser.files("worker"), "the shared worker is saved")
+        for path in before:
+            server.run("pin", f"{path}#pushed")
+            browser.wait_for_session(f"{path}#pushed", "pinned")
+        browser.kill()
+        browser.change_settings(restorePreviousSession=False)
+        browser.start()
+        reports = {}
+        for path in before:
+            server.run("show", f"{path}#pushed")
+            while path not in reports:
+                report = server.reports.get(timeout=TIMEOUT)
+                reports.setdefault(report["path"], report)
+            assert reports[path]["life"] != before[path]["life"], (before, reports)
 
 
 def test_page_goes_on_after_a_quit(binary):
