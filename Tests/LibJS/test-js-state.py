@@ -154,6 +154,26 @@ var c = new C();
             "true",
         )
 
+    def test_functions_in_computed_keys_of_classes(self):
+        self.check_restored(
+            """
+var ofHeritage, ofOuter, ofInner, ofBoth, ofClassWithoutPrivateNames, Inner;
+class Outer extends (ofHeritage = () => "heritage", Object) {
+    #outer = 1;
+    static [(ofOuter = object => #outer in object, "a")]() {}
+    [(Inner = class { #inner = 2; [(ofBoth = object => [#inner in object, #outer in object], "b")]() {} }, "c")]() {}
+    [(class { [(ofClassWithoutPrivateNames = object => #outer in object, "d")]() {} }, "e")]() {}
+    read() { return this.#outer; }
+}
+var outer = new Outer(), inner = new Inner();
+""",
+            """
+[ofHeritage(), ofOuter(outer), ofOuter(inner), ofBoth(outer), ofBoth(inner), ofClassWithoutPrivateNames(outer),
+    outer.read()].join()
+""",
+            '"heritage,true,false,false,true,true,false,true,1"',
+        )
+
     def test_shape_of_proxies(self):
         # Compiled code that saw proxies only finds the handler and the target of a proxy by its shape.
         self.check_restored(

@@ -313,6 +313,7 @@ pub struct PendingClassBlueprint {
     pub name: Option<Utf16String>,
     pub source_text_offset: u32,
     pub source_text_length: u32,
+    pub first_sfd_index_after_heritage: u32,
     pub constructor_sfd_index: u32,
     pub has_super_class: bool,
     pub has_name: bool,

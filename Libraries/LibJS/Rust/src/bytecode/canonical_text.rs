@@ -422,6 +422,7 @@ impl Describer<'_> {
     pub fn class(&mut self, name: &str, index: u32) {
         self.field(name);
         let ClassBlueprint {
+            first_shared_function_data_index_after_heritage: _,
             constructor_shared_function_data_index,
             has_name,
             name,

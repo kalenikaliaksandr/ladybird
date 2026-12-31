@@ -1604,6 +1604,10 @@ impl Generator<'_> {
         u32_from_usize(nested_functions.len()) - 1
     }
 
+    pub(super) fn next_nested_function_index(&self) -> u32 {
+        u32_from_usize(self.context.scope.nested_functions.len())
+    }
+
     /// Whatever the function at `row` refers to goes through a `with` around it, so that nothing is known of any name.
     fn note_resolutions_in_with(&mut self, row: u32) {
         let index = &self.tree.script.index;

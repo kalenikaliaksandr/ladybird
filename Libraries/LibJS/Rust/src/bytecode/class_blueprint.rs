@@ -30,6 +30,8 @@ pub struct ClassElementDescriptor {
 
 #[derive(Trace)]
 pub struct ClassBlueprint {
+    /// The functions from this one up to the constructor are those of the elements, also those in computed keys.
+    pub first_shared_function_data_index_after_heritage: u32,
     pub constructor_shared_function_data_index: u32,
     pub has_name: bool,
     pub name: Utf16FlyString,
@@ -49,6 +51,7 @@ impl ClassBlueprint {
             .map(|element| Self::create_element(vm, element))
             .collect();
         ClassBlueprint {
+            first_shared_function_data_index_after_heritage: blueprint.first_sfd_index_after_heritage,
             constructor_shared_function_data_index: blueprint.constructor_sfd_index,
             has_name: blueprint.has_name,
             name,

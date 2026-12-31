@@ -2246,7 +2246,8 @@ impl CodeLoader<'_> {
                 self.private_scopes.insert(shared, scope.clone());
             }
         }
-        for class in executable.class_blueprints() {
+        // NB: The code of a class comes after that of the classes in its computed keys.
+        for class in executable.class_blueprints().iter().rev() {
             let mut names = Vec::new();
             for element in &class.elements {
                 if element.is_private
@@ -2259,15 +2260,13 @@ impl CodeLoader<'_> {
             if names.is_empty() {
                 continue;
             }
+            let constructor = class.constructor_shared_function_data_index;
+            let outer = self.private_scopes.get(&executable.shared_function_data(constructor));
             let scope = Rc::new(PrivateScope {
                 names,
-                outer: enclosing.clone(),
+                outer: outer.cloned(),
             });
-            let functions = class
-                .elements
-                .iter()
-                .filter_map(|element| element.shared_function_data_index);
-            for index in functions.chain([class.constructor_shared_function_data_index]) {
+            for index in class.first_shared_function_data_index_after_heritage..=constructor {
                 self.private_scopes
                     .insert(executable.shared_function_data(index), scope.clone());
             }

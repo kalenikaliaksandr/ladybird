@@ -247,6 +247,7 @@ impl Generator<'_> {
             }
         }
 
+        let first_sfd_index_after_heritage = self.next_nested_function_index();
         let mut element_keys = Vec::new();
         let mut class_elements = Vec::with_capacity(data.elements.len());
         let mut instance_elements = InstanceElements::default();
@@ -280,6 +281,7 @@ impl Generator<'_> {
             name: data.name.map(|name| ak::Utf16String::from(tree.name_text(name))),
             source_text_offset: data.source_text_start,
             source_text_length: data.source_text_end - data.source_text_start,
+            first_sfd_index_after_heritage,
             constructor_sfd_index,
             has_super_class: data.super_class.is_some(),
             has_name: data.name.is_some(),
