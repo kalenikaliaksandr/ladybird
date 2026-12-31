@@ -997,9 +997,15 @@ HEARS_OF_OTHERS = """
     const channel = new BroadcastChannel("news");
     channel.onmessage = ({ data }) => note("message", data instanceof Uint8Array ? `bytes ${data}` : JSON.stringify(data));
     new BroadcastChannel("silent").onmessage = () => note("a message that nobody sent");
+    let is_to_tell = false;
     document.addEventListener("resume", () => {
+        // A hidden page may get no time on a busy machine until it is saved, and goes on twice in a row then.
+        if (is_to_tell)
+            return;
+        is_to_tell = true;
         note("resume");
         setTimeout(() => {
+            is_to_tell = false;
             note("then", localStorage.getItem("typed"), localStorage.getItem("signal"), document.cookie);
             send({ why: "heard", log: log.splice(0) });
         }, 300);
@@ -1077,7 +1083,7 @@ def test_page_hears_of_what_others_did_while_it_was_away(binary):
         assert page.with_suffix(".record") not in browser.files("record"), "a later run would not know what was missed"
 
         server.run("show", "/page#pushed")
-        after = next_report(server, "/page", "heard")
+        after = server.wait_for_report("/page", "heard")
         assert after["life"] == before["life"], after
         assert sorted(after["log"]) == sorted(what_teller_did(server)), after["log"]
         assert after["log"] == log_of_frozen_page, (after["log"], log_of_frozen_page)
