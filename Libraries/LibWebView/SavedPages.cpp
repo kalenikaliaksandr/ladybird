@@ -65,7 +65,7 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
     HashMap<i64, NonnullRefPtr<SavedPage>> pages;
     auto const& build = SavedPageStore::build();
     auto* store = FFI::saved_pages_open(ffi_bytes(directory), ffi_bytes(path_of_secret), ffi_bytes(build.release), ffi_bytes(build.commit), build.committed_at, &pages,
-        [](void* context, FFI::FfiBytes name, FFI::FfiPageRecord const* record) {
+        [](void* context, FFI::FfiBytes name, u64 saved_at, FFI::FfiPageRecord const* record) {
             auto page = adopt_ref(*new SavedPage);
             if (record->page_key.length != page->key.size())
                 return;
@@ -73,6 +73,8 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
             ReadonlyBytes { record->page_key.data, record->page_key.length }.copy_to(page->key.span());
             page->may_outlive_the_run = true;
             page->has_record = true;
+            page->file_size = record->page_file_size;
+            page->saved_at = UnixDateTime::from_seconds_since_epoch(static_cast<i64>(saved_at));
             page->session_tab_id = record->tab;
             page->history_entry_id = *record->history_entry;
             page->response_status = record->response_status;
@@ -147,14 +149,28 @@ void SavedPageStore::remove_page(SavedPage const& page)
         warnln("Unable to remove a saved page: {}", result.error());
 }
 
-// What the pages may take of the disk, which is less when it is nearly full.
-static u64 budget(ByteString const& directory)
+ErrorOr<u64> SavedPageStore::size_of_file(SavedPage const& page) const
 {
-    static constexpr u64 maximum_size = 4 * GiB;
-    auto disk_space = FileSystem::compute_disk_space(LexicalPath { directory });
-    if (disk_space.is_error())
-        return maximum_size;
-    return static_cast<u64>(HTTP::compute_maximum_disk_cache_size(disk_space.value().free_bytes, maximum_size));
+    return FileSystem::size_from_stat(path_of(page));
+}
+
+Optional<SavedPageStore::Limits> SavedPageStore::limits() const
+{
+    // NB: Both are sizes of files, whose contents are compressed.
+    static constexpr u64 maximum_size_of_all_files = 4 * GiB;
+    static constexpr u64 maximum_size_of_a_file = 256 * MiB;
+    static constexpr u64 space_to_leave_free = 1 * GiB;
+
+    if (auto for_testing = Core::Environment::get("LADYBIRD_SAVED_PAGES_SIZE_FOR_TESTING"sv); for_testing.has_value()) {
+        if (auto size = for_testing->to_number<u64>(); size.has_value())
+            return Limits { .size_of_all_files = *size, .size_of_a_file = *size };
+    }
+
+    auto disk_space = FileSystem::compute_disk_space(LexicalPath { m_directory });
+    if (disk_space.is_error() || disk_space.value().free_bytes < space_to_leave_free)
+        return {};
+    auto size_of_all_files = static_cast<u64>(HTTP::compute_maximum_disk_cache_size(disk_space.value().free_bytes, maximum_size_of_all_files));
+    return Limits { .size_of_all_files = size_of_all_files, .size_of_a_file = min(size_of_all_files / 8, maximum_size_of_a_file) };
 }
 
 bool SavedPageStore::outlives_the_run(SavedPage const& page) const
@@ -175,7 +191,7 @@ bool SavedPageStore::keep_page(SavedPage& page)
     FFI::FfiPageRecord record {
         .tab = *page.session_tab_id,
         .history_entry = &page.history_entry_id,
-        .page_file_size = 0,
+        .page_file_size = page.file_size,
         .page_key = { page.key.data(), page.key.size() },
         .response_status = page.response_status,
         .response_headers = headers.data(),
@@ -190,7 +206,7 @@ bool SavedPageStore::keep_page(SavedPage& page)
         .had_system_focus = page.had_system_focus,
         .had_user_edits = page.had_user_edits,
     };
-    page.has_record = FFI::saved_pages_keep(m_store, ffi_bytes(page.name), &record, budget(m_directory));
+    page.has_record = FFI::saved_pages_keep(m_store, ffi_bytes(page.name), &record);
     return page.has_record;
 }
 

@@ -14,7 +14,7 @@
 //!
 //! There is no index: a start reads every record. A name is never used twice.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -50,8 +50,8 @@ pub struct Store {
     build: Build,
     /// What the keys of records are derived from. It is of the profile, and in a file that only its owner may read.
     secret: [u8; SECRET_SIZE],
-    /// The size of each page that has a record, and when it was saved.
-    kept: HashMap<String, (u64, u64)>,
+    /// The pages that have a record.
+    kept: HashSet<String>,
 }
 
 fn now() -> u64 {
@@ -142,7 +142,7 @@ impl Store {
             directory: directory.to_owned(),
             build,
             secret: secret_of_profile(secret)?,
-            kept: HashMap::new(),
+            kept: HashSet::new(),
         };
         let mut pages = Vec::new();
         for name in store.names_with("record")? {
@@ -152,19 +152,18 @@ impl Store {
             }
         }
         for page in &pages {
-            let entry = (page.record.page_file_size, page.saved_at);
-            store.kept.insert(page.name.clone(), entry);
+            store.kept.insert(page.name.clone());
         }
         for extension in ["record", "returning", "page", "partial"] {
             for name in store.names_with(extension)? {
-                if !store.kept.contains_key(&name) || matches!(extension, "returning" | "partial") {
+                if !store.kept.contains(&name) || matches!(extension, "returning" | "partial") {
                     remove_file(&store.path(&name, extension))?;
                 }
             }
         }
         // NB: Two pages of one tab mean that the browser ended between writing the newer one and removing the older.
         pages.sort_by_key(|page| core::cmp::Reverse(page.saved_at));
-        let mut tabs = std::collections::HashSet::new();
+        let mut tabs = HashSet::new();
         pages.retain(|page| {
             let is_newest = tabs.insert(page.record.tab);
             if !is_newest {
@@ -235,40 +234,27 @@ impl Store {
         })
     }
 
-    pub fn size_of_page(&self, name: &str) -> io::Result<u64> {
-        std::fs::metadata(self.path(name, "page")).map(|page| page.len())
-    }
-
-    /// Writes the record of a page whose file is on the disk, which has the page last beyond this run. Pages that were
-    /// saved before it go until all of them fit into `budget` bytes.
-    pub fn keep(&mut self, name: &str, record: &PageRecord, budget: u64) -> io::Result<()> {
+    /// Writes the record of a page whose file is on the disk, which has the page last beyond this run.
+    pub fn keep(&mut self, name: &str, record: &PageRecord) -> io::Result<()> {
         let body = record.to_body().map_err(io::Error::other)?;
-        let saved_at = now();
         let header = Header {
             release: self.build.release.clone(),
             commit: self.build.commit.clone(),
             committed_at: self.build.committed_at,
-            saved_at,
+            saved_at: now(),
             unpacked_size: body.len() as u64,
         };
         let key = self.key_of_record(name)?;
         write_whole(&self.path(name, "record"), |file| {
             container::write(file, &key, &header, |output| output.push(&body)).map_err(|error| failed(&error))
         })?;
-        self.kept.insert(name.to_string(), (record.page_file_size, saved_at));
-        while self.kept.values().map(|(size, _)| size).sum::<u64>() > budget {
-            let oldest = self.kept.iter().min_by_key(|(_, (_, saved_at))| *saved_at);
-            let oldest = oldest
-                .map(|(name, _)| name.clone())
-                .expect("there is one that takes the space");
-            self.remove(&oldest);
-        }
+        self.kept.insert(name.to_string());
         Ok(())
     }
 
     /// Notes that the page is on its way back, so that no later start tries it again if this one ends of it.
     pub fn did_start_to_return(&self, name: &str) -> io::Result<()> {
-        if !self.kept.contains_key(name) {
+        if !self.kept.contains(name) {
             return Ok(());
         }
         std::fs::rename(self.path(name, "record"), self.path(name, "returning"))
@@ -276,7 +262,7 @@ impl Store {
 
     /// Notes that the page is back, and may be tried again.
     pub fn did_return(&self, name: &str) -> io::Result<()> {
-        if !self.kept.contains_key(name) {
+        if !self.kept.contains(name) {
             return Ok(());
         }
         std::fs::rename(self.path(name, "returning"), self.path(name, "record"))

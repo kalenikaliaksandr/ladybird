@@ -89,13 +89,12 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
     }
 }
 
-const NO_LIMIT: u64 = u64::MAX;
 const PAGE: &[u8] = b"a sealed page";
 
 fn keep(directory: &Directory, store: &mut Store, number: u8, tab: i64) -> PageRecord {
     let record = record(tab, PAGE);
     std::fs::write(directory.file(&name(number), "page"), PAGE).unwrap();
-    store.keep(&name(number), &record, NO_LIMIT).unwrap();
+    store.keep(&name(number), &record).unwrap();
     record
 }
 
@@ -199,17 +198,6 @@ fn the_newest_page_of_a_tab_counts() {
     drop(store);
     assert_eq!(directory.open().1.len(), 2);
     assert_eq!(directory.files().len(), 4);
-}
-
-#[test]
-fn older_pages_make_room() {
-    let directory = Directory::new();
-    let (mut store, _) = directory.open();
-    keep(&directory, &mut store, 1, 10);
-    let record = record(20, PAGE);
-    std::fs::write(directory.file(&name(2), "page"), PAGE).unwrap();
-    store.keep(&name(2), &record, PAGE.len() as u64 + 1).unwrap();
-    assert_eq!(directory.files().len(), 2);
 }
 
 #[cfg(unix)]

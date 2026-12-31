@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/QuickSort.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
 #include <LibCore/Timer.h>
@@ -46,6 +47,13 @@ static constexpr auto time_to_load_page = AK::Duration::from_seconds(10);
 static constexpr size_t maximum_rounds = 3;
 // The user looks at other tabs for a moment all the time.
 static constexpr auto time_hidden_before_saving = AK::Duration::from_seconds(10);
+// NB: Each time writes the whole page, and a page that goes on is a little older in its file anyway.
+static AK::Duration time_between_saves_while_hidden()
+{
+    if (auto for_testing = Core::Environment::get("LADYBIRD_SECONDS_BETWEEN_PAGE_SAVES_FOR_TESTING"sv); for_testing.has_value())
+        return AK::Duration::from_seconds(for_testing->to_number<i64>().value_or(0));
+    return AK::Duration::from_seconds(5 * 60);
+}
 static constexpr auto time_after_return_to_blame_the_page = AK::Duration::from_seconds(60);
 
 PageKeeper::PageKeeper(ViewImplementation& view)
@@ -223,6 +231,8 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     };
     if (!shared_data.has_value())
         return fail("its storage can't be read"sv);
+    if (!store().limits().has_value())
+        return fail("DiskIsNearlyFull"sv);
     auto new_page = store().create_page();
     if (new_page.is_error()) {
         warnln("Unable to make a file for a page: {}", new_page.error());
@@ -311,6 +321,16 @@ void PageKeeper::did_save(Web::PageSavingResult result)
             m_view.page().async_let_saved_page_go_on();
         return start_saving(after_saving, round, move(on_done));
     }
+    auto size = store().size_of_file(saving.page);
+    auto limits = store().limits();
+    if (size.is_error() || !limits.has_value())
+        return finish_saving(false, "DiskIsNearlyFull"sv);
+    saving.page->file_size = size.value();
+    saving.page->saved_at = UnixDateTime::now();
+    if (size.value() > limits->size_of_a_file)
+        return finish_saving(false, "TooLarge"sv);
+    if (!make_room_for(saving.page, saving.after_saving, limits->size_of_all_files))
+        return finish_saving(false, "NoRoomForItsFile"sv);
     // NB: The newer one is there before the older one goes. The copy of a page that goes on is only of use to a later run.
     if (store().keep_page(saving.page))
         Application::the().did_keep_page_of_session_tab();
@@ -318,10 +338,62 @@ void PageKeeper::did_save(Web::PageSavingResult result)
         return finish_saving(false, "no later run can have it"sv);
     forget_page("a newer one takes its place"sv);
     m_saved_page = saving.page;
+    m_time_of_last_save = MonotonicTime::now();
     m_return_time.clear();
     m_is_to_return = saving.after_saving == Web::AfterSavingPage::StayFrozen;
     dbgln("Saved the page {}, which stood still for {} ms", page_for_log(), result.pause_in_milliseconds);
     finish_saving(true, {});
+}
+
+// Has the files of other pages go until the new one fits. The copies of pages that go on in their tabs are first, from the
+// oldest to the newest. A page that is nowhere but in its file goes only for another such page, and never with what the user
+// typed in it.
+bool PageKeeper::make_room_for(SavedPage const& new_page, Web::AfterSavingPage after_saving, u64 size_of_all_files)
+{
+    struct File {
+        NonnullRefPtr<SavedPage const> page;
+        PageKeeper* keeper { nullptr };
+        bool is_only_copy { true };
+    };
+    auto& store = *Application::the().saved_page_store();
+    Vector<File> files;
+    auto size = new_page.file_size;
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto& keeper = view.page_keeper();
+        auto is_replaced_by_it = keeper.m_saving.has_value() && keeper.m_saving->page == &new_page;
+        if (keeper.m_saved_page && !is_replaced_by_it) {
+            size += keeper.m_saved_page->file_size;
+            files.append({ *keeper.m_saved_page, &keeper, keeper.m_is_to_return });
+        }
+        return IterationDecision::Continue;
+    });
+    for (auto const& page : store.pages_of_earlier_runs()) {
+        size += page.value->file_size;
+        files.append({ page.value });
+    }
+    quick_sort(files, [](auto const& a, auto const& b) {
+        return a.is_only_copy == b.is_only_copy ? a.page->saved_at < b.page->saved_at : b.is_only_copy;
+    });
+
+    Vector<File> files_to_remove;
+    for (auto& file : files) {
+        if (size <= size_of_all_files)
+            break;
+        auto stays = file.is_only_copy && (after_saving == Web::AfterSavingPage::GoOn || file.page->had_user_edits);
+        if (stays || (file.keeper && file.keeper->m_is_returning))
+            continue;
+        size -= file.page->file_size;
+        files_to_remove.append(file);
+    }
+    if (size > size_of_all_files)
+        return false;
+    for (auto& file : files_to_remove) {
+        if (file.keeper)
+            file.keeper->forget_page("a newer page needs its room"sv);
+        else
+            store.remove_page_of_tab(*file.page->session_tab_id);
+    }
+    return true;
 }
 
 void PageKeeper::finish_saving(bool is_saved, StringView report)
@@ -564,13 +636,20 @@ void PageKeeper::broadcast_message_was_posted(String const& storage_key)
 
 void PageKeeper::save_if_hidden_for_a_while(MonotonicTime now)
 {
-    if (m_was_saved_since_hidden || m_saving.has_value() || m_is_returning)
+    if (m_saving.has_value() || m_is_returning || m_view.is_discarded() || m_view.is_loading() || m_view.discard_requested())
         return;
-    if (auto hidden_since = m_view.hidden_since(); !hidden_since.has_value() || now - *hidden_since < time_hidden_before_saving)
+    auto hidden_since = m_view.hidden_since();
+    if (!hidden_since.has_value() || now - *hidden_since < time_hidden_before_saving)
         return;
-    if (m_view.is_discarded() || m_view.is_loading() || m_view.discard_requested() || !later_run_may_have_page())
+    auto was_tried_since_hidden = m_time_of_last_save.has_value() && *m_time_of_last_save > *hidden_since;
+    if (was_tried_since_hidden && m_saved_page)
         return;
-    m_was_saved_since_hidden = true;
+    auto waits_for_its_turn = was_tried_since_hidden || (m_saved_page && m_time_of_last_save.has_value());
+    if (waits_for_its_turn && now - *m_time_of_last_save < time_between_saves_while_hidden())
+        return;
+    if (!later_run_may_have_page())
+        return;
+    m_time_of_last_save = now;
     save(Web::AfterSavingPage::GoOn, [](bool) { });
 }
 

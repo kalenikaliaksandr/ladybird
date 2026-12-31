@@ -1079,6 +1079,23 @@ def test_hidden_page_that_no_later_run_may_have_is_left_alone(binary):
         assert server.report("/page", "shown")["heard"] == ["hidden", "visible"]
 
 
+def test_hidden_page_is_saved_again_after_a_while(binary):
+    pages = {"/page": {}, "/other": {"types_text": False}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        browser.start("/page", environment={"LADYBIRD_SECONDS_BETWEEN_PAGE_SAVES_FOR_TESTING": "20"})
+        server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+        browser.wait_for_record()
+        first = browser.files()
+        server.run("show", "/page#pushed")
+        server.report("/page", "shown")
+        assert browser.files() == first
+        server.run("show", "/other#pushed")
+        server.report("/other", "shown")
+        wait_until(lambda: len(browser.files("record")) == 1 and browser.files() != first, "the page is saved again")
+
+
 def test_tab_in_which_the_user_typed_is_not_unloaded_by_itself(binary):
     pages = {"/typed": USER_TYPED, "/page": {"types_text": False}, "/other": {"types_text": False}}
     with running_browser(binary, pages=pages) as (browser, server):
@@ -1096,6 +1113,81 @@ def test_tab_in_which_the_user_typed_is_not_unloaded_by_itself(binary):
         wait_until(lambda: is_unloaded("/page"), "the other tab is unloaded", timeout=2 * TIMEOUT)
         assert not is_unloaded("/typed")
         assert server.run("unload", "/typed#pushed") is True
+
+
+def test_files_make_room_for_each_other(binary):
+    pages = {path: {"types_text": False} for path in ("/page", "/hidden", "/last", "/later")}
+    # A hidden page like the first one gets no file.
+    pages |= {"/typed": USER_TYPED, "/first": {"headers": [("Cache-Control", "no-store")]}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        (page,) = browser.files()
+        size = page.stat().st_size
+        browser.stop()
+        browser.use_new_profile(browser.profile.with_name("other-profile"))
+
+        # There is room for two files.
+        browser.start("/first", environment={"LADYBIRD_SAVED_PAGES_SIZE_FOR_TESTING": str(size * 5 // 2)})
+        server.report("/first", "loaded")
+
+        def unload(path):
+            files = set(browser.files())
+            server.run("open", path)
+            while server.reports.get(timeout=TIMEOUT)["path"] != path:
+                pass
+            is_unloaded = server.run("unload", f"{path}#pushed")
+            return is_unloaded, set(browser.files()) - files
+
+        is_unloaded, (only_copy,) = unload("/page")
+        assert is_unloaded
+        server.run("open", "/hidden")
+        server.report("/hidden", "loaded")
+        server.run("show", "/first#pushed")
+        wait_until(lambda: len(browser.files("record")) == 2, "the hidden page is saved")
+        (copy_of_living_page,) = set(browser.files()) - {only_copy}
+
+        # The newer copy goes first, since its page is still there.
+        is_unloaded, (last,) = unload("/last")
+        assert is_unloaded
+        assert set(browser.files()) == {only_copy, last}, copy_of_living_page
+
+        is_unloaded, (typed,) = unload("/typed")
+        assert is_unloaded
+        assert set(browser.files()) == {last, typed}
+        is_unloaded, (later,) = unload("/later")
+        assert is_unloaded
+        assert set(browser.files()) == {typed, later}
+
+        # A page whose file went is loaded again, and the others go on.
+        server.requests_for_pages()
+        server.lives_that_reported()
+        server.run("show", "/page#pushed")
+        while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/page":
+            pass
+        assert report["turn"] == 1, report
+        assert server.requests_for_pages() == ["/page"]
+
+        # What the user typed makes no room for others.
+        assert server.run("unload", "/page#pushed") is True
+        assert typed in browser.files() and later not in browser.files()
+        server.run("show", "/typed#pushed")
+        while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/typed":
+            pass
+        assert report["text"] == "typed by the user!", report
+        assert server.requests_for_pages() == []
+
+
+def test_page_that_has_no_room_is_not_saved(binary):
+    with running_browser(binary, pages={"/page": USER_TYPED}) as (browser, server):
+        browser.start("/page", environment={"LADYBIRD_SAVED_PAGES_SIZE_FOR_TESTING": "1000"})
+        server.report("/page", "loaded")
+        # The tab stays, since the user would lose what they typed.
+        assert server.run("unload", "/page#pushed") is False
+        assert browser.files() == []
+        assert "is not saved: TooLarge" in browser.log.read_text(errors="replace")
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "shown")["text"] == "typed by the user!"
 
 
 def test_page_whose_login_ended_with_the_session_is_loaded_again(binary):

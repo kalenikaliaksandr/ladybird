@@ -51,6 +51,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool may_outlive_the_run { false };
     // Whether a later run finds it.
     bool has_record { false };
+    u64 file_size { 0 };
+    UnixDateTime saved_at;
 
     // The tab in the UI's session, which has the same number in a later run.
     Optional<i64> session_tab_id;
@@ -105,6 +107,15 @@ public:
     ErrorOr<IPC::File> open_page(SavedPage const&) const;
     void remove_page(SavedPage const&);
 
+    ErrorOr<u64> size_of_file(SavedPage const&) const;
+    // What the files of all pages may take together, and that of one.
+    struct Limits {
+        u64 size_of_all_files { 0 };
+        u64 size_of_a_file { 0 };
+    };
+    // Nothing if the disk is nearly full.
+    Optional<Limits> limits() const;
+
     // Has a later run find the page. Returns false if it can't.
     bool keep_page(SavedPage&);
     bool outlives_the_run(SavedPage const&) const;
@@ -123,6 +134,7 @@ public:
     void remove_all_pages_of_earlier_runs();
     // The cookies of the last session are gone, and so are the logins that they stood for.
     void remove_pages_with_session_cookies();
+    HashMap<i64, NonnullRefPtr<SavedPage>> const& pages_of_earlier_runs() const { return m_pages_of_earlier_runs; }
 
 private:
     SavedPageStore(ByteString directory, FFI::Store*);

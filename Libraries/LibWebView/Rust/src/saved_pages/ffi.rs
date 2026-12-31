@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use ak::{Utf16String, Utf16View};
 
 use super::record::Bytes;
-use super::{Build, PageRecord, ResponseHeader, SessionStorageItem, Store};
+use super::{Build, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage};
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
@@ -87,7 +87,8 @@ impl FfiPageRecord {
         }
     }
 
-    fn lend(record: &PageRecord, name: &str, context: *mut c_void, take: OnStoredPage) {
+    fn lend(page: &StoredPage, context: *mut c_void, take: OnStoredPage) {
+        let record = &page.record;
         let headers: Vec<_> = record
             .response_headers
             .iter()
@@ -127,12 +128,20 @@ impl FfiPageRecord {
             had_user_edits: record.had_user_edits,
         };
         // SAFETY: The caller of saved_pages_open() gave both.
-        unsafe { take(context, FfiBytes::from_slice(name.as_bytes()), &lent) };
+        unsafe {
+            take(
+                context,
+                FfiBytes::from_slice(page.name.as_bytes()),
+                page.saved_at,
+                &lent,
+            );
+        };
     }
 }
 
-/// Takes a page that an earlier run left, lent for the call.
-pub type OnStoredPage = unsafe extern "C" fn(context: *mut c_void, name: FfiBytes, record: &FfiPageRecord);
+/// Takes a page that an earlier run left, lent for the call. It was saved at a time in seconds since the Unix epoch.
+pub type OnStoredPage =
+    unsafe extern "C" fn(context: *mut c_void, name: FfiBytes, saved_at: u64, record: &FfiPageRecord);
 
 /// Opens the store, or gives null and says why on the log.
 ///
@@ -166,7 +175,7 @@ pub unsafe extern "C" fn saved_pages_open(
         match Store::open(&directory, &secret, build) {
             Ok((store, pages)) => {
                 for page in &pages {
-                    FfiPageRecord::lend(&page.record, &page.name, context, on_page);
+                    FfiPageRecord::lend(page, context, on_page);
                 }
                 Box::into_raw(Box::new(store))
             }
@@ -186,25 +195,18 @@ pub unsafe extern "C" fn saved_pages_close(store: *mut Store) {
     abort_on_panic(|| drop(unsafe { Box::from_raw(store) }));
 }
 
-/// Writes the record of the page, whose size is that of its file. Returns false if that failed.
+/// Writes the record of the page. Returns false if that failed.
 ///
 /// # Safety
 /// The bytes and the record must be lent for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn saved_pages_keep(
-    store: &mut Store,
-    name: FfiBytes,
-    record: &FfiPageRecord,
-    budget: u64,
-) -> bool {
+pub unsafe extern "C" fn saved_pages_keep(store: &mut Store, name: FfiBytes, record: &FfiPageRecord) -> bool {
     abort_on_panic(|| {
         // SAFETY: Guaranteed by the caller.
-        let (name, mut record) = unsafe { (name.to_string_lossy(), record.to_record()) };
-        let kept = store.size_of_page(&name).and_then(|size| {
-            record.page_file_size = size;
-            store.keep(&name, &record, budget)
-        });
-        kept.inspect_err(|error| ak::dbgln!("Unable to keep a saved page beyond this run: {error}"))
+        let (name, record) = unsafe { (name.to_string_lossy(), record.to_record()) };
+        store
+            .keep(&name, &record)
+            .inspect_err(|error| ak::dbgln!("Unable to keep a saved page beyond this run: {error}"))
             .is_ok()
     })
 }

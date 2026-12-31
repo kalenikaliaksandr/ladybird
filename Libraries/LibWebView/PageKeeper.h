@@ -65,9 +65,8 @@ public:
     void page_went_on(StringView why);
     // A page that heard the message, or would have, is no longer the one in the file.
     static void broadcast_message_was_posted(String const& storage_key);
-    // Saves the page of a tab that the user hasn't seen for a while, once for each time that they leave it.
+    // Saves the page of a tab that the user hasn't seen for a while, in case the browser is cut off.
     void save_if_hidden_for_a_while(MonotonicTime now);
-    void did_hide() { m_was_saved_since_hidden = false; }
 
     bool later_run_may_have_page() const;
     // The tab is one of the last run, whose page may be there.
@@ -104,6 +103,7 @@ private:
     String page_for_log() const;
     void stop_returning();
     void fail_to_return(StringView why);
+    static bool make_room_for(SavedPage const&, Web::AfterSavingPage, u64 size_of_all_files);
     Optional<SharedDataState> shared_data_of(String const& storage_key) const;
     SavedPageStore& store() const;
 
@@ -120,7 +120,7 @@ private:
     bool m_return_is_outdated { false };
     bool m_is_left_to_next_run { false };
     bool m_loads_page_once_process_is_gone { false };
-    bool m_was_saved_since_hidden { false };
+    Optional<MonotonicTime> m_time_of_last_save;
     RefPtr<Core::Timer> m_return_timer;
     Optional<MonotonicTime> m_return_time;
 };
