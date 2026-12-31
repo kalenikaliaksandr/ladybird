@@ -2219,6 +2219,10 @@ bool Application::ask_windows_yet_to_agree_to_quit(bool recheck_documents)
 
 void Application::finish_quit()
 {
+    // NB: A signal does not wait for the windows, which can still answer after it.
+    if (m_quit_is_finishing)
+        return;
+
     // A window can open while the quit asks the others, so any window that hasn't agreed yet gets asked before anything
     // closes.
     if (ask_windows_yet_to_agree_to_quit())

@@ -5399,6 +5399,17 @@ TEST_CASE(tabs_restored_after_a_crash_bring_their_pages_back)
     EXPECT_EQ(run_test_in_new_process("tabs_restored_after_a_crash_bring_their_pages_back", environment), QProcess::NormalExit);
 }
 
+// The next run opens such a tab without being asked to.
+static void load_in_pinned_tab(BrowserWindow& window, URL::URL const& url)
+{
+    WebView::WindowRequest pin;
+    pin.kind = WebView::WindowRequest::Kind::SetTabPinned;
+    pin.view_id = window.view().view_id();
+    pin.pinned = true;
+    VERIFY(!do_window_request(pin).has_value());
+    window.view().load(url);
+}
+
 TEST_CASE(next_run_has_what_the_user_typed_right_before_the_quit)
 {
     static constexpr auto process_stands_still = AK::Duration::from_milliseconds(500);
@@ -5503,16 +5514,8 @@ TEST_CASE(windows_are_gone_at_once_when_the_user_quits)
         } };
         auto& window = new_window_with_blank_tabs(1);
         auto& other_window = new_window_with_blank_tabs(1);
-        auto pin_and_load = [&](BrowserWindow& window, StringView path) {
-            WebView::WindowRequest pin;
-            pin.kind = WebView::WindowRequest::Kind::SetTabPinned;
-            pin.view_id = window.view().view_id();
-            pin.pinned = true;
-            VERIFY(!do_window_request(pin).has_value());
-            window.view().load(server.url("127.0.0.1"sv, path));
-        };
-        pin_and_load(window, "/"sv);
-        pin_and_load(other_window, "/hangs"sv);
+        load_in_pinned_tab(window, server.url("127.0.0.1"sv, "/"sv));
+        load_in_pinned_tab(other_window, server.url("127.0.0.1"sv, "/hangs"sv));
         VERIFY(QTest::qWaitFor([&] { return window.windowTitle().startsWith("Loaded") && other_window.windowTitle().startsWith("Hangs"); }));
         VERIFY(QTest::qWaitFor([&] { return !window.view().is_loading() && !other_window.view().is_loading(); }));
 
@@ -5550,6 +5553,62 @@ TEST_CASE(windows_are_gone_at_once_when_the_user_quits)
     for (auto const* run : { "first", "second" }) {
         environment.insert("LADYBIRD_TEST_QUIT", run);
         EXPECT_EQ(run_test_in_new_process("windows_are_gone_at_once_when_the_user_quits", environment), QProcess::NormalExit);
+    }
+}
+
+TEST_CASE(page_that_is_being_left_to_the_next_run_stays_there_if_a_window_answers_late)
+{
+    if (auto run = qEnvironmentVariable("LADYBIRD_TEST_QUIT"); run == "first") {
+        // The page takes a second or more to be saved.
+        Test::PageServer server { [&](StringView path) {
+            if (path == "/asks"sv)
+                return Test::PageResponse { .body = page_that_asks_to_stay };
+            return Test::PageResponse {
+                .cache_control = "max-age=0"sv,
+                .body = R"~~~(
+                    <title>Loaded</title>
+                    <script>
+                        window.many = Array.from({ length: 3000000 }, (_, index) => ({ index }));
+                        document.onresume = () => document.title = "Back";
+                    </script>
+                )~~~"sv,
+            };
+        } };
+        QPointer other_window = &new_window_with_blank_tabs(1);
+        other_window->view().load(server.url("127.0.0.1"sv, "/asks"sv));
+        VERIFY(QTest::qWaitFor([&] { return other_window->windowTitle().startsWith("Draft"); }));
+        press_key_in_page(*other_window);
+        VERIFY(QTest::qWaitFor([&] { return other_window->windowTitle().startsWith("Drafta"); }));
+        QPointer prompt = &dialog_of_page(*other_window);
+        QPointer window = &new_window_with_blank_tabs(1);
+        load_in_pinned_tab(*window, server.url("127.0.0.1"sv, "/"sv));
+        VERIFY(QTest::qWaitFor([&] { return window->windowTitle().startsWith("Loaded") && !window->view().is_loading(); }));
+        Application::the().quit();
+        wait_for_close_prompt(prompt);
+        raise(SIGTERM);
+        VERIFY(QTest::qWaitFor([&] { return Application::the().is_finishing_quit() && !window->isVisible(); }));
+        QTest::qWait(200);
+        prompt->accept();
+        QTest::qWait(4'000);
+        return;
+    } else if (run == "second") {
+        // The server is gone, so the page can only come from its file.
+        VERIFY(Application::the().restore_previous_session({}));
+        EXPECT(QTest::qWaitFor([&] {
+            return any_of(QApplication::topLevelWidgets(), [](auto* widget) {
+                auto* window = as_if<BrowserWindow>(widget);
+                return window && window->windowTitle().startsWith("Back");
+            });
+        }));
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    for (auto const* run : { "first", "second" }) {
+        environment.insert("LADYBIRD_TEST_QUIT", run);
+        EXPECT_EQ(run_test_in_new_process("page_that_is_being_left_to_the_next_run_stays_there_if_a_window_answers_late", environment), QProcess::NormalExit);
     }
 }
 #endif
