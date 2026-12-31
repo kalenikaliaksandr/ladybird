@@ -57,6 +57,7 @@ use crate::animations::animation::AnimationRecord;
 use crate::css::css_pixels::{CssPixelPoint, CssPixels};
 use crate::css::declaration_block::DeclarationRef;
 use crate::css::property_metadata::{expanded_longhands_for_shorthand, property_name};
+use crate::css::scroll_state;
 use crate::css::serialize::{
     SerializationMode, TextSink, serialize_style_value, while_serializing_without_loss, written_shorthand_of,
 };
@@ -1416,6 +1417,31 @@ fn css_pixel_point_of_raw_values((x, y): (i32, i32)) -> CssPixelPoint {
 pub fn element_scroll_offset(cx: impl OnMainThread, element: &NodeCell) -> (i32, i32) {
     let offset = cssom_view::element_scroll_offset(node(cx, element));
     (offset.x.raw_value(), offset.y.raw_value())
+}
+
+pub use crate::css::scroll_state::{LastScrollDirection, SavedSnappedAreas};
+
+/// Which way an element scrolled last, or the viewport of a document.
+pub fn last_scroll_direction(cx: impl OnMainThread, scroller: &NodeCell) -> LastScrollDirection {
+    let node = node(cx, scroller);
+    let element = node.is_element().then_some(node);
+    LastScrollDirection(scroll_state::last_scroll_direction_of(node.document(), element))
+}
+
+pub fn restore_last_scroll_direction(cx: impl OnMainThread, scroller: &NodeCell, direction: LastScrollDirection) {
+    let (mut main_thread, node) = main_thread_and_node(cx, scroller);
+    let element = node.is_element().then_some(node);
+    scroll_state::set_last_scroll_direction_of(&mut main_thread, node.document(), element, direction.0);
+}
+
+pub fn saved_snapped_areas(cx: impl OnMainThread, document: &NodeCell) -> Result<Vec<SavedSnappedAreas>, &'static str> {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    scroll_state::saved_snapped_areas(&mut main_thread, document)
+}
+
+pub fn restore_snapped_areas(cx: impl OnMainThread, document: &NodeCell, areas: SavedSnappedAreas) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    scroll_state::restore_snapped_areas(&mut main_thread, document, areas);
 }
 
 pub fn restore_element_scroll_offset(cx: impl OnMainThread, element: &NodeCell, offset: (i32, i32)) {

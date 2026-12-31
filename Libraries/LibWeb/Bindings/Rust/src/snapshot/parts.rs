@@ -17,8 +17,8 @@ use libweb_rust::dom::element::CustomElementState;
 use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
-    self as dom_snapshot, LazyLoadResumptionSteps, SavedDocumentMetadata, SavedEventTarget, SavedFocus, SavedScript,
-    SavedTextControl,
+    self as dom_snapshot, LastScrollDirection, LazyLoadResumptionSteps, SavedDocumentMetadata, SavedEventTarget,
+    SavedFocus, SavedScript, SavedSnappedAreas, SavedTextControl,
 };
 
 use super::fields::SavedNodeRef;
@@ -106,6 +106,8 @@ pub(super) const PARTS: &[Part] = &[
     part::<RememberedSize>(),
     part::<ScriptState>(),
     part::<ScrollOffset>(),
+    part::<ScrollDirection>(),
+    part::<SnappedScrollContainers>(),
     part::<SmallThings>(),
     part::<TemplateContents>(),
     part::<TextControlState>(),
@@ -1099,6 +1101,89 @@ impl NodePart for ContentVisibility {
         if self.is_relevant_to_the_user {
             page_loader(loader).elements_relevant_to_the_user.push(node);
         }
+        Ok(())
+    }
+}
+
+/// https://drafts.csswg.org/css-conditional-5/#scrolled
+#[derive(Snapshot)]
+struct ScrollDirection {
+    #[snapshot("edges that the last scrolls went toward")]
+    edges: LastScrollDirection,
+}
+
+impl NodePart for ScrollDirection {
+    const NAME: &'static str = "scroller with a direction";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_element() && !node.is_document() {
+            return None;
+        }
+        let edges = dom_snapshot::last_scroll_direction(on_main_thread(writer.vm()), node.cell());
+        (edges.0 != 0).then_some(Self { edges })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Interaction, move |loader| {
+            dom_snapshot::restore_last_scroll_direction(on_main_thread(loader.vm()), node.cell(), self.edges);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// The scroll containers of a document that follow the snap areas they are snapped to.
+/// https://drafts.csswg.org/css-scroll-snap-1/#re-snap
+#[derive(Snapshot, Trace)]
+struct SnappedScrollContainers {
+    #[snapshot("scroll containers")]
+    containers: Vec<SnappedScrollContainer>,
+}
+
+#[derive(Snapshot, Trace)]
+struct SnappedScrollContainer {
+    #[snapshot("scroll container")]
+    scroll_container: SavedNodeRef,
+    #[snapshot("snap areas in x")]
+    x: Vec<SavedNodeRef>,
+    #[snapshot("snap areas in y")]
+    y: Vec<SavedNodeRef>,
+}
+
+impl NodePart for SnappedScrollContainers {
+    const NAME: &'static str = "snapped scroll containers";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() {
+            return None;
+        }
+        let saved = dom_snapshot::saved_snapped_areas(on_main_thread(writer.vm()), node.cell())
+            .inspect_err(|what| writer.refuse(*what))
+            .ok()?;
+        let containers: Vec<_> = saved
+            .into_iter()
+            .filter(|container| container.scroll_container.is_connected())
+            .map(|container| SnappedScrollContainer {
+                scroll_container: SavedNodeRef(container.scroll_container),
+                x: container.x.into_iter().map(SavedNodeRef).collect(),
+                y: container.y.into_iter().map(SavedNodeRef).collect(),
+            })
+            .collect();
+        (!containers.is_empty()).then_some(Self { containers })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Interaction, move |loader| {
+            for container in self.containers {
+                let areas = SavedSnappedAreas {
+                    scroll_container: container.scroll_container.0,
+                    x: container.x.into_iter().map(|area| area.0).collect(),
+                    y: container.y.into_iter().map(|area| area.0).collect(),
+                };
+                dom_snapshot::restore_snapped_areas(on_main_thread(loader.vm()), node.cell(), areas);
+            }
+            Ok(())
+        });
         Ok(())
     }
 }

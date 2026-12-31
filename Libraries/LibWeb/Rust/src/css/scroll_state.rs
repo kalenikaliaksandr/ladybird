@@ -12,7 +12,7 @@ use core::cell::{Cell, OnceCell, UnsafeCell};
 use std::collections::HashMap;
 
 use libcompositing_rust::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
-use libcompositing_rust::scrolling::{SnapAreaIdentity, SnappedAreas};
+use libcompositing_rust::scrolling::{AsyncScrollNodeKind, SnapAreaIdentity, SnappedAreas};
 use libgc_api::Trace;
 use libsnapshot_rust::SnapshotInParts;
 
@@ -26,7 +26,7 @@ use crate::css::style::tree::StyleNodeID;
 use crate::dom::box_description::{FfiAsyncScrollNodeStableId, async_scroll_node_stable_id, dom_node_of_row};
 use crate::dom::cssom_view::{PendingScrollEvents, last_relative_scroll_direction, set_last_relative_scroll_direction};
 use crate::dom::node_core::NodeMember;
-use crate::dom::node_directory::unique_id;
+use crate::dom::node_directory::{node_from_unique_id, unique_id};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
@@ -70,14 +70,14 @@ pub(crate) struct DocumentScrollState {
     #[snapshot(quiet = "EventIsQueued")]
     pub(crate) pending_scroll_events: PendingScrollEvents,
     /// The snap areas each scroll container is snapped to, by what names its scroll node.
-    #[snapshot(lost = "which of several areas in one place a box has snapped to")]
+    #[snapshot(in_part = "SnappedScrollContainers: scroll containers")]
     snapped_areas: UnsafeCell<HashMap<(i64, u8, u8), SnappedAreas>>,
     /// The scroll-state query containers, by the unique ID of their element. A query does not read a container's live
     /// scroll state, but the snapshot taken after layout in the last rendering update, so that the style it decides
     /// cannot feed back into the state it read within one style and layout pass.
     #[snapshot(made_again = "style and layout run again")]
     containers: UnsafeCell<HashMap<i64, Container>>,
-    #[snapshot(lost = "in which direction a box was scrolled last")]
+    #[snapshot(in_part = "ScrollDirection: edges that the last scrolls went toward")]
     viewport_last_relative_scroll_direction: Cell<u8>,
 }
 
@@ -123,6 +123,105 @@ pub(crate) fn snapped_areas_of_scroll_container(document: NodeRef, id: &FfiAsync
         // SAFETY: Nothing borrows the map across a call out of this module.
         .and_then(|state| unsafe { &*state.snapped_areas.get() }.get(&key(id)).cloned())
         .unwrap_or_default()
+}
+
+libsnapshot_rust::state_bits! {
+    /// The physical edges that the most recent relative scrolls went toward, for a page snapshot.
+    /// https://drafts.csswg.org/css-conditional-5/#scrolled
+    pub struct LastScrollDirection: u8 {
+        LAST_SCROLL_WENT_TOWARD_TOP = 0, saved "top";
+        LAST_SCROLL_WENT_TOWARD_RIGHT = 1, saved "right";
+        LAST_SCROLL_WENT_TOWARD_BOTTOM = 2, saved "bottom";
+        LAST_SCROLL_WENT_TOWARD_LEFT = 3, saved "left";
+    }
+}
+
+const _: () = assert!(
+    LAST_SCROLL_WENT_TOWARD_TOP == SCROLL_STATE_EDGE_TOP
+        && LAST_SCROLL_WENT_TOWARD_RIGHT == SCROLL_STATE_EDGE_RIGHT
+        && LAST_SCROLL_WENT_TOWARD_BOTTOM == SCROLL_STATE_EDGE_BOTTOM
+        && LAST_SCROLL_WENT_TOWARD_LEFT == SCROLL_STATE_EDGE_LEFT
+);
+
+/// The snap areas that a scroll container is snapped to, for a page snapshot.
+pub struct SavedSnappedAreas {
+    /// The document for its viewport.
+    pub scroll_container: NodeRef,
+    pub x: Vec<NodeRef>,
+    pub y: Vec<NodeRef>,
+}
+
+/// The snap areas of all scroll containers of `document`, or what of them has no node that names it.
+pub(crate) fn saved_snapped_areas(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+) -> Result<Vec<SavedSnappedAreas>, &'static str> {
+    let Some(state) = scroll_state(document) else {
+        return Ok(Vec::new());
+    };
+    // SAFETY: Nothing below changes the map.
+    let map = unsafe { &*state.snapped_areas.get() };
+    let mut saved = Vec::new();
+    for ((container, kind, _), areas) in map {
+        let Some(scroll_container) = node_from_unique_id(main_thread, *container) else {
+            continue;
+        };
+        let has_node = |kind| kind == AsyncScrollNodeKind::Viewport as u8 || kind == AsyncScrollNodeKind::Element as u8;
+        if !has_node(*kind) || areas.x.iter().chain(&areas.y).any(|area| area.pseudo_element_type != 0) {
+            return Err("a snapped scroll container or snap area that is a pseudo-element");
+        }
+        let mut nodes_of = |areas: &[SnapAreaIdentity]| {
+            areas
+                .iter()
+                .filter_map(|area| node_from_unique_id(main_thread, area.node_id.0))
+                .collect()
+        };
+        saved.push(SavedSnappedAreas {
+            scroll_container,
+            x: nodes_of(&areas.x),
+            y: nodes_of(&areas.y),
+        });
+    }
+    Ok(saved)
+}
+
+pub(crate) fn restore_snapped_areas(main_thread: &mut MainThread<'_>, document: NodeRef, saved: SavedSnappedAreas) {
+    let kind = if saved.scroll_container == document {
+        AsyncScrollNodeKind::Viewport
+    } else {
+        AsyncScrollNodeKind::Element
+    };
+    let id = FfiAsyncScrollNodeStableId::of(unique_id(main_thread, saved.scroll_container), kind);
+    let [x, y] = [saved.x, saved.y].map(|nodes| {
+        let area = |node| FfiSnapAreaIdentity {
+            node_id: unique_id(main_thread, node),
+            pseudo_element_type: 0,
+        };
+        nodes.into_iter().map(area).collect::<Vec<_>>()
+    });
+    record_snapped_areas(main_thread, document, &id, &x, &y, true, true);
+}
+
+/// The edges the most recent relative scrolls of `element` went toward, or of the viewport of `document` where it is none.
+pub(crate) fn last_scroll_direction_of(document: NodeRef, element: Option<NodeRef>) -> u8 {
+    match element {
+        Some(element) => last_relative_scroll_direction(element),
+        None => scroll_state(document).map_or(0, |state| state.viewport_last_relative_scroll_direction.get()),
+    }
+}
+
+pub(crate) fn set_last_scroll_direction_of(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    element: Option<NodeRef>,
+    direction: u8,
+) {
+    match element {
+        Some(element) => set_last_relative_scroll_direction(main_thread, element, direction),
+        None => ensure_scroll_state(main_thread, document)
+            .viewport_last_relative_scroll_direction
+            .set(direction),
+    }
 }
 
 fn key(id: &FfiAsyncScrollNodeStableId) -> (i64, u8, u8) {
@@ -383,10 +482,7 @@ pub(crate) fn did_scroll_relatively(
 
     // https://drafts.csswg.org/css-conditional-5/#scrolled
     // The most recent scroll in each axis decides that axis, and a scroll in one axis keeps the other's.
-    let mut direction = match element {
-        Some(element) => last_relative_scroll_direction(element),
-        None => scroll_state(document).map_or(0, |state| state.viewport_last_relative_scroll_direction.get()),
-    };
+    let mut direction = last_scroll_direction_of(document, element);
     if delta.x.raw_value() != 0 {
         direction &= !(SCROLL_STATE_EDGE_LEFT | SCROLL_STATE_EDGE_RIGHT);
         direction |= if delta.x.raw_value() > 0 {
@@ -403,12 +499,7 @@ pub(crate) fn did_scroll_relatively(
             SCROLL_STATE_EDGE_TOP
         };
     }
-    match element {
-        Some(element) => set_last_relative_scroll_direction(main_thread, element, direction),
-        None => ensure_scroll_state(main_thread, document)
-            .viewport_last_relative_scroll_direction
-            .set(direction),
-    }
+    set_last_scroll_direction_of(main_thread, document, element, direction);
 }
 
 /// # Safety

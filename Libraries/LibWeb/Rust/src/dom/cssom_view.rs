@@ -1822,7 +1822,7 @@ fn resize_element(
 pub(crate) struct ElementScrollState {
     #[snapshot(in_part = "ScrollOffset: scroll position")]
     offset: Cell<CssPixelPoint>,
-    #[snapshot(lost = "in which direction a box was scrolled last")]
+    #[snapshot(in_part = "ScrollDirection: edges that the last scrolls went toward")]
     last_relative_scroll_direction: Cell<u8>,
 }
 
