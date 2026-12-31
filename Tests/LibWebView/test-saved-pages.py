@@ -586,6 +586,54 @@ def test_page_goes_on_with_its_frame(binary):
         assert server.requests_for_pages() == ["/page", "/frame"]
 
 
+def test_page_goes_on_with_frames_that_were_created_while_others_navigated(binary):
+    creates_frames_while_others_navigate = """
+        const add_frame = attributes => {
+            const element = Object.assign(document.createElement("iframe"), attributes);
+            document.body.append(element);
+            return element.contentDocument.body;
+        };
+        const written_bodies = [];
+        window.count_dots = () => written_bodies.map(body => {
+            body.append(".");
+            return body.textContent.length;
+        }).join("");
+        let loads = 0;
+        const tell_once_all_are_there = () => {
+            if (loads === 12 && written_bodies.length === 30)
+                tell("framed");
+        };
+        const onload = () => {
+            ++loads;
+            tell_once_all_are_there();
+        };
+        for (let i = 0; i < 12; ++i)
+            add_frame({ src: "/frame", onload });
+        const write_into_new_frame = () => {
+            written_bodies.push(add_frame({}));
+            tell_once_all_are_there();
+            if (written_bodies.length < 30)
+                setTimeout(write_into_new_frame);
+        };
+        write_into_new_frame();
+        return;
+    """
+    pages = {
+        "/page": {"more": creates_frames_while_others_navigate},
+        "/frame": {"contents": "<!doctype html><script>window.count = () => parent.count_dots();</script>"},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "framed")
+        assert before["frame"] == "1" * 30, before
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files()) == 1
+        server.run("show", "/page#pushed")
+        after = server.report("/page", "shown")
+        check_that_page_went_on(before, after)
+        assert after["frame"] == "2" * 30, after
+        assert server.requests_for_pages() == ["/page", *["/frame"] * 12]
+
+
 def test_page_goes_on_with_ranges_over_what_a_root_has(binary):
     has_ranges = """
         const shadow_root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "open" });
