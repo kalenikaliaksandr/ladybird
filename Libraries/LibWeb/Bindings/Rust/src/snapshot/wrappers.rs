@@ -142,19 +142,19 @@ fn subject_of(writer: &mut Writer<'_>, object: Gc<Object>) -> Result<Subject, Em
     }
     let name = name_of_cell(cell);
     let realm = object.shape().realm();
-    if let Some(way) = way_from_window(writer, realm, cell, &name) {
+    if let Some(way) = way_from_window(writer, realm, cell, name) {
         return Ok(Subject::WayFromWindow(way));
     }
-    if let Some((node, attribute)) = views::way_from_node(writer, realm, cell, &name) {
+    if let Some((node, attribute)) = views::way_from_node(writer, realm, cell, name) {
         return Ok(Subject::WayFromNode(node, attribute));
     }
-    if let Some(way) = views::way_from_sheet(writer.vm(), cell, &name) {
+    if let Some(way) = views::way_from_sheet(writer.vm(), cell, name) {
         return Ok(Subject::WayFromSheet(way));
     }
     if interfaces::interface_of(cell).is_some() {
         return Ok(Subject::Interface(cell));
     }
-    if views::is_css_rule(&name) {
+    if views::is_css_rule(name) {
         return refused(format!("{name}: a CSS rule that is in no style sheet"));
     }
     refused(format!("{name}: objects of this interface are not in snapshots yet"))

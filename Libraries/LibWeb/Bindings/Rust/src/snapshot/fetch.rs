@@ -307,7 +307,7 @@ pub(super) const GROUP: Group = Group {
 /// Whether the cell is an object that the walk did not meet, but whose listeners nothing calls any more: a request that is
 /// over, or a signal that no script and no timeout can abort.
 pub(super) fn hears_nothing_any_more(cell: Gc<CellHeader>) -> bool {
-    match name_of_cell(cell).as_str() {
+    match name_of_cell(cell) {
         "AbortSignal" | "XMLHttpRequestUpload" => true,
         "XMLHttpRequest" => !object::<XMLHttpRequest>(cell).is_under_way(),
         _ => false,

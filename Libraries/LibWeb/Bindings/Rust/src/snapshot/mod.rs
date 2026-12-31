@@ -354,7 +354,7 @@ fn realm_of_cell(cell: Gc<CellHeader>) -> Option<Gc<Realm>> {
         }));
     }
     if is_cpp_cell(cell) {
-        return matches!(name_of_cell(cell).as_str(), "ClassicScript" | "ModuleScript")
+        return matches!(name_of_cell(cell), "ClassicScript" | "ModuleScript")
             .then(|| crate::html::scripts::realm_of_script(cell.as_non_null().cast()));
     }
     if let Some(object) = cell.downcast::<Object>() {
@@ -978,7 +978,7 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
         return nodes::meet_tree_of(writer, node);
     }
     if is_cpp_cell(cell) {
-        return match name_of_cell(cell).as_str() {
+        return match name_of_cell(cell) {
             "ClassicScript" => EmbedderDecision::Kind(&CLASSIC_SCRIPT),
             "ModuleScript" => EmbedderDecision::Kind(&MODULE_SCRIPT),
             name => match web_assembly::kind_of_cell(cell, name)
@@ -1031,14 +1031,14 @@ unsafe extern "C" {
 }
 
 /// The name of the class of a cell in this build, for messages only.
-fn name_of_cell(cell: Gc<CellHeader>) -> String {
+fn name_of_cell(cell: Gc<CellHeader>) -> &'static str {
     let mut length = 0;
     // SAFETY: The cell is live, and the name lives forever.
-    let name = unsafe {
+    let name: &'static [u8] = unsafe {
         let name = web_page_snapshot_class_name(cell.as_non_null().cast(), &mut length);
         ak::slice_from_raw_parts(name, length)
     };
-    String::from_utf8_lossy(name).into_owned()
+    str::from_utf8(name).expect("the name of a class is text")
 }
 
 /// Writes the page of a window's document. No script may be running.

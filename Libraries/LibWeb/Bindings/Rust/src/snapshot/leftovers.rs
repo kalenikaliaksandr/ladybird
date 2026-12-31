@@ -49,7 +49,7 @@ thread_local! {
     /// What describe_what_holds_the_refused_cells() said in the workers of the page.
     pub(super) static HELD_IN_WORKERS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// A cell of each class that the page was refused for.
-    static REFUSED: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REFUSED: std::cell::RefCell<Vec<(&'static str, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Begins the lines of describe_what_holds_the_refused_cells().
@@ -65,14 +65,14 @@ pub(super) fn forget_the_refused_cells() {
 pub(super) fn describe_what_holds_the_refused_cells() -> String {
     unsafe extern "C" fn is_target(context: *mut c_void, cell: NonNull<c_void>) -> bool {
         // SAFETY: The context is the state below.
-        let (refused, _) = unsafe { &*context.cast::<(Vec<(String, usize)>, String)>() };
+        let (refused, _) = unsafe { &*context.cast::<(Vec<(&str, usize)>, String)>() };
         refused.iter().any(|(_, refused)| *refused == cell.as_ptr() as usize)
     }
     unsafe extern "C" fn on_way(context: *mut c_void, _: NonNull<c_void>, way: *const u8, length: usize) {
         // SAFETY: The context is the state below, and the text is lent for the call.
         let ((_, list), way) = unsafe {
             (
-                &mut *context.cast::<(Vec<(String, usize)>, String)>(),
+                &mut *context.cast::<(Vec<(&str, usize)>, String)>(),
                 ak::slice_from_raw_parts(way, length),
             )
         };
@@ -105,7 +105,7 @@ fn is_made_again(name: &str) -> bool {
 /// Whether the file has a record of the cell. Nodes, and what is met on the way to script's changes of it, are met without
 /// one that says what they hold.
 fn has_record(writer: &Writer<'_>, cell: Gc<CellHeader>) -> bool {
-    writer.met(cell).is_some() && (interface_of(cell).is_some() || !is_made_again(&name_of_cell(cell)))
+    writer.met(cell).is_some() && (interface_of(cell).is_some() || !is_made_again(name_of_cell(cell)))
 }
 
 fn is_cell_of_language(cell: Gc<CellHeader>) -> bool {
@@ -159,7 +159,7 @@ fn what_pulls_of_response_bodies_hold() -> HashSet<*mut CellHeader> {
         if is_cell_of_language(cell) {
             return;
         }
-        match name_of_cell(cell).as_str() {
+        match name_of_cell(cell) {
             "BodyStreamPullSource" => hold(cell, &mut held),
             "FetchResponseBodyForwarding" => for_each_edge_of(cell, &mut |edge| {
                 if !is_cell_of_language(edge) && name_of_cell(edge) == "ReadableStreamDefaultReader" {
@@ -225,7 +225,7 @@ fn refuse_promises_to_settle(writer: &mut Writer<'_>) {
         let mut holds_any = false;
         for_each_edge_of(cell, &mut |held| holds_any |= is_lost_with_its_holder(held));
         if holds_any {
-            holders.insert(name_of_cell(cell));
+            holders.insert(name_of_cell(cell).to_string());
         }
     });
     for_each_explicit_root(&mut |cell, root| {
@@ -248,9 +248,9 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
         writer.refuse("a window with an opener");
     }
 
-    let mut alive: BTreeMap<String, (u32, u32)> = BTreeMap::new();
-    let mut examples: BTreeMap<String, usize> = BTreeMap::new();
-    let mut nodes_of_user_agent: BTreeMap<String, u32> = BTreeMap::new();
+    let mut alive: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+    let mut examples: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut nodes_of_user_agent: BTreeMap<&str, u32> = BTreeMap::new();
     let mut lost: Vec<String> = Vec::new();
     let lists_unmet_cells = std::env::var_os("LADYBIRD_LIST_UNMET_CELLS").is_some();
     let mut stray = Vec::new();
@@ -275,15 +275,15 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
             }
             let root = node.root();
             if lists_unmet_cells && !dom_snapshot::is_user_agent_shadow_root(root) {
-                stray.push((name.clone(), cell.as_ptr() as usize));
+                stray.push((name, cell.as_ptr() as usize));
             }
-            *nodes_of_user_agent.entry(name.clone()).or_default() += 1;
+            *nodes_of_user_agent.entry(name).or_default() += 1;
         }
-        if is_unmet && let Some(what) = state_of(writer, cell, &name) {
+        if is_unmet && let Some(what) = state_of(writer, cell, name) {
             lost.push(what);
         }
         if is_unmet {
-            examples.insert(name.clone(), cell.as_ptr() as usize);
+            examples.insert(name, cell.as_ptr() as usize);
         }
         let counts = alive.entry(name).or_default();
         counts.0 += 1;
@@ -298,11 +298,11 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     }
     lost.sort();
     lost.into_iter().for_each(|what| writer.refuse(what));
-    for (name, (_, unmet)) in &alive {
+    for (&name, &(_, unmet)) in &alive {
         // NB: Nodes that nothing refers to are of the user agent, which check_nodes() looks at.
-        if *unmet != 0 && !is_made_again(name) && !nodes_of_user_agent.contains_key(name) {
+        if unmet != 0 && !is_made_again(name) && !nodes_of_user_agent.contains_key(name) {
             writer.refuse(format!("{name}: {unmet} {ARE_ONLY_ALIVE}"));
-            REFUSED.with_borrow_mut(|refused| refused.push((name.clone(), examples[name])));
+            REFUSED.with_borrow_mut(|refused| refused.push((name, examples[name])));
         }
     }
     if lists_unmet_cells {
@@ -355,7 +355,7 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
             let owner = owner.map(name_of_cell);
             return Some(format!(
                 "listeners of a {} that nothing else refers to",
-                owner.as_deref().unwrap_or("something")
+                owner.unwrap_or("something")
             ));
         }
     }
