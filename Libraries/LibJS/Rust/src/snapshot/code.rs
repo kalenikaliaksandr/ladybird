@@ -79,7 +79,7 @@ const fn saved(flag: u8, name: &'static str) -> Bit {
 }
 
 /// The words of flags in the head of a function and in a list of bindings, of which a file has each flag by its name.
-pub struct BindingFlags;
+pub(crate) struct BindingFlags;
 
 impl Flags for BindingFlags {
     type Word = u8;

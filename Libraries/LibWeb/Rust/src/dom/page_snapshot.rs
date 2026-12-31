@@ -25,9 +25,10 @@ use super::cssom_view;
 use super::element::{
     CustomElementState, as_element, custom_element_state, inline_style_declarations, set_custom_element_state,
 };
-use super::element_core::{OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
+use super::element_core::{ElementStateFlags, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
+use super::element_visibility::{ContentVisibilityAutoFlags, content_visibility_auto_state};
 use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_event_handlers};
 use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
 use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
@@ -36,11 +37,10 @@ use super::links::{append_loaded_child, finish_element_for_parser};
 use super::mutation_observers;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
-use super::node_core::NodeType;
+use super::node_core::{DocumentFlags, NodeFlags, NodeType};
 use super::node_objects;
 use super::node_ref::NodeRef;
-use super::prefix::CharacterDataPrefix;
-use super::prefix::prefix_of;
+use super::prefix::{CharacterDataPrefix, HtmlElementStateFlags, prefix_of};
 use super::qualified_name;
 use super::range::{RangeCell, RangeCore};
 use super::saved_scroll_offsets::keep_in_range_while_loading;
@@ -68,11 +68,14 @@ use crate::html::custom_element_registry::{
 };
 use crate::html::focus;
 pub use crate::html::iframe::LazyLoadResumptionSteps;
-use crate::html::image::REFERRER_POLICIES;
+use crate::html::image::{ImageFlags, REFERRER_POLICIES, image_flags};
+use crate::html::label::LabelFlags;
 use crate::html::link::LinkFlags;
+use crate::html::media::{MediaFlags, media_flags};
 pub use crate::html::navigable_container::FrameOfSavedPage;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::style_element::is_style_element_class;
+use crate::html::select::{SelectFlags, select_flags};
+use crate::html::style_element::{StyleElementFlags, is_style_element_class, style_element_flags};
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
 use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
 use crate::layout::layout_changes;
@@ -1203,11 +1206,34 @@ fn class_with_state_is_known(class: NodeClassId) -> bool {
     )
 }
 
+/// The class state of an element of the class, which is a word of flags of its own for each class.
+fn class_state_of(node: NodeRef, class: NodeClassId) -> Option<u8> {
+    let core = node.element_core().filter(|_| node.class_id() == class)?;
+    Some(core.class_state())
+}
+
+libsnapshot_rust::flags_at_rest! {
+    /// Names what is under way in a node, by its flags.
+    fn what_is_under_way(node: NodeRef) {
+        NodeFlags: Some(node.core().flags()),
+        ElementStateFlags: node.element_core().map(|core| core.state_flags()),
+        HtmlElementStateFlags: node.element_core().map(|core| core.html_element_state()),
+        ContentVisibilityAutoFlags: node.is_element().then(|| content_visibility_auto_state(node)),
+        DocumentFlags: node.is_document().then(|| node.document_core().flags()),
+        FormFlags: class_state_of(node, NodeClassId::HTMLFormElement),
+        LabelFlags: class_state_of(node, NodeClassId::HTMLLabelElement),
+        SelectFlags: select_flags(node),
+        ImageFlags: image_flags(node),
+        MediaFlags: media_flags(node),
+        StyleElementFlags: style_element_flags(node),
+    }
+}
+
 /// Names the state of a node that a page snapshot has no place for.
 pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'static str> {
     use NodeClassId as Class;
     let (main_thread, node) = main_thread_and_node(cx, this);
-    let mut lacks = Vec::new();
+    let mut lacks = what_is_under_way(node);
     super::rare_extras::what_a_snapshot_lacks_of_extras(node, &mut lacks);
     let class = node.class_id();
     if !node.is_element() || class_with_state_is_known(class) {

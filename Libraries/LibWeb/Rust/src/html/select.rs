@@ -42,13 +42,13 @@ use crate::stage::MainThread;
 libsnapshot_rust::state_bits! {
     pub struct SelectFlags: u8 {
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
-        pub SELECT_USER_VALIDITY = 0, saved "user validity";
+        pub SELECT_USER_VALIDITY = 0, lost "whether the user has changed the element";
         /// Whether the drop-down box of the select element is open.
         pub SELECT_IS_OPEN = 1, quiet "OpenPicker";
         /// Whether the chevron icon of the button of the select element is hidden, as its appearance is none.
         pub SELECT_CHEVRON_ICON_HIDDEN = 2, made_again "rebuild the select shadow tree";
         /// Whether the rows of the list box of the select element are built again before style is next computed.
-        pub(crate) SELECT_LIST_BOX_UPDATE_QUEUED = 3, quiet "EventIsQueued";
+        pub(crate) SELECT_LIST_BOX_UPDATE_QUEUED = 3, made_again "the shadow tree is built with its rows";
         /// Whether a task that sends the items of the open drop-down box again is queued.
         pub(crate) SELECT_PICKER_UPDATE_QUEUED = 4, quiet "EventIsQueued";
     }
@@ -129,6 +129,11 @@ pub(crate) fn select_core<'a>(select: &NodeRef) -> &'a SelectCore {
     assert!(select.class_id() == NodeClassId::HTMLSelectElement);
     // SAFETY: The payload of a select element is a SelectCore, which lives as long as the element.
     unsafe { &*core::ptr::from_ref(select.payload::<SelectCore>()) }
+}
+
+/// The SELECT_* flags of a select element. None for other nodes.
+pub(crate) fn select_flags(node: NodeRef) -> Option<u8> {
+    (node.class_id() == NodeClassId::HTMLSelectElement).then(|| select_core(&node).flags.get())
 }
 
 #[inline(always)]

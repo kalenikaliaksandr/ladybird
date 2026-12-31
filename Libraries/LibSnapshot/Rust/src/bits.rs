@@ -23,12 +23,18 @@ pub enum Verdict {
     MadeAgain,
     /// It is not set in a page at rest. One that is set refuses the page, by the name given.
     Quiet,
+    /// The file says it in a form of its own, in the record and the field given as "Record: field".
+    InPart,
+    /// What looks at the object as a whole refuses a page where it is set, with the text given.
+    Refused,
+    /// A loaded page goes on without it, although script or the user could tell. The text says what is lost.
+    Lost,
 }
 
 pub struct Bit {
     pub mask: u64,
     pub verdict: Verdict,
-    /// The name of the flag, or of the refusal, or the reason why it is made again.
+    /// The name or the reason that goes with the verdict.
     pub text: &'static str,
     pub absent_before: Option<&'static str>,
 }
@@ -37,7 +43,33 @@ pub struct Bit {
 pub trait Flags: Sized {
     type Word: Copy + Into<u64> + TryFrom<u64>;
     const BITS: &'static [Bit];
+    /// Whether the word has to be in a record, for the lint flags_in_no_record.
+    #[cfg(ladybird_gc_lints)]
+    const HAS_SAVED_FLAGS: bool = has(Self::BITS, Verdict::Saved);
+    /// Whether a record or flags_at_rest! has to look at the word, for the same lint.
+    #[cfg(ladybird_gc_lints)]
+    const HAS_QUIET_FLAGS: bool = has(Self::BITS, Verdict::Quiet);
 }
+
+#[cfg(ladybird_gc_lints)]
+const fn has(bits: &[Bit], verdict: Verdict) -> bool {
+    let mut i = 0;
+    while i < bits.len() {
+        if bits[i].verdict as u8 == verdict as u8 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// What a kind of object adds to the flags of a word that several kinds share.
+#[cfg(ladybird_gc_lints)]
+pub trait KindOf<Common> {}
+
+/// The words that flags_at_rest! looks at.
+#[cfg(ladybird_gc_lints)]
+pub trait LookedAt {}
 
 /// A word of flags as a record has it: `#[snapshot("flags", with = FlagsOf<DocumentLifecycleFlag>)]`. A struct of flags
 /// stands for its word by itself: `with = ScriptFlags`.
@@ -65,7 +97,7 @@ impl<F: Flags> SnapshotField for FlagsOf<F> {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        write_bits(F::BITS, self.word.into(), writer);
+        write_bits::<F>(self.word, writer);
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
@@ -139,12 +171,41 @@ pub fn wire_of(bits: &'static [Bit]) -> Wire {
     Wire::Bits(fields.collect())
 }
 
-pub fn write_bits(bits: &'static [Bit], word: u64, writer: &mut Writer<'_>) {
-    for bit in bits {
-        if matches!(bit.verdict, Verdict::Quiet) && word & bit.mask != 0 {
-            writer.refuse(bit.text);
+/// The names that a page is refused by for the flags of the word that are not set at rest.
+pub fn names_of_flags_not_at_rest<F: Flags>(word: F::Word) -> impl Iterator<Item = &'static str> {
+    let word = word.into();
+    let quiet = F::BITS.iter().filter(|bit| matches!(bit.verdict, Verdict::Quiet));
+    quiet.filter(move |bit| word & bit.mask != 0).map(|bit| bit.text)
+}
+
+/// Makes a function that names what refuses a page for the `quiet` flags of words that are in no record. The words are
+/// options, as not every object has each of them.
+#[macro_export]
+macro_rules! flags_at_rest {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident($object:ident: $object_type:ty) {
+        $($flags:ty: $word:expr,)*
+    }) => {
+        $(#[$meta])*
+        $vis fn $name($object: $object_type) -> ::std::vec::Vec<&'static str> {
+            let mut names = ::std::vec::Vec::new();
+            $(if let Some(word) = $word {
+                names.extend($crate::bits::names_of_flags_not_at_rest::<$flags>(word));
+            })*
+            names
         }
-    }
+
+        #[cfg(ladybird_gc_lints)]
+        const _: () = {
+            #[allow(dead_code)]
+            struct Words(::core::marker::PhantomData<($($flags,)*)>);
+            impl $crate::bits::LookedAt for Words {}
+        };
+    };
+}
+
+pub fn write_bits<F: Flags>(word: F::Word, writer: &mut Writer<'_>) {
+    names_of_flags_not_at_rest::<F>(word).for_each(|name| writer.refuse(name));
+    let (bits, word) = (F::BITS, word.into());
     let packed = saved_bits(bits).enumerate().fold(0, |packed, (place, bit)| {
         packed | u64::from(word & bit.mask != 0) << place
     });
@@ -174,8 +235,19 @@ pub fn read_bits(bits: &'static [Bit], loader: &mut Loader<'_>, wire: &Wire) -> 
 /// When several kinds of object share a word, each following struct adds its own bits to the first struct's set. The
 /// sets are checked separately, so a bit can have a different meaning on a different kind of object.
 ///
-/// Each flag says what a page snapshot does with it: `saved "name"`, `made_again "why"` or `quiet "Name of the refusal"`,
-/// and with `absent_before "why"`, files of builds without the flag are read as if it was not set.
+/// Each flag says what a page snapshot does with it:
+/// - `saved "name"`: the word is in a record, which has the flag by its name.
+/// - `quiet "Name of the refusal"`: the flag is not set in a page at rest. The record of the word refuses a page where it
+///   is, or `flags_at_rest!` does.
+/// - `made_again "why"`: loading works it out again.
+/// - `in_part "Record: field"`: the file has it in a form of its own, in this field.
+/// - `refused "text"`: something else refuses a page where the flag is set, with this text.
+/// - `lost "what"`: a loaded page goes on without it, which script or the user could tell.
+///
+/// The lint flags_in_no_record finds the words of `saved` and `quiet` flags that nothing looks at, and
+/// Meta/Linters/check_state_bits.py the fields and texts that are not there.
+///
+/// With `absent_before "why"`, files of builds without the flag are read as if it was not set.
 ///
 /// ```compile_fail,E0080
 /// libsnapshot_rust::state_bits! {
@@ -227,7 +299,11 @@ macro_rules! state_bits {
     ($(#[$meta:meta])* $vis:vis struct $name:ident: $word:ident $flags:tt
         $($kind_vis:vis struct $kind:ident $extra:tt)*) => {
         $crate::state_bits!(@struct $(#[$meta])* $vis struct $name: $word {} $flags);
-        $($crate::state_bits!(@struct $kind_vis struct $kind: $word $flags $extra);)*
+        $(
+            $crate::state_bits!(@struct $kind_vis struct $kind: $word $flags $extra);
+            #[cfg(ladybird_gc_lints)]
+            impl $crate::bits::KindOf<$name> for $kind {}
+        )*
     };
     (@struct $(#[$meta:meta])* $vis:vis struct $name:ident: $word:ident { $($common:tt)* } { $($flags:tt)* }) => {
         $(#[$meta])*
@@ -319,6 +395,9 @@ macro_rules! state_bits {
     (@verdict saved) => { $crate::bits::Verdict::Saved };
     (@verdict made_again) => { $crate::bits::Verdict::MadeAgain };
     (@verdict quiet) => { $crate::bits::Verdict::Quiet };
+    (@verdict in_part) => { $crate::bits::Verdict::InPart };
+    (@verdict refused) => { $crate::bits::Verdict::Refused };
+    (@verdict lost) => { $crate::bits::Verdict::Lost };
     (@why) => { ::core::option::Option::None };
     (@why $why:literal) => { ::core::option::Option::Some($why) };
 }
@@ -346,6 +425,26 @@ mod tests {
             Extra = 1 << 6, saved "extra";
             Shared = 1, saved "shared";
             Cache = 2, made_again "first layout", absent_before "no cache";
+        }
+    }
+
+    struct Door {
+        flags: Option<Cell<u8>>,
+    }
+
+    flags_at_rest! {
+        fn what_is_under_way(door: &Door) {
+            First: Some(SHARED | BUSY),
+            DoorFlags: door.flags.as_ref().map(Cell::get),
+        }
+    }
+
+    state_bits! {
+        struct DoorFlags: u8 {
+            IS_OPEN = 0, in_part "House: open doors";
+            IS_MOVING = 1, quiet "StepRuns Door";
+            IS_LOCKED = 2, refused "a door that is locked";
+            HAS_BEEN_OPEN = 3, lost "whether the door was open before";
         }
     }
 
@@ -394,6 +493,21 @@ mod tests {
         assert_eq!(Common::BITS[0].absent_before, Some("formerly always false"));
         assert_eq!(First::BITS[2].absent_before, Some("no such operation"));
         assert_eq!(Other::BITS[2].absent_before, Some("no cache"));
+    }
+
+    #[test]
+    fn names_what_is_under_way() {
+        let door = |flags| Door { flags };
+        assert_eq!(what_is_under_way(&door(None)), ["Busy"]);
+        assert_eq!(
+            what_is_under_way(&door(Some(Cell::new(IS_OPEN | IS_LOCKED | HAS_BEEN_OPEN)))),
+            ["Busy"]
+        );
+        assert_eq!(
+            what_is_under_way(&door(Some(Cell::new(IS_MOVING)))),
+            ["Busy", "StepRuns Door"]
+        );
+        assert_eq!(sent::<DoorFlags, DoorFlags>(IS_OPEN | IS_LOCKED | HAS_BEEN_OPEN), Ok(0));
     }
 
     #[test]

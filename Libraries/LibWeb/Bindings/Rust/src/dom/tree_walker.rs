@@ -153,8 +153,11 @@ pub(crate) struct SavedTreeWalker {
 impl SavedInterface for TreeWalker {
     type Saved = SavedTreeWalker;
 
-    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self { core, filter } = self;
+        for what in traversal::what_is_under_way(core.traverser()) {
+            writer.refuse(what);
+        }
         let node =
             |cell| SavedNodeRef(crate::snapshot::as_node(crate::snapshot::cell_of(cell)).expect("a node is one"));
         SavedTreeWalker {

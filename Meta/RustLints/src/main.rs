@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! A rustc driver that adds Ladybird's GC lints. Use it as cargo's `RUSTC_WORKSPACE_WRAPPER`, so it compiles the
-//! workspace members and leaves dependencies to plain rustc, or run it in place of rustc on a single file.
+//! A rustc driver that adds Ladybird's lints for the GC and for page snapshots. Use it as cargo's
+//! `RUSTC_WORKSPACE_WRAPPER`, so it compiles the workspace members and leaves dependencies to plain rustc, or run it in
+//! place of rustc on a single file.
 
 #![feature(rustc_private)]
 
@@ -20,6 +21,7 @@ extern crate rustc_session;
 extern crate rustc_span;
 
 mod gc_lints;
+mod snapshot_lints;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -31,6 +33,8 @@ impl rustc_driver::Callbacks for Callbacks {
         config.register_lints = Some(Box::new(|_, lint_store| {
             lint_store.register_lints(gc_lints::LINTS);
             lint_store.register_late_pass(|_| Box::new(gc_lints::GcLints::default()));
+            lint_store.register_lints(snapshot_lints::LINTS);
+            lint_store.register_late_pass(|_| Box::new(snapshot_lints::SnapshotLints::default()));
         }));
     }
 }
@@ -59,7 +63,7 @@ fn main() -> ExitCode {
         );
         // For surveying a tree with hits: a deny would stop the crates that depend on the first crate with one.
         if std::env::var_os("LADYBIRD_RUST_LINTS_WARN").is_some() {
-            for lint in gc_lints::LINTS {
+            for lint in gc_lints::LINTS.iter().chain(snapshot_lints::LINTS) {
                 args.extend(["--warn".to_owned(), lint.name_lower()]);
             }
         }

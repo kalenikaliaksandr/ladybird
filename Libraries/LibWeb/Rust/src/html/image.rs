@@ -2475,6 +2475,11 @@ pub(crate) fn can_load_again(img: NodeRef) -> bool {
     is_fully_active(img.document())
 }
 
+/// The IMAGE_* flags of an img element. None for other nodes.
+pub(crate) fn image_flags(node: NodeRef) -> Option<u8> {
+    (node.class_id() == NodeClassId::HTMLImageElement).then(|| image_core(&node).flags.get())
+}
+
 /// Whether an img element has had the event for its image, and whether something is under way that a page snapshot cannot
 /// say.
 pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<&'static str>) {

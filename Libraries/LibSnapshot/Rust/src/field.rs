@@ -30,6 +30,10 @@ pub trait SnapshotField: Sized {
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal>;
 }
 
+/// What the fields of a type that derives Snapshot are written as, for the lint flags_in_no_record.
+#[cfg(ladybird_gc_lints)]
+pub trait WrittenTypes {}
+
 /// A type that goes into a record in the place of a field, for state that the field keeps in a form of its own, as the
 /// entries of a hash table.
 pub trait StandsFor<F>: SnapshotField {

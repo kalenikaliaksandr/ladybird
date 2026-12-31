@@ -53,6 +53,12 @@ The lints find the types of the GC through the traits in `libjs_rust::gc::lint_m
 `SweptAfterCollection`) and through libgc_api's `Trace` and `DefersCollections`, and stop with an error if one is no
 longer where they look, so that moving a type does not hide it.
 
+One lint is about page snapshots, whose files must have what the types say they have:
+
+- `flags_in_no_record`: a word of `state_bits!` has `saved` flags, but no type that derives `Snapshot` and no record
+  written by hand has the word, or it has `quiet` flags, and neither a record nor `flags_at_rest!` looks at it. The
+  crate with the last records judges the words that are `pub`, and the crate of a word all others.
+
 ## Running
 
 ```bash

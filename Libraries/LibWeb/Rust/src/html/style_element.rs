@@ -151,6 +151,12 @@ fn existing_style_core<'a>(element: NodeRef) -> Option<&'a StyleCore> {
     svg_style_state(element)
 }
 
+/// The STYLE_* flags of a style element. None for other nodes.
+pub(crate) fn style_element_flags(node: NodeRef) -> Option<u8> {
+    let core = is_style_element_class(node.class_id()).then(|| existing_style_core(node))?;
+    core.map(|core| core.flags.get())
+}
+
 impl StyleCore {
     #[inline(always)]
     fn has(&self, flag: u8) -> bool {

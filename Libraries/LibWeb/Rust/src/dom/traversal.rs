@@ -37,7 +37,7 @@ libsnapshot_rust::state_bits! {
         pub TRAVERSER_IS_ACTIVE = 0, quiet "StepRuns Filter";
         /// The pointer before of a NodeIterator's reference.
         /// https://dom.spec.whatwg.org/#node-pointer-pointer-before
-        pub NODE_ITERATOR_POINTER_BEFORE_REFERENCE = 1, saved "pointer before reference";
+        pub NODE_ITERATOR_POINTER_BEFORE_REFERENCE = 1, in_part "SavedNodeIterator: pointer before reference";
         /// The pointer before of a NodeIterator's candidate reference, if it is non-null.
         /// https://dom.spec.whatwg.org/#nodeiterator-candidate-reference
         pub NODE_ITERATOR_CANDIDATE_POINTER_BEFORE_REFERENCE = 2, quiet "StepRuns Traverse";
@@ -912,9 +912,11 @@ impl NodeIteratorCore {
     }
 }
 
-/// https://dom.spec.whatwg.org/#concept-traversal-active
-pub fn traverser_is_active(traverser: &TraverserCore) -> bool {
-    traverser.has_flag(TRAVERSER_IS_ACTIVE)
+libsnapshot_rust::flags_at_rest! {
+    /// Names what is under way in a NodeIterator or a TreeWalker.
+    pub fn what_is_under_way(traverser: &TraverserCore) {
+        TraverserFlags: Some(traverser.flags.get()),
+    }
 }
 
 /// The state of a new TreeWalker with `root` and `what_to_show`.

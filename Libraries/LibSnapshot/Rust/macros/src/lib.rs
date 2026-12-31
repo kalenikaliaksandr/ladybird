@@ -253,6 +253,31 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     }
 }
 
+/// For the lint flags_in_no_record: the types that the records of the type have. Other crates see them in no other way.
+fn written_types<'a>(input: &DeriveInput, types: impl Iterator<Item = &'a Type>) -> TokenStream2 {
+    let (name, generics) = (&input.ident, &input.generics);
+    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
+    quote! {
+        #[cfg(ladybird_gc_lints)]
+        const _: () = {
+            #[allow(dead_code)]
+            struct Written #generics (
+                ::core::marker::PhantomData<(#(#types,)*)>,
+                ::core::marker::PhantomData<#name #type_generics>,
+            ) #where_clause;
+            impl #impl_generics ::libsnapshot_rust::field::WrittenTypes for Written #type_generics #where_clause {}
+        };
+    }
+}
+
+fn written_types_of_fields(input: &DeriveInput, infos: &[FieldInfo]) -> TokenStream2 {
+    let types = infos.iter().filter_map(|field| match &field.answer {
+        Answer::Written { with, .. } => Some(with.as_deref().unwrap_or(&field.ty)),
+        _ => None,
+    });
+    written_types(input, types)
+}
+
 /// The field, or what stands for it.
 fn wire_of(ty: &Type, with: Option<&Type>) -> TokenStream2 {
     let ty = with.unwrap_or(ty);
@@ -402,7 +427,10 @@ fn state_of_cell(input: &DeriveInput, info: &TypeInfo, kind: &str, fields: &Fiel
             }
         }
     });
+    let written_types = written_types_of_fields(input, &infos);
     Ok(quote! {
+        #written_types
+
         // SAFETY: Gives every field that the type and the one it extends do not get from initialize() a value.
         #[allow(unused_variables)]
         unsafe impl #impl_generics ::libsnapshot_rust::Snapshot for #name #type_generics #where_clause {
@@ -540,7 +568,10 @@ fn record(input: &DeriveInput, info: &TypeInfo, fields: &Fields) -> syn::Result<
     let retired = retired
         .iter()
         .map(|field| quote!(::libsnapshot_rust::Field::retired #field));
+    let written_types = written_types_of_fields(input, &infos);
     Ok(quote! {
+        #written_types
+
         impl #impl_generics ::libsnapshot_rust::SnapshotField for #name #type_generics #where_clause {
             fn wire() -> ::libsnapshot_rust::Wire {
                 ::libsnapshot_rust::Wire::RecordByName(::std::vec![#(#wires,)* #(#retired,)*])
@@ -624,7 +655,11 @@ fn choice(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2
             }
         });
     }
+    let fields = data.variants.iter().flat_map(|variant| &variant.fields);
+    let written_types = written_types(input, fields.map(|field| &field.ty));
     Ok(quote! {
+        #written_types
+
         impl #impl_generics ::libsnapshot_rust::SnapshotField for #name #type_generics #where_clause {
             fn wire() -> ::libsnapshot_rust::Wire {
                 ::libsnapshot_rust::Wire::Choice(::std::vec![#(#wires),*])

@@ -146,7 +146,7 @@ impl_lint_pass!(GcLints<'_> => [
 const LIBJS_CRATE: &str = "libjs_rust";
 const GC_API_CRATE: &str = "libgc_api";
 
-fn def_path(tcx: TyCtxt<'_>, def_id: DefId) -> String {
+pub(crate) fn def_path(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let mut path = tcx.crate_name(def_id.krate).to_string();
     for component in tcx.def_path(def_id).data {
         if let Some(name) = component.data.get_opt_name() {

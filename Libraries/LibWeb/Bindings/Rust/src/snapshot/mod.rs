@@ -855,6 +855,7 @@ const IS_BUSY: &[&str] = &[
     "StepRuns",
     "a body that is read into a Blob or FormData",
     "a module script that did not run yet",
+    "ViewTransitionRuns",
     "is about to load",
 ];
 

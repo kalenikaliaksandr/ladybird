@@ -62,25 +62,25 @@ use crate::stage::OnMainThread;
 libsnapshot_rust::state_bits! {
     pub struct ValidityFlags: u16 {
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-missing
-        pub VALIDITY_VALUE_MISSING = 0, saved "valueMissing";
+        pub VALIDITY_VALUE_MISSING = 0, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-type-mismatch
-        pub VALIDITY_TYPE_MISMATCH = 1, saved "typeMismatch";
+        pub VALIDITY_TYPE_MISMATCH = 1, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-pattern-mismatch
-        pub VALIDITY_PATTERN_MISMATCH = 2, saved "patternMismatch";
+        pub VALIDITY_PATTERN_MISMATCH = 2, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-long
-        pub VALIDITY_TOO_LONG = 3, saved "tooLong";
+        pub VALIDITY_TOO_LONG = 3, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-short
-        pub VALIDITY_TOO_SHORT = 4, saved "tooShort";
+        pub VALIDITY_TOO_SHORT = 4, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-underflow
-        pub VALIDITY_RANGE_UNDERFLOW = 5, saved "rangeUnderflow";
+        pub VALIDITY_RANGE_UNDERFLOW = 5, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-overflow
-        pub VALIDITY_RANGE_OVERFLOW = 6, saved "rangeOverflow";
+        pub VALIDITY_RANGE_OVERFLOW = 6, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-step-mismatch
-        pub VALIDITY_STEP_MISMATCH = 7, saved "stepMismatch";
+        pub VALIDITY_STEP_MISMATCH = 7, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-bad-input
-        pub VALIDITY_BAD_INPUT = 8, saved "badInput";
+        pub VALIDITY_BAD_INPUT = 8, refused "validity of a form-associated custom element";
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-custom-error
-        pub VALIDITY_CUSTOM_ERROR = 9, saved "customError";
+        pub VALIDITY_CUSTOM_ERROR = 9, refused "validity of a form-associated custom element";
     }
 }
 /// Every VALIDITY_* bit.

@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Compiles each tests/ui/*.rs with the driver against stand-ins for libgc_api, libjs_rust, smallvec and libwasm_engine, and checks the diagnostics against
-//! the file's annotations: `//~ ERROR text` for a diagnostic on the same line, `//~^ ERROR text` for the line above.
+//! Compiles each tests/ui/*.rs with the driver against stand-ins for libgc_api, libjs_rust, smallvec, libwasm_engine and
+//! libsnapshot_rust, and checks the diagnostics against the file's annotations: `//~ ERROR text` for a diagnostic on the
+//! same line, `//~^ ERROR text` for the line above.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -119,6 +120,7 @@ fn main() -> ExitCode {
         ("libjs_rust", "js", "lib"),
         ("smallvec", "smallvec", "lib"),
         ("libwasm_engine", "libwasm_engine", "lib"),
+        ("libsnapshot_rust", "libsnapshot_rust", "lib"),
     ] {
         let source = ui.join(format!("auxiliary/{crate_name}.rs"));
         let library = match crate_type {

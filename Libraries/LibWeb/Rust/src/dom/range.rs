@@ -47,11 +47,9 @@ libsnapshot_rust::state_bits! {
         RANGE_BOUNDARY_POINT_SET_BY_MUTATION = 0, made_again "no pending boundary point mutations";
         /// The core is the start of a LiveRangeCore.
         /// https://dom.spec.whatwg.org/#concept-live-range
-        pub RANGE_IS_LIVE = 1, saved "live range";
+        pub RANGE_IS_LIVE = 1, made_again "from the interface: a Range is live, a StaticRange is not";
         /// https://w3c.github.io/selection-api/#dfn-selection
         RANGE_IS_ASSOCIATED_WITH_SELECTION = 2, made_again "from the selection";
-        /// The range holds the anchor and focus of a selection that are in different trees.
-        RANGE_IS_COMPOSED = 3, saved "composed range";
     }
 }
 

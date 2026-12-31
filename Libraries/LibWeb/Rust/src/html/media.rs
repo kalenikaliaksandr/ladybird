@@ -335,22 +335,23 @@ pub enum MediaProviderKind {
 libsnapshot_rust::state_bits! {
     pub struct MediaFlags: u32 {
         /// Whether the loadeddata event has been fired since the media element load algorithm last ran.
-        pub MEDIA_HAS_FIRED_LOADEDDATA = 0, saved "loadeddata has fired";
+        pub MEDIA_HAS_FIRED_LOADEDDATA = 0, in_part "MediaState: loadeddata was fired";
         /// https://html.spec.whatwg.org/multipage/media.html#media-data
         pub MEDIA_DATA_IS_CORS_CROSS_ORIGIN = 1, made_again "from the media response";
         /// https://html.spec.whatwg.org/multipage/media.html#dom-media-seeking
-        pub MEDIA_SEEKING = 2, quiet "StepRuns Seeking";
+        pub MEDIA_SEEKING = 2,
+            refused "a video or audio element that is about to load the media at a position that it seeks to";
         /// Whether the media controls seeked while paused, which keeps the loop attribute from seeking back to the start until
         /// playback resumes.
         pub MEDIA_PREVENT_NEXT_LOOP_WHILE_PAUSED = 3, made_again "the playback manager starts anew";
         /// https://html.spec.whatwg.org/multipage/media.html#show-poster-flag
-        pub MEDIA_SHOW_POSTER = 4, saved "show poster flag";
+        pub MEDIA_SHOW_POSTER = 4, in_part "MediaState: show poster flag";
         /// https://html.spec.whatwg.org/multipage/media.html#dom-media-paused
-        pub MEDIA_PAUSED = 5, saved "paused";
+        pub MEDIA_PAUSED = 5, in_part "MediaState: paused";
         /// https://html.spec.whatwg.org/multipage/media.html#dom-media-ended
-        pub MEDIA_ENDED = 6, saved "ended";
+        pub MEDIA_ENDED = 6, in_part "MediaState: ended";
         /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
-        pub MEDIA_MUTED = 7, saved "muted";
+        pub MEDIA_MUTED = 7, in_part "MediaState: muted";
         /// Whether playback has started since the element was last paused.
         pub MEDIA_HAS_STARTED_PLAYBACK = 8, made_again "playback resumes with a new manager";
         /// Whether the element counts as playing audio for the timer exemption of its document.
@@ -358,14 +359,15 @@ libsnapshot_rust::state_bits! {
         /// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
         pub MEDIA_PENDING_TEXT_TRACK_CHANGE_NOTIFICATION = 10, quiet "EventIsQueued";
         /// https://html.spec.whatwg.org/multipage/media.html#can-autoplay-flag
-        pub MEDIA_CAN_AUTOPLAY = 11, saved "can autoplay flag";
+        pub MEDIA_CAN_AUTOPLAY = 11, in_part "MediaState: can autoplay flag";
         /// Whether the event handlers of a timeupdate event are running.
         pub MEDIA_RUNNING_TIME_UPDATE_EVENT_HANDLER = 12, quiet "StepRuns Timeupdate";
         /// Whether the resource fetch algorithm waits for an implementation-defined event before it fetches the resource.
         pub MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT = 13, made_again "restart resource fetching";
         /// Whether load() requested the current resource selection, which then fetches the resource whatever the preload
         /// attribute says.
-        pub MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT = 14, saved "explicit resource selection";
+        pub MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT = 14,
+            made_again "a resource that was there is fetched again, whatever the preload attribute says";
         /// Whether the MediaStream the element plays has been active.
         /// https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
         pub MEDIA_STREAM_HAS_BEEN_ACTIVE = 15, made_again "a live stream prevents saving";
@@ -374,19 +376,22 @@ libsnapshot_rust::state_bits! {
         /// Whether the video track that the playback manager prefers has been selected for the current media resource.
         pub MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK = 18, made_again "the playback manager selects video tracks";
         /// Whether the element plays a MediaStream.
-        pub MEDIA_PLAYS_MEDIA_STREAM = 20, quiet "MediaStream";
+        pub MEDIA_PLAYS_MEDIA_STREAM = 20, refused "a video or audio element that plays a MediaStream";
         /// Whether a run of the resource selection algorithm in its children mode goes on for the element, which
         /// MediaCore::source_selection names.
-        pub MEDIA_HAS_SOURCE_SELECTION = 21, saved "resource selection in children mode";
+        pub MEDIA_HAS_SOURCE_SELECTION = 21,
+            lost "that the next source element is tried if the resource of this one fails later";
         /// Whether the resource selection algorithm of the element in its children mode waits until the node after its pointer
         /// is a node other than the end of the list.
-        pub MEDIA_SOURCE_SELECTION_IS_WAITING = 22, saved "resource selection is waiting";
+        pub MEDIA_SOURCE_SELECTION_IS_WAITING = 22, in_part "MediaState: waits for another source element";
         /// Whether the muted state of the element is true or false, which MEDIA_MUTED then holds, rather than "default".
         /// https://html.spec.whatwg.org/multipage/media.html#concept-media-muted-state
-        pub MEDIA_MUTED_STATE_IS_SET = 23, saved "muted state is set";
-        /// Whether the page has had the events of loading the media resource up to the ready state in the flag's value, as it was
-        /// saved then. A saved page has no media resources, so they load again.
-        pub(crate) MEDIA_LOADS_AGAIN_IN_SILENCE = 24, made_again "loading sets it for media whose events the page has had";
+        pub MEDIA_MUTED_STATE_IS_SET = 23, in_part "MediaState: muted state is not default";
+        /// Whether the controls of the element show the statistics, which describe how the media is decoded and played, for
+        /// people diagnosing playback.
+        pub MEDIA_SHOWS_STATISTICS = 24, lost "the statistics that the controls of a media element show";
+        /// Whether the page of the element holds a screen wake lock for it.
+        pub MEDIA_HOLDS_SCREEN_WAKE_LOCK = 25, made_again "playing takes it again";
     }
 }
 
@@ -534,6 +539,12 @@ pub(crate) fn media_core(element: &NodeRef) -> &MediaCore {
             .cast::<MediaCore>()
             .as_ref()
     }
+}
+
+/// The MEDIA_* flags of a video or audio element. None for other nodes.
+pub(crate) fn media_flags(node: NodeRef) -> Option<u32> {
+    let is_media = node.class_id().is_a(NodeClassId::HTMLMediaElement);
+    is_media.then(|| media_core(&node).flags.get())
 }
 
 impl MediaCore {

@@ -229,8 +229,8 @@ impl SavedInterface for NodeIterator {
 
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self { core, filter } = self;
-        if traversal::traverser_is_active(core.traverser()) {
-            writer.refuse("a NodeIterator whose filter is running");
+        for what in traversal::what_is_under_way(core.traverser()) {
+            writer.refuse(what);
         }
         SavedNodeIterator {
             root: SavedNodeRef::of_node(traversal::traverser_root(core.traverser())),

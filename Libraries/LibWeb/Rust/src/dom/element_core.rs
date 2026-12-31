@@ -1454,7 +1454,7 @@ libsnapshot_rust::state_bits! {
     pub struct ElementStateFlags: u8 {
         /// Whether script changed the declarations of the element's style attribute since C++ last wrote them to the attribute,
         /// which C++ does as the attribute is next read.
-        pub ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY = 2, saved "style attribute is dirty";
+        pub ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY = 2, in_part "NodeToMake: attributes";
         /// Whether the element is being activated, which is set as the pointer or a key presses it, see
         /// css/element_states.rs.
         /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
@@ -1467,13 +1467,13 @@ libsnapshot_rust::state_bits! {
         pub ELEMENT_STATE_OPEN_IN_PARSER = 3, quiet "DocumentLoads";
         /// The Content Security Policy check of the style attribute is made once the element is connected or script reads it.
         pub ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK = 4,
-            saved "style attribute awaits Content Security Policy check";
+            in_part "SmallThings: style attribute is exempt from policies when the element is inserted";
         /// Whether the proximity to the viewport of the element is determined.
         /// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
         pub(crate) ELEMENT_STATE_PROXIMITY_TO_THE_VIEWPORT_IS_DETERMINED = 5,
-            saved "proximity to the viewport is determined";
+            made_again "the first rendering update determines it";
         /// Whether the element is close to the viewport, where its proximity to the viewport is determined.
-        pub(crate) ELEMENT_STATE_IS_CLOSE_TO_THE_VIEWPORT = 6, saved "close to the viewport";
+        pub(crate) ELEMENT_STATE_IS_CLOSE_TO_THE_VIEWPORT = 6, made_again "the first rendering update determines it";
         /// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
         pub ELEMENT_STATE_CAPTURED_IN_A_VIEW_TRANSITION = 7, quiet "ViewTransitionRuns";
     }
@@ -1528,7 +1528,7 @@ libsnapshot_rust::state_bits! {
         /// The is modal flag of a dialog element, as a bit of the class state of the element, which Rust keeps and the style
         /// engine reads.
         /// https://html.spec.whatwg.org/multipage/interactive-elements.html#is-modal
-        pub DIALOG_IS_MODAL = 0, saved "is modal";
+        pub DIALOG_IS_MODAL = 0, refused "a dialog that is modal";
     }
 }
 
@@ -1551,7 +1551,7 @@ libsnapshot_rust::state_bits! {
     pub struct DataListFlags: u8 {
         /// Whether a task that tells the input elements that use a datalist element as their suggestions source element that
         /// its options changed is queued, as a bit of the class state of the element, which Rust keeps.
-        pub DATA_LIST_INPUT_NOTIFICATION_QUEUED = 0, quiet "EventIsQueued";
+        pub DATA_LIST_INPUT_NOTIFICATION_QUEUED = 0, made_again "the insertion steps tell the inputs";
     }
 }
 
@@ -1559,7 +1559,7 @@ libsnapshot_rust::state_bits! {
     pub struct SelectedContentFlags: u8 {
         /// Whether a selectedcontent element is disabled, as a bit of the class state of the element, which Rust keeps.
         /// https://html.spec.whatwg.org/multipage/form-elements.html#selectedcontent-disabled
-        pub SELECTEDCONTENT_DISABLED = 0, saved "disabled";
+        pub SELECTEDCONTENT_DISABLED = 0, lost "that a selectedcontent element is disabled";
     }
 }
 
@@ -1939,6 +1939,11 @@ impl ElementCore {
     #[inline(always)]
     pub(crate) fn set_extra_flags(&self, flags: u8) {
         self.extra_flags.set(flags);
+    }
+
+    /// The ELEMENT_STATE_* flags.
+    pub(super) fn state_flags(&self) -> u8 {
+        self.state_flags.get()
     }
 
     #[inline(always)]

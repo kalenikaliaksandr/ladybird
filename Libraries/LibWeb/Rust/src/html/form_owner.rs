@@ -58,13 +58,14 @@ use crate::stage::MainThread;
 libsnapshot_rust::state_bits! {
     pub struct FormAssociationFlags: u8 {
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#parser-inserted-flag
-        FORM_ASSOCIATION_PARSER_INSERTED = 0, saved "parser inserted flag";
+        FORM_ASSOCIATION_PARSER_INSERTED = 0, in_part "SmallThings: form owner given by the parser";
         /// Whether the element is in the associated elements of its form owner, which it is where it was in the form's tree as
         /// it was associated with the form.
         FORM_ASSOCIATION_IN_ASSOCIATED_ELEMENTS_LIST = 1, made_again "reconnect form owners";
         /// Whether the element, a form-associated custom element, was disabled as its formDisabledCallback was last enqueued, see
         /// form_controls.rs.
-        FORM_ASSOCIATION_FACE_DISABLED_STATE = 2, saved "last reported disabled state";
+        FORM_ASSOCIATION_FACE_DISABLED_STATE = 2,
+            lost "the disabled state that a form-associated custom element was last told";
     }
 }
 

@@ -724,7 +724,7 @@ libsnapshot_rust::state_bits! {
         pub DOCUMENT_HAS_MUTATION_LISTENER = 4, made_again "the host registers its mutation listeners";
         /// Whether the document's type is "html" rather than "xml". C++ sets it, and keeps the type nowhere else.
         /// https://dom.spec.whatwg.org/#concept-document-type
-        pub DOCUMENT_IS_HTML_DOCUMENT = 5, saved "HTML document";
+        pub DOCUMENT_IS_HTML_DOCUMENT = 5, refused "a document of XML";
         /// Whether the document has an editing history, which hears of every mutation in it. C++ sets it as it makes the
         /// history, which lives as long as the document.
         pub DOCUMENT_HAS_EDITING_HISTORY = 6, made_again "from the editing history";
@@ -806,7 +806,8 @@ libsnapshot_rust::state_bits! {
         /// Whether a style update of the document has applied reactions.
         pub DOCUMENT_STYLE_UPDATE_HAS_COMPLETED = 0, made_again "the first style update applies reactions";
         /// Whether a style update flew beside the event loop whose reactions have not been drained yet.
-        pub DOCUMENT_STYLE_UPDATE_HAS_FLOWN = 1, quiet "StyleChanges";
+        pub DOCUMENT_STYLE_UPDATE_HAS_FLOWN = 1,
+            made_again "all style is computed anew, and no transition starts from the style before";
         pub DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION = 2,
             made_again "evaluate media rules at the first style update";
     }
@@ -851,11 +852,11 @@ libsnapshot_rust::state_bits! {
         /// Whether the document's style engine may have deferred a style change transaction for a geometry read, which the
         /// DOM's mutations consume first, see DOM::Document::flush_deferred_style_change_event(). C++ keeps it as the style
         /// engine's state of it changes.
-        pub DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT = 0, quiet "StyleChanges";
-        /// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case. C++ keeps it as
-        /// the document's mode changes.
+        pub DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT = 0,
+            made_again "all style is computed anew, and no transition starts from the style before";
+        /// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case.
         /// https://dom.spec.whatwg.org/#concept-document-quirks
-        pub DOCUMENT_STYLE_IN_QUIRKS_MODE = 1, saved "quirks mode";
+        pub DOCUMENT_STYLE_IN_QUIRKS_MODE = 1, in_part "DocumentState: mode";
         /// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
         /// layer only where it has members, such as as an element is removed.
         /// https://drafts.csswg.org/css-position-4/#document-top-layer
@@ -2804,7 +2805,7 @@ libsnapshot_rust::state_bits! {
         /// Whether the node is a shadow root whose mode is "closed", which is set as the shadow root is made, and never
         /// changes.
         /// https://dom.spec.whatwg.org/#shadowroot-mode
-        pub NODE_IS_CLOSED_SHADOW_ROOT = 3, saved "closed shadow root";
+        pub NODE_IS_CLOSED_SHADOW_ROOT = 3, in_part "ShadowRootState: closed";
         /// Whether the node has joined a connected tree in an insertion that has yet to run the insertion steps or the
         /// post-connection steps with it, see insert.rs. A node that leaves a connected tree loses the flag.
         pub NODE_AWAITS_CONNECTION_STEPS = 4, quiet "StepRuns ConnectionSteps";
@@ -2812,7 +2813,7 @@ libsnapshot_rust::state_bits! {
         pub NODE_IS_PASSWORD_INPUT_TEXT = 5, made_again "rebuild the password input shadow tree";
         /// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
         /// since, see source.rs.
-        pub NODE_IS_SOURCE_IN_PICTURE = 6, saved "source in a picture";
+        pub NODE_IS_SOURCE_IN_PICTURE = 6, in_part "SourceInPicture";
         /// Whether the node is a Text node that holds spelling markers, which Rust keeps, see editing/spelling.rs.
         pub NODE_HAS_SPELLING_MARKERS = 7, made_again "spell checking runs again";
     }
@@ -2899,6 +2900,11 @@ impl NodeCore {
     #[inline(always)]
     pub fn root(&self) -> NodePointer {
         self.root.get().expect("a node always has a root")
+    }
+
+    /// The NODE_* flags.
+    pub(super) fn flags(&self) -> u8 {
+        self.flags.get()
     }
 
     #[inline(always)]

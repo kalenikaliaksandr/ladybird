@@ -388,7 +388,7 @@ pub const HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK: u8 = 0b11;
 libsnapshot_rust::state_bits! {
     pub struct HtmlElementStateFlags: u8 {
         pub HTML_ELEMENT_STATE_CLICK_IN_PROGRESS = 2, quiet "StepRuns Click";
-        pub HTML_ELEMENT_STATE_POPOVER_SHOWING = 3, saved "popover visibility state is showing";
+        pub HTML_ELEMENT_STATE_POPOVER_SHOWING = 3, refused "a popover that is open";
         pub HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING = 4, quiet "StepRuns ShowOrHidePopover";
     }
 }

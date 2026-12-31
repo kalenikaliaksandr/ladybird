@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Every flag in a LibWeb file with state_bits! must say what a saved page does with it."""
+"""Every flag in a LibWeb file with state_bits! must say what a saved page does with it, and what it says must be there."""
 
 import pathlib
 import re
@@ -28,16 +28,53 @@ OTHER_BITS = {
     "ui_events/keyboard_event.rs": {"MOD_ALT", "MOD_CTRL", "MOD_SHIFT", "MOD_SUPER", "MOD_KEYPAD"},
 }
 
+LIBRARIES_WITH_FLAGS = ("Libraries/LibJS/*.rs", "Libraries/LibWeb/*.rs")
+STATE_BITS = re.compile(r"\bstate_bits! \{.*?^(?P<indent> *)\}$", re.DOTALL | re.MULTILINE)
+ANSWER = re.compile(r'\b(in_part|refused)\s+"([^"]*)"')
+RECORD = re.compile(r"\b(?:struct|enum) (\w+)[^;{]*\{\n(.*?)^ *\}$", re.DOTALL | re.MULTILINE)
+RECORD_WITHOUT_FIELDS = re.compile(r"\bstruct (\w+) \{\}$", re.MULTILINE)
+NAMED_FIELD = re.compile(r'#\[snapshot\("([^"]*)"')
+FIELD = re.compile(r"^\s*(?:pub(?:\([^)]*\))? )?(?:r#)?(\w+)(?=:| \{|\(|,$)", re.MULTILINE)
+
 LOOSE_BIT = re.compile(r"\bconst\s+(\w+)\s*:\s*u\d+\s*=\s*\(?\s*1(?:_?u\d+)?\s*<<\s*\w+\s*\)?\s*;")
+
+
+def check_answers(sources):
+    """Finds the flags whose `in_part` names no field of a record, and whose `refused` no refusal."""
+    answers = []
+    fields = {}
+    refusals = []
+    for file, source in sources.items():
+        for flags in STATE_BITS.finditer(source):
+            for answer in ANSWER.finditer(flags[0]):
+                line = source.count("\n", 0, flags.start() + answer.start()) + 1
+                answers.append((f"{file}:{line}", *answer.groups()))
+        refusals.append(STATE_BITS.sub("", source) if "state_bits!" in source else source)
+        if "Snapshot" not in source:
+            continue
+        for record in RECORD_WITHOUT_FIELDS.findall(source):
+            fields.setdefault(record, set()).add("")
+        for record, body in RECORD.findall(source):
+            names = set(NAMED_FIELD.findall(body)) | {name.replace("_", " ") for name in FIELD.findall(body)}
+            fields.setdefault(record, set()).update(names)
+    for place, answer, text in answers:
+        if answer == "in_part":
+            record, _, field = text.partition(": ")
+            if field not in fields.get(record, ()):
+                yield f'{place}: no record {record} has the field "{field}"'
+        elif not any(f'"{text}' in source for source in refusals):
+            yield f'{place}: nothing refuses a page with "{text}"'
 
 
 def main():
     files = subprocess.run(
-        ["git", "ls-files", "--", "Libraries/LibWeb/*.rs"], capture_output=True, text=True, check=True
+        ["git", "ls-files", "--", *LIBRARIES_WITH_FLAGS], capture_output=True, text=True, check=True
     ).stdout.splitlines()
-    failures = []
-    for file in files:
-        source = pathlib.Path(file).read_text()
+    sources = {file: pathlib.Path(file).read_text() for file in files}
+    failures = list(check_answers(sources))
+    for file, source in sources.items():
+        if not file.startswith("Libraries/LibWeb/"):
+            continue
         if "state_bits!" not in source:
             continue
         exceptions = OTHER_BITS.get(file.split("/src/")[-1], set())

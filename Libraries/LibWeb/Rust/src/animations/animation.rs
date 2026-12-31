@@ -85,17 +85,17 @@ libsnapshot_rust::state_bits! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum CssAnimationFlag: u8 {
         /// Script changed the play state, which `animation-play-state` no longer changes.
-        ScriptOverrodePlayState = 1 << 0, saved "script overrode play state";
+        ScriptOverrodePlayState = 1 << 0, refused "a CSS animation that script changed";
         /// Script set the timeline, which `animation-timeline` no longer changes.
-        ScriptSetTimeline = 1 << 1, saved "script set timeline";
+        ScriptSetTimeline = 1 << 1, refused "a CSS animation that script changed";
         /// Script set the start of the attachment range, which `animation-range-start` no longer changes.
-        ScriptSetRangeStart = 1 << 2, saved "script set range start";
+        ScriptSetRangeStart = 1 << 2, refused "a CSS animation that script changed";
         /// Script set the end of the attachment range, which `animation-range-end` no longer changes.
-        ScriptSetRangeEnd = 1 << 3, saved "script set range end";
+        ScriptSetRangeEnd = 1 << 3, refused "a CSS animation that script changed";
         /// See [`AnimationRecord::is_dropped_by_style`].
-        DroppedByStyle = 1 << 4, saved "dropped by style";
+        DroppedByStyle = 1 << 4, refused "a CSS animation that script changed";
         /// See [`AnimationRecord::is_revived_by_script`].
-        RevivedByScript = 1 << 5, saved "revived by script";
+        RevivedByScript = 1 << 5, refused "a CSS animation that script changed";
     }
 }
 

@@ -106,9 +106,9 @@ libsnapshot_rust::state_bits! {
         /// elements, as an HTMLCollection does.
         pub COLLECTION_OF_NODES = 0, made_again "from the collection filter";
         /// The ClassNames filter compares classes without their ASCII case, for a document in quirks mode.
-        pub COLLECTION_IN_QUIRKS_MODE = 1, saved "quirks mode at creation";
+        pub COLLECTION_IN_QUIRKS_MODE = 1, in_part "LiveCollection: class names match in any case";
         /// The collection represents the nodes of its list, which never change.
-        pub COLLECTION_IS_STATIC = 2, saved "static collection";
+        pub COLLECTION_IS_STATIC = 2, in_part "SavedNodeList: static";
     }
 }
 
