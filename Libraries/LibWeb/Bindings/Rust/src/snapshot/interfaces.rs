@@ -210,7 +210,7 @@ pub(super) fn wrappers_in_every_world<T: Interface>(
 
 type AfterLoad = fn(AnyCell, &mut Loader<'_>) -> Result<(), Refusal>;
 
-const fn objects_of<T: Interface>(name: &'static str, after_load: AfterLoad) -> InterfaceKind
+const fn objects_of<T: Interface>(after_load: AfterLoad) -> InterfaceKind
 where
     Wrapped<T>: SnapshotField,
 {
@@ -239,7 +239,7 @@ where
                     ..part
                 }]
             },
-            ..kind_of_embedder_cell::<Wrapped<T>>(name, after_load)
+            ..kind_of_embedder_cell::<Wrapped<T>>(T::NAME, after_load)
         },
         class: CellClass::Rust(|| <EmbedderCell<Wrapped<T>> as GcCell>::CLASS),
         // SAFETY: The kind has cells of the class only.
@@ -263,16 +263,16 @@ fn created<T: Interface>(cell: AnyCell, loader: &Loader<'_>) -> Ref<T> {
     this
 }
 
-pub(super) const fn interface<T: SavedInterface>(name: &'static str) -> InterfaceKind {
-    objects_of::<T>(name, |cell, loader| T::after_load(created(cell, loader), loader))
+pub(super) const fn interface<T: SavedInterface>() -> InterfaceKind {
+    objects_of::<T>(|cell, loader| T::after_load(created(cell, loader), loader))
 }
 
 /// An interface whose objects are written field by field, and that nothing has to be told of.
-pub(super) const fn interface_by_fields<T: Interface>(name: &'static str) -> InterfaceKind
+pub(super) const fn interface_by_fields<T: Interface>() -> InterfaceKind
 where
     Wrapped<T>: SnapshotField,
 {
-    objects_of::<T>(name, |cell, loader| {
+    objects_of::<T>(|cell, loader| {
         created::<T>(cell, loader);
         Ok(())
     })

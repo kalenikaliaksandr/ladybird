@@ -23,21 +23,15 @@ use crate::performance_timeline::performance_timeline::{PerformanceTimeline, Sav
 
 pub(super) const GROUP: Group = Group {
     kinds: &[
-        interface::<crate::largest_contentful_paint::largest_contentful_paint::LargestContentfulPaint>(
-            "LargestContentfulPaint",
-        ),
-        interface::<crate::event_timing::performance_event_timing::PerformanceEventTiming>("PerformanceEventTiming"),
-        interface::<crate::user_timing::performance_mark::PerformanceMark>("PerformanceMark"),
-        interface::<crate::user_timing::performance_measure::PerformanceMeasure>("PerformanceMeasure"),
-        interface::<crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming>(
-            "PerformanceNavigationTiming",
-        ),
-        interface::<PerformanceObserver>("PerformanceObserver"),
-        interface::<crate::paint_timing::performance_paint_timing::PerformancePaintTiming>("PerformancePaintTiming"),
-        interface::<crate::resource_timing::performance_resource_timing::PerformanceResourceTiming>(
-            "PerformanceResourceTiming",
-        ),
-        interface::<crate::html::visibility_state_entry::VisibilityStateEntry>("VisibilityStateEntry"),
+        interface::<crate::largest_contentful_paint::largest_contentful_paint::LargestContentfulPaint>(),
+        interface::<crate::event_timing::performance_event_timing::PerformanceEventTiming>(),
+        interface::<crate::user_timing::performance_mark::PerformanceMark>(),
+        interface::<crate::user_timing::performance_measure::PerformanceMeasure>(),
+        interface::<crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming>(),
+        interface::<PerformanceObserver>(),
+        interface::<crate::paint_timing::performance_paint_timing::PerformancePaintTiming>(),
+        interface::<crate::resource_timing::performance_resource_timing::PerformanceResourceTiming>(),
+        interface::<crate::html::visibility_state_entry::VisibilityStateEntry>(),
         internal_and_set_up::<WindowEventTimingState>("event timing"),
     ],
     window_parts: &[

@@ -24,10 +24,10 @@ use crate::selection::selection::Selection;
 pub(super) const GROUP: Group = Group {
     kinds: &[
         interface_by_hand::<CustomElementRegistry, crate::html::custom_element_registry::RegistryKind>(),
-        interface::<crate::html::element_internals::ElementInternals>("ElementInternals"),
-        interface::<Range>("Range"),
+        interface::<crate::html::element_internals::ElementInternals>(),
+        interface::<Range>(),
         interface_by_hand::<Selection, crate::selection::selection::SelectionKind>(),
-        interface::<crate::dom::tree_walker::TreeWalker>("TreeWalker"),
+        interface::<crate::dom::tree_walker::TreeWalker>(),
         internal::<crate::html::custom_element_registry::CustomElementDefinition>("custom element definition"),
         internal::<crate::dom::dom_event_listener::DomEventListener>("event listener"),
     ],

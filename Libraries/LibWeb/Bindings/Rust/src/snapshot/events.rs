@@ -26,9 +26,9 @@ use crate::permissions_api::permission_status::PermissionStatus;
 pub(super) const GROUP: Group = Group {
     kinds: &[
         cpp_interface::<EventTargetKind>(),
-        interface::<crate::dom::node_iterator::NodeIterator>("NodeIterator"),
-        interface::<PermissionStatus>("PermissionStatus"),
-        interface::<crate::dom::static_range::StaticRange>("StaticRange"),
+        interface::<crate::dom::node_iterator::NodeIterator>(),
+        interface::<PermissionStatus>(),
+        interface::<crate::dom::static_range::StaticRange>(),
     ],
     kept_by_standards: &[KeptByStandard {
         class: || <EmbedderCell<Wrapped<PermissionStatus>> as GcCell>::CLASS,
@@ -40,7 +40,7 @@ pub(super) const GROUP: Group = Group {
 
 /// Interfaces whose objects are what is in their fields: nothing else knows of a new one.
 macro_rules! interfaces_by_fields {
-    ($kinds:ident, $read:expr; $($type:path => $name:literal,)+) => {
+    ($kinds:ident, $read:expr; $($type:path,)+) => {
         $(
             impl SnapshotField for Wrapped<$type> {
                 fn wire() -> Wire {
@@ -58,37 +58,37 @@ macro_rules! interfaces_by_fields {
             }
         )+
 
-        const $kinds: &[InterfaceKind] = &[$(interface_by_fields::<$type>($name)),+];
+        const $kinds: &[InterfaceKind] = &[$(interface_by_fields::<$type>()),+];
     };
 }
 
 interfaces_by_fields! {
     KINDS_OF_SMALL_OBJECTS, SnapshotField::read;
-    crate::css::css_style_properties::CSSStyleProperties => "CSSStyleProperties",
-    crate::webidl::dom_exception::DOMException => "DOMException",
-    crate::geometry::dom_matrix::DOMMatrix => "DOMMatrix",
-    crate::geometry::dom_matrix_read_only::DOMMatrixReadOnly => "DOMMatrixReadOnly",
-    crate::html::dom_parser::DOMParser => "DOMParser",
-    crate::geometry::dom_point::DOMPoint => "DOMPoint",
-    crate::geometry::dom_point_read_only::DOMPointReadOnly => "DOMPointReadOnly",
-    crate::geometry::dom_quad::DOMQuad => "DOMQuad",
-    crate::geometry::dom_rect_list::DOMRectList => "DOMRectList",
-    crate::html::dom_string_list::DOMStringList => "DOMStringList",
-    crate::event_timing::event_counts::EventCounts => "EventCounts",
-    crate::dom::html_collection::HTMLCollection => "HTMLCollection",
-    crate::request_idle_callback::idle_deadline::IdleDeadline => "IdleDeadline",
-    crate::dom::mutation_record::MutationRecord => "MutationRecord",
-    crate::dom::node_list::NodeList => "NodeList",
-    crate::webidl::quota_exceeded_error::QuotaExceededError => "QuotaExceededError",
-    crate::html::radio_node_list::RadioNodeList => "RadioNodeList",
-    crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList => "PerformanceObserverEntryList",
-    crate::server_timing::performance_server_timing::PerformanceServerTiming => "PerformanceServerTiming",
-    crate::resize_observer::resize_observer_entry::ResizeObserverEntry => "ResizeObserverEntry",
-    crate::resize_observer::resize_observer_size::ResizeObserverSize => "ResizeObserverSize",
-    crate::url_pattern::url_pattern::URLPattern => "URLPattern",
-    crate::html::validity_state::ValidityState => "ValidityState",
-    crate::html::xml_serializer::XMLSerializer => "XMLSerializer",
-    crate::x_path::x_path_evaluator::XPathEvaluator => "XPathEvaluator",
+    crate::css::css_style_properties::CSSStyleProperties,
+    crate::webidl::dom_exception::DOMException,
+    crate::geometry::dom_matrix::DOMMatrix,
+    crate::geometry::dom_matrix_read_only::DOMMatrixReadOnly,
+    crate::html::dom_parser::DOMParser,
+    crate::geometry::dom_point::DOMPoint,
+    crate::geometry::dom_point_read_only::DOMPointReadOnly,
+    crate::geometry::dom_quad::DOMQuad,
+    crate::geometry::dom_rect_list::DOMRectList,
+    crate::html::dom_string_list::DOMStringList,
+    crate::event_timing::event_counts::EventCounts,
+    crate::dom::html_collection::HTMLCollection,
+    crate::request_idle_callback::idle_deadline::IdleDeadline,
+    crate::dom::mutation_record::MutationRecord,
+    crate::dom::node_list::NodeList,
+    crate::webidl::quota_exceeded_error::QuotaExceededError,
+    crate::html::radio_node_list::RadioNodeList,
+    crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList,
+    crate::server_timing::performance_server_timing::PerformanceServerTiming,
+    crate::resize_observer::resize_observer_entry::ResizeObserverEntry,
+    crate::resize_observer::resize_observer_size::ResizeObserverSize,
+    crate::url_pattern::url_pattern::URLPattern,
+    crate::html::validity_state::ValidityState,
+    crate::html::xml_serializer::XMLSerializer,
+    crate::x_path::x_path_evaluator::XPathEvaluator,
 }
 
 pub(super) const SMALL_OBJECTS: Group = Group {
@@ -127,44 +127,44 @@ objects_without_state!(
 // NB: Once an event was dispatched, nothing else knows of it.
 interfaces_by_fields! {
     KINDS_OF_EVENTS, read_event;
-    crate::css::animation_event::AnimationEvent => "AnimationEvent",
-    crate::html::before_unload_event::BeforeUnloadEvent => "BeforeUnloadEvent",
-    crate::clipboard::clipboard_event::ClipboardEvent => "ClipboardEvent",
-    crate::html::close_event::CloseEvent => "CloseEvent",
-    crate::html::command_event::CommandEvent => "CommandEvent",
-    crate::ui_events::composition_event::CompositionEvent => "CompositionEvent",
-    crate::css::content_visibility_auto_state_change_event::ContentVisibilityAutoStateChangeEvent => "ContentVisibilityAutoStateChangeEvent",
-    crate::dom::custom_event::CustomEvent => "CustomEvent",
-    crate::html::drag_event::DragEvent => "DragEvent",
-    crate::html::error_event::ErrorEvent => "ErrorEvent",
-    crate::dom::event::Event => "Event",
-    crate::ui_events::focus_event::FocusEvent => "FocusEvent",
-    crate::css::font_face_set_load_event::FontFaceSetLoadEvent => "FontFaceSetLoadEvent",
-    crate::html::form_data_event::FormDataEvent => "FormDataEvent",
-    crate::html::hash_change_event::HashChangeEvent => "HashChangeEvent",
-    crate::indexed_db::idb_version_change_event::IDBVersionChangeEvent => "IDBVersionChangeEvent",
-    crate::ui_events::input_event::InputEvent => "InputEvent",
-    crate::ui_events::keyboard_event::KeyboardEvent => "KeyboardEvent",
-    crate::css::media_query_list_event::MediaQueryListEvent => "MediaQueryListEvent",
-    crate::html::message_event::MessageEvent => "MessageEvent",
-    crate::ui_events::mouse_event::MouseEvent => "MouseEvent",
-    crate::html::navigation_current_entry_change_event::NavigationCurrentEntryChangeEvent => "NavigationCurrentEntryChangeEvent",
-    crate::html::page_transition_event::PageTransitionEvent => "PageTransitionEvent",
-    crate::ui_events::pointer_event::PointerEvent => "PointerEvent",
-    crate::html::pop_state_event::PopStateEvent => "PopStateEvent",
-    crate::xhr::progress_event::ProgressEvent => "ProgressEvent",
-    crate::html::promise_rejection_event::PromiseRejectionEvent => "PromiseRejectionEvent",
-    crate::content_security_policy::security_policy_violation_event::SecurityPolicyViolationEvent => "SecurityPolicyViolationEvent",
-    crate::html::storage_event::StorageEvent => "StorageEvent",
-    crate::html::submit_event::SubmitEvent => "SubmitEvent",
-    crate::ui_events::text_event::TextEvent => "TextEvent",
-    crate::svg::time_event::TimeEvent => "TimeEvent",
-    crate::html::toggle_event::ToggleEvent => "ToggleEvent",
-    crate::html::track_event::TrackEvent => "TrackEvent",
-    crate::css::transition_event::TransitionEvent => "TransitionEvent",
-    crate::ui_events::ui_event::UIEvent => "UIEvent",
-    crate::web_gl::web_gl_context_event::WebGLContextEvent => "WebGLContextEvent",
-    crate::ui_events::wheel_event::WheelEvent => "WheelEvent",
+    crate::css::animation_event::AnimationEvent,
+    crate::html::before_unload_event::BeforeUnloadEvent,
+    crate::clipboard::clipboard_event::ClipboardEvent,
+    crate::html::close_event::CloseEvent,
+    crate::html::command_event::CommandEvent,
+    crate::ui_events::composition_event::CompositionEvent,
+    crate::css::content_visibility_auto_state_change_event::ContentVisibilityAutoStateChangeEvent,
+    crate::dom::custom_event::CustomEvent,
+    crate::html::drag_event::DragEvent,
+    crate::html::error_event::ErrorEvent,
+    crate::dom::event::Event,
+    crate::ui_events::focus_event::FocusEvent,
+    crate::css::font_face_set_load_event::FontFaceSetLoadEvent,
+    crate::html::form_data_event::FormDataEvent,
+    crate::html::hash_change_event::HashChangeEvent,
+    crate::indexed_db::idb_version_change_event::IDBVersionChangeEvent,
+    crate::ui_events::input_event::InputEvent,
+    crate::ui_events::keyboard_event::KeyboardEvent,
+    crate::css::media_query_list_event::MediaQueryListEvent,
+    crate::html::message_event::MessageEvent,
+    crate::ui_events::mouse_event::MouseEvent,
+    crate::html::navigation_current_entry_change_event::NavigationCurrentEntryChangeEvent,
+    crate::html::page_transition_event::PageTransitionEvent,
+    crate::ui_events::pointer_event::PointerEvent,
+    crate::html::pop_state_event::PopStateEvent,
+    crate::xhr::progress_event::ProgressEvent,
+    crate::html::promise_rejection_event::PromiseRejectionEvent,
+    crate::content_security_policy::security_policy_violation_event::SecurityPolicyViolationEvent,
+    crate::html::storage_event::StorageEvent,
+    crate::html::submit_event::SubmitEvent,
+    crate::ui_events::text_event::TextEvent,
+    crate::svg::time_event::TimeEvent,
+    crate::html::toggle_event::ToggleEvent,
+    crate::html::track_event::TrackEvent,
+    crate::css::transition_event::TransitionEvent,
+    crate::ui_events::ui_event::UIEvent,
+    crate::web_gl::web_gl_context_event::WebGLContextEvent,
+    crate::ui_events::wheel_event::WheelEvent,
 }
 
 pub(super) const EVENTS: Group = Group {

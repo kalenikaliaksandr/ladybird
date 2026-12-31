@@ -22,7 +22,7 @@ use crate::web_locks::lock_request::{LockRequest, LockRequestRef};
 
 pub(super) const GROUP: Group = Group {
     kinds: &[
-        interface::<Lock>("Lock"),
+        interface::<Lock>(),
         internal::<LockData>("lock"),
         internal::<LockRequest>("lock request"),
     ],

@@ -33,11 +33,11 @@ use crate::dom::document::CppDocument;
 
 pub(super) const GROUP: Group = Group {
     kinds: &[
-        interface::<Animation>("Animation"),
-        interface::<DocumentTimeline>("DocumentTimeline"),
-        interface::<KeyframeEffect>("KeyframeEffect"),
-        interface::<ScrollTimeline>("ScrollTimeline"),
-        interface::<ViewTimeline>("ViewTimeline"),
+        interface::<Animation>(),
+        interface::<DocumentTimeline>(),
+        interface::<KeyframeEffect>(),
+        interface::<ScrollTimeline>(),
+        interface::<ViewTimeline>(),
     ],
     node_parts: &[part::<CssAnimations>(), part::<SvgAnimation>(), part::<SvgTimeline>()],
     kept_by_standards: &[

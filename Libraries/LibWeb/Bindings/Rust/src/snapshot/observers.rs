@@ -31,13 +31,11 @@ use crate::resize_observer::resize_observer::ResizeObserver;
 
 pub(super) const GROUP: Group = Group {
     kinds: &[
-        interface::<IntersectionObserver>("IntersectionObserver"),
-        interface::<crate::intersection_observer::intersection_observer_entry::IntersectionObserverEntry>(
-            "IntersectionObserverEntry",
-        ),
-        interface::<MediaQueryList>("MediaQueryList"),
-        interface::<crate::dom::mutation_observer::MutationObserver>("MutationObserver"),
-        interface::<ResizeObserver>("ResizeObserver"),
+        interface::<IntersectionObserver>(),
+        interface::<crate::intersection_observer::intersection_observer_entry::IntersectionObserverEntry>(),
+        interface::<MediaQueryList>(),
+        interface::<crate::dom::mutation_observer::MutationObserver>(),
+        interface::<ResizeObserver>(),
     ],
     realms: &[
         RealmOfObjects {

@@ -57,14 +57,14 @@ use crate::web_assembly::{Agent, CellReference, CompiledModule, EntityRef, host_
 pub(super) const GROUP: Group = Group {
     kinds: &[
         // NB: They are properties of the namespace object, not of the global object.
-        interface::<crate::web_assembly::exception::Exception>("WebAssembly.Exception"),
-        interface::<crate::web_assembly::global::Global>("WebAssembly.Global"),
-        interface::<crate::web_assembly::instance::Instance>("WebAssembly.Instance"),
-        interface::<crate::web_assembly::memory::Memory>("WebAssembly.Memory"),
-        interface::<crate::web_assembly::module::Module>("WebAssembly.Module"),
-        interface::<crate::web_assembly::suspending::Suspending>("WebAssembly.Suspending"),
-        interface::<crate::web_assembly::table::Table>("WebAssembly.Table"),
-        interface::<Tag>("WebAssembly.Tag"),
+        interface::<crate::web_assembly::exception::Exception>(),
+        interface::<crate::web_assembly::global::Global>(),
+        interface::<crate::web_assembly::instance::Instance>(),
+        interface::<crate::web_assembly::memory::Memory>(),
+        interface::<crate::web_assembly::module::Module>(),
+        interface::<crate::web_assembly::suspending::Suspending>(),
+        interface::<crate::web_assembly::table::Table>(),
+        interface::<Tag>(),
         internal::<WebAssemblyCompileOptions>("WebAssemblyCompileOptions"),
     ],
     realms: &[RealmOfObjects {

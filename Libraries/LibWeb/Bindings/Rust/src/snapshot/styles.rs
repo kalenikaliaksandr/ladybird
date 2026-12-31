@@ -33,7 +33,7 @@ use crate::html::html_or_svg_or_math_ml_element::style;
 pub(super) const GROUP: Group = Group {
     kinds: &[
         interface_by_hand::<CSSStyleSheet, crate::css::css_style_sheet::StyleSheetKind>(),
-        interface::<FontFace>("FontFace"),
+        interface::<FontFace>(),
     ],
     node_parts: &[
         part::<AdoptedStyleSheets>(),

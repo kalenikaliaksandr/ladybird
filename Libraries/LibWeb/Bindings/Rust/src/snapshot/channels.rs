@@ -22,13 +22,13 @@ use crate::service_worker::service_worker_registration::ServiceWorkerRegistratio
 
 pub(super) const GROUP: Group = Group {
     kinds: &[
-        interface::<BroadcastChannel>("BroadcastChannel"),
-        interface::<crate::html::message_channel::MessageChannel>("MessageChannel"),
-        interface::<MessagePort>("MessagePort"),
-        interface::<ServiceWorker>("ServiceWorker"),
-        interface::<ServiceWorkerRegistration>("ServiceWorkerRegistration"),
-        interface::<SharedWorker>("SharedWorker"),
-        interface::<Worker>("Worker"),
+        interface::<BroadcastChannel>(),
+        interface::<crate::html::message_channel::MessageChannel>(),
+        interface::<MessagePort>(),
+        interface::<ServiceWorker>(),
+        interface::<ServiceWorkerRegistration>(),
+        interface::<SharedWorker>(),
+        interface::<Worker>(),
     ],
     window_parts: &[super::service_workers::PART],
     kept_by_standards: &[
