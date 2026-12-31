@@ -20,6 +20,7 @@ use crate::dom::trace::InterfaceObjectRef;
 use crate::fast_hash::FastMap;
 use crate::heap_size::map_bytes;
 use ak::Utf16String;
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 use libwebcommon_rust::referrer_policy::ReferrerPolicy;
@@ -122,28 +123,45 @@ impl std::ops::Deref for RuleSheet<'_> {
 
 // Document-local state. The rule and media owners retain their immutable parsed data separately,
 // so CSSOM edits detach that data without changing another sheet or the worker's parsed result.
+#[derive(SnapshotInParts)]
 pub struct NativeStyleSheet {
+    #[snapshot(made_again = "from the rules")]
     pub(crate) engine: SheetEngineState,
+    #[snapshot(made_again = "tells the states of one page from each other")]
     identity: u64,
+    #[snapshot(in_part = "StyleSheetHead: CSS rules")]
     rules: Rc<NativeRuleList>,
+    #[snapshot(in_part = "StyleSheetHead: media")]
     media: MediaList,
+    #[snapshot(in_parts)]
     source: StyleSheetSource,
+    #[snapshot(refused = "a style sheet with @import")]
     imports: RefCell<FastMap<u64, Rc<NativeStyleSheet>>>,
+    #[snapshot(made_again = "a cache")]
     shared_compiled: Cell<Option<Rc<SharedCompiledSheet>>>,
     /// The position of each owner in the list of them, by its compressed pointer, once the sheet has many owners.
+    #[snapshot(made_again = "a cache")]
     pub(crate) owner_positions: Cell<Option<Box<FastMap<u32, u32>>>>,
     /// How many ScopeSheets hold the sheet. Once the last of them let go of it, it forgets its documents.
+    #[snapshot(made_again = "by what holds the sheet")]
     holders: Cell<u32>,
+    #[snapshot(refused = "a style sheet with @import")]
     pub(crate) imports_by_rule: RefCell<FastMap<u64, StyleSheetImport>>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule
+    #[snapshot(refused = "a style sheet with @import")]
     pub(crate) owner_import: Cell<Weak<ImportState>>,
+    #[snapshot(made_again = "as the CSSStyleSheet is made")]
     pub(crate) cssom_sheet: CssomObject,
     /// The sheet whose loaded import rule imports this one.
+    #[snapshot(refused = "a style sheet with @import")]
     parent: Cell<Weak<NativeStyleSheet>>,
+    #[snapshot(flags = NativeStyleSheetFlag)]
     flags: Cell<u8>,
+    #[snapshot(made_again = "style and layout run again")]
     media_state: Cell<NativeStyleSheetMediaState>,
     /// What the media queries of the sheet held when they were last evaluated in each document, by the liveness token
     /// of the document's sheet inputs.
+    #[snapshot(made_again = "style and layout run again")]
     document_media_states: Cell<Vec<(Weak<()>, NativeMediaEvaluationState)>>,
 }
 

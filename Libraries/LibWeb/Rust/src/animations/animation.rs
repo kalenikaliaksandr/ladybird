@@ -19,6 +19,7 @@ use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::effect_descriptions::{EffectAnimation, TransitionReversing};
 use crate::css::style_value::{RetainedStyleValueData, optional_style_values_equal};
 use libgc_api::{Trace, Visitor};
+use libsnapshot_rust::SnapshotInParts;
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -248,44 +249,63 @@ pub(crate) struct AttachmentInterval {
 
 /// The state of an animation.
 /// https://www.w3.org/TR/web-animations-1/#the-animation-interface
+#[derive(SnapshotInParts)]
 pub(crate) struct AnimationRecord {
     /// https://www.w3.org/TR/web-animations-1/#animation-associated-effect
+    #[snapshot(in_part = "SavedAnimation: associated effect")]
     effect: Option<EffectHandle>,
     /// https://www.w3.org/TR/web-animations-1/#animation-timeline
+    #[snapshot(in_part = "SavedAnimation: timeline")]
     timeline: Option<TimelineHandle>,
     /// The start time, hold time, playback rate, pending playback rate, pending tasks, whether the animation was last
     /// found finished, and the replace state.
+    #[snapshot(in_part = "SavedAnimation: playback rate")]
     playback: AnimationPlayback,
     /// https://www.w3.org/TR/web-animations-1/#previous-current-time
+    #[snapshot(in_part = "SavedAnimation: previous current time")]
     pub(crate) previous_current_time: Option<TimeValue>,
     /// The current time of the associated effect where the animation was last canceled, until the host takes it.
+    #[snapshot(made_again = "only an animation of CSS has it, which its style makes again")]
     pub(crate) saved_cancel_time: Option<TimeValue>,
     /// The attachment interval the effect's timing was last normalized against.
+    #[snapshot(made_again = "a cache")]
     pub(crate) normalized_attachment_interval: Option<AttachmentInterval>,
     /// The play state the animation was in when it was disassociated from its target as inert.
+    #[snapshot(made_again = "the next update of the animations finds it out")]
     pub(crate) play_state_when_disassociated_from_target: Option<AnimationPlayState>,
     /// https://drafts.csswg.org/web-animations-2/#auto-aligning-start-time
+    #[snapshot(in_part = "SavedAnimation: auto align start time")]
     pub(crate) auto_align_start_time: bool,
     /// Whether the animation is disassociated from its target once it is inert.
+    #[snapshot(made_again = "the next update of the animations finds it out")]
     pub(crate) disassociation_from_target_pending: bool,
+    #[snapshot(made_again = "the next update of the animations finds it out")]
     pub(crate) waits_for_update: WaitsForUpdate,
     /// https://www.w3.org/TR/web-animations-1/#dom-animation-id
     /// None where it is the empty string.
+    #[snapshot(in_part = "SavedAnimation: id")]
     pub(crate) dom_id: RetainedUtf16FlyString,
     /// https://www.w3.org/TR/web-animations-1/#global-animation-list
+    #[snapshot(in_part = "SavedAnimation: position in the global animation list")]
     global_animation_list_order: GlobalAnimationListOrder,
     /// https://drafts.csswg.org/scroll-animations-1/#animation-attachment-range
     /// The offsets of the start and the end edge, and the host's `TimelineRangeName` of each.
+    #[snapshot(in_part = "SavedAnimation: animation attachment range start")]
     range_offsets: [AttachmentRangeEdgeOffset; 2],
+    #[snapshot(in_part = "SavedAnimation: animation attachment range start")]
     range_names: [u8; 2],
     /// https://www.w3.org/TR/css-animations-2/#owning-element-section
+    #[snapshot(made_again = "only an animation of CSS has it, which its style makes again")]
     owning_element: Option<NonNull<c_void>>,
+    #[snapshot(made_again = "only an animation of CSS has it, which its style makes again")]
     owning_pseudo_element: Option<u8>,
     /// The task the host last queued to run the finish notification steps of the animation, or to dispatch its finish
     /// event, if any.
     /// NB: Canceling the task forgets it. Nothing forgets the task once it ran, which keeps a later finish
     ///     notification task from being queued until one is canceled.
+    #[snapshot(made_again = "only a task that is queued needs it")]
     pub(crate) finish_notification_task: Option<HostTaskId>,
+    #[snapshot(made_again = "only an animation of CSS has it, which its style makes again")]
     kind: AnimationKind,
 }
 

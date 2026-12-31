@@ -7,6 +7,7 @@
 //! The core of a DOM node: the tree state of a node, whose layout is defined here, and which C++ embeds in DOM::Node and
 //! reads and writes in place.
 
+use crate::css::style::scope_sheets::StyleScopeFlags;
 use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
 use crate::dom::queries::hovered_element_of;
 use crate::html::available_images::AvailableImagesField;
@@ -1071,140 +1072,193 @@ pub enum PageDarkness {
 /// The state of a document that the DOM algorithms in Rust read, which C++ embeds in DOM::Document as its only storage
 /// of it.
 /// https://dom.spec.whatwg.org/#interface-document
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct DocumentCore {
     /// The DOCUMENT_* flags.
+    #[snapshot(flags = DocumentFlags)]
     flags: Cell<u8>,
     /// The DOCUMENT_EXTRA_* flags.
+    #[snapshot(flags = DocumentExtraFlags)]
     extra_flags: Cell<u8>,
     /// The DOCUMENT_STYLE_* flags, in what was padding before the Window.
+    #[snapshot(flags = DocumentStyleFlags)]
     style_flags: Cell<u8>,
     /// The DOCUMENT_EDITING_* flags, which the editing algorithms keep, in what was padding before the Window.
+    #[snapshot(flags = DocumentEditingFlags)]
     editing_flags: Cell<u8>,
     /// The document's Window, which is its relevant global object while it has a browsing context.
+    #[snapshot(in_part = "NodeToMake: document of the window")]
     window: WindowMember,
     /// The script element that the document's currentScript returns, which C++ sets as it runs the element's script.
     /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
+    #[snapshot(quiet = "StepRuns Script")]
     current_script: ElementMember,
     /// How many registered observers were appended to the registered observer lists of nodes whose node document is
     /// the document, wrapping, in what was padding before the live ranges, see mutation_observers.rs.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     registered_observer_appends: Cell<u32>,
     /// The live ranges whose start node's node document is the document, see range.rs.
     /// https://dom.spec.whatwg.org/#concept-live-range
     #[gc(untraced = "the document holds its live ranges weakly")]
+    #[snapshot(in_part = "SavedRange: start node")]
     live_ranges: WeakCoreListField,
     /// The NodeIterator objects whose root's node document is the document, see traversal.rs.
     /// https://dom.spec.whatwg.org/#nodeiterator
     #[gc(untraced = "the document holds its NodeIterators weakly")]
+    #[snapshot(in_part = "SavedNodeIterator: root")]
     node_iterators: WeakCoreListField,
     /// The stamp of the last change to the children of a node whose node document is the document, see
     /// tree_version.rs.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     node_tree_version: Cell<u64>,
     /// The stamp of the last change to the children of a node whose node document is the document that added or
     /// removed an element.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     element_tree_version: Cell<u64>,
     /// The stamps the last changes to the state of the elements whose node document is the document that the filters
     /// of collections read took, one for each CollectionAttributeType but None.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     collection_attribute_versions: [Cell<u64>; COLLECTION_ATTRIBUTE_TYPE_COUNT],
     /// The version counters of the trees whose root is an element whose node document is the document, see
     /// tree_version.rs.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     element_rooted_tree_versions: TreeVersions,
     /// The elements of the document tree by their IDs, see id_map.rs.
     #[gc(untraced = "the map holds its elements weakly")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     ids: IdMapField,
     /// The host of the style engine that tracks the document's tree, which the DOM algorithms tell of what they change.
+    #[snapshot(made_again = "with the document")]
     style_engine_host: StyleEngineHostField,
     /// The address of the heap the document was allocated in, which every node whose node document it is is allocated
     /// in too, see node_objects.rs. Rust writes it as it makes the document, and it never changes.
     #[gc(untraced = "the heap is no cell")]
+    #[snapshot(made_again = "with the document")]
     heap: usize,
     /// The document's editing history, spellchecker and writing suggestions, see editing/document_editing.rs.
+    #[snapshot(in_parts)]
     editing: DocumentEditingField,
     /// What the document knows of the animations associated with its elements.
     #[snapshot(in_part = "CssAnimations: animations with events to come")]
     animations: DocumentAnimationsField,
     /// The state of the steps of "the end" that run for the document, see html/the_end.rs.
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     parser_end_state: EndStateField,
     /// The selection associated with the document, whatever its browsing context, which the bindings make as C++
     /// initializes the document, and which never changes after, see selection/core.rs.
     /// https://w3c.github.io/selection-api/#dfn-selection
+    #[snapshot(in_part = "Selection: range")]
     pub(crate) selection: InterfaceCellMember,
     /// The custom element registry of the document, in what was padding after the selection.
     /// https://dom.spec.whatwg.org/#document-custom-element-registry
+    #[snapshot(refused = "a document with a scoped custom element registry")]
     custom_element_registry: CustomElementRegistryMember,
     /// The focused area of the document, or null where its viewport is focused, see html/focus.rs.
     /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    #[snapshot(in_part = "DocumentState: focused area")]
     focused_area: NodeMember,
     /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
+    #[snapshot(in_part = "PlaceInDocument: sequential focus navigation starting point")]
     sequential_focus_navigation_starting_point: NodeMember,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
+    #[snapshot(quiet = "StepRuns Unload")]
     unload_counter: Cell<u32>,
     /// When the cursor last restarted its blink cycle, in nanoseconds of the monotonic clock.
+    #[snapshot(made_again = "the cursor starts to blink anew")]
     pub(super) cursor_blink_cycle_start_time_ns: Cell<i64>,
     /// The tree positions of the document's elements, see element_tree_positions.rs.
     #[gc(untraced = "the positions hold no cells")]
+    #[snapshot(made_again = "a cache")]
     element_tree_positions: ElementTreePositionsField,
     /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
+    #[snapshot(quiet = "StepRuns Unload")]
     throw_on_dynamic_markup_insertion_counter: Cell<u32>,
     /// https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness
     #[gc(untraced = "a readiness holds no cells")]
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     readiness: Cell<DocumentReadyState>,
     /// The flags of DocumentLoadingFlag.
+    #[snapshot(in_part = "SavedDocumentFlags: loading")]
     loading_flags: Cell<u8>,
     /// The flags of the style scope of the document, see css/style/scope_sheets.rs.
+    #[snapshot(flags = StyleScopeFlags)]
     style_scope_flags: Cell<u16>,
     /// The generation of the document's parser, which changes whenever a parser is associated with the document.
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     parser_generation: Cell<u64>,
     /// The HTML parser associated with the document, or null.
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     parser: HtmlParserMember,
     /// How deeply calls of document.write() on the document nest, see Bindings/Rust/src/dom/document.rs.
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     document_write_depth: Cell<u8>,
     /// The DOCUMENT_OPEN_* flags.
+    #[snapshot(in_part = "SavedDocumentFlags: opening")]
     open_flags: Cell<u8>,
     /// The visibility state of the document, a DOCUMENT_VISIBILITY_STATE_* value.
     /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+    #[snapshot(in_part = "PlaceInDocument: is visible")]
     visibility_state: Cell<u8>,
     /// The DocumentLifecycleFlag bits.
-    lifecycle_flags: Cell<u8>,
+    #[snapshot(in_part = "SavedDocumentFlags: lifecycle")]
+    lifecycle_flags: Cell<u16>,
     /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
+    #[snapshot(quiet = "EventIsQueued")]
     pub(super) has_scheduled_selectionchange_event: Cell<bool>,
+    #[snapshot(made_again = "the content blocker sets it")]
     pub(crate) observes_removals: Cell<bool>,
     /// Whether a content filter took a class or an attribute off an element of the document.
+    #[snapshot(lost = "that a content filter took an attribute off an element")]
     pub(crate) changed_by_content_blocker: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
+    #[snapshot(in_part = "PlaceInDocument: target element")]
     target_element: NodeMember,
     /// The node that the mouse hovers, as the boundary events of the mouse moved to it.
     #[snapshot(made_again = "pointer targets end with the old page")]
     hovered_node: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
+    #[snapshot(in_part = "DocumentMetadata: pragma-set default language")]
     pragma_set_default_language: OptionalStringField,
     /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
     /// it creates the document.
+    #[snapshot(in_part = "DocumentMetadata: Content-Language")]
     http_content_language: OptionalStringField,
     /// https://html.spec.whatwg.org/multipage/dom.html#the-document's-referrer
+    #[snapshot(in_part = "DocumentState: referrer")]
     referrer: StringField,
     /// https://dom.spec.whatwg.org/#concept-document-content-type
+    #[snapshot(in_part = "DocumentMetadata: content type")]
     content_type: FlyStringField,
     /// https://dom.spec.whatwg.org/#concept-document-encoding
+    #[snapshot(in_part = "DocumentState: encoding")]
     encoding: OptionalStringField,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     navigation_id: OptionalStringField,
     /// In milliseconds since the epoch, where has_last_modified is set.
+    #[snapshot(in_part = "DocumentMetadata: last modified")]
     last_modified: Cell<i64>,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-ancestor-origins-list
+    #[snapshot(made_again = "from the documents around it")]
     ancestor_origins_list: DomStringListMember,
     /// https://html.spec.whatwg.org/multipage/webstorage.html#session-storage-holder
+    #[snapshot(in_part = "SavedStorage: type")]
     session_storage_holder: WrappableMember,
     /// https://html.spec.whatwg.org/multipage/webstorage.html#local-storage-holder
+    #[snapshot(in_part = "SavedStorage: type")]
     local_storage_holder: WrappableMember,
     /// https://w3c.github.io/navigation-timing/#dfn-navigation-timing-entry
+    #[snapshot(made_again = "from the load timing info")]
     navigation_timing_entry: PerformanceNavigationTimingMember,
     /// See Bindings/Rust/src/intersection_observer/document_intersection_observers.rs.
+    #[snapshot(in_part = "OrderOfObservers: intersection observers")]
     intersection_observers: ForeignCellMember,
     /// https://drafts.csswg.org/resize-observer-1/#dom-document-resizeobservers-slot
+    #[snapshot(in_part = "OrderOfObservers: resize observers")]
     resize_observers: ForeignCellMember,
     /// https://drafts.csswg.org/css-view-transitions-1/#additions-to-document
+    #[snapshot(refused = "ViewTransitionRuns")]
     view_transitions: ForeignCellMember,
     /// See Bindings/Rust/src/css/image_resources.rs.
     #[snapshot(made_again = "the image loads again")]
@@ -1218,127 +1272,181 @@ pub struct DocumentCore {
     #[snapshot(made_again = "the icon loads again")]
     favicons: ForeignCellMember,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    #[snapshot(made_again = "of the window of the loaded page")]
     browsing_context: BrowsingContextMember,
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     deferred_parser_start: ParserStartMember,
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     parser_start_hold_cap: TimerMember,
+    #[snapshot(refused = "a refresh of the page that is planned")]
     active_refresh_timer: TimerMember,
     /// See dom/saved_scroll_offsets.rs.
+    #[snapshot(made_again = "with the first scroll offset that the loaded page keeps in range")]
     longest_time_of_saved_scroll_offsets: TimerMember,
     #[snapshot(in_part = "DocumentMetadata: HTTP status")]
     pub(crate) http_status: Cell<u16>,
     /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
     #[gc(untraced = "the times hold no cells")]
+    #[snapshot(in_part = "DocumentState: load timing info")]
     load_timing_info: Cell<DocumentLoadTimingInfo>,
     /// https://html.spec.whatwg.org/multipage/dom.html#previous-document-unload-timing
     #[gc(untraced = "the times hold no cells")]
+    #[snapshot(lost = "when the page before unloaded")]
     previous_document_unload_timing: Cell<DocumentUnloadTimingInfo>,
     /// The stamp of the last change to the set of style sheets of the document or of any of its shadow roots.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     style_sheet_set_generation: Cell<u64>,
     /// The stamp of the last change to what the style environment of the document gives the rules of its sheets.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     style_environment_version: Cell<u64>,
     /// The style sheets of the document, see css/style/scope_sheets.rs.
+    #[snapshot(made_again = "style and layout run again")]
     style_scope: StyleScopeField,
     /// What the document keeps for its style, see css/style/document_style.rs.
     #[gc(untraced = "it holds no cells")]
+    #[snapshot(made_again = "style and layout run again")]
     style: DocumentStyleField,
     /// The Picture-in-Picture element of the document, which C++ sets.
     /// https://w3c.github.io/picture-in-picture/#picture-in-picture-element
+    #[snapshot(refused = "a video element with a Picture-in-Picture window")]
     picture_in_picture_element: ElementMember,
     /// See document_load_event_delayer.rs.
+    #[snapshot(made_again = "each thing that it counts says what becomes of itself")]
     number_of_things_delaying_the_load_event: Cell<u32>,
+    #[snapshot(made_again = "each style sheet that it counts says what becomes of itself")]
     number_of_pending_style_sheet_requests: Cell<u32>,
     /// https://html.spec.whatwg.org/multipage/dom.html#render-blocking-element-set
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     render_blocking_elements: NodeListField,
     /// The elements whose animations the next style update settles, see slots::note_assigned_slot_changed().
+    #[snapshot(made_again = "style and layout run again")]
     elements_whose_assigned_slot_changed: NodeListField,
     /// Those a style update in flight knows of, which the drain of its reactions settles.
+    #[snapshot(made_again = "style and layout run again")]
     elements_whose_assigned_slot_change_flew_past: NodeListField,
     /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
+    #[snapshot(made_again = "as the nodes are inserted")]
     potentially_named_elements: NodeListField,
     /// The selector queries made of the document, and their results, see selector_query.rs.
     #[gc(untraced = "the cached results hold their nodes weakly")]
+    #[snapshot(made_again = "a cache")]
     selector_queries: SelectorQueryCacheField,
     /// The find-in-page matches and the custom highlights of the document, see document_highlights.rs.
+    #[snapshot(in_parts)]
     highlights: DocumentHighlightsField,
     /// What the document remembers for its accessibility tree, see html/document_accessibility.rs.
     #[gc(untraced = "it holds no cells")]
+    #[snapshot(made_again = "a cache")]
     accessibility: DocumentAccessibilityField,
     /// The links of the document that a hover of the render clock reports, see html/hover_link.rs.
     #[gc(untraced = "it holds no cells")]
+    #[snapshot(made_again = "a cache")]
     hover_links: HoverLinksField,
     /// The DOM tree version of the document when the DOCUMENT_HIGHLIGHT_*_STYLE_NEEDS_UPDATE flags last took a change to
     /// the tree into account.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     highlight_styles_dom_tree_version: Cell<u64>,
     /// The DOCUMENT_HIGHLIGHT_* flags.
+    #[snapshot(flags = DocumentHighlightFlags)]
     highlight_flags: Cell<u16>,
     /// Whether the next rendering update is to evaluate the media query lists of the document, which C++ sets and clears
     /// as well.
+    #[snapshot(made_again = "style and layout run again")]
     needs_media_query_list_evaluation: Cell<bool>,
     /// Whether an assistive technology consumes the accessibility tree of the document's page, which C++ keeps, in what
     /// was padding.
+    #[snapshot(made_again = "the page is told")]
     accessibility_interested: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
+    #[snapshot(made_again = "as the document becomes active")]
     is_fully_active: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     ready_for_post_load_tasks: Cell<bool>,
+    #[snapshot(made_again = "an image is decoded again")]
     is_decoded_svg: Cell<bool>,
+    #[snapshot(in_part = "DocumentMetadata: last modified")]
     has_last_modified: Cell<bool>,
     /// The cell of the MediaQueryLists of the document, or none where script made none, see
     /// Bindings/Rust/src/css/document_media_query_lists.rs.
+    #[snapshot(in_part = "OrderOfObservers: media query lists")]
     media_query_lists: WrappableMember,
     /// The observable array of the adopted style sheets of the document, or none where script did not ask for it, see
     /// Bindings/Rust/src/dom/adopted_style_sheets.rs.
+    #[snapshot(in_part = "AdoptedStyleSheets: style sheets")]
     adopted_style_sheets: WrappableMember,
     /// https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
     #[snapshot(made_again = "the image loads again")]
     available_images: AvailableImagesField,
     /// The shadow roots of the document, see document_shadow_roots.rs.
     #[gc(untraced = "the document holds its shadow roots weakly")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     shadow_roots: ShadowRootLists,
     /// The anchor names of the document tree, see anchor_name_map.rs.
+    #[snapshot(made_again = "as the nodes are inserted")]
     anchor_names: AnchorNameMapField,
     /// The scope that serves the insertion steps running in the document, see subtree_insertion_scope.rs.
     #[gc(untraced = "the scope lives on the stack")]
+    #[snapshot(quiet = "StepRuns Insertion")]
     subtree_insertion_scope: SubtreeInsertionScopeField,
     /// The visual viewport of the document, see visual_viewport.rs.
+    #[snapshot(in_parts)]
     visual_viewport: VisualViewportState,
     /// The first base element of the document with an href attribute, in tree order, see html/base.rs.
+    #[snapshot(made_again = "as the nodes are inserted")]
     first_base_element_with_href: NodeMember,
     /// The first base element of the document with a target attribute, in tree order, see html/base.rs.
+    #[snapshot(made_again = "as the nodes are inserted")]
     first_base_element_with_target: NodeMember,
     /// The frozen base URL of the first base element with an href attribute, see html/base.rs.
     /// https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
     #[gc(untraced = "a URL holds no cells")]
+    #[snapshot(in_part = "DocumentMetadata: frozen base URL")]
     pub(crate) frozen_base_url: OptionalUrlField,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
     #[gc(untraced = "a URL holds no cells")]
+    #[snapshot(in_part = "DocumentMetadata: about base URL")]
     pub(crate) about_base_url: OptionalUrlField,
     /// https://dom.spec.whatwg.org/#document-base-url-override
     #[gc(untraced = "a URL holds no cells")]
+    #[snapshot(made_again = "only a document of the user agent has one")]
     pub(crate) base_url_override: OptionalUrlField,
     /// https://dom.spec.whatwg.org/#concept-document-url
     #[gc(untraced = "a URL holds no cells")]
+    #[snapshot(in_part = "DocumentState: URL")]
     pub(crate) url: UrlField,
     /// https://dom.spec.whatwg.org/#concept-document-origin
     #[gc(untraced = "an origin holds no cells")]
+    #[snapshot(made_again = "the browser loads the page with the response that it had")]
     pub(crate) origin: OriginField,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-policy-container
     #[gc(untraced = "a policy container holds no cells")]
+    #[snapshot(made_again = "the browser loads the page with the response that it had")]
     policy_container: PolicyContainerField,
     /// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
     #[gc(untraced = "the flags hold no cells")]
+    #[snapshot(made_again = "the browser loads the page with the response that it had")]
     active_sandboxing_flag_set: Cell<SandboxingFlagSet>,
     /// https://html.spec.whatwg.org/multipage/dom.html#was-created-via-cross-origin-redirects
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     was_created_via_cross_origin_redirects: Cell<bool>,
     #[gc(untraced = "a hold holds no cells")]
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     parser_start_hold: Cell<ParserStartHold>,
     #[gc(untraced = "a cache mode holds no cells")]
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     navigation_cache_mode: Cell<CacheMode>,
+    #[snapshot(made_again = "as the document becomes active")]
     observers_consider_document_fully_active: Cell<bool>,
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     has_service_worker_jobs_waiting_for_dom_content_loaded: Cell<bool>,
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     opened_contents_still_loading: Cell<bool>,
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     created_for_a_history_traversal: Cell<bool>,
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     window_is_taken_over_after_unload: Cell<bool>,
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     needs_to_call_page_did_load: Cell<bool>,
     /// Whether the event loop has updated the rendering of the document.
     #[snapshot(made_again = "style and layout run again")]
@@ -1346,6 +1454,7 @@ pub struct DocumentCore {
     #[snapshot(in_part = "GivenHandles: last video frame request callback identifier")]
     video_frame_request_callback_identifier: Cell<u32>,
     /// Whether the document had a body element as the children of its html element last changed.
+    #[snapshot(made_again = "as the nodes are inserted")]
     had_body_element: Cell<bool>,
     /// Whether a scroll container of the document snapped its scroll, so that there may be snap areas. Never cleared.
     #[snapshot(made_again = "style and layout run again")]
@@ -1358,8 +1467,10 @@ pub struct DocumentCore {
     #[snapshot(made_again = "style and layout run again")]
     pub(crate) owed_image_arrived: Cell<bool>,
     /// The DOCUMENT_STYLE_UPDATE_* flags.
+    #[snapshot(flags = DocumentStyleUpdateFlags)]
     style_update_flags: Cell<u8>,
     /// The viewport axes whose readers were invalidated since the last style update, as StyleEnvironmentChange.
+    #[snapshot(made_again = "style and layout run again")]
     invalidated_viewport_axes: Cell<u8>,
     /// Whether the page is dark as it is, as force dark last saw it.
     #[gc(untraced = "a darkness holds no cells")]
@@ -1367,15 +1478,20 @@ pub struct DocumentCore {
     pub(crate) page_darkness: Cell<PageDarkness>,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     #[gc(untraced = "an origin holds no cells")]
+    #[snapshot(made_again = "from the documents around it")]
     pub(crate) internal_ancestor_origin_objects_list: OptionalOriginListField,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#node-navigable
     #[gc(untraced = "the document holds its navigable weakly")]
+    #[snapshot(made_again = "of the window of the loaded page")]
     node_navigable: WeakNavigableMember,
     #[gc(untraced = "the document holds the navigable weakly")]
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     navigable_awaiting_activation: WeakNavigableMember,
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     full_activity_epoch: Cell<u64>,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
     #[gc(untraced = "a session history entry holds no cells")]
+    #[snapshot(made_again = "of the navigation to the loaded page")]
     pub(crate) latest_entry: SessionHistoryEntryField,
     #[gc(untraced)]
     pub(super) shared_element_data: SharedElementDataField,

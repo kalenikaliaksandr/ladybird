@@ -22,6 +22,8 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libgc_api::{ForeignCellRoot, Trace, Visitor};
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::Answers;
 
 use super::highlight_states::{paint_custom_highlights, paint_search_text, paint_selection, paint_spelling_errors};
 use super::hooks;
@@ -115,21 +117,28 @@ struct CustomHighlightVersions {
 }
 
 /// What a document highlights beside its selection and its spelling errors.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct DocumentHighlights {
     /// The document's HighlightRegistry, which the Rust bindings make once script asks for it.
     /// https://drafts.csswg.org/css-highlight-api-1/#highlight-registry
+    #[snapshot(refused = "the custom highlights of CSS.highlights")]
     registry: InterfaceObjectMember,
+    #[snapshot(lost = "what the user searched in the page for")]
     find_in_page: RefCell<FindInPage>,
     /// The versions of the document's tree and of its character data that the highlighted matches were last held against
     /// their texts at.
+    #[snapshot(made_again = "a version")]
     highlighted_matches_versions: Cell<(u64, u64)>,
     /// Whether the page dims the document around its find-in-page matches.
+    #[snapshot(lost = "what the user searched in the page for")]
     is_dimmed_for_find_in_page: Cell<bool>,
+    #[snapshot(made_again = "a version")]
     custom_highlight_states_versions: Cell<CustomHighlightVersions>,
     /// The generation of the `user-select` of the document's rows that the boxes of its selection were found at.
+    #[snapshot(made_again = "a version")]
     selection_user_select_generation: Cell<u64>,
     /// The version of the character data of the document that the elements custom highlights affect were found at.
+    #[snapshot(made_again = "a version")]
     pub(super) custom_highlight_observers_character_data_version: Cell<u64>,
 }
 
@@ -137,6 +146,16 @@ pub(crate) struct DocumentHighlights {
 #[repr(transparent)]
 pub struct DocumentHighlightsField {
     highlights: Cell<*mut c_void>,
+}
+
+impl SnapshotInParts for DocumentHighlightsField {
+    const ANSWERS: Answers = DocumentHighlights::ANSWERS;
+
+    fn name_what_is_not_at_rest(&self, names: &mut Vec<&'static str>) {
+        if let Some(highlights) = self.get() {
+            highlights.name_what_is_not_at_rest(names);
+        }
+    }
 }
 
 impl DocumentHighlightsField {
@@ -268,6 +287,10 @@ pub(crate) fn spelling_markers_changed(main_thread: &mut MainThread<'_>, documen
 pub fn highlight_registry(cx: impl OnMainThread, document: &NodeCell) -> Option<InterfaceObjectRef> {
     let (_, document) = super::bindings::main_thread_and_node(cx, document);
     highlights_of(&document)?.registry.get()
+}
+
+pub(super) fn has_highlight_registry(document: NodeRef) -> bool {
+    highlights_of(&document).is_some_and(|highlights| highlights.registry.get().is_some())
 }
 
 /// Makes `registry`, a HighlightRegistry, that of the document `document`, which keeps it alive.

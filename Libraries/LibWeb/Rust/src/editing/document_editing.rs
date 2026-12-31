@@ -22,6 +22,8 @@ use core::cell::Cell;
 use core::ffi::c_void;
 
 use libgc_api::{Trace, Visitor};
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::Answers;
 
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::hooks;
@@ -61,11 +63,17 @@ pub const EDITING_TASK_WRITING_SUGGESTION_REQUEST: u8 = 1 << 2;
 pub const EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK: u8 = 1 << 3;
 
 /// The editing state of a document.
+#[derive(SnapshotInParts)]
 pub(crate) struct DocumentEditing {
+    #[snapshot(lost = "whether script selected the text of the focused control")]
     pub(crate) focused_control_selection_set_by_script: Cell<bool>,
+    #[snapshot(lost = "what the user could undo and redo")]
     pub(crate) history: EditingHistory,
+    #[snapshot(made_again = "the text is checked again")]
     pub(crate) spelling: Spelling,
+    #[snapshot(made_again = "typing asks for them again")]
     pub(crate) suggestions: WritingSuggestions,
+    #[snapshot(refused = "text that an input method is composing")]
     pub(crate) composition: Composition,
 }
 
@@ -73,6 +81,16 @@ pub(crate) struct DocumentEditing {
 #[repr(C)]
 pub struct DocumentEditingField {
     editing: Cell<*mut c_void>,
+}
+
+impl SnapshotInParts for DocumentEditingField {
+    const ANSWERS: Answers = DocumentEditing::ANSWERS;
+
+    fn name_what_is_not_at_rest(&self, names: &mut Vec<&'static str>) {
+        if let Some(value) = self.get() {
+            value.name_what_is_not_at_rest(names);
+        }
+    }
 }
 
 const _: () = assert!(size_of::<DocumentEditingField>() == 8 && align_of::<DocumentEditingField>() == 8);
@@ -231,7 +249,11 @@ pub fn run_task(cx: impl OnMainThread, document: &NodeCell, task: u8) -> u8 {
 /// the document were unloaded without asking them, unless a script edits on its own.
 pub(crate) fn did_make_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let core = document.document_core();
-    if core.had_user_edits() || core.has_editing_flag(DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN) {
+    if core.has_editing_flag(DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN) {
+        return;
+    }
+    hooks::did_make_user_edit(main_thread, document);
+    if core.had_user_edits() {
         return;
     }
     core.set_had_user_edits();

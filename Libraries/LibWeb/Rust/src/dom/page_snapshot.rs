@@ -38,7 +38,7 @@ use super::links::{append_loaded_child, finish_element_for_parser};
 use super::mutation_observers;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
-use super::node_core::{DocumentFlags, NodeCore, NodeType};
+use super::node_core::{DocumentCore, NodeCore, NodeType};
 use super::node_objects;
 use super::node_ref::NodeRef;
 use super::prefix::{CharacterDataPrefix, prefix_of};
@@ -53,6 +53,7 @@ use super::slots::{
     SLOT_ASSIGNMENT_MANUAL, SLOT_ASSIGNMENT_NAMED, ShadowRootFlags,
 };
 use super::strings::StringField;
+use crate::animations::animation::AnimationRecord;
 use crate::css::css_pixels::{CssPixelPoint, CssPixels};
 use crate::css::declaration_block::DeclarationRef;
 use crate::css::property_metadata::{expanded_longhands_for_shorthand, property_name};
@@ -683,6 +684,9 @@ pub fn what_keeps_document_from_a_snapshot(cx: impl OnMainThread, document: &Nod
         .is_some_and(|editing| editing.composition.is_in_progress())
     {
         return Some("text that an input method is composing");
+    }
+    if super::document_highlights::has_highlight_registry(document) {
+        return Some("the custom highlights of CSS.highlights");
     }
     None
 }
@@ -1490,8 +1494,7 @@ fn class_state_of(node: NodeRef, class: NodeClassId) -> Option<u8> {
 }
 
 libsnapshot_rust::flags_at_rest! {
-    fn what_is_under_way_by_flags(node: NodeRef) {
-        DocumentFlags: node.is_document().then(|| node.document_core().flags()),
+    fn what_is_under_way_by_class_state(node: NodeRef) {
         FormFlags: class_state_of(node, NodeClassId::HTMLFormElement),
         LabelFlags: class_state_of(node, NodeClassId::HTMLLabelElement),
     }
@@ -1499,10 +1502,13 @@ libsnapshot_rust::flags_at_rest! {
 
 /// Names what is under way in a node, as the answers of its fields say.
 fn what_is_under_way(node: NodeRef) -> Vec<&'static str> {
-    let mut names = what_is_under_way_by_flags(node);
+    let mut names = what_is_under_way_by_class_state(node);
     node.core().name_what_is_not_at_rest(&mut names);
     if let Some(core) = node.element_core() {
         core.name_what_is_not_at_rest(&mut names);
+    }
+    if node.is_document() {
+        node.document_core().name_what_is_not_at_rest(&mut names);
     }
     if let Some(extras) = super::rare_extras::rare_extras(node) {
         extras.name_what_is_not_at_rest(&mut names);
@@ -1520,7 +1526,10 @@ pub fn types_in_parts() -> Vec<(&'static str, Answers)> {
     let mut types = vec![
         ("NodeCore", NodeCore::ANSWERS),
         ("ElementCore", ElementCore::ANSWERS),
+        ("DocumentCore", DocumentCore::ANSWERS),
         ("RareExtras", RareExtras::ANSWERS),
+        ("AnimationRecord", AnimationRecord::ANSWERS),
+        ("NativeStyleSheet", NativeStyleSheet::ANSWERS),
     ];
     types.extend(super::element_steps::payload_classes().map(|payload| (payload.name, payload.answers)));
     types

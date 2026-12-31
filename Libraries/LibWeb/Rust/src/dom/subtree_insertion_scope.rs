@@ -10,6 +10,7 @@ use super::content_blocker;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
 use super::tree_version::dom_tree_version;
+use libsnapshot_rust::field::AtRest;
 use std::cell::Cell;
 
 /// A scope for the subtrees that join the children of a connected parent in one insertion, which serves the insertion
@@ -99,6 +100,12 @@ impl SubtreeInsertionScope {
 /// A field that holds the scope that serves the insertion steps running in a document, or null.
 #[repr(transparent)]
 pub struct SubtreeInsertionScopeField(Cell<*const SubtreeInsertionScope>);
+
+impl AtRest for SubtreeInsertionScopeField {
+    fn is_at_rest(&self) -> bool {
+        self.get().is_none()
+    }
+}
 
 super::trace::fields_without_cells!(SubtreeInsertionScopeField);
 

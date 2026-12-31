@@ -13,6 +13,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use libgfx_rust::{AffineTransform, FloatPoint, FloatRect};
+use libsnapshot_rust::SnapshotInParts;
 
 use super::bindings::{OnMainThreadByContract, main_thread_and_node};
 use super::cssom_view::{
@@ -39,27 +40,38 @@ const MIN_ALLOWED_SCALE: f64 = 1.0;
 const MAX_ALLOWED_SCALE: f64 = 5.0;
 
 /// What the core of a document keeps of its visual viewport.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct VisualViewportState {
     /// The VisualViewport object, or none where script did not ask for it yet, which no event is fired at then.
+    #[snapshot(in_part = "OwnedEventTarget: event target")]
     object: WrappableMember,
     /// The event target of `object`.
+    #[snapshot(in_part = "OwnedEventTarget: event target")]
     event_target: EventTargetMember,
     /// Where the visual viewport is in the layout viewport.
     #[gc(untraced)]
+    #[snapshot(in_part = "VisualViewport: offset")]
     offset: Cell<FfiCssPixelPoint>,
+    #[snapshot(in_part = "VisualViewport: scale")]
     scale: Cell<f64>,
     /// The scale, width and height of the visual viewport as the resize steps ran last.
+    #[snapshot(in_part = "VisualViewport: sizes that the page was told of")]
     last_scale: Cell<f64>,
+    #[snapshot(in_part = "VisualViewport: sizes that the page was told of")]
     last_width: Cell<f64>,
+    #[snapshot(in_part = "VisualViewport: sizes that the page was told of")]
     last_height: Cell<f64>,
     /// The size of the layout viewport as the resize steps ran last.
+    #[snapshot(in_part = "VisualViewport: sizes that the page was told of")]
     last_viewport_width: Cell<i32>,
+    #[snapshot(in_part = "VisualViewport: sizes that the page was told of")]
     last_viewport_height: Cell<i32>,
     /// Whether the last sizes above were recorded yet.
+    #[snapshot(in_part = "VisualViewport: sizes that the page was told of")]
     has_last_sizes: Cell<bool>,
     /// Whether this thread changed the scale since the compositor last heard of it.
+    #[snapshot(made_again = "the compositor hears of it")]
     scale_is_new_to_compositor: Cell<bool>,
 }
 
