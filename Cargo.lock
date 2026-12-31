@@ -2345,12 +2345,11 @@ dependencies = [
  "ak",
  "crc32fast",
  "flate2",
- "foldhash 0.2.0",
- "getrandom 0.4.2",
+ "getrandom 0.4.4",
  "hex",
  "libgc_api",
  "libsnapshot_rust_macros",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "tempfile",
 ]
 
@@ -2360,7 +2359,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2580,7 +2579,7 @@ dependencies = [
  "ladybird_build_support",
  "quote",
  "serde_json",
- "syn 2.0.117",
+ "syn 2.0.119",
 ]
 
 [[package]]
