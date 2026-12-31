@@ -124,6 +124,24 @@ fn is_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The record of a page that is yet to be written, for which any thread will do.
+pub struct UnwrittenRecord {
+    path: PathBuf,
+    key: [u8; 32],
+    header: Header,
+    body: Vec<u8>,
+}
+
+impl UnwrittenRecord {
+    /// Has the record on the disk once this returns, which can take the disk a while.
+    pub fn write(&self) -> io::Result<()> {
+        write_whole(&self.path, |file| {
+            container::write(file, &self.key, &self.header, |output| output.push(&self.body))
+                .map_err(|error| failed(&error))
+        })
+    }
+}
+
 fn failed(error: &container::Error) -> io::Error {
     io::Error::other(format!("{error:?}"))
 }
@@ -234,8 +252,8 @@ impl Store {
         })
     }
 
-    /// Writes the record of a page whose file is on the disk, which has the page last beyond this run.
-    pub fn keep(&mut self, name: &str, record: &PageRecord) -> io::Result<()> {
+    /// Makes the record of a page whose file is on the disk. Once it is written, the page lasts beyond this run.
+    pub fn record_of(&self, name: &str, record: &PageRecord) -> io::Result<UnwrittenRecord> {
         let body = record.to_body().map_err(io::Error::other)?;
         let header = Header {
             release: self.build.release.clone(),
@@ -244,12 +262,16 @@ impl Store {
             saved_at: now(),
             unpacked_size: body.len() as u64,
         };
-        let key = self.key_of_record(name)?;
-        write_whole(&self.path(name, "record"), |file| {
-            container::write(file, &key, &header, |output| output.push(&body)).map_err(|error| failed(&error))
-        })?;
+        Ok(UnwrittenRecord {
+            path: self.path(name, "record"),
+            key: self.key_of_record(name)?,
+            header,
+            body,
+        })
+    }
+
+    pub fn did_write_record(&mut self, name: &str) {
         self.kept.insert(name.to_string());
-        Ok(())
     }
 
     /// Notes that the page is on its way back, so that no later start tries it again if this one ends of it.

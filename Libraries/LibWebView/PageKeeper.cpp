@@ -373,6 +373,33 @@ void PageKeeper::did_receive_file(ErrorOr<u64> size)
     keep_page_once_complete();
 }
 
+// The page stood still since its snapshot, but its frames in other processes, the user and the browser did not.
+Optional<PageKeeper::Obstacle> PageKeeper::what_happened_since_snapshot() const
+{
+    auto const& traversable = m_view.traversable();
+    if (m_saving->is_outdated || m_saving->has_frame_with_new_document)
+        return Obstacle { SavingOutcome::IsRefusedForNow, "the page went on"_string };
+    auto is_navigating = false;
+    traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        is_navigating |= navigable.is_navigating();
+        return is_navigating ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    if (m_saving->after_saving == Web::AfterSavingPage::StayFrozen && is_navigating)
+        return Obstacle { SavingOutcome::IsRefusedForNow, "a navigation began while it was saved"_string };
+    if (auto reasons = what_keeps_frames_from_loading_again(traversable); !reasons.is_empty())
+        return Obstacle { SavingOutcome::IsRefused, MUST(String::join(", "sv, reasons)) };
+    if (has_frame_with_several_history_entries(traversable))
+        return Obstacle { SavingOutcome::IsRefused, "FrameHasSeveralHistoryEntries"_string };
+    return {};
+}
+
+// The page may be on another history entry than the one that it was saved for, or on its way to one.
+bool PageKeeper::has_moved_in_history_since_snapshot() const
+{
+    auto const& traversable = m_view.traversable();
+    return traversable.has_pending_history_steps() || traversable.session_history().current_entry().navigation_api_id != m_saving->page->history_entry_id;
+}
+
 void PageKeeper::keep_page_once_complete()
 {
     auto& saving = *m_saving;
@@ -391,23 +418,10 @@ void PageKeeper::keep_page_once_complete()
         auto refusals = ByteString::join(", "sv, saving.refusals_at_snapshot);
         return finish_saving(outcome_of_refusals(saving.refusals_at_snapshot), refusals);
     }
-    if (saving.is_outdated || saving.has_frame_with_new_document)
-        return finish_saving(SavingOutcome::IsRefusedForNow, "the page went on"sv);
-    auto const& traversable = m_view.traversable();
-    // NB: The page stood still since it was written, but the user and the browser can have begun to navigate.
-    auto is_navigating = false;
-    traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-        is_navigating |= navigable.is_navigating();
-        return is_navigating ? IterationDecision::Break : IterationDecision::Continue;
-    });
-    if (saving.after_saving == Web::AfterSavingPage::StayFrozen && is_navigating)
-        return finish_saving(SavingOutcome::IsRefusedForNow, "a navigation began while it was saved"sv);
-    if (has_frame_with_several_history_entries(traversable))
-        return finish_saving(SavingOutcome::IsRefused, "FrameHasSeveralHistoryEntries"sv);
-    // Somebody else may have changed the data without the page having heard of it yet, and the page may be on another
-    // history entry by now.
-    auto history_changed = traversable.has_pending_history_steps() || traversable.session_history().current_entry().navigation_api_id != saving.page->history_entry_id;
-    if (history_changed || saving.page->shared_data != saving.shared_data_at_start) {
+    if (auto obstacle = what_happened_since_snapshot(); obstacle.has_value())
+        return finish_saving(obstacle->outcome, obstacle->report);
+    // Somebody else may have changed the data without the page having heard of it yet.
+    if (has_moved_in_history_since_snapshot() || saving.page->shared_data != saving.shared_data_at_start) {
         if (saving.round == maximum_rounds)
             return finish_saving(SavingOutcome::IsRefusedForNow, "its history or its storage keeps changing"sv);
         auto last_round = m_saving.release_value();
@@ -424,8 +438,21 @@ void PageKeeper::keep_page_once_complete()
     saving.page->saved_at = UnixDateTime::now();
     if (!make_room_for(saving.page, saving.after_saving, limits->size_of_all_files))
         return finish_saving(SavingOutcome::IsRefused, "NoRoomForItsFile"sv);
+    store().keep_page(saving.page, [weak_this = make_weak_ptr(), generation = m_generation](bool is_kept) {
+        if (weak_this && generation == weak_this->m_generation)
+            weak_this->did_keep_page(is_kept);
+    });
+}
+
+void PageKeeper::did_keep_page(bool is_kept)
+{
+    auto& saving = *m_saving;
+    if (auto obstacle = what_happened_since_snapshot(); obstacle.has_value())
+        return finish_saving(obstacle->outcome, obstacle->report);
+    if (saving.after_saving == Web::AfterSavingPage::StayFrozen && has_moved_in_history_since_snapshot())
+        return finish_saving(SavingOutcome::IsRefusedForNow, "its history changed while it was saved"sv);
     // NB: The newer one is there before the older one goes. The copy of a page that goes on is only of use to a later run.
-    if (store().keep_page(saving.page))
+    if (is_kept)
         Application::the().did_keep_page_of_session_tab();
     else if (saving.after_saving == Web::AfterSavingPage::GoOn)
         return finish_saving(SavingOutcome::IsRefused, "no later run can have it"sv);
@@ -434,7 +461,7 @@ void PageKeeper::keep_page_once_complete()
     m_time_of_last_save = MonotonicTime::now();
     m_return_time.clear();
     m_is_to_return = saving.after_saving == Web::AfterSavingPage::StayFrozen;
-    dbgln("Saved the page {}, which stood still for {} ms", page_for_log(), result.pause_in_milliseconds);
+    dbgln("Saved the page {}, which stood still for {} ms", page_for_log(), saving.result->pause_in_milliseconds);
     finish_saving(SavingOutcome::IsSaved, {});
 }
 
@@ -454,6 +481,9 @@ bool PageKeeper::make_room_for(SavedPage const& new_page, Web::AfterSavingPage a
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         auto& keeper = view.page_keeper();
         auto is_replaced_by_it = keeper.m_saving.has_value() && keeper.m_saving->page == &new_page;
+        // NB: Another one that is about to be kept has its size already.
+        if (keeper.m_saving.has_value() && !is_replaced_by_it)
+            size += keeper.m_saving->page->file_size;
         if (keeper.m_saved_page && !is_replaced_by_it) {
             size += keeper.m_saved_page->file_size;
             files.append({ *keeper.m_saved_page, &keeper, keeper.m_is_to_return });

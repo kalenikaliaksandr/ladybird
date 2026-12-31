@@ -7,9 +7,11 @@
 #pragma once
 
 #include <AK/ByteString.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
@@ -55,6 +57,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool may_outlive_the_run { false };
     // Whether a later run finds it.
     bool has_record { false };
+    bool record_is_being_written { false };
+    bool goes_once_its_record_is_written { false };
     u64 file_size { 0 };
     UnixDateTime saved_at;
 
@@ -122,7 +126,7 @@ public:
     };
     ErrorOr<NewPage> create_page();
     ErrorOr<IPC::File> open_page(SavedPage const&) const;
-    void remove_page(SavedPage const&);
+    void remove_page(SavedPage&);
 
     // What the files of all pages may take together, and that of one.
     struct Limits {
@@ -132,11 +136,11 @@ public:
     // Nothing if the disk is nearly full.
     Optional<Limits> limits() const;
 
-    // Has a later run find the page. Returns false if it can't.
-    bool keep_page(SavedPage&);
+    // Has a later run find the page, and tells whether it can. A page that is removed meanwhile goes in the end.
+    void keep_page(NonnullRefPtr<SavedPage>, Function<void(bool is_kept)> on_done);
     bool outlives_the_run(SavedPage const&) const;
     // The browser quits. The tabs that close from now on have their pages in the next run.
-    void leave_to_next_run() { m_is_left_to_the_next_run = true; }
+    void leave_to_next_run(Function<void()> on_done);
     bool is_left_to_next_run() const { return m_is_left_to_the_next_run; }
     // If the browser ends while a page is on its way back, the page may be why, and no later run tries it again.
     void did_start_to_return(SavedPage const&);
@@ -155,11 +159,19 @@ public:
 private:
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(SavedPage const&) const;
+    void did_write_record(u64 number, bool is_written);
 
     ByteString m_directory;
     // Null for a temporary store, from which nothing outlives the run.
     FFI::Store* m_store { nullptr };
     HashMap<i64, NonnullRefPtr<SavedPage>> m_pages_of_earlier_runs;
+    struct RecordBeingWritten {
+        NonnullRefPtr<SavedPage> page;
+        Function<void(bool is_kept)> on_done;
+    };
+    HashMap<u64, RecordBeingWritten> m_records_being_written;
+    u64 m_number_of_last_record { 0 };
+    Function<void()> m_on_last_record_written;
     bool m_is_left_to_the_next_run { false };
 };
 

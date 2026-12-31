@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use ak::{Utf16String, Utf16View};
 
 use super::record::Bytes;
-use super::{Build, EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage};
+use super::{Build, EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage, UnwrittenRecord};
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
@@ -238,20 +238,51 @@ pub unsafe extern "C" fn saved_pages_close(store: *mut Store) {
     abort_on_panic(|| drop(unsafe { Box::from_raw(store) }));
 }
 
-/// Writes the record of the page. Returns false if that failed.
+/// Makes the record of the page, for `saved_pages_write_record()`. Returns null if that failed.
 ///
 /// # Safety
 /// The bytes and the record must be lent for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn saved_pages_keep(store: &mut Store, name: FfiBytes, record: &FfiPageRecord) -> bool {
+pub unsafe extern "C" fn saved_pages_record_of(
+    store: &Store,
+    name: FfiBytes,
+    record: &FfiPageRecord,
+) -> *mut UnwrittenRecord {
     abort_on_panic(|| {
         // SAFETY: Guaranteed by the caller.
         let (name, record) = unsafe { (name.to_string_lossy(), record.to_record()) };
-        store
-            .keep(&name, &record)
+        match store.record_of(&name, &record) {
+            Ok(record) => Box::into_raw(Box::new(record)),
+            Err(error) => {
+                ak::dbgln!("Unable to make the record of a saved page: {error}");
+                core::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Writes the record and frees it, on any thread. Returns false if that failed.
+///
+/// # Safety
+/// `record` must come from `saved_pages_record_of()`, and not be used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saved_pages_write_record(record: *mut UnwrittenRecord) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: Guaranteed by the caller.
+        let record = unsafe { Box::from_raw(record) };
+        record
+            .write()
             .inspect_err(|error| ak::dbgln!("Unable to keep a saved page beyond this run: {error}"))
             .is_ok()
     })
+}
+
+/// # Safety
+/// The bytes must be lent for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saved_pages_did_write_record(store: &mut Store, name: FfiBytes) {
+    // SAFETY: Guaranteed by the caller.
+    abort_on_panic(|| store.did_write_record(&unsafe { name.to_string_lossy() }));
 }
 
 /// # Safety

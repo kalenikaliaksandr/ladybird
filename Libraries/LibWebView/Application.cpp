@@ -4656,13 +4656,12 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
         RefPtr<Core::Timer> timer;
     };
     auto leaving = adopt_ref(*new Leaving);
-    leaving->on_done = [this, on_done = move(on_done)] {
+    leaving->on_done = [this, on_done = move(on_done)] mutable {
         ViewImplementation::for_each_view([](ViewImplementation& view) {
             view.page_keeper().leave_to_next_run();
             return IterationDecision::Continue;
         });
-        m_saved_page_store->leave_to_next_run();
-        on_done();
+        m_saved_page_store->leave_to_next_run(move(on_done));
     };
     leaving->timer = Core::Timer::create_single_shot(time_to_leave_pages, [leaving = leaving.ptr()] { leaving->finish(); });
     leaving->timer->start();

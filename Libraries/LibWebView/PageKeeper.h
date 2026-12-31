@@ -119,7 +119,14 @@ private:
 
     void start_saving(Web::AfterSavingPage, size_t round, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void did_receive_file(ErrorOr<u64> size);
+    struct Obstacle {
+        SavingOutcome outcome;
+        String report;
+    };
+    Optional<Obstacle> what_happened_since_snapshot() const;
+    bool has_moved_in_history_since_snapshot() const;
     void keep_page_once_complete();
+    void did_keep_page(bool is_kept);
     void finish_saving(SavingOutcome, StringView report);
     void forget_older_page();
     String page_for_log() const;

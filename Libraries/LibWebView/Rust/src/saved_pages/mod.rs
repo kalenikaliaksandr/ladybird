@@ -14,7 +14,7 @@ mod record;
 mod store;
 
 pub use record::{EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem};
-pub use store::{Build, Store, StoredPage};
+pub use store::{Build, Store, StoredPage, UnwrittenRecord};
 
 #[cfg(test)]
 mod tests;

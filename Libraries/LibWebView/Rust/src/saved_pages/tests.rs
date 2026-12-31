@@ -103,7 +103,8 @@ const PAGE: &[u8] = b"a sealed page";
 fn keep(directory: &Directory, store: &mut Store, number: u8, tab: i64) -> PageRecord {
     let record = record(tab, PAGE);
     std::fs::write(directory.file(&name(number), "page"), PAGE).unwrap();
-    store.keep(&name(number), &record).unwrap();
+    store.record_of(&name(number), &record).unwrap().write().unwrap();
+    store.did_write_record(&name(number));
     record
 }
 

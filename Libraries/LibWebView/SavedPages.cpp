@@ -12,11 +12,14 @@
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/Directory.h>
 #include <LibCore/Environment.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/BuildInformation.h>
 #include <LibWebView/SavedPages.h>
 #include <LibWebView/StringFFI.h>
@@ -202,8 +205,12 @@ ErrorOr<IPC::File> SavedPageStore::open_page(SavedPage const& page) const
     return IPC::File::adopt_file(TRY(Core::File::open(path_of(page), Core::File::OpenMode::Read)));
 }
 
-void SavedPageStore::remove_page(SavedPage const& page)
+void SavedPageStore::remove_page(SavedPage& page)
 {
+    if (page.record_is_being_written) {
+        page.goes_once_its_record_is_written = true;
+        return;
+    }
     if (m_is_left_to_the_next_run && page.has_record)
         return;
     if (m_store)
@@ -236,23 +243,23 @@ bool SavedPageStore::outlives_the_run(SavedPage const& page) const
     return m_store && page.may_outlive_the_run && page.session_tab_id.has_value();
 }
 
-bool SavedPageStore::keep_page(SavedPage& page)
+void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool is_kept)> on_done)
 {
-    if (!outlives_the_run(page) || !page.shared_data.has_value())
-        return false;
+    if (!outlives_the_run(page) || !page->shared_data.has_value())
+        return on_done(false);
     Vector<FFI::FfiResponseHeader> headers;
-    for (auto const& header : page.response_headers)
+    for (auto const& header : page->response_headers)
         headers.append({ ffi_bytes(header.name), ffi_bytes(header.value) });
     Vector<FFI::FfiSessionStorageItem> session_storage;
-    for (auto const& item : page.session_storage)
+    for (auto const& item : page->session_storage)
         session_storage.append({ &item.key, &item.value });
     Vector<TextsOfEntry> texts_of_entries;
-    for (auto const& entry : page.entries_of_frames)
+    for (auto const& entry : page->entries_of_frames)
         texts_of_entries.append(texts_of(entry));
     Vector<FFI::FfiEntryOfFrame> entries_of_frames;
     auto lend = [](Optional<Utf16String> const& text) -> Utf16String const* { return text.has_value() ? &*text : nullptr; };
     for (size_t i = 0; i < texts_of_entries.size(); ++i) {
-        auto const& entry = page.entries_of_frames[i];
+        auto const& entry = page->entries_of_frames[i];
         auto const& texts = texts_of_entries[i];
         entries_of_frames.append({
             .id = &entry.id,
@@ -265,27 +272,67 @@ bool SavedPageStore::keep_page(SavedPage& page)
         });
     }
     FFI::FfiPageRecord record {
-        .tab = *page.session_tab_id,
-        .history_entry = &page.history_entry_id,
-        .page_file_size = page.file_size,
-        .page_key = { page.key.data(), page.key.size() },
-        .response_status = page.response_status,
+        .tab = *page->session_tab_id,
+        .history_entry = &page->history_entry_id,
+        .page_file_size = page->file_size,
+        .page_key = { page->key.data(), page->key.size() },
+        .response_status = page->response_status,
         .response_headers = headers.data(),
         .response_header_count = headers.size(),
-        .had_session_cookies = page.had_session_cookies,
-        .storage_key = ffi_bytes(page.storage_key),
-        .indexed_db = ffi_bytes(page.shared_data->indexed_db),
-        .local_storage = ffi_bytes(page.shared_data->local_storage),
+        .had_session_cookies = page->had_session_cookies,
+        .storage_key = ffi_bytes(page->storage_key),
+        .indexed_db = ffi_bytes(page->shared_data->indexed_db),
+        .local_storage = ffi_bytes(page->shared_data->local_storage),
         .session_storage = session_storage.data(),
         .session_storage_count = session_storage.size(),
         .entries_of_frames = entries_of_frames.data(),
         .entry_of_frame_count = entries_of_frames.size(),
-        .was_visible = page.was_visible,
-        .had_system_focus = page.had_system_focus,
-        .had_user_edits = page.had_user_edits,
+        .was_visible = page->was_visible,
+        .had_system_focus = page->had_system_focus,
+        .had_user_edits = page->had_user_edits,
     };
-    page.has_record = FFI::saved_pages_keep(m_store, ffi_bytes(page.name), &record);
-    return page.has_record;
+    auto* unwritten_record = FFI::saved_pages_record_of(m_store, ffi_bytes(page->name), &record);
+    if (!unwritten_record)
+        return on_done(false);
+
+    auto number = ++m_number_of_last_record;
+    page->record_is_being_written = true;
+    m_records_being_written.set(number, { move(page), move(on_done) });
+    // NB: It takes the disk some milliseconds to have the record for sure. The other thread only gets the number, as nothing
+    //     of a page is counted atomically.
+    Threading::ThreadPool::the().submit([unwritten_record, number, event_loop = Core::EventLoop::current_weak()] {
+        auto is_written = FFI::saved_pages_write_record(unwritten_record);
+        event_loop->deferred_invoke([number, is_written] {
+            if (auto* store = Application::the().saved_page_store())
+                store->did_write_record(number, is_written);
+        });
+    });
+}
+
+void SavedPageStore::did_write_record(u64 number, bool is_written)
+{
+    auto record = m_records_being_written.take(number).release_value();
+    auto& page = *record.page;
+    page.record_is_being_written = false;
+    page.has_record = is_written;
+    if (is_written)
+        FFI::saved_pages_did_write_record(m_store, ffi_bytes(page.name));
+    if (page.goes_once_its_record_is_written) {
+        page.has_record = false;
+        remove_page(page);
+    }
+    record.on_done(page.has_record);
+    if (m_records_being_written.is_empty() && m_on_last_record_written)
+        exchange(m_on_last_record_written, {})();
+}
+
+void SavedPageStore::leave_to_next_run(Function<void()> on_done)
+{
+    m_is_left_to_the_next_run = true;
+    if (m_records_being_written.is_empty())
+        return on_done();
+    // NB: A record that is being written may be that of a page that has to go.
+    m_on_last_record_written = move(on_done);
 }
 
 void SavedPageStore::did_start_to_return(SavedPage const& page)
