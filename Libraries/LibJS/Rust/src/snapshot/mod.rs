@@ -55,7 +55,7 @@ pub use libsnapshot_rust::{
     StandsFor, Wire, Writer,
 };
 pub use loader::{JsLoader, load_realm, load_realm_with};
-pub use writer::{JsWriter, write_realm, write_realm_with};
+pub use writer::{JsWriter, what_keeps_agent_from_a_snapshot, write_realm, write_realm_with};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {

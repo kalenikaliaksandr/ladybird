@@ -604,6 +604,9 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
     let Some((status, headers)) = global_scope.response_for_snapshot() else {
         return Err("the response of the script is not known".to_string());
     };
+    if let Some(what) = snapshot::what_keeps_agent_from_a_snapshot(vm) {
+        return Err(what.to_string());
+    }
     let world = extension_world(vm, &super::world_to_compare_with());
     let new_realm = super::while_making_realm_to_compare_with(|| realm_of_world_for_worker(vm, world, realm));
     let write = || {

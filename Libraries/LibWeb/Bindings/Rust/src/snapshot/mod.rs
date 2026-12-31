@@ -706,6 +706,9 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
             "a page that went to another document before it was saved",
         )]);
     }
+    if let Some(what) = snapshot::what_keeps_agent_from_a_snapshot(vm) {
+        return Err(vec![what]);
+    }
     let write = |new_realm: Gc<Realm>, navigations: Navigations| {
         snapshot::write_realm_with(
             vm,

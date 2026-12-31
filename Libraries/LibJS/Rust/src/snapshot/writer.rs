@@ -720,11 +720,19 @@ pub fn describe_key(key: &PropertyKey) -> String {
 /// Writes the state of `realm`, which `make_realm` can make a new one of, as the loading process will: what differs
 /// between the two is what the page changed.
 pub fn write_realm(vm: &Vm, realm: Gc<Realm>, make_realm: &dyn Fn(&Vm) -> Gc<Realm>) -> Result<Vec<u8>, Vec<Refusal>> {
+    if let Some(what) = what_keeps_agent_from_a_snapshot(vm) {
+        return Err(vec![what]);
+    }
     write_realm_with(vm, realm, make_realm, |_| {}, |_| {})
 }
 
+/// What script is in the middle of, in whatever realm.
+pub fn what_keeps_agent_from_a_snapshot(vm: &Vm) -> Option<Refusal> {
+    vm.what_keeps_it_from_a_snapshot().map(Refusal::new)
+}
+
 /// As write_realm(), for an embedder that has more roots than the realm, which `add_roots` refers to, and that has a
-/// look at what the walk met in `after_walk`.
+/// look at what the walk met in `after_walk`. The embedder asks what_keeps_agent_from_a_snapshot() first.
 pub fn write_realm_with(
     vm: &Vm,
     realm: Gc<Realm>,
@@ -734,9 +742,6 @@ pub fn write_realm_with(
 ) -> Result<Vec<u8>, Vec<Refusal>> {
     if std::env::var_os("LIBJS_CHECK_STATE").is_some() {
         kinds::check_kinds().map_err(|reason| vec![reason])?;
-    }
-    if let Some(what) = vm.what_keeps_it_from_a_snapshot() {
-        return Err(vec![Refusal::new(what)]);
     }
     // NB: This decides which weakly held cells are gone.
     vm.heap().collect_garbage();
