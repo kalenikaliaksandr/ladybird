@@ -48,7 +48,7 @@ pub(crate) unsafe fn document_animations<'a>(document: NonNull<c_void>) -> &'a m
 }
 
 /// The generation of the task that the event loop runs, in which script reads one current time of a timeline.
-fn task_generation() -> u64 {
+pub(super) fn task_generation() -> u64 {
     // SAFETY: Timelines are updated and observed on the main thread.
     main_thread_task_generation(&mut unsafe { main_thread() })
 }

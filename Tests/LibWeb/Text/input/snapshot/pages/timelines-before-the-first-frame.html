@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Timelines before the first frame of a loaded page</title>
+    </head>
+    <body>
+        <svg id="svg" width="200" height="20">
+            <rect id="grown" width="10" height="10">
+                <animate attributeName="width" from="10" to="20" dur="50ms" fill="freeze" />
+            </rect>
+        </svg>
+        <script>
+            const animation = svg.animate({ opacity: [0.5, 1] }, 1000000);
+            const times = () => ({
+                svg: svg.getCurrentTime(),
+                animation: animation.currentTime,
+                document: document.timeline.currentTime,
+            });
+            let seenInResume;
+            window.isReadyFor = step => step !== "save" || svg.getCurrentTime() > 0.2;
+            window.rightBeforeSave = () => {
+                const timesBefore = times();
+                document.addEventListener("resume", () => {
+                    seenInResume = { width: grown.getBoundingClientRect().width };
+                    for (const [name, time] of Object.entries(times()))
+                        seenInResume[`time of ${name}`] =
+                            time >= timesBefore[name] ? "goes on" : [timesBefore[name], time];
+                });
+            };
+            window.afterLoad = () => seenInResume;
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

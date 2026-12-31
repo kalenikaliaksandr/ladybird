@@ -1,0 +1,4 @@
+afterLoad, width: 20
+afterLoad, time of svg: "goes on"
+afterLoad, time of animation: "goes on"
+afterLoad, time of document: "goes on"

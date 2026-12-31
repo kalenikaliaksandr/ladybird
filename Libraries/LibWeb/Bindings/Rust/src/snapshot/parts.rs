@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 use libjs_rust::api::{EmbedderCell, Gc, Trace, Value, Vm};
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
+use libweb_rust::animation_snapshot::update_document_timelines_to_now;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::element::CustomElementState;
 use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
@@ -1064,6 +1065,7 @@ impl NodePart for DocumentState {
             *moment = saved;
         }
         dom_bindings::set_document_load_timing_info(cx, node.cell(), load_timing);
+        update_document_timelines_to_now(cx, node.cell());
         let (unload_event_start_time, unload_event_end_time) = self.previous_unload;
         dom_bindings::set_document_previous_document_unload_timing(
             cx,

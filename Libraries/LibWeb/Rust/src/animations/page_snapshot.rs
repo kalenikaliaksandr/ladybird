@@ -31,7 +31,10 @@ use super::pending_animation_events::{
     FfiPendingAnimationEvent, PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
 use super::procedures;
-use super::timeline_host::{TimelineUpdateHost, default_document_timeline, update_current_time_from_layout};
+use super::timeline::TimelineUpdate;
+use super::timeline_host::{
+    TimelineUpdateHost, default_document_timeline, document_clock, update_current_time_from_layout,
+};
 use super::timing::time_value::{max, min};
 use super::timing::{
     self, AnimationEffectPhase, AnimationPlayState, FillMode, OptionalTimeValue, TimeValue, TimeValueType,
@@ -418,6 +421,23 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
 pub fn finish_restoring_css_animations(cx: impl OnMainThread, document: &NodeCell) {
     let (_main_thread, document) = main_thread_and_node(cx, document);
     prepare_to_observe_css_animation_events(document);
+}
+
+/// Has the timelines of a loaded document count from its time origin before its first frame, as they did when it was saved.
+pub fn update_document_timelines_to_now(cx: impl OnMainThread, document: &NodeCell) {
+    let (_main_thread, document) = main_thread_and_node(cx, document);
+    let animations = animations_of(document);
+    let document = NonNull::from(document.cell()).cast();
+    let clock = document_clock(document);
+    // SAFETY: The document is live, and the borrow ends here.
+    unsafe { &mut *animations }.last_frame_timestamp = Some(clock.now);
+    // NB: No animation is associated with the timeline yet.
+    default_document_timeline(document).update_current_time(
+        TimelineUpdate::Timestamp(clock.now),
+        clock.task_generation,
+        false,
+        || {},
+    );
 }
 
 /// Has the style of a loaded document show its animations that follow a scroll position. When its style was computed
