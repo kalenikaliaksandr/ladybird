@@ -181,6 +181,8 @@ pub struct PageRecord {
     pub had_system_focus: bool,
     #[snapshot("had user edits")]
     pub had_user_edits: bool,
+    #[snapshot("script may close the tab")]
+    pub script_may_close_tab: bool,
     #[snapshot("ports that lead out")]
     pub ports: Vec<StoredPort>,
     /// The names of the shared workers that the page can't come back without.

@@ -3658,6 +3658,26 @@ def test_page_in_a_popup_goes_on(binary):
         check_that_page_went_on(before, server.report("/page", "shown"))
 
 
+def test_page_may_still_close_its_tab_after_a_kill(binary):
+    # The page has two history entries, so it may only do so because script opened the tab.
+    opener = "<!doctype html><script>open('/page', '_blank', 'noopener')</script>"
+    # The report that the page is shown has to get out first.
+    closes_once_it_is_back = 'document.addEventListener("resume", () => setTimeout(close, 500));'
+    pages = {"/page": {"more": closes_once_it_is_back}, "/other": {"contents": "<!doctype html>"}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        before = open_page_by_script_of(opener, browser, server)
+        server.run("open", "/other")
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files("record")) == 1
+        pin_unloaded_page(browser, server)
+        browser.kill()
+        browser.forget_that_it_was_killed()
+        browser.start()
+        server.run("show", "/page#pushed")
+        check_that_page_went_on(before, server.report("/page", "shown"))
+        server.run("wait_for_tabs", None, paths=["/other"])
+
+
 def test_page_with_a_frame_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
     # The browser knows the headers of a frame only until the page comes from its file.
     pages = {

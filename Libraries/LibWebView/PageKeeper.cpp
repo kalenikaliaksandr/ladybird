@@ -316,6 +316,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     page->was_visible = traversable.system_visibility_state() == Web::HTML::VisibilityState::Visible;
     page->had_system_focus = traversable.has_system_focus();
     page->had_user_edits = m_view.had_user_edits();
+    page->script_may_close_tab = traversable.is_created_by_web_content();
     page->session_tab_id = m_view.session_tab_id();
     page->may_outlive_the_run = page_may_be_stored();
 
@@ -1025,8 +1026,12 @@ void PageKeeper::did_change_active_document()
     }
 
     m_page_came_from_file_that_may_outlive_the_run = m_saved_page && m_saved_page->may_outlive_the_run;
-    if (m_saved_page)
+    if (m_saved_page) {
         m_view.page().set_had_user_edits(m_saved_page->had_user_edits);
+        // NB: Only the tab of an earlier run does not know this of itself.
+        if (m_saved_page->script_may_close_tab)
+            m_view.allow_scripts_to_close();
+    }
     m_return_timer = Core::Timer::create_single_shot(time_to_load_page, [this] {
         fail_to_return("the renderer did not answer in time"sv);
     });

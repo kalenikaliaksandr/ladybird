@@ -139,6 +139,7 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
         was_visible: false,
         had_system_focus: true,
         had_user_edits: true,
+        script_may_close_tab: true,
         ports: vec![port()],
         shared_workers: vec![],
     }

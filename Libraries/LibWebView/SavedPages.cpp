@@ -391,6 +391,7 @@ static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 save
     page->was_visible = record->was_visible;
     page->had_system_focus = record->had_system_focus;
     page->had_user_edits = record->had_user_edits;
+    page->script_may_close_tab = record->script_may_close_tab;
     for (auto shared_worker : ReadonlySpan<FFI::FfiBytes> { record->shared_workers, record->shared_worker_count })
         page->shared_workers.append(string_view(shared_worker));
     page->ports_of_earlier_run = ports_from_ffi(record->ports, record->port_count);
@@ -668,6 +669,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .was_visible = page->was_visible,
         .had_system_focus = page->had_system_focus,
         .had_user_edits = page->had_user_edits,
+        .script_may_close_tab = page->script_may_close_tab,
         .ports = ports.data(),
         .port_count = ports.size(),
         .shared_workers = shared_workers.data(),

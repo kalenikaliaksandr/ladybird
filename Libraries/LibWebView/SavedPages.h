@@ -147,6 +147,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool was_visible { false };
     bool had_system_focus { false };
     bool had_user_edits { false };
+    // Whether web content created the tab. The page may close it then, however many history entries there are.
+    bool script_may_close_tab { false };
 
     // Whether something goes on that has sent to the page, or still can, so that no later run could go on with it.
     bool waits_for_somebody_to_go_away { false };
