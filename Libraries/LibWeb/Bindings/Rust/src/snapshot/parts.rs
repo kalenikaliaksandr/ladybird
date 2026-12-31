@@ -10,6 +10,8 @@
 use ak::{Utf16FlyString, Utf16String};
 use core::ptr::NonNull;
 use libjs_rust::api::{EmbedderCell, Gc, Trace, Value};
+use liburl_rust::Url;
+use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::element::CustomElementState;
 use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
@@ -22,7 +24,7 @@ use super::groups::GROUPS;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
-use super::{as_document, document_for, once_loaded, page_writer, realm_of_document};
+use super::{as_document, document_for, once_loaded, page_loader, realm_of_document};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
@@ -621,9 +623,8 @@ struct DocumentState {
     /// When it was parsed and loaded, in milliseconds since the time origin.
     #[snapshot("load timing info")]
     load_timing: Vec<f64>,
-    /// The URL of the document of a frame. That of the page is where the browser navigates to.
     #[snapshot("URL")]
-    url: Option<SavedUrl>,
+    url: SavedUrl,
     #[snapshot("flags")]
     flags: SavedDocumentFlags,
 }
@@ -656,11 +657,27 @@ fn load_moments(info: &mut DocumentLoadTimingInfo) -> [&mut f64; 7] {
     ]
 }
 
-fn is_document_of_page(writer: &mut Writer<'_>, node: NodeRef) -> bool {
-    page_writer(writer).windows[0]
+fn is_document_that_the_browser_navigated_to(loader: &mut Loader<'_>, node: NodeRef) -> bool {
+    page_loader(loader).windows[0]
         .document
         .as_ref()
         .is_some_and(|document| core::ptr::eq(node.cell(), document.cell()))
+}
+
+/// The origin, the storage and the history of the page are those of the URL that the browser navigated to.
+fn refuse_page_of_another_url(saved: &Url, navigated_to: &Url) -> Result<(), Refusal> {
+    if saved.serialize(ExcludeFragment::No) == navigated_to.serialize(ExcludeFragment::No) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        if !saved.origin().is_same_origin(&navigated_to.origin()) {
+            "the page had a URL of another origin when it was saved"
+        } else if saved.serialize(ExcludeFragment::Yes) == navigated_to.serialize(ExcludeFragment::Yes) {
+            "the page had a URL with another fragment when it was saved"
+        } else {
+            "the page had another URL when it was saved"
+        },
+    ))
 }
 
 impl NodePart for DocumentState {
@@ -670,7 +687,6 @@ impl NodePart for DocumentState {
         if !node.is_document() || !is_document_of_window(writer, node) {
             return None;
         }
-        let is_of_frame = !is_document_of_page(writer, node);
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
         let focused_area = saved.focused_area.filter(|area| {
             let is_of_user_agent = dom_snapshot::is_user_agent_shadow_root(area.root());
@@ -689,8 +705,7 @@ impl NodePart for DocumentState {
             focus_trigger: Utf16FlyString::from_utf8(saved.focus_trigger),
             time_origin: load_timing.navigation_start_time - estimated_monotonic_time_of_the_unix_epoch(),
             load_timing: load_moments(&mut load_timing).map(|moment| *moment).to_vec(),
-            url: is_of_frame
-                .then(|| SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone())),
+            url: SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone()),
             flags: saved.flags,
         })
     }
@@ -710,11 +725,14 @@ impl NodePart for DocumentState {
         }
         dom_bindings::set_document_load_timing_info(cx, node.cell(), load_timing);
         dom_bindings::set_document_referrer(cx, node.cell(), self.referrer);
-        if let Some(url) = self.url {
-            dom_snapshot::restore_document_url(cx, node.cell(), url.0.clone());
+        let url = self.url.0;
+        if is_document_that_the_browser_navigated_to(loader, node) {
+            refuse_page_of_another_url(&url, &dom_bindings::document_url(cx, node.cell()))?;
+        } else {
+            dom_snapshot::restore_document_url(cx, node.cell(), url.clone());
             let document = as_document(node);
             once_loaded(loader, move |vm, _| {
-                replace_the_history_entry_of_a_loaded_frame(vm, &document, &url.0);
+                replace_the_history_entry_of_a_loaded_frame(vm, &document, &url);
             });
         }
         dom_snapshot::restore_document_flags(cx, node.cell(), self.flags);

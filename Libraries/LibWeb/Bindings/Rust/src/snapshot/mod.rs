@@ -774,7 +774,7 @@ pub unsafe extern "C" fn web_page_snapshot_save(
             leftovers::describe_what_holds_the_refused_cells()
         ),
         Ok(_) if response_of(&document).is_none() => "refused\nthe response of the document is not known\n".to_string(),
-        Ok(body) => match write_file(&path, body, &response_to_load_with(&document)) {
+        Ok(body) => match write_file(&path, body, &url_of(vm, &document), &response_to_load_with(&document)) {
             Ok(()) => {
                 let losses = LOSSES
                     .take()
@@ -851,6 +851,11 @@ pub(crate) fn remember_response(document: &CppDocument, status: u16, headers: &[
     RESPONSES.with_borrow_mut(|responses| responses.insert(document.as_ptr() as usize, lines));
 }
 
+fn url_of(vm: &Vm, document: &CppDocument) -> String {
+    let url = dom_bindings::document_url(on_main_thread(vm), document.cell());
+    url.serialize(liburl_rust::url::ExcludeFragment::No).to_string()
+}
+
 /// The response of a document as the browser process gives it to the page that is loaded.
 fn response_to_load_with(document: &CppDocument) -> String {
     let controlled = if service_workers::has_controller(document) {
@@ -902,9 +907,10 @@ fn list_of(refusals: &[Refusal]) -> String {
     refusals.iter().map(|refusal| format!("{refusal}\n")).collect()
 }
 
-/// Writes the body of a page to a file, compressed and sealed, with the key and the response of the document beside it.
+/// Writes the body of a page to a file, compressed and sealed, with the key, the URL and the response of the document
+/// beside it.
 // FIXME: Hub makes the key of a page and keeps it with its record, and knows the build.
-fn write_file(path: &str, body: &[u8], response: &str) -> Result<(), String> {
+fn write_file(path: &str, body: &[u8], url: &str, response: &str) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let header = container::Header {
         release: "test".to_string(),
@@ -917,6 +923,7 @@ fn write_file(path: &str, body: &[u8], response: &str) -> Result<(), String> {
     let key = container::new_key().map_err(failed)?;
     let write = |name: &str, bytes: &[u8]| std::fs::write(name, bytes).map_err(|error| format!("{name}: {error}"));
     write(&format!("{path}.key"), &key)?;
+    write(&format!("{path}.address"), url.as_bytes())?;
     write(&format!("{path}.response"), response.as_bytes())?;
     let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
     container::write(&mut file, &key, &header, |output| output.push(body)).map_err(failed)
