@@ -71,6 +71,7 @@ pub(crate) use libjs_rust::api::snapshot::{
 };
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, GcWeak, Object, Realm, Vm, wrappable_of};
 use libsnapshot_rust::container;
+use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, FrameOfSavedPage, SavedHistoryEntry};
 
@@ -371,10 +372,20 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
 
 fn what_keeps_frame_from_a_snapshot(writer: &mut Writer<'_>, document: &CppDocument, frame: NodeRef) -> Option<String> {
     let document_around_it = as_document(frame.document());
-    if !document.origin().is_same_origin(&document_around_it.origin()) {
+    if !document.origin().is_same_origin(&document_around_it.origin())
+        && !is_first_document_of_sandboxed_frame(writer.vm(), document)
+    {
         return Some("a frame of another origin".to_string());
     }
     what_a_new_frame_has_otherwise(writer, document, Some(frame), &document_around_it)
+}
+
+/// Nothing can have changed this document: it runs no script of its own, and no other document reaches into it.
+fn is_first_document_of_sandboxed_frame(vm: &Vm, document: &CppDocument) -> bool {
+    let cx = on_main_thread(vm);
+    document.origin().is_opaque()
+        && dom_bindings::document_is_initial_about_blank(cx, document.cell())
+        && dom_bindings::document_url(cx, document.cell()).serialize(ExcludeFragment::No) == "about:blank"
 }
 
 fn what_a_new_frame_has_otherwise(
