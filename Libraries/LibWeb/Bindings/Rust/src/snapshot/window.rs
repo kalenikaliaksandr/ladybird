@@ -6,8 +6,6 @@
 
 //! What a window keeps for its script besides its global object.
 
-use core::ffi::c_void;
-
 use libjs_rust::api::{CellHeader, DeferGc, Gc, GcWeak, Promise, Realm, Trace, Vm, WeakMap};
 use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::dom::bindings::EventTargetCell;
@@ -321,10 +319,10 @@ pub(super) const PARTS: &[WindowPart] = &[
             let document = window_of(writer.realm()).associated_document();
             GivenHandles {
                 idle_callback: data.idle_callbacks.get().map_or(0, |callbacks| callbacks.last_handle()),
-                // SAFETY: The document is live.
-                video_frame_callback: unsafe {
-                    web_page_snapshot_video_frame_request_callback_identifier(document.as_ptr())
-                },
+                video_frame_callback: dom_snapshot::last_video_frame_request_callback_identifier(
+                    on_main_thread(writer.vm()),
+                    document.cell(),
+                ),
             }
             .write(writer);
         },
@@ -334,13 +332,11 @@ pub(super) const PARTS: &[WindowPart] = &[
             if handles.idle_callback != 0 {
                 idle_callbacks_of(loader.vm(), &window).set_last_handle(handles.idle_callback);
             }
-            // SAFETY: The document is live.
-            unsafe {
-                web_page_snapshot_set_video_frame_request_callback_identifier(
-                    window.associated_document().as_ptr(),
-                    handles.video_frame_callback,
-                );
-            }
+            dom_snapshot::restore_last_video_frame_request_callback_identifier(
+                on_main_thread(loader.vm()),
+                window.associated_document().cell(),
+                handles.video_frame_callback,
+            );
             Ok(())
         },
     },
@@ -584,9 +580,4 @@ struct GivenHandles {
     /// https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
     #[snapshot("last video frame request callback identifier")]
     video_frame_callback: u32,
-}
-
-unsafe extern "C" {
-    fn web_page_snapshot_video_frame_request_callback_identifier(document: *mut c_void) -> u32;
-    fn web_page_snapshot_set_video_frame_request_callback_identifier(document: *mut c_void, identifier: u32);
 }

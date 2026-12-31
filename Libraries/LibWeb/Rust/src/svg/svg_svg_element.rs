@@ -381,6 +381,11 @@ pub fn set_current_scale(cx: impl OnMainThread, svg: &NodeCell, scale: f32) {
     current_view_changed(&mut main_thread, svg);
 }
 
+/// Whether script scaled or moved what the svg element `svg` shows, which no attribute says.
+pub(crate) fn has_current_scale_or_translate(svg: NodeRef) -> bool {
+    svg_svg_state(svg).is_some_and(|view| view.current_scale.get() != 1.0 || view.current_translate.get() != (0.0, 0.0))
+}
+
 fn has_current_scale(svg: NodeRef) -> bool {
     svg.is_connected() && crate::dom::svg_graphics_element::owner_svg_element(svg).is_none()
 }

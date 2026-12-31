@@ -1269,6 +1269,9 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     },
     .editing = {
         .editing_history_state_changed = [](Node* document, bool can_undo, bool can_redo) { document->document().page().client().page_did_update_editing_history_state(can_undo, can_redo); },
+        .did_make_user_edit = [](Node* document) {
+            if (auto navigable = document->document().navigable())
+                navigable->page().did_make_user_edit(); },
         .had_user_edits_changed = [](Node* document) {
             if (auto navigable = document->document().navigable())
                 navigable->page().update_had_user_edits(); },

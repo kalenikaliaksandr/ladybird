@@ -199,7 +199,7 @@ impl RequestCredentials {
         }
     }
 
-    fn from_record(credentials_mode: CredentialsMode) -> Self {
+    pub(crate) fn from_record(credentials_mode: CredentialsMode) -> Self {
         match credentials_mode {
             CredentialsMode::Omit => Self::Omit,
             CredentialsMode::SameOrigin => Self::SameOrigin,
@@ -283,7 +283,7 @@ impl ReferrerPolicy {
         }
     }
 
-    fn from_record(referrer_policy: RequestReferrerPolicy) -> Self {
+    pub(crate) fn from_record(referrer_policy: RequestReferrerPolicy) -> Self {
         match referrer_policy {
             RequestReferrerPolicy::EmptyString => Self::Empty,
             RequestReferrerPolicy::NoReferrer => Self::NoReferrer,

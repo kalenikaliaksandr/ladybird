@@ -12,8 +12,10 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/Timer.h>
+#include <LibGC/HeapAccess.h>
 #include <LibGC/Root.h>
 #include <LibIPC/EncodedBytes.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibURL/Parser.h>
 #include <LibURL/RustIntegration.h>
 #include <LibWeb/DOM/Document.h>
@@ -24,8 +26,6 @@
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageSnapshot.h>
-#include <LibWeb/Platform/ThreadPoolWork.h>
-#include <LibWeb/Selection/Selection.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web {
@@ -249,6 +249,12 @@ private:
     static constexpr auto shortest_pause = AK::Duration::from_milliseconds(20);
     static constexpr auto longest_pause = AK::Duration::from_milliseconds(320);
 
+    static u64 next_number()
+    {
+        static u64 last_number = 0;
+        return ++last_number;
+    }
+
     bool is_last_try() const { return MonotonicTime::now() >= m_deadline; }
 
     // NB: current() keeps this for as long as the timer runs.
@@ -343,19 +349,20 @@ private:
 
     void write_file(void* body, PageSavingResult result)
     {
-        Platform::run_on_thread_pool<PageSavingResult>(
-            [body, file = move(m_file), key = m_key, build = m_build, result = move(result)]() mutable {
-                StringBuilder error;
-                if (!write_body_to_file(body, file, key, build, error)) {
-                    result.is_saved = false;
-                    result.report = error.to_string_without_validation();
-                }
-                return move(result);
-            },
-            [self = NonnullRefPtr { *this }](PageSavingResult result) {
-                if (!self->ends_early())
-                    self->finish(move(result));
+        // NB: The other thread only gets the number of this, which has a root of the document. current() keeps this until
+        //     it is finished.
+        Threading::ThreadPool::the().submit([body, file = move(m_file), key = m_key, build = m_build, result = move(result), number = m_number, event_loop = Core::EventLoop::current_weak()] mutable {
+            GC::forbid_heap_access_on_this_thread();
+            StringBuilder error;
+            if (!write_body_to_file(body, file, key, build, error)) {
+                result.is_saved = false;
+                result.report = error.to_string_without_validation();
+            }
+            event_loop->deferred_invoke([number, result = move(result)] mutable {
+                if (auto saver = current(); saver && saver->m_number == number && !saver->ends_early())
+                    saver->finish(move(result));
             });
+        });
     }
 
     void let_workers_and_ports_go_on()
@@ -390,6 +397,7 @@ private:
         on_done(move(result), m_restricted_frames);
     }
 
+    u64 m_number { next_number() };
     GC::Root<DOM::Document> m_document;
     IPC::File m_file;
     SavedPageKey m_key;
@@ -444,8 +452,7 @@ String traces_of_user(Page& page)
             continue;
         has_edits |= document->had_user_edits();
         is_scrolled |= !navigable->viewport_scroll_offset().is_zero() || DOM::RustFFI::rust_dom_document_has_scrolled_element(document.ptr());
-        auto selection = document->selection_object();
-        has_selection |= selection && !selection->is_collapsed();
+        has_selection |= DOM::RustFFI::rust_dom_document_has_uncollapsed_selection(document.ptr());
     }
     StringBuilder traces;
     if (has_edits)

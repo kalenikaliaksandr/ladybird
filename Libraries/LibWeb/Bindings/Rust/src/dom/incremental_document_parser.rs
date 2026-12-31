@@ -86,6 +86,7 @@ impl IncrementalDocumentParserHost for ParserHost {
     fn wait_for_sniff_bytes(&self, parser: &IncrementalDocumentParser) {
         self.body().wait_for_sniff_bytes(
             Vm::of_this_thread(),
+            &self.document,
             (ParserCell::of(parser), self.body()),
             |vm, (parser, body)| parser.process_sniff_bytes(on_main_thread(vm), &body.sniff_bytes()),
         );

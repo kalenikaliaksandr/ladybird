@@ -317,7 +317,7 @@ pub(crate) fn restore_visibility(main_thread: &mut MainThread<'_>, document: Nod
         DOCUMENT_VISIBILITY_STATE_HIDDEN
     });
     run(main_thread, document, Operation::RenderingPendingDocumentChanged);
-    run(main_thread, document, Operation::RunPageVisibilityChangeStepsForTimers);
+    (hooks(main_thread).run_page_visibility_change_steps_for_timers)(document.cell());
 }
 
 #[unsafe(no_mangle)]

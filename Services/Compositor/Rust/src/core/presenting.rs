@@ -1183,7 +1183,7 @@ impl CompositorCore {
         let Some(context) = self.context_if_present(context_id) else {
             return;
         };
-        context.borrow_mut().set_absent_parent_context(None);
+        let mut absent_parent_context_id = None;
         if let Some(parent) = parent_context_id {
             assert!(!context.borrow().presents_to_client());
             assert_ne!(parent, context_id);
@@ -1192,7 +1192,7 @@ impl CompositorCore {
             // the parent would have left it, unless the parent comes back.
             match self.context_if_present(parent) {
                 None => {
-                    context.borrow_mut().set_absent_parent_context(Some(parent));
+                    absent_parent_context_id = Some(parent);
                     parent_context_id = None;
                 }
                 // A parent nested in the context would close a loop, which presenting a frame follows up the parents
@@ -1209,13 +1209,23 @@ impl CompositorCore {
                 Some(_) => {}
             }
         }
-        let (current_parent_context_id, current_maker) = {
+        let (current_parent_context_id, current_absent_parent_context_id, current_maker) = {
             let context = context.borrow();
-            (context.parent_context_id(), context.parent_link_maker())
+            (
+                context.parent_context_id(),
+                context.absent_parent_context_id(),
+                context.parent_link_maker(),
+            )
         };
-        if !may_set_parent(current_parent_context_id, current_maker, parent_context_id, maker) {
+        if !may_set_parent(
+            current_parent_context_id.or(current_absent_parent_context_id),
+            current_maker,
+            parent_context_id,
+            maker,
+        ) {
             return;
         }
+        context.borrow_mut().set_absent_parent_context(absent_parent_context_id);
         if current_parent_context_id == parent_context_id {
             context.borrow_mut().set_parent_context(parent_context_id, maker);
             return;

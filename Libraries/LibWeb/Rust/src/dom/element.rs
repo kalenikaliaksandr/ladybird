@@ -563,11 +563,11 @@ pub(super) fn check_awaiting_style_attribute(main_thread: &mut MainThread<'_>, e
             .map(StringField::to_utf16_string)
             .is_some_and(|value| style_attribute_is_blocked(main_thread, element, BorrowedString::of(&value)));
     if is_blocked {
-        drop_inline_style_declarations(element);
+        drop_inline_style_declarations(main_thread, element);
     }
 }
 
-fn drop_inline_style_declarations(element: NodeRef) {
+fn drop_inline_style_declarations(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let core = element.element_core().expect("only an element has a style attribute");
     if core.inline_style().get().is_some() {
         set_inline_style_from_attribute(main_thread, element, None);
@@ -1227,13 +1227,13 @@ pub(crate) fn exempt_style_attribute_from_policies(element: NodeRef) {
         );
 }
 
-pub(crate) fn drop_declarations_of_style_attribute(element: NodeRef) {
+pub(crate) fn drop_declarations_of_style_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let core = element.element_core().expect("only an element has a style attribute");
     core.set_state_flag(
         ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK,
         false,
     );
     if core.has_inline_style() {
-        drop_inline_style_declarations(element);
+        drop_inline_style_declarations(main_thread, element);
     }
 }

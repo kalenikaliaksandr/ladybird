@@ -528,7 +528,6 @@ define_kinds! {
         | ClassId::SpecialPropertyCache
         | ClassId::DeclarativeEnvironmentRareData
         | ClassId::DescriptorArray
-        | ClassId::DictionaryPropertyTable
         | ClassId::ValueStorage
         | ClassId::IndexedDictionary
         | ClassId::Environment

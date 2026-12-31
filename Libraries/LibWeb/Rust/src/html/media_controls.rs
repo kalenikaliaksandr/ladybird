@@ -48,6 +48,7 @@ use crate::html::media::{
     has_content_attribute, media_core, seekable_range, set_muted, set_volume,
 };
 use crate::html::media_data::ops;
+use crate::html::media_snapshot::duration_for_page;
 use crate::html::media_statistics;
 use crate::html::window_hooks::request_animation_frame;
 use crate::page;
@@ -801,7 +802,7 @@ impl Controls {
 
     fn set_timestamp(&self, main_thread: &mut MainThread<'_>, time: i64) {
         // A NaN duration displays as zero.
-        let duration = media_core(&self.media_element).duration.get();
+        let duration = duration_for_page(&self.media_element);
         let duration = (!duration.is_infinite()).then(|| duration.round_ties_even() as i64);
         if self.state.last_timestamp.replace(Some((time, duration))) == Some((time, duration)) {
             return;

@@ -294,7 +294,8 @@ fn resolution_of(kind: StyleImageKind) -> f64 {
 
 impl ImageClient for StyleImages {
     fn element_for_paint_timing(&self) -> Option<NonNull<c_void>> {
-        self.background_image_element.as_ref().and_then(WeakImpl::cell)
+        let element = self.background_image_element.as_ref()?.get()?;
+        Some(NonNull::from(element.cell()).cast())
     }
 
     /// https://w3c.github.io/paint-timing/#sec-modifications-CSS

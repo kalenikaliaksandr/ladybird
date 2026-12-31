@@ -10,7 +10,7 @@
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Utf16View, Vm};
-use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::bindings::{self as dom_bindings, OnMainThread};
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::html::navigable_container::about_blank;
 
@@ -185,10 +185,13 @@ impl DOMImplementation {
 }
 
 /// The first two steps of createHTMLDocument(), for a page snapshot.
-pub(crate) fn new_html_document_without_window(associated_document: &CppDocument) -> CppDocument {
-    // SAFETY: The associated document is live, and LibWeb returns a live HTMLDocument.
-    let document =
-        unsafe { CppDocument::from_raw(web_dom_implementation_new_html_document(associated_document.as_ptr())) };
+pub(crate) fn new_html_document_without_window(
+    cx: impl OnMainThread,
+    associated_document: &CppDocument,
+) -> CppDocument {
+    let document = CppDocument::create(associated_document, NodeClassId::HTMLDocument, &about_blank());
+    dom_bindings::make_html_document(cx, document.cell());
+    dom_bindings::set_document_ready_for_post_load_tasks(cx, document.cell());
     document.set_content_type("text/html");
     document
 }

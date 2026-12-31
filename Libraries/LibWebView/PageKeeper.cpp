@@ -1877,7 +1877,8 @@ void PageKeeper::find_page_of_earlier_run()
 
 bool PageKeeper::needs_processes_of_tab() const
 {
-    return is_saving() || m_rests_for_testing || m_view.discard_requested() || m_view.is_awake_in_background();
+    auto page_is_to_be_saved = m_view.discard_requested() && ViewImplementation::page_after_unloading() == ViewImplementation::PageAfterUnloading::IsSaved;
+    return is_saving() || m_rests_for_testing || page_is_to_be_saved || m_view.is_awake_in_background();
 }
 
 bool PageKeeper::page_can_wake_in_background() const

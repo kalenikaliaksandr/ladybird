@@ -1309,8 +1309,6 @@ void web_page_snapshot_update_layout(DOM::Document&);
 void web_page_snapshot_update_style(DOM::Document&);
 bool web_page_snapshot_has_tasks();
 size_t web_page_snapshot_waiting_event_count();
-u8 web_page_snapshot_mode_of_document(DOM::Document const&);
-void web_page_snapshot_set_mode_of_document(DOM::Document&, u8 quirks_mode);
 void web_page_snapshot_viewport_scroll_offset(DOM::Document const&, i32& scroll_x, i32& scroll_y);
 void web_page_snapshot_restore_viewport_scroll_offset(DOM::Document&, i32 scroll_x, i32 scroll_y);
 bool web_page_snapshot_is_in_frame_with_keyboard(DOM::Document const&);
@@ -2209,16 +2207,6 @@ void web_page_snapshot_update_layout(DOM::Document& document)
 void web_page_snapshot_update_style(DOM::Document& document)
 {
     document.update_style();
-}
-
-u8 web_page_snapshot_mode_of_document(DOM::Document const& document)
-{
-    return to_underlying(document.mode());
-}
-
-void web_page_snapshot_set_mode_of_document(DOM::Document& document, u8 quirks_mode)
-{
-    document.set_quirks_mode(static_cast<DOM::QuirksMode>(quirks_mode));
 }
 
 void web_page_snapshot_viewport_scroll_offset(DOM::Document const& document, i32& scroll_x, i32& scroll_y)

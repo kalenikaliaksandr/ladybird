@@ -103,7 +103,7 @@ pub struct ArrayIterator {
     #[snapshot("[[IteratedArrayLike]]")]
     pub(crate) array: RecordedCell<Value>, // [[IteratedArrayLike]]
     #[gc(untraced)]
-    #[snapshot("[[ArrayLikeIterationKind]]")]
+    #[snapshot("[[ArrayLikeIterationKind]]", with = crate::snapshot::IterationKind)]
     pub(crate) iteration_kind: PropertyKind, // [[ArrayLikeIterationKind]]
     #[gc(untraced)]
     #[snapshot("[[ArrayLikeNextIndex]]")]

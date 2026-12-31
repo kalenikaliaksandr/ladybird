@@ -25,6 +25,7 @@ use crate::css::font_loader::FontLoader;
 use crate::dom::document::CppDocument;
 use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
 use crate::fetch::infrastructure::fetch_timing_info::SavedFetchTimingInfo;
+use crate::html::shared_resource_request::for_each_shared_resource_request_of;
 use crate::performance_timeline::performance_entry::SavedPerformanceEntry;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
@@ -465,51 +466,6 @@ impl PerformanceResourceTiming {
     }
 }
 
-/// Appends a serialized URL to a Vec<Utf16String>.
-pub(crate) type AppendUrl = unsafe extern "C" fn(urls: *mut c_void, url: *const u8, length: usize);
-
-pub(crate) unsafe extern "C" fn append_url(urls: *mut c_void, url: *const u8, length: usize) {
-    // SAFETY: The caller lends the list and the URL, which is ASCII.
-    let (urls, url) = unsafe {
-        (
-            &mut *urls.cast::<Vec<Utf16String>>(),
-            ak::slice_from_raw_parts(url, length),
-        )
-    };
-    urls.push(Utf16String::from_ascii(url));
-}
-
-#[derive(Default)]
-struct ImageUrls {
-    fetched: Vec<Utf16String>,
-    fetching: Vec<Utf16String>,
-}
-
-unsafe extern "C" fn append_image_url(urls: *mut c_void, url: *const u8, length: usize, is_fetching: bool) {
-    // SAFETY: The caller lends the lists and the URL.
-    unsafe {
-        let url_has_entries = ak::slice_from_raw_parts(url, length).starts_with(b"http");
-        if !url_has_entries {
-            return;
-        }
-        let urls = &mut *urls.cast::<ImageUrls>();
-        let list = if is_fetching {
-            &mut urls.fetching
-        } else {
-            &mut urls.fetched
-        };
-        append_url((&raw mut *list).cast(), url, length);
-    }
-}
-
-unsafe extern "C" {
-    fn web_resource_timing_for_each_image_request(
-        document: *mut c_void,
-        urls: *mut c_void,
-        callback: unsafe extern "C" fn(urls: *mut c_void, url: *const u8, length: usize, is_fetching: bool),
-    );
-}
-
 /// The URLs of the images and fonts that the document has fetched, and fetches again after it was saved and loaded.
 /// `had_entry_before` says of an image whose fetch has not ended whether the page had an entry of it already.
 pub(crate) fn images_and_fonts_that_were_fetched(
@@ -517,13 +473,17 @@ pub(crate) fn images_and_fonts_that_were_fetched(
     document: &CppDocument,
     had_entry_before: impl Fn(&Utf16String) -> bool,
 ) -> Vec<Utf16String> {
-    let mut images = ImageUrls::default();
-    // SAFETY: The document is live, and the lists are lent for the call.
-    unsafe {
-        web_resource_timing_for_each_image_request(document.as_ptr(), (&raw mut images).cast(), append_image_url);
-    }
-    let mut urls = images.fetched;
-    urls.extend(images.fetching.into_iter().filter(had_entry_before));
+    let mut urls = Vec::new();
+    for_each_shared_resource_request_of(document, |request| {
+        let has_entries = request.url().as_str().starts_with("http");
+        if !has_entries || request.needs_fetching() || request.is_stopped() {
+            return;
+        }
+        let url = Utf16String::from_ascii(request.url().as_str().as_bytes());
+        if !request.is_fetching() || had_entry_before(&url) {
+            urls.push(url);
+        }
+    });
     for_each_embedder_cell::<FontLoader>(writer, |_, loader| {
         if loader.is_of_document(document) && !loader.has_failed() {
             urls.extend(loader.fetched_urls());

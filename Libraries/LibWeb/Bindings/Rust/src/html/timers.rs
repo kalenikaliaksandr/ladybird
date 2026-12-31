@@ -21,7 +21,7 @@ use libjs_rust::api::{
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
 };

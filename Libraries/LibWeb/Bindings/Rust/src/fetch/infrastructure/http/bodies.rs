@@ -14,6 +14,7 @@ use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::bindings::world::with_call_context;
+use crate::dom::document::CppDocument;
 use crate::file_api::blob::AnyBlob;
 use crate::snapshot::prelude::*;
 use crate::streams::algorithms::FlushAlgorithm;
@@ -26,6 +27,7 @@ unsafe extern "C" {
     /// Runs `steps` with `cell` once the resource header of the body is available, which can be before this returns.
     fn web_fetch_body_wait_for_sniff_bytes(
         body: *mut c_void,
+        document: *mut c_void,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
@@ -180,10 +182,16 @@ impl CppBody {
     }
 
     /// Runs the steps with the captures at once if the resource header is available, and otherwise from a networking
-    /// task.
-    pub(crate) fn wait_for_sniff_bytes<C: Trace + Clone + 'static>(&self, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
+    /// task of the document.
+    pub(crate) fn wait_for_sniff_bytes<C: Trace + Clone + 'static>(
+        &self,
+        vm: &Vm,
+        document: &CppDocument,
+        captures: C,
+        steps: fn(&Vm, C),
+    ) {
         let cell = pending_steps(vm, captures, steps);
-        // SAFETY: The body and the cell are live.
-        unsafe { web_fetch_body_wait_for_sniff_bytes(self.as_ptr(), cell, run_pending_steps) };
+        // SAFETY: The body, the document and the cell are live.
+        unsafe { web_fetch_body_wait_for_sniff_bytes(self.as_ptr(), document.as_ptr(), cell, run_pending_steps) };
     }
 }

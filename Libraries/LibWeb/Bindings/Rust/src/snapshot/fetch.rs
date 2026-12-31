@@ -237,6 +237,7 @@ pub(super) const GROUP: Group = Group {
         "FetchController",
         "FetchIncrementalRead",
         "FetchProcessBody",
+        "FetchProcessRequestBody",
         "FetchProcessResponse",
         "FetchProcessResponseConsumeBody",
         "FetchRecord",

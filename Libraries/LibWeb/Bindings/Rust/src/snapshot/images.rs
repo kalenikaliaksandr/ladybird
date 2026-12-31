@@ -10,14 +10,13 @@
 //! too large for the file only has its size there, and loads again.
 
 use core::ffi::c_void;
-use core::ptr::{NonNull, null_mut};
 use std::collections::HashMap;
 
 use ak::Utf16String;
-use libjs_rust::api::snapshot::{GcCell, class_of};
+use libfetch_rust::infrastructure::http::request::Mode;
 use libjs_rust::api::{EmbedderCell, Realm, Trace};
 use liburl_rust::url::ExcludeFragment;
-use liburl_rust::{BasicParseOptions, RustUrl, basic_parse};
+use liburl_rust::{RustUrl, Url};
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedImageElement, SavedImageRequest};
@@ -30,13 +29,13 @@ use super::prelude::*;
 use super::{as_document, once_loaded, realm_of_document};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::world::on_main_thread;
-use crate::dom::document::CppDocument;
-use crate::fetch::request::RequestCredentials;
+use crate::fetch::request::{ReferrerPolicy, RequestCredentials};
 use crate::html::decoded_image_data::{
     SavedImage, natural_size_in_pixels, placeholder_image, raster_image_from_snapshot, saved_image, size_of_raster_file,
 };
 use crate::html::shared_resource_request::{
-    RequestRef, SharedResourceRequest, finish_with_saved_image, request_from_cell, request_from_ref,
+    Key, RequestRef, SharedResourceRequest, SvgFile, create_with_saved_image, for_each_shared_resource_request_of,
+    is_request_of_document, request_from_ref,
 };
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 
@@ -55,6 +54,16 @@ pub(super) const GROUP: Group = Group {
 const LARGEST_IMAGE: usize = 16 * 1024 * 1024;
 const LARGEST_IMAGES_OF_PAGE: usize = 128 * 1024 * 1024;
 
+unsafe extern "C" {
+    /// The SVG image whose file, which came from `url`, has the bytes, before what its document loads itself is there.
+    /// None if the file is none.
+    fn web_page_snapshot_make_svg_image(
+        document: *mut c_void,
+        url: &RustUrl,
+        bytes: ak::Span<'_, u8>,
+    ) -> Option<DecodedImageDataRef>;
+}
+
 /// Which images are in the file of the page, by their requests.
 #[derive(Default)]
 pub(crate) struct ImageWriter {
@@ -68,16 +77,16 @@ fn is_in_file(writer: &mut Writer<'_>, request: RequestRef) -> bool {
     if let Some(is_in_file) = images.is_in_file.get(&key) {
         return *is_in_file;
     }
-    let lent = LentRequest::of(request);
-    let size = request.image_data().map_or(0, size_of_raster_file) + lent.svg_file.len();
-    let is_in_file = !lent.response_forbids_storing
+    let size_of_svg_file = request.svg_file().as_ref().map_or(0, |file| file.data.len());
+    let size = request.image_data().map_or(0, size_of_raster_file) + size_of_svg_file;
+    let is_in_file = !request.response_forbids_storing()
         && size != 0
         && size <= LARGEST_IMAGE
         && images.size + size <= LARGEST_IMAGES_OF_PAGE;
     images.is_in_file.insert(key, is_in_file);
     if is_in_file {
         images.size += size;
-    } else if size != 0 && dom_snapshot::is_revoked_blob_url(&lent.url) {
+    } else if size != 0 && dom_snapshot::is_revoked_blob_url(&serialized(request.url())) {
         writer.refuse("an image that is not in the file, of a blob URL that was revoked");
     } else {
         note_loss("an image that is not in the file and loads again");
@@ -85,8 +94,11 @@ fn is_in_file(writer: &mut Writer<'_>, request: RequestRef) -> bool {
     is_in_file
 }
 
+fn serialized(url: &Url) -> Utf16String {
+    Utf16String::from_utf8(url.serialize(ExcludeFragment::No))
+}
+
 #[derive(Clone, Copy)]
-#[repr(u8)]
 enum RequestMode {
     SameOrigin,
     Cors,
@@ -111,7 +123,7 @@ struct SavedRequest {
     #[snapshot("integrity metadata")]
     integrity_metadata: Utf16String,
     #[snapshot("referrer policy")]
-    referrer_policy: Utf16String,
+    referrer_policy: ReferrerPolicy,
     #[snapshot("MIME type")]
     mime_type: Option<Utf16String>,
     #[snapshot("CORS-cross-origin")]
@@ -126,99 +138,13 @@ struct SavedRequest {
     svg_file: Option<(SavedUrl, SavedBytes)>,
 }
 
-#[repr(C)]
-struct FfiRequest<'a> {
-    url: usize,
-    integrity_metadata: usize,
-    referrer_policy: usize,
-    mime_type: usize,
-    svg_url: usize,
-    svg_file: ak::Span<'a, u8>,
-    mode: u8,
-    credentials_mode: u8,
-    is_in_document: bool,
-    response_forbids_storing: bool,
-}
-
-unsafe extern "C" {
-    fn web_page_snapshot_document_of_image_request(request: *const c_void) -> *mut c_void;
-    /// Gives up the strings, and lends the file until the request dies.
-    fn web_page_snapshot_describe_image_request(request: *const c_void, saved: *mut c_void);
-    fn web_page_snapshot_shown_image_requests(
-        document: *mut c_void,
-        requests: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, NonNull<c_void>),
-    );
-    /// A new request, and the image data if it is an SVG image. Null if the document has one with the key already, or if
-    /// the file of the SVG image is none.
-    fn web_page_snapshot_make_image_request(
-        document: *mut c_void,
-        url: &RustUrl,
-        svg_url: Option<&RustUrl>,
-        saved: *const c_void,
-        svg_image_data: &mut *mut c_void,
-    ) -> *mut c_void;
-}
-
-struct LentRequest<'a> {
-    url: Utf16String,
-    integrity_metadata: Utf16String,
-    referrer_policy: Utf16String,
-    mime_type: Option<Utf16String>,
-    svg_url: Option<Utf16String>,
-    svg_file: &'a [u8],
-    mode: u8,
-    credentials_mode: u8,
-    is_in_document: bool,
-    response_forbids_storing: bool,
-}
-
-impl LentRequest<'_> {
-    fn of(request: RequestRef) -> Self {
-        let mut saved = FfiRequest {
-            url: 0,
-            integrity_metadata: 0,
-            referrer_policy: 0,
-            mime_type: 0,
-            svg_url: 0,
-            svg_file: ak::Span::new(&[]),
-            mode: 0,
-            credentials_mode: 0,
-            is_in_document: false,
-            response_forbids_storing: false,
-        };
-        let optional = |raw: usize| (raw != 0).then(|| unsafe { Utf16String::from_raw_owned(raw) });
-        // SAFETY: The request is live, C++ gives up every string once, and the file lives as long as the request.
-        unsafe {
-            web_page_snapshot_describe_image_request(request.as_ptr().cast(), (&raw mut saved).cast());
-            Self {
-                url: Utf16String::from_raw_owned(saved.url),
-                integrity_metadata: Utf16String::from_raw_owned(saved.integrity_metadata),
-                referrer_policy: Utf16String::from_raw_owned(saved.referrer_policy),
-                mime_type: optional(saved.mime_type),
-                svg_url: optional(saved.svg_url),
-                svg_file: saved.svg_file.as_slice(),
-                mode: saved.mode,
-                credentials_mode: saved.credentials_mode,
-                is_in_document: saved.is_in_document,
-                response_forbids_storing: saved.response_forbids_storing,
-            }
-        }
-    }
-}
-
 fn realm_of_request(request: RequestRef) -> Gc<Realm> {
-    // SAFETY: The request keeps its document alive.
-    let document =
-        unsafe { CppDocument::from_raw(web_page_snapshot_document_of_image_request(request.as_ptr().cast())) };
-    document.relevant_settings_object().realm()
+    request.document().relevant_settings_object().realm()
 }
 
 /// The request of an image that the cell is, if it is one.
 fn as_request(cell: Gc<CellHeader>) -> Option<RequestRef> {
-    core::ptr::eq(class_of(cell), <EmbedderCell<SharedResourceRequest> as GcCell>::CLASS)
-        // SAFETY: The cell is one of the class.
-        .then(|| unsafe { request_from_cell(cell.as_non_null().cast()) })
+    cell.downcast::<EmbedderCell<SharedResourceRequest>>()
 }
 
 pub(super) fn is_request(cell: Gc<CellHeader>) -> bool {
@@ -247,36 +173,28 @@ impl KindByHand for RequestKind {
         if writer.is_searching() {
             return;
         }
-        // SAFETY: The kind has cells of the class only.
-        let request = unsafe { request_from_cell(cell.as_non_null().cast()) };
-        let lent = LentRequest::of(request);
-        let image_data = request.image_data();
-        let saved = image_data.and_then(|image_data| {
-            let parse = |url: &Utf16String| basic_parse(&url.to_utf8(), BasicParseOptions::new()).map(SavedUrl);
+        let request = as_request(cell).expect("the kind has cells of the class only");
+        let key = request.key();
+        let saved = request.image_data().and_then(|image_data| {
             Some(SavedRequest {
-                url: parse(&lent.url)?,
-                mode: match lent.mode {
-                    0 => RequestMode::SameOrigin,
-                    1 => RequestMode::Cors,
-                    2 => RequestMode::NoCors,
-                    _ => return None,
+                url: SavedUrl(key.url.clone()),
+                mode: match key.mode {
+                    Mode::SameOrigin => RequestMode::SameOrigin,
+                    Mode::Cors => RequestMode::Cors,
+                    Mode::NoCors => RequestMode::NoCors,
+                    Mode::Navigate | Mode::WebSocket => return None,
                 },
-                credentials_mode: match lent.credentials_mode {
-                    0 => RequestCredentials::Omit,
-                    1 => RequestCredentials::SameOrigin,
-                    2 => RequestCredentials::Include,
-                    _ => return None,
-                },
-                integrity_metadata: lent.integrity_metadata,
-                referrer_policy: lent.referrer_policy,
-                mime_type: lent.mime_type,
+                credentials_mode: RequestCredentials::from_record(key.credentials_mode),
+                integrity_metadata: key.integrity_metadata.clone(),
+                referrer_policy: ReferrerPolicy::from_record(key.referrer_policy),
+                mime_type: request.image_mime_type().as_deref().map(Utf16String::from_utf8),
                 is_cors_cross_origin: image_data.facts().is_cors_cross_origin.get(),
-                is_in_document: lent.is_in_document,
+                is_in_document: is_request_of_document(request.document(), request),
                 image: saved_image(image_data)?,
-                svg_file: match &lent.svg_url {
-                    Some(url) => Some((parse(url)?, SavedBytes(lent.svg_file.to_vec()))),
-                    None => None,
-                },
+                svg_file: request
+                    .svg_file()
+                    .as_ref()
+                    .map(|file| (SavedUrl(file.url.clone()), SavedBytes(file.data.clone()))),
             })
         });
         match saved {
@@ -292,53 +210,50 @@ impl KindByHand for RequestKind {
         let document = window
             .ok_or_else(|| Refusal::damaged("an image is not of a window"))?
             .associated_document();
-        let (svg_url, svg_file) = match (&saved.image, saved.svg_file) {
-            (SavedImage::Vector {}, Some((url, file))) => (Some(url), file.0),
+        let svg_file = saved.svg_file.map(|(url, file)| SvgFile {
+            url: url.0,
+            data: file.0,
+        });
+        let image_data = match (saved.image, &svg_file) {
+            (SavedImage::Vector {}, Some(file)) => dom_snapshot::outside_of_the_page_being_loaded(|| {
+                // SAFETY: The document is live, and the URL and the file are lent for the call.
+                unsafe {
+                    web_page_snapshot_make_svg_image(
+                        document.as_ptr(),
+                        &RustUrl::from_url(&file.url),
+                        ak::Span::new(&file.data),
+                    )
+                }
+            }),
             (SavedImage::Vector {}, None) | (_, Some(_)) => {
                 return Err(Refusal::damaged("an image is of two kinds, or has no file"));
             }
-            (_, None) => (None, Vec::new()),
-        };
-        let described = FfiRequest {
-            url: 0,
-            integrity_metadata: saved.integrity_metadata.raw_identity(),
-            referrer_policy: saved.referrer_policy.raw_identity(),
-            mime_type: saved.mime_type.as_ref().map_or(0, Utf16String::raw_identity),
-            svg_url: 0,
-            svg_file: ak::Span::new(&svg_file),
-            mode: saved.mode as u8,
-            credentials_mode: match saved.credentials_mode {
-                RequestCredentials::Omit => 0,
-                RequestCredentials::SameOrigin => 1,
-                RequestCredentials::Include => 2,
-            },
-            is_in_document: saved.is_in_document,
-            response_forbids_storing: false,
-        };
-        let url = Utf16String::from_utf8(saved.url.0.serialize(ExcludeFragment::No));
-        let mut svg_image_data = null_mut();
-        let request = dom_snapshot::outside_of_the_page_being_loaded(|| {
-            // SAFETY: The document is live, and everything is lent for the call.
-            NonNull::new(unsafe {
-                web_page_snapshot_make_image_request(
-                    document.as_ptr(),
-                    &RustUrl::from_url(&saved.url.0),
-                    svg_url.map(|url| RustUrl::from_url(&url.0)).as_ref(),
-                    (&raw const described).cast(),
-                    &mut svg_image_data,
-                )
-            })
-        });
-        let request = request.ok_or_else(|| Refusal::damaged("an image is there twice, or is none"))?;
-        let image_data = match NonNull::new(svg_image_data) {
-            // SAFETY: C++ answers live image data.
-            Some(image_data) => Some(unsafe { DecodedImageDataRef::from_cell(image_data) }),
-            None => raster_image_from_snapshot(loader.vm(), &document, saved.image),
+            (image, None) => raster_image_from_snapshot(loader.vm(), &document, image),
         };
         let image_data = image_data.ok_or_else(|| Refusal::damaged("an image has no size or no pixels"))?;
-        // SAFETY: C++ answers a live request.
-        let request = unsafe { request_from_cell(request) };
-        finish_with_saved_image(request, image_data, saved.is_cors_cross_origin);
+        image_data.facts().is_cors_cross_origin.set(saved.is_cors_cross_origin);
+        let url = serialized(&saved.url.0);
+        let key = Key {
+            url: saved.url.0,
+            mode: match saved.mode {
+                RequestMode::SameOrigin => Mode::SameOrigin,
+                RequestMode::Cors => Mode::Cors,
+                RequestMode::NoCors => Mode::NoCors,
+            },
+            credentials_mode: saved.credentials_mode.to_record(),
+            integrity_metadata: saved.integrity_metadata,
+            referrer_policy: saved.referrer_policy.to_record(),
+        };
+        let request = create_with_saved_image(
+            loader.vm(),
+            &document,
+            key,
+            saved.is_in_document,
+            image_data,
+            saved.mime_type.map(|mime_type| mime_type.to_utf8()),
+            svg_file,
+        );
+        let request = request.ok_or_else(|| Refusal::damaged("an image is there twice"))?;
         if saved.is_in_document {
             let realm = loader.realm();
             once_loaded(loader, move |vm, _| {
@@ -368,23 +283,23 @@ impl NodePart for ShownImages {
     const IS_OF_WINDOWS: bool = true;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        unsafe extern "C" fn append(requests: *mut c_void, request: NonNull<c_void>) {
-            // SAFETY: The context is the list below, and C++ passes a live request.
-            unsafe { (*requests.cast::<Vec<RequestRef>>()).push(request_from_cell(request)) };
-        }
         let mut images: Vec<RequestRef> = Vec::new();
-        // SAFETY: The document is live, and the list is lent for the call.
-        unsafe {
-            web_page_snapshot_shown_image_requests(as_document(node).as_ptr(), (&raw mut images).cast(), append);
-        }
+        for_each_shared_resource_request_of(&as_document(node), |request| {
+            let is_shown = request.image_data().is_some_and(|image_data| {
+                image_data.facts().has_clients.get() || dom_snapshot::is_revoked_blob_url(&serialized(request.url()))
+            });
+            if is_shown {
+                images.push(request);
+            }
+        });
         // NB: The document has them in a hash map, and the first ones get into the file if there are too many.
         images.sort_by_cached_key(|image| {
-            let key = LentRequest::of(*image);
+            let key = image.key();
             (
-                key.url,
-                key.mode,
-                key.credentials_mode,
-                key.integrity_metadata,
+                serialized(&key.url),
+                key.mode as u8,
+                key.credentials_mode as u8,
+                key.integrity_metadata.clone(),
                 key.referrer_policy,
             )
         });
@@ -411,6 +326,8 @@ struct ImageOfElement {
     last_selected_source: Option<Utf16String>,
     #[snapshot("current pixel density")]
     current_pixel_density: f64,
+    #[snapshot("waits until its document is fully active")]
+    has_waiting_update: bool,
     #[snapshot("image data")]
     image: ShownImage,
 }
@@ -457,6 +374,7 @@ impl NodePart for ImageOfElement {
             current_url: saved.current_url,
             last_selected_source: saved.last_selected_source,
             current_pixel_density: saved.current_pixel_density,
+            has_waiting_update: saved.has_waiting_update,
             image,
         })
     }
@@ -471,6 +389,7 @@ impl NodePart for ImageOfElement {
                 image_data: None,
                 shared_resource_request: None,
                 loads_again: false,
+                has_waiting_update: self.has_waiting_update,
             };
             match self.image {
                 ShownImage::Broken {} => {}

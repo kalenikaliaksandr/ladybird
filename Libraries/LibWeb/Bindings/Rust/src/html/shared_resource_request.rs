@@ -10,7 +10,7 @@
 //! The document keeps the requests that can be shared, by what a fetch needs to have in common with another to share
 //! its resource. C++ decodes an SVG image, and tells the request here how that ended.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, Ref, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashMap;
@@ -19,6 +19,8 @@ use std::rc::Rc;
 use ak::Utf16String;
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libfetch_rust::infrastructure::http::request::{CredentialsMode, Mode, ServiceWorkersMode};
+use libhttp_rust::cache::contains_cache_control_directive;
+use libhttp_rust::header_list::HeaderListView;
 use libimagedecoderclient_rust::client::{DecodeFailure, DecodedImage, share_encoded_data};
 use libimagedecoderclient_rust::image::IntSize;
 use libjs_rust::api::{
@@ -87,12 +89,12 @@ const DECODED_IMAGE_CACHE_COUNT_LIMIT: usize = 96;
 // NB: Only requests with the same mode, credentials mode, integrity metadata and referrer policy share a resource. The
 //     origin is the same for every request of a document.
 #[derive(PartialEq, Eq, Hash)]
-struct Key {
-    url: Url,
-    mode: Mode,
-    credentials_mode: CredentialsMode,
-    integrity_metadata: Utf16String,
-    referrer_policy: ReferrerPolicy,
+pub(crate) struct Key {
+    pub(crate) url: Url,
+    pub(crate) mode: Mode,
+    pub(crate) credentials_mode: CredentialsMode,
+    pub(crate) integrity_metadata: Utf16String,
+    pub(crate) referrer_policy: ReferrerPolicy,
 }
 
 impl Key {
@@ -157,6 +159,12 @@ struct Callbacks {
     on_stop: Option<OnceSteps>,
 }
 
+/// The file that an SVG image was made from, which its document does not tell, and where that came from.
+pub(crate) struct SvgFile {
+    pub(crate) url: Url,
+    pub(crate) data: Vec<u8>,
+}
+
 #[repr(C)]
 pub(crate) struct SharedResourceRequest {
     // NB: The first field, at SHARED_RESOURCE_REQUEST_FACTS_OFFSET, so that libweb_rust reads it.
@@ -165,6 +173,9 @@ pub(crate) struct SharedResourceRequest {
     key: Rc<Key>,
     /// The essence of the MIME type of the image, once it is known.
     image_mime_type: RefCell<Option<String>>,
+    svg_file: RefCell<Option<SvgFile>>,
+    /// https://httpwg.org/specs/rfc9111.html#cache-response-directive.no-store
+    response_forbids_storing: Cell<bool>,
     /// The serial of the last use of the request, which tells which request the document used least recently.
     cache_touch_serial: Cell<u64>,
     fetch_controller: GcRefCell<Option<CppFetchController>>,
@@ -301,9 +312,11 @@ fn shared_resource_request_for_url(document: &NodeCell, url: &Url, cors_setting:
 /// Whether the document still has `request` as the one for its key, which a request that decodes an image from the body
 /// of a response never is.
 fn is_shared_resource_request_of_document(document: &NodeCell, request: SharedResourceRequestRef) -> bool {
-    let request = request_from_ref(request);
-    requests_of(&document_of(Vm::of_this_thread(), document))
-        .is_some_and(|requests| requests.0.borrow().0.get(&request.key) == Some(&request))
+    is_request_of_document(&document_of(Vm::of_this_thread(), document), request_from_ref(request))
+}
+
+pub(crate) fn is_request_of_document(document: &CppDocument, request: RequestRef) -> bool {
+    requests_of(document).is_some_and(|requests| requests.0.borrow().0.get(&request.key) == Some(&request))
 }
 
 /// Removes the least recently used images without clients from the shared resource requests of the document and from
@@ -347,6 +360,8 @@ impl SharedResourceRequest {
             document: document.clone(),
             key,
             image_mime_type: RefCell::new(None),
+            svg_file: RefCell::new(None),
+            response_forbids_storing: Cell::new(false),
             cache_touch_serial: Cell::new(next_cache_touch_serial()),
             fetch_controller: GcRefCell::new(None),
             callbacks: GcRefCell::new(Vec::new()),
@@ -358,6 +373,27 @@ impl SharedResourceRequest {
 
     pub(crate) fn url(&self) -> &Url {
         &self.key.url
+    }
+
+    pub(crate) fn key(&self) -> &Key {
+        &self.key
+    }
+
+    pub(crate) fn document(&self) -> &CppDocument {
+        &self.document
+    }
+
+    /// The essence of the MIME type of the image, once it is known.
+    pub(crate) fn image_mime_type(&self) -> Ref<'_, Option<String>> {
+        self.image_mime_type.borrow()
+    }
+
+    pub(crate) fn svg_file(&self) -> Ref<'_, Option<SvgFile>> {
+        self.svg_file.borrow()
+    }
+
+    pub(crate) fn response_forbids_storing(&self) -> bool {
+        self.response_forbids_storing.get()
     }
 
     fn state(&self) -> State {
@@ -544,6 +580,10 @@ impl SharedResourceRequest {
 
         if is_svg_image {
             *this.image_mime_type.borrow_mut() = Some("image/svg+xml".to_owned());
+            *this.svg_file.borrow_mut() = Some(SvgFile {
+                url: url.clone(),
+                data: data.to_vec(),
+            });
             let request = GcWeak::new(vm.heap(), this);
             decode_svg_image(&this.document, url, data, move |image_data| {
                 let Some(request) = request.get() else {
@@ -664,17 +704,32 @@ impl SharedResourceRequest {
     }
 }
 
-/// Ends a new request with the image that a page snapshot has for it, which nothing waits for yet.
-pub(crate) fn finish_with_saved_image(
-    request: RequestRef,
+/// A request that has finished with the image that a page snapshot has for it. The document finds it by its key if
+/// `is_of_document`. None if the document has another one for the key already.
+pub(crate) fn create_with_saved_image(
+    vm: &Vm,
+    document: &CppDocument,
+    key: Key,
+    is_of_document: bool,
     image_data: DecodedImageDataRef,
-    is_cors_cross_origin: bool,
-) {
-    image_data.facts().is_cors_cross_origin.set(is_cors_cross_origin);
+    image_mime_type: Option<String>,
+    svg_file: Option<SvgFile>,
+) -> Option<RequestRef> {
+    let requests = is_of_document.then(|| ensure_requests_of(vm, document));
+    if requests.is_some_and(|requests| requests.0.borrow().0.contains_key(&key)) {
+        return None;
+    }
+    let key = Rc::new(key);
+    let request = SharedResourceRequest::create(vm, document, key.clone());
+    *request.image_mime_type.borrow_mut() = image_mime_type;
+    *request.svg_file.borrow_mut() = svg_file;
     // SAFETY: The image data is live.
     unsafe { request.facts.image_data.set(Some(image_data.cell())) };
     request.facts.state.set(State::Finished);
-    request.stop_delaying_load_event();
+    if let Some(requests) = requests {
+        requests.0.borrow_mut(vm).0.insert(key, request);
+    }
+    Some(request)
 }
 
 pub(crate) fn viewport_size_of(document: &CppDocument) -> Option<IntSize> {
@@ -703,13 +758,18 @@ impl ProcessResponse for ProcessImageResponse {
         // FIXME: If the response is CORS cross-origin, we must use its internal response to query any of its data. See:
         //        https://github.com/whatwg/html/issues/9355
         let response = response.unsafe_response();
+        let fields = response.describe_without_body();
+        let cache_control = fields.header_list.borrow().get(b"Cache-Control");
+        request
+            .response_forbids_storing
+            .set(cache_control.is_some_and(|value| contains_cache_control_directive(&value, b"no-store")));
         let Some(body) = response.body() else {
             return SharedResourceRequest::did_fail(request, vm);
         };
         let steps = ProcessImageBody {
             request: self.request.clone(),
             request_url: self.url.clone(),
-            response: response.describe_without_body(),
+            response: fields,
             is_cors_cross_origin,
         };
         let realm = request.document.relevant_settings_object().realm();
@@ -854,6 +914,42 @@ fn stop_response_body_fetch(request: SharedResourceRequestRef) {
     SharedResourceRequest::did_stop(request_from_ref(request), Vm::of_this_thread());
 }
 
+/// When the fetch of the image that an element shows ended.
+#[derive(Clone, Trace)]
+pub(crate) struct ElementImageFetchEnded {
+    element: DomNode,
+    fetch_id: u64,
+    fetch_end: ImageElementFetchEnd,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for ElementImageFetchEnded {
+    fn run(self, vm: &Vm) {
+        image_fetch_ended(on_main_thread(vm), self.element.cell(), self.fetch_id, self.fetch_end);
+    }
+}
+
+/// When the fetch of a poster frame ended.
+// NB: The request may outlive the interest of a video element in it, so its callbacks must not keep the element alive.
+#[derive(Clone, Trace)]
+pub(crate) struct PosterFrameFetchEnded {
+    element: WeakCppCell,
+    fetch_id: u64,
+    fetch_end: ImageElementFetchEnd,
+}
+
+impl libjs_rust::api::native_steps::OnceSteps for PosterFrameFetchEnded {
+    fn run(self, vm: &Vm) {
+        // SAFETY: A cell that the weak reference still has is the live element.
+        let element = self
+            .element
+            .get()
+            .and_then(|element| unsafe { DomNode::from_ptr(element.as_ptr()) });
+        if let Some(element) = element {
+            image_fetch_ended(on_main_thread(vm), element.cell(), self.fetch_id, self.fetch_end);
+        }
+    }
+}
+
 /// Waits for the fetch of the image of `request` for `element`, which image_fetch_ended() then tells how it ended, and
 /// starts the fetch if nothing has yet.
 fn fetch_image(element: &NodeCell, request: SharedResourceRequestRef, fetch_id: u64) {
@@ -862,34 +958,21 @@ fn fetch_image(element: &NodeCell, request: SharedResourceRequestRef, fetch_id: 
     let class = DomNode::from(element).class_id();
     let is_video = class == NodeClassId::HTMLVideoElement;
     let steps_for = |fetch_end: ImageElementFetchEnd| {
-        // NB: The request may outlive the interest of a video element in it, so its callbacks must not keep the element
-        //     alive.
-        let steps = if is_video {
-            let element = WeakCppCell::new(vm, &CppCell::of_node(element));
-            OnceSteps::new(
-                vm,
-                (element, (fetch_id, fetch_end)),
-                |vm, (element, (fetch_id, fetch_end))| {
-                    // SAFETY: A cell that the weak reference still has is the live element.
-                    let element = element
-                        .get()
-                        .and_then(|element| unsafe { DomNode::from_ptr(element.as_ptr()) });
-                    if let Some(element) = element {
-                        image_fetch_ended(on_main_thread(vm), element.cell(), fetch_id, fetch_end);
-                    }
-                },
-            )
+        Some(if is_video {
+            let steps = PosterFrameFetchEnded {
+                element: WeakCppCell::new(vm, &CppCell::of_node(element)),
+                fetch_id,
+                fetch_end,
+            };
+            OnceSteps::new(vm, steps)
         } else {
-            let element = DomNode::from(element);
-            OnceSteps::new(
-                vm,
-                (element, (fetch_id, fetch_end)),
-                |vm, (element, (fetch_id, fetch_end))| {
-                    image_fetch_ended(on_main_thread(vm), element.cell(), fetch_id, fetch_end);
-                },
-            )
-        };
-        Some(steps)
+            let steps = ElementImageFetchEnded {
+                element: DomNode::from(element),
+                fetch_id,
+                fetch_end,
+            };
+            OnceSteps::new(vm, steps)
+        })
     };
     let pixel_use = if class == NodeClassId::SVGFEImageElement {
         PixelUse::Read

@@ -66,7 +66,7 @@ pub struct SetIterator {
     #[snapshot("is done")]
     done: Cell<bool>,
     #[gc(untraced)]
-    #[snapshot("[[SetIterationKind]]")]
+    #[snapshot("[[SetIterationKind]]", with = crate::snapshot::IterationKind)]
     iteration_kind: PropertyKind,
     #[snapshot("[[SetNextIndex]]")]
     iterator: ConstIterator,

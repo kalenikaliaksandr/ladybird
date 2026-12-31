@@ -701,7 +701,9 @@ impl NodePart for FileOfUseElement {
         if !dom_snapshot::restore_url_of_file_of_use_element(node, self.url.0) {
             return Err(Refusal::damaged("something that is no use element refers to a file"));
         }
-        once_loaded(loader, move |_, _| dom_snapshot::load_file_of_use_element_again(node));
+        once_loaded(loader, move |vm, _| {
+            dom_snapshot::load_file_of_use_element_again(on_main_thread(vm), node.cell());
+        });
         Ok(())
     }
 }
@@ -1105,6 +1107,9 @@ impl NodePart for DocumentState {
 /// What the response, the creator and the meta and base elements of a document said of it.
 #[derive(Snapshot)]
 struct DocumentMetadata {
+    /// Of the response, as reports of violations of its Content Security Policy say it. 0 if it did not come over HTTP.
+    #[snapshot("HTTP status", absent_before = "a report of a violation said 0 for every document")]
+    http_status: u16,
     #[snapshot("content type")]
     content_type: Utf16FlyString,
     /// In milliseconds since the Unix epoch.
@@ -1127,6 +1132,7 @@ impl NodePart for DocumentMetadata {
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let saved = dom_snapshot::saved_document_metadata(node);
         Some(Self {
+            http_status: saved.http_status,
             content_type: saved.content_type,
             last_modified: saved.last_modified,
             http_content_language: saved.http_content_language,
@@ -1138,6 +1144,7 @@ impl NodePart for DocumentMetadata {
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         let saved = SavedDocumentMetadata {
+            http_status: self.http_status,
             content_type: self.content_type,
             last_modified: self.last_modified,
             http_content_language: self.http_content_language,

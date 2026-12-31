@@ -14,11 +14,13 @@ use crate::bindings::world::world_reaction;
 
 libjs_rust::api::native_steps! {
     "bridge for C++" = crate::webidl::promise::CppPromiseSettled: refused "WebDriverSession", owner cpp_owner;
+    "clipboard/Clipboard.write()/representationDataPromise" = crate::clipboard::clipboard::AddRepresentationToItemList: refused "ClipboardWrite";
     "clipboard/Clipboard.write()/representationDataPromise/all" = crate::clipboard::clipboard::WriteItem: refused "ClipboardWrite";
     "clipboard/ClipboardItem.getType()/representationDataPromise" = crate::clipboard::clipboard_item::GetRepresentation: written world_reaction;
     "css-font-loading/FontFaceSet.load()/all" = crate::css::font_face_set::FontFacesLoaded: written world_reaction;
     "css-fonts/font display period" = crate::css::font_face::EndFontDisplayPeriod: made_again "FontFace";
     "css-view-transitions/call the update callback" = crate::view_transition::view_transition::UpdateCallbackSettled: waited_for;
+    "css-view-transitions/call the update callback/timeout" = crate::view_transition::view_transition::UpdateCallbackTimedOut: waited_for;
     "css-view-transitions/skip the view transition" = crate::view_transition::view_transition::SkippedTransition: written world_reaction;
     "css/image decode" = crate::css::image_resources::ImageResourceLoaded: waited_for;
     "cssom-view/perform a scroll of the viewport" = crate::html::navigable_scrolling::perform::ViewportScrolled: written waiting_for_all;
@@ -53,8 +55,11 @@ libjs_rust::api::native_steps! {
     "html/HTMLImageElement.update the image data/environment fetch failed" = crate::html::html_image_element::EnvironmentFetchFailed: waited_for;
     "html/createImageBitmap()/image decode" = crate::html::create_image_bitmap::BitmapDecoded: waited_for;
     "html/fetch the descendants of and link a module script/loadingPromise" = crate::html::module_loading::ModuleGraphLoaded: waited_for;
+    "html/fetch the image of an element" = crate::html::shared_resource_request::ElementImageFetchEnded: waited_for;
+    "html/fetch the poster frame of a video element" = crate::html::shared_resource_request::PosterFrameFetchEnded: waited_for;
     "html/import.meta.resolve()" = crate::html::import_meta::ResolveModuleSpecifier: written function;
-    "html/lazy load intersection observer" = crate::intersection_observer::intersection_observer_entry::LazyLoadObserver: made_again "Document";
+    "html/lazy load intersection observer" = crate::intersection_observer::observers_of_documents::LazyLoadObserver: made_again "Document";
+    "html/load a media document/stop parsing" = crate::dom::document_loading::StopParsingMediaDocument: waited_for;
     "html/map of active timers" = crate::html::timers::ActiveTimer: made_again "WindowOrWorkerGlobalScope";
     "html/navigate event/intercept handlers/promisesList" = crate::html::navigation::InterceptHandlersSettled: written waiting_for_all;
     "html/navigate event/precommit handlers" = crate::html::navigation::PrecommitHandlersSettled: written waiting_for_all;
@@ -72,6 +77,7 @@ libjs_rust::api::native_steps! {
     "mirror of a promise in another world" = crate::bindings::world::MirrorFulfilled: written function;
     "mirror of a promise in another world/rejected" = crate::bindings::world::MirrorRejected: written function;
     "notifications/icon fetch" = crate::notifications_api::notification::IconFetchTimeout: waited_for;
+    "observer of videos near the viewport" = crate::intersection_observer::observers_of_documents::VideoObserver: made_again "Document";
     "requestidlecallback/invoke idle callback timeout algorithm" = crate::request_idle_callback::idle_callbacks::IdleCallbackTimeout: written once;
     "service-workers/Cache.add()" = crate::service_worker::cache::CacheAddSettled: waited_for;
     "service-workers/Cache.addAll()/responsePromises" = crate::service_worker::cache::ResponsesSettled: waited_for;
@@ -161,11 +167,10 @@ libjs_rust::api::native_steps! {
     "webidl/asynchronous iterator prototype object/return/ongoing promise/fulfilled" = crate::bindings::async_iterable::ReturnIterationResult: written function;
     "webidl/get the next iteration result/nextPromise" = crate::bindings::async_iterable::NextIterationResult: written function;
     "webidl/get the next iteration result/nextPromise/rejected" = crate::bindings::async_iterable::RejectIterationResult: written function;
-    "webidl/native callback/Document" = crate::webidl::callback_type::DocumentCallback: made_again "Document";
-    "webidl/native callback/HTMLInputElement" = crate::webidl::callback_type::InputCallback: made_again "HTMLInputElement";
-    "webidl/native callback/HTMLMediaElement" = crate::webidl::callback_type::MediaCallback: made_again "HTMLMediaElement";
-    "webidl/native callback/PdfViewer" = crate::webidl::callback_type::PdfCallback: refused "PdfViewer";
-    "webidl/native callback/other" = crate::webidl::callback_type::OtherCallback: refused "CppCallback", owner cpp_owner;
+    "webidl/native event listener" = [S: libjs_rust::api::native_steps::Listed] crate::webidl::callback_type::NativeEventListenerFunction<S>: answered_by steps;
+    "webidl/native event listener/PdfViewer" = crate::dom::document_loading::SendPdfToViewer: refused "PdfViewer";
+    "webidl/native event listener/element" = crate::webidl::callback_type::ElementListener: made_again "element";
+    "webidl/native event listener/go back from an error page" = crate::html::history::GoBackFromErrorPage: refused "ErrorPage";
     "webidl/react to a promise" = [S: libjs_rust::api::native_steps::Listed] crate::bindings::promise::PromiseReaction<S>: answered_by steps;
     "webidl/react to a promise/convert to wrapper world" = [S: libjs_rust::api::native_steps::Listed] crate::bindings::world::WorldReaction<S>: answered_by steps;
     "webidl/wait for all/fulfillment" = crate::bindings::promise::WaitForAllFulfilled: written function;

@@ -60,8 +60,6 @@ pub(super) const GROUP: Group = Group {
         "ImageContinuation",
         "NamedNodeMap",
         "NodeList",
-        // Where the caret was painted last.
-        "Position",
         // That of a selection in a text control, which the selection has as places in the control.
         "Range",
         "RustEventTarget",
@@ -69,6 +67,7 @@ pub(super) const GROUP: Group = Group {
         "SVGAnimatedString",
         // A file that elements such as `use` refer to, which they load again.
         "SVGResourceDocument",
+        "SVGResourceDocuments",
         "Selection",
         "ValidityState",
     ],

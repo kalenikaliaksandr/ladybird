@@ -165,7 +165,7 @@ pub(crate) fn look_whether_resource_is_back(main_thread: &mut MainThread<'_>, el
             queue_firing_an_event(main_thread, element, ak::fly_string_raw!("durationchange"));
         }
         if resource.is_back.get() {
-            // NB: The controls listen for the events that the page is spared.
+            // NB: The controls follow the events that the page is spared.
             update_media_controls(main_thread, element);
         }
     }

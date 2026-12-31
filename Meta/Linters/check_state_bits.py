@@ -51,7 +51,7 @@ RECORD_BY_HAND = re.compile(
     r'^impl[^{]* KindByHand for [^{]*\{.*?\bconst NAME: [^=]*= "([^"]*)";(.*?)^\}$', re.DOTALL | re.MULTILINE
 )
 FIELD_BY_HAND = re.compile(r'\bField::new\(\s*"([^"]*)"')
-NAMED_FIELD = re.compile(r'#\[snapshot\("([^"]*)"')
+NAMED_FIELD = re.compile(r'#\[snapshot\(\s*"([^"]*)"')
 FIELD = re.compile(r"(?:^\s*|\{ |, )(?:pub(?:\([^)]*\))? )?(?:r#)?(\w+)(?=:| \{|\(|,$)", re.MULTILINE)
 
 # How each kind of file gives a class its name.
@@ -73,8 +73,8 @@ WRITER = re.compile(
 PATTERN = re.compile(r"\blet (?:\w+::)*[A-Z]\w* \{(?P<fields>[^;]*?)\} = ")
 FIELD_WITHOUT_ANSWER = re.compile(r"\b(\w+): _(?=[,\s])|(?<=[\s{])(\.\.)(?=[,\s])")
 
-# What the compiler thread is given of the heap, which has nothing to do with pages.
-SNAPSHOTS_OF_THE_JIT = "Libraries/LibJS/Rust/src/jit/"
+# What the compiler thread is given of the heap, and pictures of elements, which have nothing to do with saved pages.
+OTHER_SNAPSHOTS = ("Libraries/LibJS/Rust/src/jit/", "Libraries/LibWeb/Rust/src/painting/")
 
 LOOSE_BIT = re.compile(r"\bconst\s+(\w+)\s*:\s*u\d+\s*=\s*\(?\s*1(?:_?u\d+)?\s*<<\s*\w+\s*\)?\s*;")
 
@@ -135,7 +135,7 @@ def check_answers(sources):
 def check_thrown_away_fields(sources):
     """Finds each field that a writer leaves out of a record and does not say why."""
     for file, source in sources.items():
-        if file.startswith(SNAPSHOTS_OF_THE_JIT):
+        if file.startswith(OTHER_SNAPSHOTS):
             continue
         source = re.sub(r"//[^\n]*", lambda comment: " " * len(comment[0]), source)
         writers = [writer.start() for writer in WRITER.finditer(source)]

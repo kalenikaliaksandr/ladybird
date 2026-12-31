@@ -156,11 +156,12 @@ pub const SYMBOL: Kind = made_whole!(
         Ok(match (kind, description) {
             ("of the GlobalSymbolRegistry", Some(key)) => {
                 let registry = vm.global_symbol_registry();
+                let registry_key = ak::Utf16FlyString::from_utf16_string(&key);
                 registry
-                    .get(&key)
+                    .get(&registry_key)
                     .unwrap_or_else(|| {
-                        let symbol = Symbol::create(vm, Some(key.clone()), symbol::Kind::Global);
-                        registry.set(vm, &key, symbol);
+                        let symbol = Symbol::create(vm, Some(key), symbol::Kind::Global);
+                        registry.set(vm, registry_key, symbol);
                         symbol
                     })
                     .upcast()

@@ -7,16 +7,13 @@
 //! GC::Function as the C++ implementation used it: steps that run later, which keep their captures alive until then.
 
 use core::any::Any;
-use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::ptr::NonNull;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Value, Visitor, Vm};
 
 use libwebcommon_rust::indexed_db::backend::OperationResult;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::promise::{TaskSource, queue_a_task_with_cell};
 
 trait Steps: Trace {
     /// Takes the argument, an Option<A>, and runs the steps with it.
@@ -124,23 +121,6 @@ pub(crate) struct NoCells<T>(pub(crate) T);
 // SAFETY: The value holds no cells.
 unsafe impl<T> Trace for NoCells<T> {
     fn trace(&self, _: &mut Visitor) {}
-}
-
-impl Function {
-    /// Queues a task on the task source that calls the function, which the task keeps alive until then.
-    pub(crate) fn queue_a_task(self, task_source: TaskSource) {
-        unsafe extern "C" fn run(cell: *mut c_void) {
-            // SAFETY: The task passes the live cell of the function.
-            let cell = unsafe { Gc::from_non_null(NonNull::new_unchecked(cell.cast::<EmbedderCell<FunctionCell>>())) };
-            let function = Function {
-                cell,
-                _argument: PhantomData,
-            };
-            function.call(Vm::of_this_thread(), ());
-        }
-        // SAFETY: The cell is live, and is the one that the steps take.
-        unsafe { queue_a_task_with_cell(task_source, self.cell.as_ptr().cast(), run) };
-    }
 }
 
 trait ConversionSteps: Trace {

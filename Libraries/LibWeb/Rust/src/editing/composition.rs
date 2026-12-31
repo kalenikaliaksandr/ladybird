@@ -45,7 +45,7 @@ use crate::html::focus::focused_area;
 use crate::html::input_state::INPUT_FACT_HAS_SELECTABLE_TEXT;
 use crate::html::key_input::{
     InputEventsTarget, InputEventsTargetKind, TargetRange, active_input_events_target, body_or_root,
-    editing_follows_caret,
+    editing_follows_caret, is_text_entry_control,
 };
 use crate::html::presentational_hints::attribute;
 use crate::html::{input_state, text_control};

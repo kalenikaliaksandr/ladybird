@@ -21,6 +21,7 @@ use core::ptr::NonNull;
 use ak::Utf16FlyString;
 use hashbrown::HashMap;
 use libgc_api::Trace;
+use libsnapshot_rust::field::AtRest;
 
 use super::bindings::OnMainThread;
 use super::cssom_view::{document_element, forced_read};
@@ -109,6 +110,17 @@ struct ViewTransitionExtras {
 /// The field of the rarer extras of a document or an element that holds its ViewTransitionExtras.
 #[derive(Default)]
 pub(crate) struct ViewTransitionField(OnceCell<Box<ViewTransitionExtras>>);
+
+impl AtRest for ViewTransitionField {
+    fn is_at_rest(&self) -> bool {
+        self.0.get().is_none_or(|extras| {
+            extras.tree_root.get().is_none()
+                && extras.active_type_states.borrow().is_none()
+                && !extras.rendering_is_suppressed.get()
+                && extras.pseudo_element.is_none()
+        })
+    }
+}
 
 // SAFETY: Visits the nodes in place, in memory that the node owns, which only the algorithms here write while it lives,
 //         never a finalizer or sweep callback.

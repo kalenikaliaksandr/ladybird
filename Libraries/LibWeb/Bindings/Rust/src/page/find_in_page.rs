@@ -194,6 +194,8 @@ pub(crate) struct FindInPage {
     deferred_current_match_bounce_timer: GcRefCell<Option<CppTimer>>,
 }
 
+type Session = EmbedderCell<FindInPage>;
+
 static FIND_IN_PAGE_CLASS: EmbedderClass<FindInPage> = EmbedderClass::new("FindInPage");
 
 impl EmbedderValue for FindInPage {

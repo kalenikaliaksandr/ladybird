@@ -199,7 +199,6 @@ endpoint WebContentServer routed by Web::PageId page_id
     gamepad_states_changed() =|
 
     set_page_options(Web::PageId page_id, WebView::PageOptions options) =|
-    clear_http_memory_cache() =|
     debug_request(Web::PageId page_id, ByteString request, ByteString argument) =|
     get_source(Web::PageId page_id) =|
     inspect_dom_tree(Web::PageId page_id) => async (String dom_tree)

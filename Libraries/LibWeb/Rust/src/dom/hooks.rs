@@ -165,6 +165,7 @@ pub struct KeyInputHooks {
 #[repr(C)]
 pub struct EditingHooks {
     pub editing_history_state_changed: extern "C" fn(document: RawNodeRef, can_undo: bool, can_redo: bool),
+    pub did_make_user_edit: extern "C" fn(document: RawNodeRef),
     pub had_user_edits_changed: extern "C" fn(document: RawNodeRef),
 }
 
@@ -1036,6 +1037,14 @@ pub(crate) fn scripting_is_disabled(main_thread: &mut MainThread<'_>, node: Node
 /// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
 pub const DIRECTIONALITY_LTR: u8 = 0;
 pub const DIRECTIONALITY_RTL: u8 = 1;
+
+/// Tells the page of `document` that the user edited `document`, however often they did before.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn did_make_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    (hooks(main_thread).editing.did_make_user_edit)(document);
+}
 
 /// Tells the page of `document` that the user edited `document` for the first time.
 ///

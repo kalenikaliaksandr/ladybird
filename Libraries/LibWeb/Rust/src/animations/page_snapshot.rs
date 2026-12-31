@@ -13,7 +13,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 
-use super::animated_style_updates::{animations_of, request_rendering_update};
+use super::animated_style_updates::animations_of;
 use super::animation::{
     AnimationHandle, AnimationKind, CSS_ANIMATION_PLAY_STATE_PAUSED, CssTransitionState, OwningElement, TransitionPhase,
 };
@@ -22,19 +22,14 @@ use super::bindings_api::parse_pseudo_element_selector;
 use super::compositor_update::set_needs_animated_style_update;
 use super::css_events::FfiCssEventType;
 use super::effect::{EffectFlag, resolve_effect_timing};
-use super::ffi::{
-    perform_host_effects, prepare_to_observe_css_animation_events, pseudo_element_serialization,
-    web_animation_perform_host_effect,
-};
-use super::host_effects::PlaybackEventType;
+use super::ffi::{prepare_to_observe_css_animation_events, pseudo_element_serialization};
+use super::host_effects::{AnimationRoots, PlaybackEventType, perform_host_effects};
 use super::pending_animation_events::{
     FfiPendingAnimationEvent, PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
 use super::procedures;
 use super::timeline::TimelineUpdate;
-use super::timeline_host::{
-    TimelineUpdateHost, default_document_timeline, document_clock, update_current_time_from_layout,
-};
+use super::timeline_host::{default_document_timeline, task_generation, update_current_time_from_layout};
 use super::timing::time_value::{max, min};
 use super::timing::{
     self, AnimationEffectPhase, AnimationPlayState, FillMode, OptionalTimeValue, TimeValue, TimeValueType,
@@ -43,6 +38,7 @@ use crate::css::property_metadata::{property_id, property_id_from_name};
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::dom::bindings::main_thread_and_node;
+use crate::dom::document::{current_high_resolution_time, request_rendering_update};
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::stage::OnMainThread;
@@ -332,7 +328,7 @@ fn events_to_come_of_transition(transition: &AnimationHandle) -> Vec<(&'static s
 
 fn seek_to(animation: &AnimationHandle, time: TimeValue) {
     if let Ok(((), effects)) = procedures::run(animation, |procedures| procedures.set_current_time(Some(time))) {
-        perform_host_effects(effects, web_animation_perform_host_effect);
+        perform_host_effects(effects);
     }
 }
 
@@ -426,15 +422,13 @@ pub fn finish_restoring_css_animations(cx: impl OnMainThread, document: &NodeCel
 /// Has the timelines of a loaded document count from its time origin before its first frame, as they did when it was saved.
 pub fn update_document_timelines_to_now(cx: impl OnMainThread, document: &NodeCell) {
     let (_main_thread, document) = main_thread_and_node(cx, document);
-    let animations = animations_of(document);
-    let document = NonNull::from(document.cell()).cast();
-    let clock = document_clock(document);
+    let now = current_high_resolution_time(document);
     // SAFETY: The document is live, and the borrow ends here.
-    unsafe { &mut *animations }.last_frame_timestamp = Some(clock.now);
+    unsafe { &mut *animations_of(document) }.last_frame_timestamp = Some(now);
     // NB: No animation is associated with the timeline yet.
-    default_document_timeline(document).update_current_time(
-        TimelineUpdate::Timestamp(clock.now),
-        clock.task_generation,
+    default_document_timeline(NonNull::from(document.cell()).cast()).update_current_time(
+        TimelineUpdate::Timestamp(now),
+        task_generation(),
         false,
         || {},
     );
@@ -446,13 +440,8 @@ pub fn sample_scroll_driven_animations(cx: impl OnMainThread, document: &NodeCel
     let (_main_thread, document) = main_thread_and_node(cx, document);
     // SAFETY: The document is live, and the borrow ends here.
     let timelines = unsafe { &*animations_of(document) }.timelines.clone();
-    // NB: Nothing is collected while a page is loaded.
-    let host = TimelineUpdateHost {
-        keep_alive: &|_| {},
-        perform: web_animation_perform_host_effect,
-    };
     for timeline in timelines.iter().filter(|timeline| timeline.borrow().scroll().is_some()) {
-        update_current_time_from_layout(timeline, false, &host);
+        AnimationRoots::scope(|roots| update_current_time_from_layout(timeline, false, roots));
         let animations: Vec<_> = timeline.associated_animations().borrow().iter().collect();
         for animation in animations {
             if let Some(effect) = animation.borrow().effect() {
@@ -482,7 +471,7 @@ fn send_events_of_transition(element: NodeRef, saved: &UnfinishedCssTransition) 
         let Some(pseudo_element) = parse_pseudo_element_selector(&saved.pseudo_element) else {
             return;
         };
-        Some(pseudo_element.kind)
+        Some(pseudo_element.kind())
     };
     let transition = AnimationHandle::new(AnimationKind::CssTransition(CssTransitionState {
         custom_property_name: if is_custom {

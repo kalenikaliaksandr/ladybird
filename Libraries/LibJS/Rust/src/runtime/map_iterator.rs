@@ -67,7 +67,7 @@ pub struct MapIterator {
     #[snapshot("is done")]
     done: Cell<bool>,
     #[gc(untraced)]
-    #[snapshot("[[MapIterationKind]]")]
+    #[snapshot("[[MapIterationKind]]", with = crate::snapshot::IterationKind)]
     iteration_kind: PropertyKind,
     #[snapshot("[[MapNextIndex]]")]
     iterator: ConstIterator,

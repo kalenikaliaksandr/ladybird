@@ -11,7 +11,7 @@ use libjs_rust::api::{Gc, Realm, Root, Trace, Value, Vm};
 use crate::bindings::Exception;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::promise::{exception_value, pending_stop_steps, run_pending_steps};
+use crate::bindings::promise::{exception_value, pending_steps_of_fetch, run_pending_steps};
 use crate::html::structured_serialize::cpp::IPCSerializationRecord;
 use crate::html::structured_serialize::exports::structured_serialize_to_ipc_writer;
 
@@ -168,14 +168,14 @@ impl CppFetchController {
 
     /// Sets the steps to run, once, if the fetch is stopped.
     pub(crate) fn set_stop_steps<C: Trace + Clone + 'static>(&self, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
-        let cell = pending_stop_steps(vm, captures, steps);
+        let cell = pending_steps_of_fetch(vm, captures, steps);
         // SAFETY: The fetch controller and the cell are live.
         unsafe { web_fetch_controller_set_stop_steps(self.as_ptr(), cell, run_pending_steps) };
     }
 
     /// Sets the steps to run, once, when the fetch engine is done with the fetch, if there is nothing left to stop.
     pub(crate) fn set_fetch_ended_steps<C: Trace + Clone + 'static>(&self, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
-        let cell = pending_steps(vm, captures, steps);
+        let cell = pending_steps_of_fetch(vm, captures, steps);
         // SAFETY: The fetch controller and the cell are live.
         unsafe { web_fetch_controller_set_fetch_ended_steps(self.as_ptr(), cell, run_pending_steps) };
     }

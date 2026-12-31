@@ -143,7 +143,7 @@ use crate::namespace;
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::render_state::BegunRead;
 use crate::render_state::DocumentHost;
-use crate::selection::core::selection_range_of;
+use crate::selection::core::{selection_object_of, selection_range_of};
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 use crate::svg::referrers;
@@ -586,6 +586,12 @@ pub(crate) fn serialized_document_url(document: NodeRef) -> ak::Utf16String {
 pub extern "C" fn rust_dom_document_selection_range(document: EntryNode<'_>) -> *mut RangeCell {
     let (_, document) = document.enter();
     selection_range_of(document).map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_has_uncollapsed_selection(document: EntryNode<'_>) -> bool {
+    let (main_thread, document) = document.enter();
+    selection_object_of(document).is_some_and(|selection| !selection.is_composed_collapsed(&main_thread))
 }
 
 /// The URL of `document`, lent until the document changes it.

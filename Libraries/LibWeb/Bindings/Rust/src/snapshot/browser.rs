@@ -27,6 +27,7 @@ pub(super) const GROUP: Group = Group {
         "Crypto",
         "DOMStringList",
         "DevToolsConsole",
+        "DocumentFavicons",
         "EventLoop",
         "External",
         "Favicon",

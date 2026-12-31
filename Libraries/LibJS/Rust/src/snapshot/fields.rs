@@ -7,8 +7,8 @@
 //! How each type of field of a cell is written and read.
 
 use libgc_api::Trace;
-use libsnapshot_rust::SnapshotInParts;
 use libsnapshot_rust::field::AtRest;
+use libsnapshot_rust::{Snapshot, SnapshotInParts};
 
 use super::Wire;
 use super::{Answers, SnapshotField};
@@ -24,6 +24,7 @@ use crate::layout::value::Value;
 use crate::layout_forward::ForeignCellSlot;
 use crate::regexp_flags::{REGEXP_FLAGS_WITH_CHARACTERS, RegExpFlags, flag_for_code_unit};
 use crate::runtime::byte_length::ByteLength;
+use crate::runtime::object::PropertyKind;
 use crate::runtime::property_key::PropertyKey;
 use crate::snapshot::{Field, JsLoader, JsWriter};
 
@@ -293,6 +294,32 @@ impl libsnapshot_rust::StandsFor<RecordedCell<Value>> for Option<Value> {
 
     fn into_field(self, _: &mut Loader<'_>) -> Result<RecordedCell<Value>, Refusal> {
         Ok(RecordedCell::new(self.unwrap_or(Value::EMPTY)))
+    }
+}
+
+/// [[ArrayLikeIterationKind]], [[MapIterationKind]] or [[SetIterationKind]]
+#[derive(Snapshot)]
+pub enum IterationKind {
+    Key,
+    Value,
+    KeyAndValue,
+}
+
+impl libsnapshot_rust::StandsFor<PropertyKind> for IterationKind {
+    fn of(field: &PropertyKind, _: &Writer<'_>) -> Self {
+        match field {
+            PropertyKind::Key => Self::Key,
+            PropertyKind::Value => Self::Value,
+            PropertyKind::KeyAndValue => Self::KeyAndValue,
+        }
+    }
+
+    fn into_field(self, _: &mut Loader<'_>) -> Result<PropertyKind, Refusal> {
+        Ok(match self {
+            Self::Key => PropertyKind::Key,
+            Self::Value => PropertyKind::Value,
+            Self::KeyAndValue => PropertyKind::KeyAndValue,
+        })
     }
 }
 

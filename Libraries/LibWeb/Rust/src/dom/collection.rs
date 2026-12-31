@@ -1965,7 +1965,7 @@ pub fn keep_by_tag_name(cx: impl OnMainThread, collection: &Collection, cell: No
     let Some(name) = argument_of_kept_collection(collection) else {
         return;
     };
-    let for_html_document = root.document().document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0;
+    let for_html_document = root.document().document_core().is_html_document();
     // SAFETY: The caller has a live cell, and this runs on the main thread.
     let weak = unsafe { WeakImpl::for_cell(cell.cast()) };
     let collections = ensure_rare_extras(&mut main_thread, root)

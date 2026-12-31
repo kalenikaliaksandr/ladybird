@@ -19,7 +19,9 @@ use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 
-use super::attributes::{ParserAttribute, append_initial_attributes, release_qualified_name, synchronize_attribute};
+use super::attributes::{
+    ParserAttribute, append_initial_attributes, release_qualified_name, shared_element_data, synchronize_attribute,
+};
 use super::bindings::OnMainThreadByContract;
 use super::bindings::{OnMainThread, event_target, main_thread, main_thread_and_node, node};
 use super::cssom_view;
@@ -57,6 +59,7 @@ use super::strings::StringField;
 use crate::animations::animation::AnimationRecord;
 use crate::css::css_pixels::{CssPixelPoint, CssPixels};
 use crate::css::declaration_block::DeclarationRef;
+use crate::css::media_list::MediaList;
 use crate::css::property_metadata::{expanded_longhands_for_shorthand, property_name};
 use crate::css::scroll_state;
 use crate::css::serialize::{
@@ -64,8 +67,9 @@ use crate::css::serialize::{
 };
 use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_input;
+use crate::css::style::sheet_parsing::parse_the_rules_of_a_style_sheet;
 use crate::css::style::tree::StyleNodeID;
-use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
 use crate::css::style_value::{StyleValueData, optional_style_values_equal};
 use crate::css::typed_om::{parse_declaration_value, property_from_name};
 use crate::html::custom_element_registry::{
@@ -79,6 +83,7 @@ use crate::html::image_provider::{ElementImage, shown_image_data};
 use crate::html::label::LabelFlags;
 use crate::html::link::LinkFlags;
 pub use crate::html::navigable_container::FrameOfSavedPage;
+use crate::html::parser::set_document_mode;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::select_rendering::clone_selected_option_into_select_button;
 use crate::html::style_element::is_style_element_class;
@@ -93,9 +98,11 @@ use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBl
 use libsnapshot_rust::SnapshotInParts;
 use libsnapshot_rust::bits::FlagsOf;
 use libsnapshot_rust::field::Answers;
+use liburl_rust::Url;
 use liburl_rust::origin::Origin;
-use liburl_rust::{RustUrl, Url};
+use libweb_html_tokenizer::parser::QuirksMode;
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
+use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
 pub use crate::editing::history::SavedCommandOverrides;
 pub use crate::html::close_watcher::SavedCloseWatchers;
@@ -249,8 +256,9 @@ pub fn restore_url_of_file_of_use_element(element: NodeRef, url: Url) -> bool {
 }
 
 /// Has a use element of a loaded page fetch the file that it refers to.
-pub fn load_file_of_use_element_again(element: NodeRef) {
-    use_element::request_file_again(element);
+pub fn load_file_of_use_element_again(cx: impl OnMainThread, element: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    use_element::request_file_again(&mut main_thread, element);
 }
 
 /// The state of a video or audio element, or what of it a file has no place for. None for other elements.
@@ -510,10 +518,10 @@ fn set_attributes(main_thread: &mut MainThread<'_>, element: NodeRef, attributes
             value: attribute.value,
         })
         .collect();
-    let shared_lists = crate::dom::document::shared_element_data_cache(element.document());
+    let shared = shared_element_data(element.document());
     // SAFETY: The element is new and the names are held for the call. The document keeps the lists, which nothing else
     //         borrows.
-    unsafe { append_initial_attributes(main_thread, element, &attributes, shared_lists, None) };
+    unsafe { append_initial_attributes(main_thread, element, &attributes, &shared.lists, None) };
     for attribute in &attributes {
         release_qualified_name(main_thread, attribute.name);
     }
@@ -879,6 +887,8 @@ fn is_script(element: NodeRef) -> bool {
 pub struct SavedSheet {
     pub location: Option<Utf16String>,
     pub base_url: Option<Utf16String>,
+    /// Of the response that the sheet was fetched from.
+    pub fetched_referrer_policy: Option<ReferrerPolicy>,
     pub media_text: Utf16String,
     pub flags: FlagsOf<NativeStyleSheetFlag>,
 }
@@ -888,21 +898,6 @@ pub struct SavedSheetOwner {
     /// Of a link element.
     pub link_flags: Option<LinkFlags>,
     pub has_sheet: bool,
-}
-
-unsafe extern "C" {
-    fn web_page_snapshot_describe_style_sheet(
-        companion: *const core::ffi::c_void,
-        location: *mut usize,
-        base_url: *mut usize,
-    );
-    fn web_page_snapshot_make_style_sheet(
-        document: super::node_ref::RawNodeRef,
-        text: usize,
-        location: Option<&RustUrl>,
-        base_url: Option<&RustUrl>,
-    ) -> NonNull<core::ffi::c_void>;
-    fn web_page_snapshot_restore_location_of_style_sheet(companion: *const core::ffi::c_void, location: &RustUrl);
 }
 
 fn is_link_or_style(element: NodeRef) -> bool {
@@ -922,7 +917,7 @@ pub fn saved_sheet_owner(cx: impl OnMainThread, element: &NodeCell) -> Option<Re
         }
         (saved.sheet, Some(saved.flags))
     } else {
-        (style_element::saved_sheet(element), None)
+        (style_element::associated_sheet(element), None)
     };
     Some(Ok(SavedSheetOwner {
         link_flags,
@@ -941,23 +936,17 @@ pub fn saved_sheet(sheet: &NativeStyleSheet) -> Result<SavedSheet, &'static str>
     if sheet.has_imports() {
         return Err("a style sheet with @import");
     }
-    let (location, base_url) = location_and_base_url_of_sheet(sheet);
+    let source = sheet.source();
     Ok(SavedSheet {
-        location,
-        base_url,
+        location: source.href(),
+        base_url: source
+            .base_url
+            .as_ref()
+            .map(|url| Utf16String::from_ascii(url.as_str().as_bytes())),
+        fetched_referrer_policy: source.fetched_referrer_policy,
         media_text: while_serializing_without_loss(|| sheet.media().media_text()),
         flags: FlagsOf::new(sheet.flags()),
     })
-}
-
-pub fn location_and_base_url_of_sheet(sheet: &NativeStyleSheet) -> (Option<Utf16String>, Option<Utf16String>) {
-    let (mut location, mut base_url) = (0, 0);
-    // SAFETY: The sheet has a live companion, and the strings that C++ hands over are taken once.
-    unsafe {
-        web_page_snapshot_describe_style_sheet(sheet.companion(), &raw mut location, &raw mut base_url);
-        let take = |raw: usize| (raw != 0).then(|| Utf16String::from_raw_owned(raw));
-        (take(location), take(base_url))
-    }
 }
 
 /// The text that a style element's sheet is made from, if the sheet is that of its children.
@@ -973,16 +962,30 @@ fn parse_url_of_sheet(url: &Utf16String) -> Option<Url> {
     )
 }
 
-/// Gives a constructed sheet the URL that its document had when script made it. Returns false if it is none.
-pub fn restore_location_of_constructed_sheet(sheet: &NativeStyleSheet, location: &Utf16String) -> bool {
-    let Some(location) = parse_url_of_sheet(location) else {
-        return false;
-    };
-    // SAFETY: The sheet has a live companion, and the URL is lent for the call.
-    unsafe {
-        web_page_snapshot_restore_location_of_style_sheet(sheet.companion(), &RustUrl::from_url(&location));
+impl SavedSheet {
+    /// Where the sheet came from, or None if a URL is none.
+    fn source(&self) -> Option<StyleSheetSource> {
+        let parse = |url: &Option<Utf16String>| match url {
+            None => Some(None),
+            Some(url) => parse_url_of_sheet(url).map(Some),
+        };
+        Some(StyleSheetSource {
+            location: parse(&self.location)?,
+            base_url: parse(&self.base_url)?,
+            requested_url: None,
+            fetched_referrer_policy: self.fetched_referrer_policy,
+        })
     }
-    true
+}
+
+/// Makes a sheet without rules as script constructed it. None if a URL is none.
+pub fn make_constructed_sheet(cx: impl OnMainThread, document: &NodeCell, saved: &SavedSheet) -> Option<ScopeSheet> {
+    let media = MediaList::from_text(saved.media_text.as_units());
+    let sheet = ScopeSheet::create_constructed(cx, document, media, saved.source()?);
+    sheet.set_flag(NativeStyleSheetFlag::Constructed, true);
+    let is_disabled = saved.flags.word & NativeStyleSheetFlag::Disabled as u8 != 0;
+    sheet.set_flag(NativeStyleSheetFlag::Disabled, is_disabled);
+    Some(sheet)
 }
 
 /// Parses the sheet of a link or style element, which attach_sheet() gives to the element. None if a URL is none.
@@ -992,31 +995,17 @@ pub fn make_sheet(
     saved: &SavedSheet,
     text: &Utf16String,
 ) -> Option<ScopeSheet> {
-    let element = node(cx, element);
-    let parse = |url: &Option<Utf16String>| match url {
-        None => Some(None),
-        Some(url) => parse_url_of_sheet(url).map(Some),
-    };
-    let (location, base_url) = (parse(&saved.location)?, parse(&saved.base_url)?);
-    // SAFETY: The document is live, the strings and URLs are lent for the call, and C++ returns a live sheet with a
-    //         reference to its state, which the caller takes over.
-    let sheet = unsafe {
-        let sheet = web_page_snapshot_make_style_sheet(
-            element.document(),
-            text.raw_identity(),
-            location.as_ref().map(RustUrl::from_url).as_ref(),
-            base_url.as_ref().map(RustUrl::from_url).as_ref(),
-        );
-        ScopeSheet::adopt(sheet.cast::<NativeStyleSheet>().as_ref())
-    };
-    let native = sheet.retained();
-    native.media().set_media_text(saved.media_text.as_units());
+    let document = node(cx, element).document();
+    let source = saved.source()?;
+    let rules = parse_the_rules_of_a_style_sheet(Some(document), text.as_units().into(), false);
+    let media = MediaList::from_text(saved.media_text.as_units());
+    let sheet = ScopeSheet::create(Some(document), rules, media, source);
     for flag in [
         NativeStyleSheetFlag::Alternate,
         NativeStyleSheetFlag::Disabled,
         NativeStyleSheetFlag::OriginClean,
     ] {
-        native.set_flag(flag, saved.flags.word & flag as u8 != 0);
+        sheet.set_flag(flag, saved.flags.word & flag as u8 != 0);
     }
     Some(sheet)
 }
@@ -1228,7 +1217,8 @@ pub fn restore_selection_direction(selection: &SelectionCore, direction: &str) -
 
 /// The cell of the document's Selection object.
 pub fn selection_of(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<core::ffi::c_void>> {
-    node(cx, document).document_core().selection_cell()
+    let selection = node(cx, document).document_core().selection.get()?;
+    Some(selection.cell())
 }
 
 /// The cell of the document's CustomElementRegistry object.
@@ -1378,8 +1368,6 @@ pub fn disable_selectedcontent(node: NodeRef) -> bool {
 }
 
 unsafe extern "C" {
-    fn web_page_snapshot_mode_of_document(document: super::node_ref::RawNodeRef) -> u8;
-    fn web_page_snapshot_set_mode_of_document(document: super::node_ref::RawNodeRef, quirks_mode: u8);
     fn web_page_snapshot_viewport_scroll_offset(
         document: super::node_ref::RawNodeRef,
         scroll_x: &mut i32,
@@ -1408,22 +1396,27 @@ pub struct SavedDocument {
     pub flags: SavedDocumentFlags,
 }
 
-const DOCUMENT_MODES: [&str; 3] = ["no-quirks", "limited-quirks", "quirks"];
+const DOCUMENT_MODES: [(QuirksMode, &str); 3] = [
+    (QuirksMode::No, "no-quirks"),
+    (QuirksMode::Limited, "limited-quirks"),
+    (QuirksMode::Yes, "quirks"),
+];
 
 /// "no-quirks", "limited-quirks" or "quirks".
 pub fn mode_of_document(cx: impl OnMainThread, document: &NodeCell) -> &'static str {
-    // SAFETY: The document is live.
-    DOCUMENT_MODES[usize::from(unsafe { web_page_snapshot_mode_of_document(node(cx, document)) })]
+    let mode = node(cx, document).document_core().mode();
+    let name = DOCUMENT_MODES.iter().find(|(value, _)| *value == mode);
+    name.expect("every mode has a name").1
 }
 
 /// Gives the document of a loaded page its mode, which the nodes and style sheets that are made next depend on. Answers
 /// whether there is such a mode.
 pub fn set_mode_of_document(cx: impl OnMainThread, document: &NodeCell, mode: &str) -> bool {
-    let Some(mode) = DOCUMENT_MODES.iter().position(|name| *name == mode) else {
+    let Some((mode, _)) = DOCUMENT_MODES.iter().find(|(_, name)| *name == mode) else {
         return false;
     };
-    // SAFETY: The document is live.
-    unsafe { web_page_snapshot_set_mode_of_document(node(cx, document), mode as u8) };
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    set_document_mode(&mut main_thread, document, *mode);
     true
 }
 
@@ -1446,6 +1439,7 @@ pub fn saved_document(cx: impl OnMainThread, document: &NodeCell) -> SavedDocume
 
 /// What the response, the creator and the meta and base elements of a document said of it, which they may not say again.
 pub struct SavedDocumentMetadata {
+    pub http_status: u16,
     pub content_type: Utf16FlyString,
     /// In milliseconds since the Unix epoch.
     pub last_modified: Option<i64>,
@@ -1458,6 +1452,7 @@ pub struct SavedDocumentMetadata {
 pub fn saved_document_metadata(document: NodeRef) -> SavedDocumentMetadata {
     let core = document.document_core();
     SavedDocumentMetadata {
+        http_status: core.http_status.get(),
         content_type: core.content_type().to_fly_string(),
         last_modified: core.last_modified(),
         http_content_language: core.http_content_language().map(|language| language.to_utf16_string()),
@@ -1472,6 +1467,7 @@ pub fn saved_document_metadata(document: NodeRef) -> SavedDocumentMetadata {
 /// Restores what a document has before its nodes.
 pub fn restore_document_metadata(document: NodeRef, saved: &SavedDocumentMetadata) {
     let core = document.document_core();
+    core.http_status.set(saved.http_status);
     core.set_content_type(saved.content_type.clone());
     if let Some(last_modified) = saved.last_modified {
         core.set_last_modified(last_modified);
@@ -1590,6 +1586,22 @@ pub use crate::html::focus::SavedFocus;
 
 pub fn restore_document_flags(cx: impl OnMainThread, document: &NodeCell, flags: SavedDocumentFlags) {
     node(cx, document).document_core().restore_flags(flags);
+}
+
+pub fn last_video_frame_request_callback_identifier(cx: impl OnMainThread, document: &NodeCell) -> u32 {
+    node(cx, document)
+        .document_core()
+        .last_video_frame_request_callback_identifier()
+}
+
+pub fn restore_last_video_frame_request_callback_identifier(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    identifier: u32,
+) {
+    node(cx, document)
+        .document_core()
+        .restore_last_video_frame_request_callback_identifier(identifier);
 }
 
 pub fn restore_viewport_scroll_offset(cx: impl OnMainThread, document: &NodeCell, offset: (i32, i32)) {
@@ -1840,6 +1852,9 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
         }
         Class::HTMLObjectElement | Class::HTMLEmbedElement | Class::HTMLMarqueeElement => {
             lacks.push("an object, embed, frame or marquee element");
+        }
+        Class::SVGSVGElement if crate::svg::svg_svg_element::has_current_scale_or_translate(node) => {
+            lacks.push("the current scale or translate of an svg element");
         }
         _ => {}
     }
@@ -2101,7 +2116,8 @@ pub fn exempt_style_attribute_from_policies(cx: impl OnMainThread, element: &Nod
 }
 
 pub fn drop_declarations_of_style_attribute(cx: impl OnMainThread, element: &NodeCell) {
-    super::element::drop_declarations_of_style_attribute(node(cx, element));
+    let element = node(cx, element);
+    super::element::drop_declarations_of_style_attribute(&mut super::bindings::main_thread(cx), element);
 }
 
 /// The document that an iframe element of this process shows.

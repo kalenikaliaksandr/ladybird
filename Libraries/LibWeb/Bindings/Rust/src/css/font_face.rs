@@ -1495,7 +1495,7 @@ impl SavedInterface for FontFace {
         let face = Self::new(loader.defer_gc(), settings_object_of_realm(vm, loader.realm()), false);
         let length = face.length_resolution_context(vm);
         let parse = |name: &str, text: &Utf16String| {
-            parse_value_for_descriptor(FONT_FACE_AT_RULE, name, text)
+            parse_value_for_descriptor(at_rule_id::FONT_FACE, name, text)
                 .ok_or_else(|| Refusal::damaged("a descriptor of a font face does not parse"))
         };
         face.values

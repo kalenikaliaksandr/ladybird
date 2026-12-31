@@ -621,7 +621,7 @@ fn saved_images(
     let of_elements = elements_with_available_images(cx, document_cell)
         .into_iter()
         .map(|(element, url)| (CppCell::of_node(element.cell()), url, None));
-    let of_backgrounds = background_images_told_to_paint_timing(writer, document)
+    let of_backgrounds = background_images_told_to_paint_timing(document)
         .into_iter()
         .map(|(element, url)| (element, url, None));
 

@@ -5,9 +5,7 @@
  */
 
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
-#include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/ResourceTiming/PerformanceResourceTiming.h>
 
 namespace Web::ResourceTiming {
@@ -15,18 +13,6 @@ namespace Web::ResourceTiming {
 extern "C" {
 // Defined in Bindings/Rust/src/resource_timing/performance_resource_timing.rs.
 void web_rust_resource_timing_mark_resource_timing(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::FetchTimingInfo*, FlatPtr requested_url, FlatPtr initiator_type, u8 cache_mode, ResponseBodyInfoABI body_info, u16 response_status, FlatPtr delivery_type);
-void web_resource_timing_for_each_image_request(DOM::Document&, void* context, void (*callback)(void* context, u8 const* url, size_t length, bool is_fetching));
-}
-
-// Declared in Bindings/Rust/src/resource_timing/performance_resource_timing.rs.
-void web_resource_timing_for_each_image_request(DOM::Document& document, void* context, void (*callback)(void* context, u8 const* url, size_t length, bool is_fetching))
-{
-    for (auto const& [key, request] : document.shared_resource_requests()) {
-        if (!request || request->needs_fetching() || request->is_stopped())
-            continue;
-        auto url = key.url.serialize();
-        callback(context, url.bytes().data(), url.bytes().size(), request->is_fetching());
-    }
 }
 
 ResponseBodyInfoABI response_body_info_to_abi(Fetch::Infrastructure::Response::BodyInfo const& body_info)

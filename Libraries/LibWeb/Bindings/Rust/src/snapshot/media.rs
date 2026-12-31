@@ -154,9 +154,6 @@ pub(super) const GROUP: Group = Group {
         "GeolocationVisibilityWait",
         "MediaSession",
         "NavigatorGamepad",
-        // NB: The icon of a Notification that the user sees, which a loaded page has no more.
-        "NotificationIcon",
-        "PictureInPictureController",
         "PointerLocks",
         "SpeechSynthesis",
         "TextTrackList",
