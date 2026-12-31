@@ -154,6 +154,19 @@ var c = new C();
             "true",
         )
 
+    def test_shape_of_proxies(self):
+        # Compiled code that saw proxies only finds the handler and the target of a proxy by its shape.
+        self.check_restored(
+            "var proxy = new Proxy({}, { get: () => 42 });",
+            """
+function read(object) { return object.x; }
+let sum = 0;
+for (let i = 0; i < 100_000; ++i) sum += read(proxy);
+sum === 4_200_000 && read(Object.create(null)) === undefined && read(proxy) === 42
+""",
+            "true",
+        )
+
     def test_array_prototype_length(self):
         self.check_restored("Array.prototype.length = 5;", "Array.prototype.length", "5")
         self.check_restored(

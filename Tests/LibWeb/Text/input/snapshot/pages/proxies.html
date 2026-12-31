@@ -1,0 +1,34 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Proxies of a page and of its frame</title>
+    </head>
+    <body>
+        <iframe id="frame"></iframe>
+        <script>
+            // Compiled code knows by the shape of an object that it is a proxy, and finds its handler and target then.
+            const inner = frame.contentWindow;
+            for (const { eval } of [window, inner])
+                eval("globalThis.ofGet = new Proxy({}, { get: (target, key) => key.length });");
+            const ofFrameThroughPage = new Proxy(inner.ofGet, {});
+            const readMuchAndThenFromPlainObject = `(() => {
+                const read = object => object.x;
+                const sumOver = object => {
+                    let sum = 0;
+                    for (let i = 0; i < 300000; ++i) sum += read(object);
+                    return sum;
+                };
+                globalThis.sumOver = sumOver;
+                return [sumOver(ofGet), read(Object.create(null)) === undefined, sumOver(ofGet)];
+            })()`;
+            window.afterLoad = () => ({
+                page: (0, eval)(readMuchAndThenFromPlainObject),
+                frame: inner.eval(readMuchAndThenFromPlainObject),
+                acrossRealms: [sumOver(inner.ofGet), inner.sumOver(ofGet), sumOver(ofFrameThroughPage)],
+            });
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

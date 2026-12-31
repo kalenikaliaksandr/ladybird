@@ -23,7 +23,7 @@ use super::kinds::{self, Kind, Part, header};
 use super::stream::ByteWriter;
 use super::writer::value_tag;
 use super::{Loader, Refusal, SnapshotState, Writer};
-use crate::gc::class::Class;
+use crate::gc::class::{Class, class_of};
 use crate::gc::class_id::ClassId;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::interpreter::vm::Vm;
@@ -376,6 +376,26 @@ fn shape_of_list(vm: &Vm, root: Gc<Shape>, list: &PropertyList<'_>) -> Option<Gc
 /// Makes the shape without properties that an object with a prototype starts from.
 type MakeRootShape = fn(&Loader<'_>, Gc<Object>, Option<Gc<Object>>) -> Gc<Shape>;
 
+/// What the constructor of a class starts its objects with, or None for the classes that have it from their property
+/// list. Property lookup caches and compiled code go by the shape alone, so an object that answers in another way than
+/// ordinary objects must not have a shape that those can have.
+fn root_shape_of_class(class: ClassId) -> Option<MakeRootShape> {
+    match class {
+        ClassId::Object | ClassId::ArgumentsObject => None,
+        ClassId::ProxyObject => Some(|loader, _, prototype| {
+            let shape = loader.realm().intrinsics().proxy_object_shape(loader.vm());
+            if shape.prototype() == prototype {
+                return shape;
+            }
+            shape.create_prototype_transition(loader.vm(), prototype)
+        }),
+        // NB: Only ordinary objects start with the shape of `{}`.
+        _ => Some(|loader, _, prototype| {
+            Object::shape_for_new_object_with_prototype(loader.vm(), loader.realm(), prototype)
+        }),
+    }
+}
+
 /// Gives a new object the state of the next record. `root` is for classes whose objects may not share shapes with others.
 pub fn read_object_from_root(
     loader: &mut Loader<'_>,
@@ -591,7 +611,8 @@ unsafe impl SnapshotState for Object {
 
     unsafe fn read_field(this: *mut Self, _: usize, loader: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
         // SAFETY: The caller passes a live object.
-        read_object_from_root(loader, unsafe { Gc::from_non_null(NonNull::new_unchecked(this)) }, None)
+        let object = unsafe { Gc::from_non_null(NonNull::new_unchecked(this)) };
+        read_object_from_root(loader, object, root_shape_of_class(class_of(object).id))
     }
 }
 

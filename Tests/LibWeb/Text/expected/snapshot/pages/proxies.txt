@@ -1,0 +1,3 @@
+afterLoad, page: [300000,true,300000]
+afterLoad, frame: [300000,true,300000]
+afterLoad, acrossRealms: [300000,300000,300000]
