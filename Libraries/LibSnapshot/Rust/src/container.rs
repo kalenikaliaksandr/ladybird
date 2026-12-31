@@ -212,13 +212,6 @@ fn open(cipher: &Aes256Gcm, chunk: &Chunk, bytes: &mut Vec<u8>) -> Result<(), Er
         .map_err(|_| Error::AuthenticationFailed)
 }
 
-/// A key for one attempt to write one file.
-pub fn new_key() -> Result<[u8; 32], Error> {
-    let mut key = [0; 32];
-    getrandom::fill(&mut key).map_err(|_| Error::RandomnessUnavailable)?;
-    Ok(key)
-}
-
 /// Every chunk authenticates the header. Use a fresh Hub key for every attempt.
 pub fn write(output: &mut impl Write, key: &[u8; 32], header: &Header, body: &[u8]) -> Result<(), Error> {
     if header.unpacked_size != body.len() as u64 {
