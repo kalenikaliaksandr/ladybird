@@ -147,9 +147,8 @@ pub(crate) struct ResolvedFont {
     pub(crate) environment_generation: u64,
     /// The computed size of the font in pixels, unrounded, which lengths relative to it scale.
     pub(crate) font_size: f64,
+    pub(crate) value: CanvasStyleValue,
     pub(crate) serialized: Utf16String,
-    /// What describes the font, for page snapshots, if `serialized` has rounded numbers.
-    pub(crate) text_without_loss: Option<Utf16String>,
     /// Whether the value of the font attribute resolves to this font whatever the style of the canvas is.
     pub(crate) is_context_independent: bool,
 }
@@ -449,8 +448,8 @@ impl Canvas {
             cascade: resolved.cascade,
             environment_generation: font_faces.environment_generation(),
             font_size: resolved.font_size,
+            value: resolved.value,
             serialized: resolved.serialized,
-            text_without_loss: resolved.text_without_loss,
             is_context_independent: font.is_context_independent(),
         })
     }

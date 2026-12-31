@@ -35,9 +35,7 @@ use crate::css::parser::value_parser::{
     parse_property_value_in_special_context,
 };
 use crate::css::property_metadata::property_id;
-use crate::css::serialize::{
-    SerializationMode, TextSink, serialize_style_value, text_without_loss_beyond, while_serializing_without_loss,
-};
+use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value, while_serializing_without_loss};
 use crate::css::style::bridge::{
     FONT_RESOLUTION_FEATURE_INPUT_COUNT, FfiHostHandle, FontResolutionFeatureInput, FontResolutionRequest,
     FontSizeAdjustKind,
@@ -117,11 +115,21 @@ pub fn parse_length(text: &ak::Utf16String) -> Option<(CanvasStyleValue, ak::Utf
     Some((length, sink.into_utf16_string()))
 }
 
+fn text_without_loss(value: &CanvasStyleValue, mode: SerializationMode) -> ak::Utf16String {
+    let mut sink = TextSink::new();
+    while_serializing_without_loss(|| serialize_style_value(&mut sink, value.data(), mode));
+    sink.into_utf16_string()
+}
+
 /// A text that parse_length() reads the same length from. That of the length alone has rounded numbers.
 pub fn length_text_without_loss(length: &CanvasStyleValue) -> ak::Utf16String {
-    let mut sink = TextSink::new();
-    while_serializing_without_loss(|| serialize_style_value(&mut sink, length.data(), SerializationMode::Normal));
-    sink.into_utf16_string()
+    text_without_loss(length, SerializationMode::Normal)
+}
+
+/// A text that describes the same font as the value of a CanvasFont. The one that the font attribute returns has rounded
+/// numbers.
+pub fn font_text_without_loss(font: &CanvasStyleValue) -> ak::Utf16String {
+    text_without_loss(font, SerializationMode::ResolvedValue)
 }
 
 /// The metrics of the font of a canvas context, which font-relative lengths resolve against.
@@ -428,10 +436,9 @@ pub struct CanvasFont {
     pub cascade: Arc<FrozenFontList>,
     /// The computed size of the font in pixels, unrounded, which lengths relative to it scale.
     pub font_size: f64,
-    /// What the font attribute returns.
+    /// The value of the font attribute, which returns `serialized` for it.
+    pub value: CanvasStyleValue,
     pub serialized: ak::Utf16String,
-    /// What describes the font, for page snapshots, if the font attribute returns rounded numbers.
-    pub text_without_loss: Option<ak::Utf16String>,
 }
 
 /// The value of the longhand of the shorthand value.
@@ -771,16 +778,16 @@ pub fn resolve_font(
     });
     let resolved = font_faces.resolve(&request, ResolvedFor::Fork);
 
+    let value = RetainedStyleValueData::from_owned(resolved_font);
     // On getting, the font attribute must return the serialized form of the current font of the context (with no
     // 'line-height' component).
     let mut serialized = TextSink::new();
-    serialize_style_value(&mut serialized, &resolved_font, SerializationMode::ResolvedValue);
-    let serialized = serialized.into_utf16_string();
+    serialize_style_value(&mut serialized, value.data(), SerializationMode::ResolvedValue);
     Some(CanvasFont {
         cascade: resolved.cascade,
         font_size: font_size_px,
-        text_without_loss: text_without_loss_beyond(&serialized, &resolved_font, SerializationMode::ResolvedValue),
-        serialized,
+        value,
+        serialized: serialized.into_utf16_string(),
     })
 }
 
