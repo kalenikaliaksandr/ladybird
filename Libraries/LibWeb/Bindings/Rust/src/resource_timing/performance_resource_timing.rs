@@ -533,8 +533,8 @@ pub(crate) fn images_and_fonts_that_were_fetched(
     urls
 }
 
-fn is_initiator_type_of_images_or_fonts(initiator_type: &Utf16String) -> bool {
-    ["css", "image", "img", "input", "video"]
+fn is_initiator_type_of_what_is_fetched_again(initiator_type: &Utf16String) -> bool {
+    ["css", "image", "img", "input", "script", "video"]
         .iter()
         .any(|name| *initiator_type == Utf16String::from_ascii(name.as_bytes()))
 }
@@ -554,7 +554,7 @@ fn mark_resource_timing(
 ) {
     let timeline = PerformanceTimeline::of(vm, realm);
     // NB: The page had its entry before it was saved.
-    if is_initiator_type_of_images_or_fonts(&initiator_type)
+    if is_initiator_type_of_what_is_fetched_again(&initiator_type)
         && timeline.take_resource_that_loads_again_unnoticed(&requested_url)
     {
         return;

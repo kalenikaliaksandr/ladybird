@@ -30,6 +30,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::Event;
 use crate::event_timing::performance_event_timing::PerformanceEventTiming;
 use crate::high_resolution_time::performance::Performance;
+use crate::html::module_map::urls_of_modules_that_were_only_preloaded;
 use crate::html::visibility_state_entry::VisibilityStateEntry;
 use crate::largest_contentful_paint::largest_contentful_paint::LargestContentfulPaint;
 use crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming;
@@ -93,13 +94,13 @@ pub(crate) struct PerformanceTimeline {
     #[snapshot(refused = "a resourcetimingbufferfull event that is still to come")]
     resource_timing_secondary_buffer: GcRefCell<VecDeque<AnyPerformanceEntry>>,
 
-    /// The URLs of images and fonts that a loaded page fetches again, and had fetched before it was saved, one for each
-    /// fetch.
+    /// The URLs of images, fonts and preloaded modules that a loaded page fetches again, and had fetched before it was
+    /// saved, one for each fetch.
     #[gc(untraced)]
-    #[snapshot(in_part = "SavedPerformanceEntries: images and fonts that were fetched")]
+    #[snapshot(in_part = "SavedPerformanceEntries: resources that are fetched again")]
     resources_that_load_again_unnoticed: RefCell<Vec<Utf16String>>,
     #[gc(untraced)]
-    #[snapshot(in_part = "SavedPerformanceEntries: images and fonts that were fetched")]
+    #[snapshot(in_part = "SavedPerformanceEntries: resources that are fetched again")]
     resources_that_loaded_again_unnoticed: RefCell<HashSet<Utf16String>>,
 }
 
@@ -616,8 +617,8 @@ pub(crate) struct SavedPerformanceEntries {
     #[snapshot("resource timing buffer size limit")]
     resource_timing_buffer_size_limit: u32,
     /// Those that the loaded page fetches again get no second entry.
-    #[snapshot("images and fonts that were fetched")]
-    images_and_fonts_that_were_fetched: Vec<Utf16String>,
+    #[snapshot("resources that are fetched again")]
+    resources_that_are_fetched_again: Vec<Utf16String>,
 }
 
 /// https://w3c.github.io/performance-timeline/#dfn-dropped-entries-count
@@ -638,12 +639,13 @@ impl PerformanceTimeline {
             writer.refuse("a resourcetimingbufferfull event that is still to come");
         }
         let window = window_from_global_object(self.realm.global_object());
-        let mut images_and_fonts_that_were_fetched = window.map_or_else(Vec::new, |window| {
+        let mut resources_that_are_fetched_again = window.map_or_else(Vec::new, |window| {
             let loaded_again = self.resources_that_loaded_again_unnoticed.borrow();
             images_and_fonts_that_were_fetched(writer, &window.associated_document(), |url| loaded_again.contains(url))
         });
-        images_and_fonts_that_were_fetched.extend(self.resources_that_load_again_unnoticed.borrow().iter().cloned());
-        images_and_fonts_that_were_fetched.sort_unstable_by(|a, b| a.to_utf16().cmp(&b.to_utf16()));
+        resources_that_are_fetched_again.extend(urls_of_modules_that_were_only_preloaded(writer.vm(), self.realm));
+        resources_that_are_fetched_again.extend(self.resources_that_load_again_unnoticed.borrow().iter().cloned());
+        resources_that_are_fetched_again.sort_unstable_by(|a, b| a.to_utf16().cmp(&b.to_utf16()));
         let mut saved = SavedPerformanceEntries {
             marks: Vec::new(),
             measures: Vec::new(),
@@ -655,7 +657,7 @@ impl PerformanceTimeline {
             visibility_states: Vec::new(),
             dropped_entries_counts: Vec::new(),
             resource_timing_buffer_size_limit: self.resource_timing_buffer_size_limit.get(),
-            images_and_fonts_that_were_fetched,
+            resources_that_are_fetched_again,
         };
         for tuple in self.performance_entry_buffer_map.borrow().iter() {
             if tuple.dropped_entries_count > 0 {
@@ -759,7 +761,7 @@ impl PerformanceTimeline {
             .set(saved.resource_timing_buffer_size_limit);
         self.resources_that_load_again_unnoticed
             .borrow_mut()
-            .extend(saved.images_and_fonts_that_were_fetched);
+            .extend(saved.resources_that_are_fetched_again);
         Ok(())
     }
 }

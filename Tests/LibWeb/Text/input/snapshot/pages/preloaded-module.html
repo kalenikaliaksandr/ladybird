@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>A module that was only preloaded</title>
+        <link id="preload" rel="modulepreload" href="../../../data/snapshot/module.js?preloaded" />
+    </head>
+    <body>
+        <script>
+            const entries = () => performance.getEntriesByName(preload.href).length;
+            let entriesAtSave;
+            let isImported = false;
+            window.isReadyFor = step => {
+                if (step === "save") return entries() > 0;
+                return step !== "later" || isImported;
+            };
+            window.rightBeforeSave = () => (entriesAtSave = entries());
+            window.afterLoad = () => {
+                import(preload.href).then(() => (isImported = true));
+                return entriesAtSave;
+            };
+            window.later = () => ({ isImported, entries: entries() });
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

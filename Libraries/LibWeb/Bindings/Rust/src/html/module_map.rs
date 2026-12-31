@@ -126,6 +126,18 @@ pub(crate) fn saved_module_map(writer: &mut Writer<'_>, module_map: &ModuleMap) 
     saved
 }
 
+/// The URLs of the modules that saved_module_map() leaves out.
+pub(crate) fn urls_of_modules_that_were_only_preloaded(vm: &Vm, realm: Gc<Realm>) -> Vec<Utf16String> {
+    let realm_data = realm_data(vm, realm);
+    let module_map = realm_data.module_map.borrow();
+    let preloaded = module_map.iter().filter(|(_, entry)| {
+        matches!(entry, ModuleMapEntry::ModuleScript(script) if has_module_that_is_yet_to_be_evaluated(script.non_null()))
+    });
+    preloaded
+        .map(|(location, _)| Utf16String::from_utf8(location.url.serialize(ExcludeFragment::No)))
+        .collect()
+}
+
 /// Whether script would miss a module script that nothing in the page refers to: it may be about to run.
 pub(crate) fn what_would_be_lost_with_module_script(cell: Gc<CellHeader>) -> Option<String> {
     let script = cell.as_non_null().cast();
