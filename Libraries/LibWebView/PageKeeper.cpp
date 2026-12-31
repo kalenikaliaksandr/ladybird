@@ -1216,6 +1216,8 @@ void PageKeeper::service_worker_message_was_posted(Web::HTML::EnvironmentId cons
         return;
     // NB: What a message hands over lives in the process that gets it.
     auto can_wait = message.transfer_data_holders.is_empty() && message.shared_buffers.is_empty() && message.shared_blob_bytes.is_empty();
+    if (auto* store = store_if_any(); store && can_wait)
+        store->note_event_for_pages_of_earlier_runs(EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())) }));
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         auto& keeper = view.page_keeper();
         auto is_for = [&](RefPtr<SavedPage const> page) { return page && page->environment_id == client_id; };

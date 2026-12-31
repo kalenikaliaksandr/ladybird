@@ -815,6 +815,15 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(S
     };
 }
 
+// Whether the page of an earlier run has the service worker as its controller once it is back.
+bool ServiceWorkerRegistry::will_control(ServiceWorkerRecord const& worker, SavedPage const& page)
+{
+    if (!page.is_controlled_by_service_worker || partition_of(page) != worker.partition)
+        return false;
+    auto const* registration = match_service_worker_registration(worker.partition, page.creation_url);
+    return registration && registration->active_worker == worker.id;
+}
+
 ServiceWorkerRegistry::RegistrationKey ServiceWorkerRegistry::registration_key(Partition const& partition, URL::URL const& scope_url)
 {
     return RegistrationKey {
@@ -2451,6 +2460,16 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
         });
     }
 
+    if (!target_client.has_value()) {
+        PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
+            if (page.environment_id.to_string() != client_id || partition_of(page) != service_worker->partition)
+                return IterationDecision::Continue;
+            target_connection = ServiceWorkerClientConnection {};
+            target_client = page.environment_id;
+            return IterationDecision::Break;
+        });
+    }
+
     // 4.3. If targetClient is null, return.
     if (!target_client.has_value())
         return;
@@ -2970,10 +2989,13 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
     //     3. If options["includeUncontrolled"] is false, and if client's active service worker is not the associated
     //        service worker, continue.
     // NB: get() matches a client of the id, controlled or not.
-    auto matches = [&](Web::HTML::EnvironmentId const& id, ClientType client_type) {
+    auto is_controlled_client = [&](Web::HTML::EnvironmentId const& id) {
+        return any_of(m_controlled_clients, [&](ControlledClient const& client) { return client.id == id && client.active_service_worker == worker->id; });
+    };
+    auto matches = [&](Web::HTML::EnvironmentId const& id, ClientType client_type, Optional<bool> is_controlled = {}) {
         if (is_get)
             return id.to_string() == client_id;
-        if (!include_uncontrolled && !any_of(m_controlled_clients, [&](ControlledClient const& client) { return client.id == id && client.active_service_worker == worker->id; }))
+        if (!include_uncontrolled && !(is_controlled.has_value() ? *is_controlled : is_controlled_client(id)))
             return false;
         // 2.5.1. If options["type"] is "window" or "all", and client is not an environment settings object or is a
         //        window client, then:
@@ -3031,21 +3053,15 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
         return IterationDecision::Continue;
     });
     // NB: No process can describe a page that is in a file.
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto const* settings = &view.session() == &m_session ? view.page_keeper().environment_of_sleeping_page() : nullptr;
-        if (!settings || partition_of(*settings) != worker->partition || !matches(settings->id(), ClientType::Window))
-            return IterationDecision::Continue;
-        auto url = settings->creation_url();
-        if (!url.has_value())
-            return IterationDecision::Continue;
+    auto add_sleeping_page = [&](Web::HTML::EnvironmentId const& id, URL::URL url, u64 creation_order, u64 last_focus_order) {
         request.clients.append({
-            .id = settings->id(),
+            .id = id,
             .type = ClientType::Window,
-            .creation_order = settings->creation_order(),
-            .last_focus_order = view.traversable().last_focus_order(),
+            .creation_order = creation_order,
+            .last_focus_order = last_focus_order,
             .snapshot = ServiceWorkerClientSnapshot {
-                .id = settings->id(),
-                .url = url.release_value(),
+                .id = id,
+                .url = move(url),
                 .type = ClientType::Window,
                 .frame_type = Web::Bindings::FrameType::TopLevel,
                 .visibility_state = Web::Bindings::DocumentVisibilityState::Hidden,
@@ -3054,6 +3070,19 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
             },
             .awaiting_snapshot = false,
         });
+    };
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto const* settings = &view.session() == &m_session ? view.page_keeper().environment_of_sleeping_page() : nullptr;
+        if (!settings || partition_of(*settings) != worker->partition || !matches(settings->id(), ClientType::Window))
+            return IterationDecision::Continue;
+        if (auto url = settings->creation_url(); url.has_value())
+            add_sleeping_page(settings->id(), url.release_value(), settings->creation_order(), view.traversable().last_focus_order());
+        return IterationDecision::Continue;
+    });
+    PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
+        // NB: It is older than all clients of this run, and had the focus before all of them.
+        if (partition_of(page) == worker->partition && matches(page.environment_id, ClientType::Window, will_control(*worker, page)))
+            add_sleeping_page(page.environment_id, page.creation_url, 0, 0);
         return IterationDecision::Continue;
     });
     WorkerAgentManager::the().for_each_agent_environment([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& settings, BrowsingSession const* session, Web::HTML::AgentType agent_type) {

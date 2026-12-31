@@ -1792,7 +1792,7 @@ USES_SERVICE_WORKER = """
     serviceWorker.onmessage = ({ data, source }) => {
         heard.push(`${JSON.stringify(data)} from ${source === serviceWorker.controller ? "the controller" : "another"}`);
         // Two reports at once can overtake each other.
-        if (++messages === 2)
+        if (++messages % 2 === 0)
             tell("messages");
     };
     const registration = await serviceWorker.register("/worker.js");
@@ -1808,15 +1808,28 @@ USES_SERVICE_WORKER = """
 ASKS_SERVICE_WORKER = USES_SERVICE_WORKER + 'serviceWorker.controller.postMessage("a question");'
 
 
-def report_after_others(server, why):
+def report_after_others(server, why, path="/page"):
     """The report of the page with what it heard before the others, too."""
     heard = []
     while True:
         report = server.reports.get(timeout=TIMEOUT)
-        if report["path"] == "/page":
+        if report["path"] == path:
             heard += report["heard"]
             if report["why"] == why:
                 return report | {"heard": heard}
+
+
+def numbers_of_clients_in_answers(server, number_of_answers):
+    """Waits for the answers of the service worker. What pages report before the last of them stays there to be read."""
+    answers = []
+    others = []
+    while len(answers) < number_of_answers:
+        report = server.reports.get(timeout=TIMEOUT)
+        is_answer = (report["path"], report["why"]) == ("/worker.js", "answered")
+        (answers if is_answer else others).append(report)
+    for report in others:
+        server.reports.put(report)
+    return [answer["clients"] for answer in answers]
 
 
 @contextlib.contextmanager
@@ -2029,6 +2042,85 @@ def test_page_that_is_back_gets_no_record_of_what_it_was(binary):
             time.sleep(0.05)
 
 
+ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE = {
+    "more": 'navigator.serviceWorker.controller.postMessage("a question");',
+    "types_text": False,
+}
+ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE_TWICE = {
+    "more": ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE["more"] * 2,
+    "types_text": False,
+}
+
+
+def test_question_of_another_page_keeps_no_page_from_the_next_run(binary):
+    for is_of_earlier_run in (False, True):
+        with browser_with_service_worker(binary, USES_SERVICE_WORKER) as (browser, server, before, _):
+            server.add_page("/asks", **ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE)
+            assert server.run("unload", "/page#pushed") is True
+            if is_of_earlier_run:
+                browser.stop()
+                browser.start()
+            server.run("open", "/asks")
+            server.wait_for_report("/asks", "loaded")
+            browser.stop()
+            assert len(browser.files("record")) == 1, "the page itself waits for no answer"
+            browser.start()
+            server.wait_for_report("/asks", "loaded")
+            close_tabs_beside_unopened_page(server, "/asks#pushed")
+            assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+
+
+def test_page_hears_what_its_service_worker_tells_it_because_of_another_page(binary):
+    tells_of_message = 'serviceWorker.addEventListener("message", ({ data }) => tell(`message for ${data.url}`));'
+    more = MANY_OBJECTS + USES_SERVICE_WORKER + tells_of_message
+    for browser_quits in (False, True):
+        with browser_with_service_worker(binary, more) as (browser, server, before, answer_may_come):
+            server.add_page("/asks", **ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE)
+            server.run("open", "/asks")
+            server.wait_for_report("/asks", "loaded")
+            unload_and_act_meanwhile(browser, server, answer_may_come.set)
+            server.wait_for_report("/worker.js", "answered")
+            if browser_quits:
+                pin_unloaded_page(browser, server)
+                browser.stop()
+                browser.start()
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "message for /page")
+            assert after["life"] == before["life"], after
+            messages = [line for line in after["heard"] if line.endswith("from the controller")]
+            assert messages == ['{"url":"/page","state":"hidden"} from the controller'], messages
+
+
+def test_page_keeps_its_service_worker_after_it_changed_its_url(binary):
+    leaves_scope = 'history.pushState({ number: 8 }, "", "/elsewhere");'
+    pages = {
+        "/app/page": {"more": USES_SERVICE_WORKER.replace("/worker.js", "/app/worker.js") + leaves_scope},
+        "/app/worker.js": service_worker(1),
+        "/app/asks": ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE_TWICE,
+    }
+    with running_browser(binary, "/app/page", pages=pages) as (browser, server):
+        before = server.report("/elsewhere", "loaded")
+        for end, page_is_opened_at_once in ((None, False), (browser.stop, False), (browser.stop, True)):
+            assert server.run("unload", "/elsewhere") is True
+            wait_until(lambda: len(browser.files("record")) == 1, "a later run may have the page")
+            if page_is_opened_at_once:
+                server.run("pin", "/elsewhere")
+                browser.wait_for_session("/elsewhere", "pinned")
+            if end:
+                end()
+                browser.start()
+            server.run("open", "/app/asks")
+            assert numbers_of_clients_in_answers(server, 2) == [2, 2]
+            if not end or page_is_opened_at_once:
+                server.run("show", "/elsewhere")
+            close_tabs_beside_unopened_page(server, "/app/asks#pushed")
+            after = report_after_others(server, "messages", "/elsewhere")
+            assert after["life"] == before["life"], after
+            messages = [line for line in after["heard"] if "controller" in line or "another" in line]
+            assert messages == ['{"url":"/app/page","state":"hidden"} from the controller'] * 2, messages
+        assert server.requests_for_pages().count("/app/page") == 1
+
+
 def test_page_whose_question_crossed_a_report_of_its_service_worker_waits_for_the_answer(binary):
     # The browser process gets the question and the report that the event of the greeting is over at once, in any order.
     # It hears only a while later that the worker works on the question.
@@ -2097,6 +2189,28 @@ def test_page_hears_in_the_next_run_of_the_service_worker_that_took_over_before(
                 browser.start()
             close_tabs_beside_unopened_page(server, "/registers#pushed")
             assert server.wait_for_report("/page", "controllerchange")["life"] == before["life"]
+
+
+def test_page_hears_of_what_its_service_worker_sent_in_the_next_run(binary):
+    for page_is_opened_at_once in (False, True):
+        with browser_with_service_worker(binary, USES_SERVICE_WORKER) as (browser, server, before, answer_may_come):
+            answer_may_come.set()
+            server.add_page("/asks", **ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE_TWICE)
+            assert server.run("unload", "/page#pushed") is True
+            if page_is_opened_at_once:
+                pin_unloaded_page(browser, server)
+            browser.stop()
+            browser.start()
+            server.run("open", "/asks")
+            assert numbers_of_clients_in_answers(server, 2) == [2, 2]
+            if page_is_opened_at_once:
+                server.run("show", "/page#pushed")
+            else:
+                close_tabs_beside_unopened_page(server, "/asks#pushed")
+            after = report_after_others(server, "messages")
+            assert after["life"] == before["life"], after
+            messages = [line for line in after["heard"] if line.endswith("from the controller")]
+            assert messages == ['{"url":"/page","state":"hidden"} from the controller'] * 2, messages
 
 
 def test_page_with_a_frame_that_listens_to_service_workers_is_not_saved(binary):

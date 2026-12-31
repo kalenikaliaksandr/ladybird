@@ -463,6 +463,7 @@ private:
 
     static Optional<Partition> partition_of(CanonicalEnvironmentSettingsObject const&);
     static Optional<Partition> partition_of(SavedPage const&);
+    bool will_control(ServiceWorkerRecord const&, SavedPage const&);
     static RegistrationKey registration_key(Partition const&, URL::URL const& scope_url);
 
     BrowsingSession& m_session;
