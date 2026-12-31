@@ -39,7 +39,7 @@ use crate::ast::ProgramType;
 use crate::bytecode::codegen::EnclosingEnvironmentScope;
 use crate::bytecode::executable::Executable;
 use crate::bytecode::executable_data::EnvironmentLayout;
-use crate::compile::{SourceContext, recompile_source, scopes_of_recompiled_source};
+use crate::compile::{RecompiledSource, SourceContext, recompile_source, scopes_of_recompiled_source};
 use crate::gc::class::class_of;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -654,9 +654,14 @@ const ENVIRONMENT_KINDS: [&Kind; 4] = [
     kinds::MODULE_ENVIRONMENT,
 ];
 
+/// What a page shares the code of its scripts and modules by: the URL without its fragment, the text, whether it is a
+/// module, and the number of the first line.
+type SharedCodeKey = (Utf16String, Utf16String, bool, u32);
+
 pub struct CodeLoader<'a> {
     _defer_gc: &'a DeferGc<'a>,
     sources: Vec<LoadedSource<'a>>,
+    recompiled: HashMap<SharedCodeKey, RecompiledSource, RandomState>,
     functions: Vec<LoadedFunction>,
     binding_lists: Vec<BindingList>,
     environments: HashMap<&'static Kind, Vec<EnvironmentHead>, RandomState>,
@@ -679,6 +684,7 @@ impl<'a> CodeLoader<'a> {
         Self {
             _defer_gc: defer_gc,
             sources: Vec::new(),
+            recompiled: HashMap::default(),
             functions: Vec::new(),
             binding_lists: Vec::new(),
             environments: HashMap::default(),
@@ -1006,6 +1012,34 @@ fn read_raw_reference(loader: &mut Loader<'_>) -> Result<Option<(&'static Kind, 
         .transpose()
 }
 
+/// Compiles the top-level code of a source. A script that a page has loaded twice has one code, which is all that the
+/// environments of its functions know of where they are from.
+fn recompile_once(
+    loader: &mut Loader<'_>,
+    source: &SourceCode,
+    text: &Utf16String,
+    context: SourceContext,
+    initial_line_number: u32,
+) -> Result<RecompiledSource, String> {
+    if !matches!(context, SourceContext::Script | SourceContext::Module) {
+        return recompile_source(text, context, initial_line_number);
+    }
+    let url = Utf16View::of_string(source.filename()).to_utf8();
+    let url_without_fragment = url.split_once('#').map_or(url.as_str(), |(url, _)| url);
+    let key = (
+        Utf16String::from_utf8(url_without_fragment),
+        text.clone(),
+        context == SourceContext::Module,
+        initial_line_number,
+    );
+    if let Some(recompiled) = loader.js().code.recompiled.get(&key) {
+        return Ok(recompiled.clone());
+    }
+    let recompiled = recompile_source(text, context, initial_line_number)?;
+    loader.js_mut().code.recompiled.insert(key, recompiled.clone());
+    Ok(recompiled)
+}
+
 /// Reads a source and compiles its top-level code. `module_filename` is what a Module Record of it is known by.
 fn read_source<'a>(
     loader: &mut Loader<'a>,
@@ -1029,7 +1063,7 @@ fn read_source<'a>(
     if matches!(context, SourceContext::Eval { .. }) {
         loader.js_mut().code.sources_of_evals.insert(Rc::as_ptr(&source));
     }
-    let recompiled = recompile_source(&text, context, initial_line_number)
+    let recompiled = recompile_once(loader, &source, &text, context, initial_line_number)
         .map_err(|error| Refusal::new(format!("this build finds an error in the source of {name:?}: {error}")))?;
     let module = recompiled.module.map(|compiled| {
         let filename = Utf16View::of_string(module_filename.unwrap_or(source.filename())).to_utf8();
@@ -1447,6 +1481,11 @@ fn compile_in_loaded_environments(
     let refuse = |why: String| Refusal::new(format!("{misfit}, and {why}, for {}", name_of_function(shared)));
     let scopes = scopes_of_source(loader, source_number)?;
 
+    let is_of_same_code = |code: &CodeLoader, source: u32| {
+        let script = code.source(source).ok().and_then(|source| source.script.as_ref());
+        script.is_some_and(|script| script.id == payload.script.id)
+    };
+
     // The environments that the source makes, from the inside out, and what is around them.
     let mut around = Vec::new();
     let mut statements = scopes.with_statements_around(row);
@@ -1461,7 +1500,7 @@ fn compile_in_loaded_environments(
         } else {
             let list = loader.js().code.binding_list(environment.bindings)?;
             match list.scope {
-                Some((source, _)) if source != source_number => break,
+                Some((source, _)) if !is_of_same_code(&loader.js().code, source) => break,
                 None if loader.js().code.source(source_number)?.is_of_eval() => break,
                 None if !list.bindings.is_empty() => {
                     return Err(refuse("an environment does not say what it is of".to_string()));

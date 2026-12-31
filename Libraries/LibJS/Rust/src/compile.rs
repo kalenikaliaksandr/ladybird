@@ -843,6 +843,7 @@ fn collect_module_declarations(
 }
 
 /// A module compiled to bytecode, with what its Source Text Module Record needs.
+#[derive(Clone)]
 pub struct CompiledModule {
     /// The module body; for a module with top-level await, the body of an async function.
     pub executable: Arc<ExecutableData>,
@@ -1353,6 +1354,7 @@ fn describe_first_error(errors: Vec<ParseError>) -> String {
 
 /// A source that was compiled in another process, compiled again.
 #[cfg(not(test))]
+#[derive(Clone)]
 pub struct RecompiledSource {
     pub script: Option<Arc<ScriptData>>,
     pub executable: Option<Arc<ExecutableData>>,
