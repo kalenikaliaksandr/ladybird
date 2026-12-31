@@ -33,8 +33,9 @@ use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion,
 };
 use super::{
-    as_document, before_page_is_back, document_for, document_of_page, is_of_other_world, note_loss, once_loaded,
-    page_loader, page_writer, realm_of_document, restore_css_animations_later,
+    as_document, before_first_layout_of_document_with, before_page_is_back, document_for, document_of_page,
+    is_of_other_world, note_loss, once_loaded, page_loader, page_writer, realm_of_document,
+    restore_css_animations_later,
 };
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
@@ -1259,7 +1260,10 @@ impl NodePart for RememberedSize {
         if inline_size.is_some_and(i32::is_negative) || block_size.is_some_and(i32::is_negative) {
             return Err(Refusal::damaged("an element remembers a size below zero"));
         }
-        page_loader(loader).remembered_sizes.push((node, self.size));
+        before_first_layout_of_document_with(loader, node, Stage::RememberedSizes, move |loader| {
+            dom_snapshot::restore_remembered_size(on_main_thread(loader.vm()), node.cell(), self.size);
+            Ok(())
+        });
         Ok(())
     }
 }
@@ -1301,7 +1305,10 @@ impl NodePart for ContentVisibility {
             dom_snapshot::restore_proximity_to_the_viewport(node, is_close_to_the_viewport);
         }
         if self.is_relevant_to_the_user {
-            page_loader(loader).elements_relevant_to_the_user.push(node);
+            before_first_layout_of_document_with(loader, node, Stage::RelevanceToTheUser, move |loader| {
+                dom_snapshot::restore_relevance_to_the_user(on_main_thread(loader.vm()), node.cell());
+                Ok(())
+            });
         }
         Ok(())
     }

@@ -201,8 +201,10 @@ pub(crate) struct PageLoader<'a> {
     nodes: nodes::NodeLoader,
     /// The event targets that objects own, by the objects.
     event_targets: HashMap<Gc<CellHeader>, CppEventTarget>,
-    /// What can only be done once the nodes are in the document, in the order in which the records asked for it.
-    after_insertion: Vec<AfterInsertion>,
+    /// What can only be done once the nodes are in the document, by stage, in the order in which the records asked for it.
+    steps_of_stages: [Vec<StepsOfStage>; Stage::COUNT],
+    /// None before the first one.
+    stage: Option<Stage>,
     /// The navigations of the frames whose documents another process had. The browser process has to know of them before
     /// it hears that the page is back, and before the entries that the other frames have in the session history.
     frames_that_load_again: Vec<StepsOnceLoaded>,
@@ -210,11 +212,6 @@ pub(crate) struct PageLoader<'a> {
     before_page_is_back: Vec<StepsOnceLoaded>,
     /// What starts something, which nothing does while a page is loaded.
     once_loaded: Vec<StepsOnceLoaded>,
-    /// Layout knows an element by what it gets with its first style, and needs its size for the first layout.
-    remembered_sizes: Vec<(NodeRef, dom_snapshot::SavedRememberedSize)>,
-    elements_relevant_to_the_user: Vec<NodeRef>,
-    /// The style of the elements makes the animations, so they come last.
-    css_animations: Vec<LoadedCssAnimations>,
     pub(crate) fetch: fetch::FetchLoader<'a>,
     web_assembly: web_assembly::LoaderState,
 }
@@ -230,12 +227,14 @@ impl Context for PageLoader<'static> {
 }
 
 type StepsOnceLoaded = Box<dyn FnOnce(&Vm, &DeferGc<'_>)>;
+type StepsWithLoader = Box<dyn FnOnce(&mut Loader<'_>) -> Result<(), Refusal>>;
 
-type AfterInsertion = (
-    Stage,
-    Gc<Realm>,
-    Box<dyn FnOnce(&mut Loader<'_>) -> Result<(), Refusal>>,
-);
+struct StepsOfStage {
+    realm: Gc<Realm>,
+    /// The element that the steps are for, if the stage goes through one document after the other.
+    element: Option<NodeRef>,
+    steps: StepsWithLoader,
+}
 
 thread_local! {
     static DOCUMENT_TO_LOAD_INTO: RefCell<Option<CppDocument>> = const { RefCell::new(None) };
@@ -273,7 +272,8 @@ pub(crate) fn page_loader<'a, 'during>(loader: &'a mut Loader<'during>) -> &'a m
         .expect("a page is being loaded")
 }
 
-/// When something of a page is put back once its nodes are in the document. Each stage may rely on the ones before it.
+/// When something of a page is put back once its nodes are in the document. Each stage may rely on the ones before it, and
+/// its steps may ask for more steps of the same stage or a later one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Stage {
     /// The state of elements, and ranges, which insertions no longer move.
@@ -285,6 +285,17 @@ pub(crate) enum Stage {
     Listeners,
     /// Observers and what the event loop comes back to by itself.
     Observers,
+    /// The sizes that the first layout takes from elements whose contents it leaves out. Layout knows an element by what it
+    /// gets with its first style, which is there by then. See before_first_layout_of_document_with().
+    RememberedSizes,
+    /// Which elements have contents that the first layout does not leave out, though nothing shows them. As above.
+    RelevanceToTheUser,
+    /// The style of the elements made the animations by now, and the first layout their boxes.
+    CssAnimations,
+}
+
+impl Stage {
+    const COUNT: usize = Self::CssAnimations as usize + 1;
 }
 
 /// Runs `steps` in the stage, once the nodes of the page are in its document.
@@ -293,10 +304,46 @@ pub(crate) fn after_insertion(
     stage: Stage,
     steps: impl FnOnce(&mut Loader<'_>) -> Result<(), Refusal> + 'static,
 ) {
+    assert!(!matches!(stage, Stage::RememberedSizes | Stage::RelevanceToTheUser));
+    add_steps_of_stage(loader, stage, None, Box::new(steps));
+}
+
+/// Runs `steps`, which are for `element`, in the stage before the document of the element is laid out for the first time.
+/// All documents around it have a layout by then, from which it has its size.
+fn before_first_layout_of_document_with(
+    loader: &mut Loader<'_>,
+    element: NodeRef,
+    stage: Stage,
+    steps: impl FnOnce(&mut Loader<'_>) -> Result<(), Refusal> + 'static,
+) {
+    assert!(matches!(stage, Stage::RememberedSizes | Stage::RelevanceToTheUser));
+    add_steps_of_stage(loader, stage, Some(element), Box::new(steps));
+}
+
+fn add_steps_of_stage(loader: &mut Loader<'_>, stage: Stage, element: Option<NodeRef>, steps: StepsWithLoader) {
     let realm = loader.realm();
-    page_loader(loader)
-        .after_insertion
-        .push((stage, realm, Box::new(steps)));
+    let loader = page_loader(loader);
+    assert!(loader.stage.is_none_or(|current| stage >= current), "the stage is over");
+    loader.steps_of_stages[stage as usize].push(StepsOfStage { realm, element, steps });
+}
+
+fn run_stage(loader: &mut Loader<'_>, stage: Stage) -> Result<(), Refusal> {
+    page_loader(loader).stage = Some(stage);
+    loop {
+        let steps = core::mem::take(&mut page_loader(loader).steps_of_stages[stage as usize]);
+        if steps.is_empty() {
+            return Ok(());
+        }
+        run_steps_of_stage(loader, steps)?;
+    }
+}
+
+fn run_steps_of_stage(loader: &mut Loader<'_>, steps: Vec<StepsOfStage>) -> Result<(), Refusal> {
+    for StepsOfStage { realm, steps, .. } in steps {
+        loader.set_realm(realm);
+        steps(loader)?;
+    }
+    Ok(())
 }
 
 /// Runs `steps` once the page is loaded, but before the browser process hears of it, which only believes some things of a
@@ -859,13 +906,11 @@ static EMBEDDER: Embedder = Embedder {
             }],
             nodes: nodes::NodeLoader::default(),
             event_targets: HashMap::new(),
-            after_insertion: Vec::new(),
+            steps_of_stages: [const { Vec::new() }; Stage::COUNT],
+            stage: None,
             frames_that_load_again: Vec::new(),
             before_page_is_back: Vec::new(),
             once_loaded: Vec::new(),
-            remembered_sizes: Vec::new(),
-            elements_relevant_to_the_user: Vec::new(),
-            css_animations: Vec::new(),
             fetch: fetch::FetchLoader::new(defer_gc),
             web_assembly: web_assembly::LoaderState::default(),
         };
@@ -885,74 +930,58 @@ fn finish_loading(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         return Err(Refusal::damaged("an event target belongs to an object that has none"));
     }
     nodes::insert_all(loader)?;
-    // NB: Such steps may ask for more steps.
-    loop {
-        let mut steps = core::mem::take(&mut page_loader(loader).after_insertion);
-        if steps.is_empty() {
-            break;
-        }
-        steps.sort_by_key(|(stage, _, _)| *stage);
-        for (_, realm, step) in steps {
-            loader.set_realm(realm);
-            step(loader)?;
-        }
+    for stage in [
+        Stage::Elements,
+        Stage::StyleSheets,
+        Stage::Interaction,
+        Stage::Listeners,
+        Stage::Observers,
+    ] {
+        run_stage(loader, stage)?;
     }
-    // NB: The style of the elements makes their CSS animations. It is computed here, so that no element enters the page
-    //     a second time. A frame has its size from the document around it.
     let documents: Vec<_> = page_loader(loader)
         .windows
         .iter()
         .filter(|window| !window.is_of_other_world)
         .filter_map(|window| window.document.clone())
         .collect();
-    let remembered_sizes = core::mem::take(&mut page_loader(loader).remembered_sizes);
-    let elements_relevant_to_the_user = core::mem::take(&mut page_loader(loader).elements_relevant_to_the_user);
-    let cx = on_main_thread(loader.vm());
-    for document in &documents {
-        let is_of_document = |element: &NodeRef| core::ptr::eq(element.document().cell(), document.cell());
-        let mut sizes = remembered_sizes
-            .iter()
-            .filter(|(element, _)| is_of_document(element))
-            .peekable();
-        let mut relevant = elements_relevant_to_the_user
-            .iter()
-            .filter(|element| is_of_document(element))
-            .peekable();
-        if sizes.peek().is_some() || relevant.peek().is_some() {
+    lay_out_for_the_first_time(loader, &documents)?;
+    let has_css_animations = !page_loader(loader).steps_of_stages[Stage::CssAnimations as usize].is_empty();
+    run_stage(loader, Stage::CssAnimations)?;
+    if has_css_animations {
+        for document in &documents {
+            finish_restoring_css_animations(on_main_thread(loader.vm()), document.cell());
+        }
+    }
+    Ok(())
+}
+
+/// Computes the style of the elements, which makes their CSS animations, and lays the documents out. It is done here, so
+/// that no element enters the page a second time. A frame has its size from the document around it.
+fn lay_out_for_the_first_time(loader: &mut Loader<'_>, documents: &[CppDocument]) -> Result<(), Refusal> {
+    // NB: The steps are for one document after the other, so none of them may ask for more of these.
+    page_loader(loader).stage = Some(Stage::CssAnimations);
+    let mut take_steps = |stage: Stage| core::mem::take(&mut page_loader(loader).steps_of_stages[stage as usize]);
+    let mut steps: Vec<_> = [Stage::RememberedSizes, Stage::RelevanceToTheUser]
+        .into_iter()
+        .flat_map(&mut take_steps)
+        .collect();
+    for document in documents {
+        let of_document;
+        (of_document, steps) = steps.into_iter().partition(|steps| {
+            let element = steps.element.expect("the steps are for an element");
+            core::ptr::eq(element.document().cell(), document.cell())
+        });
+        if !of_document.is_empty() {
             // SAFETY: The document is live.
             unsafe { web_page_snapshot_update_style(document.as_ptr()) };
         }
-        for (element, size) in sizes {
-            dom_snapshot::restore_remembered_size(cx, element.cell(), *size);
-        }
-        for element in relevant {
-            dom_snapshot::restore_relevance_to_the_user(cx, element.cell());
-        }
+        run_steps_of_stage(loader, of_document)?;
         // SAFETY: The document is live.
         unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
     }
-    for document in &documents {
-        sample_scroll_driven_animations(cx, document.cell());
-    }
-    let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
-    if !css_animations.is_empty() {
-        for LoadedCssAnimations {
-            element,
-            place_in_tree_of_user_agent,
-            saved,
-        } in css_animations
-        {
-            let element = match place_in_tree_of_user_agent {
-                Some(place) => place.find(loader.vm(), element),
-                None => Some(element),
-            };
-            if let Some(element) = element {
-                restore_css_animations(cx, element.cell(), saved);
-            }
-        }
-        for document in &documents {
-            finish_restoring_css_animations(cx, document.cell());
-        }
+    for document in documents {
+        sample_scroll_driven_animations(on_main_thread(loader.vm()), document.cell());
     }
     Ok(())
 }
@@ -1307,22 +1336,21 @@ fn list_of(refusals: &[Refusal]) -> String {
     refusals.iter().map(|refusal| format!("{refusal}\n")).collect()
 }
 
-/// The CSS animations of an element, or of one that the user agent made for it.
-struct LoadedCssAnimations {
-    element: NodeRef,
-    place_in_tree_of_user_agent: Option<parts::PlaceInTreeOfUserAgent>,
-    saved: SavedCssAnimations,
-}
-
+/// Restores the CSS animations of an element, or of one that the user agent makes for it, some only with the first layout.
 fn restore_css_animations_later(
     loader: &mut Loader<'_>,
     element: NodeRef,
     place_in_tree_of_user_agent: Option<parts::PlaceInTreeOfUserAgent>,
     saved: SavedCssAnimations,
 ) {
-    page_loader(loader).css_animations.push(LoadedCssAnimations {
-        element,
-        place_in_tree_of_user_agent,
-        saved,
+    after_insertion(loader, Stage::CssAnimations, move |loader| {
+        let element = match place_in_tree_of_user_agent {
+            Some(place) => place.find(loader.vm(), element),
+            None => Some(element),
+        };
+        if let Some(element) = element {
+            restore_css_animations(on_main_thread(loader.vm()), element.cell(), saved);
+        }
+        Ok(())
     });
 }
