@@ -938,14 +938,6 @@ impl Generator<'_> {
         stream.first_body_label = Some(stream.labels.len());
     }
 
-    /// See COMPILES_DIFFERENTLY.
-    pub(super) fn shift_stream_temporaries(&mut self) {
-        let stream = &mut self.context.stream;
-        stream.first_temporary += 1;
-        stream.next_temporary += 1;
-        stream.temporary_count += 1;
-    }
-
     /// The registers that the code before the temporaries uses stay out of the way of the temporaries.
     pub(super) fn begin_stream_temporaries(&mut self) {
         let first_temporary = Register::RESERVED_COUNT;
