@@ -157,6 +157,8 @@ public:
         m_on_close_decision = {};
     }
     bool has_pending_close_request() const;
+    // Whether the page may ask the user to stay, also if it is still in a file.
+    bool may_ask_before_it_closes() const;
     void request_window_close_preflight(Function<void(bool)> on_complete);
     bool is_window_close_preflight_current() const;
     void cancel_window_close_preflight();

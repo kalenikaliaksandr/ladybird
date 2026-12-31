@@ -31,6 +31,7 @@
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/PageHost.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
@@ -409,8 +410,13 @@ bool hub_view_needs_beforeunload_check(View const* view)
 void hub_view_close_preflight_state(View* view, void* reply)
 {
     if (!view)
-        return respond(reply, false, Vector<Web::HTML::CrossProcessId> {});
-    return respond(reply, view->needs_beforeunload_check(), view->traversable().active_document_ids());
+        return respond(reply, false, false, false, Vector<Web::HTML::CrossProcessId> {});
+    return respond(reply, view->needs_beforeunload_check(), view->page_keeper().has_to_ask_page_that_is_away(), view->page_keeper().has_to_have_page_back_before_it_closes(), view->traversable().active_document_ids());
+}
+
+bool hub_session_tab_needs_beforeunload_check(i64 session_tab_id)
+{
+    return WebView::PageKeeper::page_of_earlier_run_has_to_be_asked(session_tab_id);
 }
 
 bool hub_view_confirm_extension_close(View* view)
@@ -575,6 +581,14 @@ void hub_view_request_selected_text(View* view, PendingReply* reply)
 void hub_view_request_close_preflight(View* view, PendingReply* reply)
 {
     view->request_close_preflight(Answer { reply });
+}
+
+void hub_view_bring_back_page_that_has_to_be_asked(View* view, PendingReply* reply)
+{
+    using WhetherToClose = WebView::PageKeeper::AnswerOfPageThatWasAway;
+    view->page_keeper().ask_page_that_is_away_whether_to_close([reply = Answer { reply }](WhetherToClose answer) mutable {
+        reply(answer == WhetherToClose::AskItNow ? Optional<bool> {} : answer == WhetherToClose::Closes);
+    });
 }
 
 void hub_view_request_page_dumps(View* view, PendingReply* reply)

@@ -96,7 +96,7 @@ bool web_page_snapshot_write_file(void* body, PageFileABI const&, void* context,
 void web_page_snapshot_free_body(void* body);
 void web_page_snapshot_response(DOM::Document&, void* context, AppendToReport);
 void web_page_snapshot_list_kinds(FlatPtr file, u8 const* key, void* context, AppendToReport);
-LoadOutcome web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, OutsidePortABI const* ports, size_t port_count, void* context, AppendToReport, void (*on_loaded)(void* context));
+LoadOutcome web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, OutsidePortABI const* ports, size_t port_count, bool goes_on_without_what_is_gone, void* context, AppendToReport, void (*on_loaded)(void* context));
 void web_page_snapshot_hand_ports_over(void* context, void (*take)(void* context, OutsidePortABI const&));
 bool web_page_snapshot_let_page_go_on(OutsidePortABI const* ports, size_t port_count);
 void web_page_snapshot_end_page();
@@ -694,7 +694,7 @@ private:
         m_document->page().freeze_documents();
         Context context { *m_document };
         auto outcome = with_rust_ports(move(m_saved_page.outside_ports), [&](auto ports) {
-            return web_page_snapshot_load(*m_document, take_native_handle(m_saved_page.file), m_saved_page.key.data(), ports.data(), ports.size(), &context, [](void* context, u8 const* text, size_t length) { append_to_report(&static_cast<Context*>(context)->report, text, length); }, [](void* context) { static_cast<Context*>(context)->tell(true); });
+            return web_page_snapshot_load(*m_document, take_native_handle(m_saved_page.file), m_saved_page.key.data(), ports.data(), ports.size(), m_saved_page.goes_on_without_what_is_gone, &context, [](void* context, u8 const* text, size_t length) { append_to_report(&static_cast<Context*>(context)->report, text, length); }, [](void* context) { static_cast<Context*>(context)->tell(true); });
         });
         VERIFY(outcome != LoadOutcome::TooEarly);
         if (outcome == LoadOutcome::Refused)

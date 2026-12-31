@@ -819,6 +819,8 @@ public:
     ErrorOr<LexicalPath> dump_gc_graph();
 
     void request_close();
+    void close_without_asking();
+    void run_once_loss_of_process_is_handled(Function<void()>);
     void request_close_preflight(Function<void(bool)> on_complete);
     Function<void()> prepare_for_close_without_prompting();
     void force_close();
@@ -872,6 +874,8 @@ public:
     Function<void()> on_withdraw_date_picker;
     Function<void()> on_withdraw_file_picker;
     Function<void(String const& source, Function<void(bool)> on_complete)> on_request_before_unload;
+    // The same question about a page that can't ask it any more.
+    Function<void(String const& source, Function<void(bool)> on_complete)> on_request_to_leave_lost_page;
     Function<void(URL::Origin const& origin, Utf16String const& message)> on_request_confirm;
     Function<void(URL::Origin const& origin, Utf16String const& message, Utf16String const& default_)> on_request_prompt;
     Function<void(Utf16String const& message)> on_request_set_prompt_text;
@@ -1255,7 +1259,6 @@ protected:
     };
     Optional<CrashState> m_crash_state;
     bool m_is_about_to_hear_of_lost_process { false };
-    void run_once_loss_of_process_is_handled(Function<void()>);
 
     double m_zoom_level { 1.0 };
     // An extension can keep the document's zoom independent of other tabs on its host.

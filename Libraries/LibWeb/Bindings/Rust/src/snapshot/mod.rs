@@ -1145,11 +1145,11 @@ fn forget_realms_to_compare_with(writer: &mut Writer<'_>) {
 
 /// Loads a page into the document, which is empty and has a realm in which no script ran. Nothing of the page or its
 /// workers runs until `on_loaded` returns.
-pub(crate) fn load_page(
+fn load_page(
     vm: &Vm,
     document: &CppDocument,
     file: &[u8],
-    ends_that_lead_out: HashMap<u64, HandedOverPort>,
+    outside: workers::OutsideOfPage,
     on_loaded: impl FnOnce(),
 ) -> Result<(), Vec<Refusal>> {
     snapshot::set_embedder(&EMBEDDER);
@@ -1164,7 +1164,7 @@ pub(crate) fn load_page(
             });
             Ok(state)
         };
-        let state = workers::load_page_with_workers(ends_that_lead_out, load, on_loaded)?;
+        let state = workers::load_page_with_workers(outside, load, on_loaded)?;
         run_steps_once_loaded(vm, realm, state);
         Ok(())
     })

@@ -185,6 +185,9 @@ pub struct PageRecord {
     pub had_user_edits: bool,
     #[snapshot("script may close the tab")]
     pub script_may_close_tab: bool,
+    /// Whether the user would have been asked before the tab closes with what they typed.
+    #[snapshot("asks before it closes")]
+    pub asks_before_it_closes: bool,
     #[snapshot("ports that lead out")]
     pub ports: Vec<StoredPort>,
     /// The names of the shared workers that the page can't come back without.

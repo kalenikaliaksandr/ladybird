@@ -525,6 +525,7 @@ pub unsafe extern "C" fn web_page_snapshot_load(
     key: &[u8; 32],
     ports: *const OutsidePortAbi,
     port_count: usize,
+    goes_on_without_what_is_gone: bool,
     context: *mut c_void,
     append: AppendToReport,
     on_loaded: unsafe extern "C" fn(context: *mut c_void),
@@ -550,9 +551,13 @@ pub unsafe extern "C" fn web_page_snapshot_load(
     };
     // SAFETY: Guaranteed by the caller.
     let (mut file, ends_that_lead_out) = unsafe { (take_file(file), take_outside_ports(ports, port_count)) };
-    let result = read_file(&mut file, key)
-        .map_err(|error| vec![error])
-        .and_then(|body| load_page(vm, &document, &body, ends_that_lead_out, on_loaded));
+    let result = read_file(&mut file, key).map_err(|error| vec![error]).and_then(|body| {
+        let outside = workers::OutsideOfPage {
+            ends_that_lead_out,
+            goes_on_without_what_is_gone,
+        };
+        load_page(vm, &document, &body, outside, on_loaded)
+    });
     if let Err(refusals) = result {
         report_to(context, append, &format!("not loaded: {}", list_of(&refusals)));
         return LoadOutcome::Refused;

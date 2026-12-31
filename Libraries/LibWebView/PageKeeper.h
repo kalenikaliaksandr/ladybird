@@ -109,6 +109,8 @@ public:
 
     // The page may stand still already, and never hear of it.
     void did_lose_shared_worker(StringView why);
+    // Of a page with something that the user typed. It finds them closed.
+    bool page_goes_on_without_its_shared_workers() const;
 
     // The living page is another one than in its file, by more than time.
     void page_went_on(StringView why);
@@ -186,7 +188,32 @@ public:
     bool runs_what_waited() const { return m_runs_what_waited; }
     // At once, unless the page is on its way back. It may turn out not to come.
     void run_once_page_is_back(Function<void()>);
+    // The same, but it hears whether the page came, which is not so either if nothing brings it back.
+    void run_once_page_is_back_or_lost(Function<void(PageIsBack)>);
     void did_stop_awaiting_page();
+
+    // Whether a page that is away, or on its way back, has something that the user typed and asks before that goes. Nobody
+    // asks if the browser quits and the next run has the page.
+    bool has_to_ask_page_that_is_away() const;
+    // Also for a page that has nothing to ask, but would miss what the user did before they closed its tab.
+    bool has_to_have_page_back_before_it_closes() const { return has_to_ask_page_that_is_away() || keeps_input_that_acts(); }
+    // Whether the page is in its file alone, and not on its way back.
+    static bool is_away_in_a_tab(SavedPage const&);
+    static bool page_is_in_its_file_alone(WebContentPage const&);
+    static bool page_of_earlier_run_has_to_be_asked(i64 session_tab_id);
+    // Only the page can tell whether something of the user's is lost with it.
+    void bring_back_page_that_has_to_be_asked(Function<void(PageIsBack)> on_done);
+    enum class AnswerOfPageThatWasAway : u8 {
+        // It is there, and has yet to be asked.
+        AskItNow,
+        // It did not come back, and the browser asked the user instead.
+        Closes,
+        Stays,
+    };
+    void ask_page_that_is_away_whether_to_close(Function<void(AnswerOfPageThatWasAway)> on_answer);
+
+    // Whether somebody else than the user's input waits for the page.
+    bool has_steps_that_wait_for_page() const;
 
     // Whether the tab shows the document of a page that is on its way back.
     bool shows_returning_page() const;
@@ -243,7 +270,7 @@ private:
     struct InputBesideEvents {
         Function<void()> hand_to_page;
     };
-    using ThingThatWaits = Variant<Function<void()>, Web::InputEvent, InputBesideEvents>;
+    using ThingThatWaits = Variant<Function<void(PageIsBack)>, Web::InputEvent, InputBesideEvents>;
     void append_what_waits(ThingThatWaits);
     void let_go_of_what_waits(PageIsBack);
     enum class PageHadTimeForInput : bool {
@@ -255,6 +282,7 @@ private:
     bool page_may_be_stored() const;
     // These return false if the page had to go since its ports are lost.
     bool park_ports_of_frozen_page(Vector<Web::OutsidePort>);
+    void too_much_waits_for_page();
     bool tell_frozen_page_to_go_on();
     static PageKeeper* keeper_of(SavedPage const&);
     static SavedPageStore* store_if_any();

@@ -99,6 +99,8 @@ APPLICATION_METHODS = {
     "destroy_view",
     "session_tabs_of_last_run",
     "session_tab_did_close",
+    "browser_is_about_to_quit",
+    "browser_does_not_quit",
 }
 
 DOWNLOAD_METHODS = {
@@ -130,6 +132,7 @@ CUSTOM_VIEW_CALLS = {
     "request_selected_text",
     "request_page_dumps",
     "request_close_preflight",
+    "bring_back_page_that_has_to_be_asked",
     "take_frame_snapshot",
     "load",
     "check_single_word_search",

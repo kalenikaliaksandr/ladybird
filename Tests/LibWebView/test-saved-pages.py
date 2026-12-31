@@ -1560,10 +1560,13 @@ def test_page_whose_worker_would_have_heard_of_others_is_loaded_again(binary):
     }
     dedicated_worker = 'new Worker("/worker.js")'
     shared_worker = 'new SharedWorker("/worker.js").port'
-    for worker, is_another_run in itertools.product((dedicated_worker, shared_worker), (False, True)):
-        for steps, goes_on in steps_of_others.items():
+    for worker, is_another_run, user_typed in itertools.product(
+        (dedicated_worker, shared_worker), (False, True), (False, True)
+    ):
+        for steps, leaves_worker_alone in steps_of_others.items():
+            goes_on = leaves_worker_alone or user_typed
             pages = {
-                "/page": {"more": uses_worker(worker)},
+                "/page": {"more": uses_worker(worker) + (USER_TYPED["more"] if user_typed else "")},
                 "/worker.js": worker_that_answers_after(holds_database_and_channel),
                 "/other": {"more": steps, "types_text": False},
             }
@@ -1583,7 +1586,7 @@ def test_page_whose_worker_would_have_heard_of_others_is_loaded_again(binary):
                 server.run("close", "about:blank")
                 server.run("close", "/other#pushed")
                 after = server.wait_for_report("/page", "shown" if goes_on else "loaded")
-                assert (after["life"] == before["life"]) is goes_on, (worker, is_another_run, steps)
+                assert (after["life"] == before["life"]) is goes_on, (worker, is_another_run, user_typed, steps)
 
 
 def test_page_whose_worker_has_what_no_file_has_is_not_saved(binary):
@@ -3635,6 +3638,153 @@ HOLDS_WHAT_NO_FILE_HAS = 'window.drop = new DragEvent("drop", { dataTransfer: ne
 
 # What script writes into a field by itself is no input of the user.
 USER_TYPED = {"more": 'internals.sendText(field, "!");'}
+ASKS_BEFORE_IT_CLOSES = 'addEventListener("beforeunload", event => event.preventDefault());'
+
+
+def test_page_with_typed_text_that_asks_before_it_closes_goes_on(binary):
+    types_on = 'document.addEventListener("resume", () => internals.sendText(field, "?"));'
+    page = {"more": USER_TYPED["more"] + ASKS_BEFORE_IT_CLOSES + types_on}
+    with running_browser(binary, "/page", pages={"/page": page}) as (browser, server):
+        text = server.report("/page", "loaded")["text"]
+        for _ in range(3):
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files()) == 1
+            server.run("show", "/page#pushed")
+            text += "?"
+            assert server.report("/page", "shown")["text"] == text
+        assert server.requests_for_pages() == ["/page"]
+
+
+def test_page_with_typed_text_goes_on_whatever_others_do(binary):
+    pages = {
+        "/page": {
+            "more": HOLDS_DATABASE_AND_CHANNEL
+            + USER_TYPED["more"]
+            + """
+                let messages = 0;
+                channel.onmessage = () => ++messages === 20 && tell("heard all");
+                database.onclose = () => tell("the database is closed");
+            """,
+        },
+        "/upgrades-database": opens_database("open_database(2)"),
+        "/makes-database-again": opens_database("""
+            new Promise(resolve => indexedDB.deleteDatabase("database").onsuccess = resolve).then(() => open_database(1))
+        """),
+        "/sends-too-much": {
+            "more": """
+                const channel = new BroadcastChannel("news");
+                for (let i = 0; i < 20; ++i)
+                    channel.postMessage("x".repeat(1024 * 1024));
+                tell("done");
+                return;
+            """,
+            "types_text": False,
+        },
+    }
+    for path, reaction in (
+        ("/upgrades-database", "the database is closed"),
+        # It has the same object stores, so the page goes on with it.
+        ("/makes-database-again", "shown"),
+        ("/sends-too-much", "heard all"),
+    ):
+        for end in (None, Browser.stop, Browser.kill):
+            with running_browser(binary, "/page", pages=pages) as (browser, server):
+                before = unload_for_next_run(browser, server)
+                server.run("open", path)
+                server.wait_for_report(path, "done")
+                if end:
+                    # The browser writes the record again a moment later.
+                    time.sleep(2)
+                    end(browser)
+                    browser.start()
+                server.run("show", "/page#pushed")
+                after = server.wait_for_report("/page", reaction)
+                assert (after["life"], after["text"]) == (before["life"], before["text"]), (path, end, before, after)
+                assert "/page" not in server.requests_for_pages()
+
+
+def test_page_with_typed_text_goes_on_after_a_kill_right_after_others_wrote(binary):
+    hears = 'addEventListener("storage", ({ newValue }) => tell(newValue));'
+    stores = 'localStorage.setItem("key", "stored"); await cookieStore.getAll();'
+    pages = {"/page": {"more": USER_TYPED["more"] + hears}, "/stores": {"more": stores, "types_text": False}}
+    for record_is_written_again in (False, True):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = unload_for_next_run(browser, server)
+            (record_before,) = (record.read_bytes() for record in browser.files("record"))
+            server.run("open", "/stores")
+            server.wait_for_report("/stores", "loaded")
+            while record_is_written_again and [record.read_bytes() for record in browser.files("record")] in (
+                [],
+                [record_before],
+            ):
+                time.sleep(0.1)
+            browser.kill()
+            browser.start()
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "stored" if record_is_written_again else "shown")
+            assert (after["life"], after["text"]) == (before["life"], before["text"]), (record_is_written_again, after)
+
+
+def test_page_with_typed_text_goes_on_without_its_shared_worker(binary):
+    has_worker = (
+        USER_TYPED["more"]
+        + """
+        const worker = new SharedWorker("/worker.js");
+        worker.onerror = () => tell("the worker is gone");
+        await new Promise(resolve => { worker.port.onmessage = resolve; });
+    """
+    )
+    for steps in (
+        "",
+        'await new Promise(resolve => navigator.locks.request("lock", () => new Promise(() => resolve())));',
+    ):
+        contents = f"""
+            onconnect = async ({{ ports: [port] }}) => {{
+                port.onmessage = () => close();
+                {steps}
+                port.postMessage("ready");
+            }};
+        """
+        pages = {
+            "/page": {"more": has_worker},
+            "/worker.js": {"contents": contents, "content_type": "text/javascript"},
+            "/ends-worker": {
+                "more": 'new SharedWorker("/worker.js").port.postMessage("close");',
+                "types_text": False,
+            },
+            "/other": {"more": 'window.worker = new SharedWorker("/worker.js");', "types_text": False},
+        }
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = server.wait_for_report("/page", "loaded")
+            if steps:
+                # A worker that has a lock can't be saved when the browser quits.
+                assert server.run("unload", "/page#pushed") is True
+                server.run("pin", "/page#pushed")
+                browser.wait_for_session("/page#pushed", "pinned")
+                browser.stop()
+                browser.start()
+            else:
+                server.run("open", "/other")
+                server.wait_for_report("/other", "loaded")
+                assert server.run("unload", "/page#pushed") is True
+                server.run("open", "/ends-worker")
+                server.wait_for_report("/ends-worker", "loaded")
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "the worker is gone")
+            assert (after["life"], after["text"]) == (before["life"], before["text"]), (steps, before, after)
+
+
+def test_page_with_typed_text_goes_on_without_the_answer_of_its_service_worker(binary):
+    asks = ASKS_SERVICE_WORKER + USER_TYPED["more"] + ASKS_BEFORE_IT_CLOSES
+    with browser_with_service_worker(binary, asks) as (browser, server, before, answer_may_come):
+        assert server.run("unload", "/page#pushed") is True
+        pin_unloaded_page(browser, server)
+        browser.stop()
+        answer_may_come.set()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "shown")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), (before, after)
 
 
 def test_page_that_cannot_be_saved(binary):
@@ -3644,17 +3794,19 @@ def test_page_that_cannot_be_saved(binary):
             "more": HOLDS_WHAT_NO_FILE_HAS + 'internals.sendText(field, "typed");',
             "types_text": False,
         },
+        "/asks": {"more": HOLDS_WHAT_NO_FILE_HAS + USER_TYPED["more"] + ASKS_BEFORE_IT_CLOSES},
     }
     for path in pages:
         with running_browser(binary, path, pages=pages) as (browser, server):
-            server.report(path, "loaded")
+            before = server.report(path, "loaded")
             server.requests_for_pages()
             # What the user typed keeps the tab loaded, since nothing would bring it back.
             is_unloaded = server.run("unload", f"{path}#pushed")
-            assert is_unloaded is (path != "/typed"), path
+            assert is_unloaded is (path == "/drop"), path
             assert browser.files() == []
             server.run("show", f"{path}#pushed")
-            server.report(path, "loaded" if is_unloaded else "shown")
+            after = server.report(path, "loaded" if is_unloaded else "shown")
+            assert is_unloaded or after["text"] == before["text"], (before, after)
             assert server.requests_for_pages() == ([path] if is_unloaded else []), path
 
 

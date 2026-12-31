@@ -2431,8 +2431,10 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
             page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
                 if (settings.id().to_string() != client_id || partition_of(settings) != service_worker->partition)
                     return IterationDecision::Continue;
-                // NB: A page that is on its way back hears of the message with all else that it missed.
-                target_connection = client.waits_for_saved_page() ? ServiceWorkerClientConnection {} : ServiceWorkerClientConnection { client };
+                // NB: A page that is on its way back hears of the message with all else that it missed, and so does one whose
+                //     process is about to end.
+                auto is_away = client.waits_for_saved_page() || PageKeeper::page_is_in_its_file_alone(page);
+                target_connection = is_away ? ServiceWorkerClientConnection {} : ServiceWorkerClientConnection { client };
                 target_client = settings.id();
                 if (auto navigable = page.navigable_of_hosted_environment(settings.id()); FrameReport::is_on() && navigable.has_value())
                     FrameReport::note_message("service worker"sv, navigable->active_document(), message);

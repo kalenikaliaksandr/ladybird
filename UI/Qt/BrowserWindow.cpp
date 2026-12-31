@@ -1980,7 +1980,7 @@ private:
             if (tab->is_pinned())
                 continue;
 
-            if (!tab->is_loaded() || !tab->view().needs_beforeunload_check()) {
+            if (!tab->may_ask_before_it_closes()) {
                 if (tab == window.current_tab() && operation->m_destination_tab)
                     tab_widget.set_current_tab(operation->m_destination_tab);
                 tab->request_close();
@@ -3295,7 +3295,7 @@ void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_com
             }
 
             // A page only prompts while it's shown, so only tabs whose pages listen for beforeunload are switched to.
-            if (tab->is_loaded() && tab->view().needs_beforeunload_check())
+            if (tab->may_ask_before_it_closes())
                 activate_tab(index);
             tab->request_window_close_preflight([window = QPointer { this }, on_complete = AK::move(on_complete)](bool approved) {
                 if (window)

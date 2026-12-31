@@ -310,6 +310,10 @@ public:
     // The tabs that the last run left, all of which may come back. The saved pages of other tabs go.
     void session_tabs_of_last_run(Vector<i64> session_tab_ids);
     void session_tab_did_close(i64 session_tab_id);
+    // The user is asked whether each page may go, except for those that the next run has.
+    void browser_is_about_to_quit(Vector<i64> const& tabs_of_next_run) { m_tabs_of_next_run = tabs_of_next_run; }
+    void browser_does_not_quit() { m_tabs_of_next_run.clear(); }
+    Optional<Vector<i64>> const& tabs_of_next_run() const { return m_tabs_of_next_run; }
     // Saves the pages of the tabs, by their numbers in the session, for the next run, and gives up on those that take too
     // long. The pages are closed then.
     void leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Function<void()> on_done);
@@ -1135,6 +1139,7 @@ private:
     OwnPtr<TabDiscarder> m_tab_discarder;
     OwnPtr<SavedPageStore> m_saved_page_store;
     Function<void()> m_stop_waiting_for_pages_to_leave;
+    Optional<Vector<i64>> m_tabs_of_next_run;
 
     Web::CSS::PreferredColorScheme m_color_scheme { Web::CSS::PreferredColorScheme::Auto };
     Core::AnonymousBuffer m_browser_system_theme;

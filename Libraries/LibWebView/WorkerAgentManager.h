@@ -163,6 +163,8 @@ public:
     void post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage, CanonicalEnvironmentSettingsObject const& source_settings, IPC::ConnectionBase const& source_connection, IsPrivate);
     // Of the workers in the process of the client, and of those in them.
     Vector<String> storage_keys_that_workers_share_with_others(WebContentClient const&) const;
+    // What a page missed while it was in a file, for those of its dedicated workers that would have heard of it.
+    void send_missed_message_to_dedicated_workers_of(WebContentPage const&, Web::HTML::BroadcastChannelMessage const&);
     void for_each_request_server_site_bindings(Function<IterationDecision(RequestServerSiteBindings&)> const&);
     WebContentClient* host_of_request_server_client(int client_id) const;
     ErrorOr<void> simulate_request_server_connection_loss_for_testing(WebContentClient&, Web::PageId page_id);
@@ -345,6 +347,7 @@ private:
 
     static bool has_no_owner(WorkerAgent const&);
     static PageKeeper* page_keeper_of(Owner const&);
+    void page_that_came_back_lost_its_worker(Owner const&);
     static void forget_pages_that_are_away(WorkerAgent const&, StringView why);
     static void wait_until_state_is_loaded(WorkerAgent&, Owner, Web::HTML::WorkerAgentStartRequest, Web::HTML::SerializedEnvironmentSettingsObject outside_settings);
     // Returns false if the worker is not to be loaded once more.
@@ -354,6 +357,7 @@ private:
     static bool is_same_owner(Owner const&, Owner const& identity);
     static void forget_removed_outside_settings_owner(WorkerAgent&);
 
+    bool waits_with_its_page(WebWorkerClient const&) const;
     void for_each_client_with_inside_settings(Function<IterationDecision(WebWorkerClient&, CanonicalWorkerEnvironmentSettingsObject const&)> const&);
 
     // A worker counts toward the workers of its top-level site until its thread closes its connection as it ends, also

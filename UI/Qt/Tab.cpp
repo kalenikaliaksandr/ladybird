@@ -1489,6 +1489,11 @@ void Tab::request_close(Function<void(Tab&, CloseDecision)> on_decision)
     // A retry can force an unresponsive page closed, but must not bypass a visible prompt or resume the batch.
     if (m_on_close_decision && m_page_dialogs->is_asking_user_to_leave())
         return;
+    if (is_loaded() && m_page_dialogs->is_waiting_for_page_to_ask())
+        return;
+    auto has_page_to_bring_back_and_ask = is_loaded() ? view().close_preflight_state().has_to_ask_page_that_is_away() : may_ask_before_it_closes();
+    if (!is_loaded() && has_page_to_bring_back_and_ask)
+        ensure_loaded(IsShown::No);
     clear_close_decision_callback();
 
     m_window->cancel_window_close_preflight();
@@ -1510,12 +1515,28 @@ void Tab::request_close(Function<void(Tab&, CloseDecision)> on_decision)
                 on_decision(*tab, CloseDecision::Interrupted);
         };
     }
-    if (is_loaded() && !m_page_dialogs->request_close(AK::move(on_preflight)))
+    if (is_loaded() && !m_page_dialogs->request_close(AK::move(on_preflight))) {
         m_on_close_decision = AK::move(on_decision);
-    else if (on_decision)
+        // NB: Only a visible page can ask to stay. The Hub hears of the close first, so that it asks by itself if the page is
+        //     lost on its way back.
+        if (has_page_to_bring_back_and_ask)
+            m_window->activate_tab(tab_index());
+    } else if (on_decision) {
         on_decision(*this, CloseDecision::Approved);
-    else
+    } else {
         m_window->definitely_close_tab(tab_index());
+    }
+}
+
+bool Tab::may_ask_before_it_closes() const
+{
+    if (is_loaded())
+        return view().needs_beforeunload_check();
+    // NB: A browser that quits leaves alone what the user has not opened since it started.
+    if (!m_session_tab_id.has_value() || m_window->is_private() == WebView::IsPrivate::Yes || Application::the().is_quit_in_progress())
+        return false;
+    auto* hub = HubConnection::the_if_connected();
+    return hub && hub->session_tab_needs_beforeunload_check(*m_session_tab_id);
 }
 
 void Tab::request_window_close_preflight(Function<void(bool)> on_complete)

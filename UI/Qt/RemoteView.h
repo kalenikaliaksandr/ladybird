@@ -211,6 +211,8 @@ public:
     void save_screenshot(Gfx::Bitmap const& bitmap) { HubConnection::the().async_view_save_screenshot(view_id(), bitmap.to_shareable_bitmap()); }
     void request_close() { HubConnection::the().async_view_request_close(view_id()); }
     void request_close_preflight(Function<void(bool)> on_complete);
+    // Empty if the page is there and has yet to be asked.
+    void bring_back_page_that_has_to_be_asked(Function<void(Optional<bool> may_close)> on_complete);
     bool needs_beforeunload_check() const;
     auto close_preflight_state() const { return HubConnection::the().view_close_preflight_state(view_id()); }
     bool confirm_extension_close();

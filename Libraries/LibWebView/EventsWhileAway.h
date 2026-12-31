@@ -101,6 +101,8 @@ public:
     static ErrorOr<Event> decode(ReadonlyBytes);
 
     void add(NonnullRefPtr<SharedEvent const>);
+    // For a page that is worth any room, as it has what the user typed.
+    void keep_all() { m_keeps_all = true; }
     bool are_complete() const { return m_are_complete; }
     // The other half of the room is for what happens until the page hears of these.
     bool take_half_of_the_room() const { return m_room.is_half_full(); }
@@ -112,6 +114,7 @@ private:
     Vector<NonnullRefPtr<SharedEvent const>> m_events;
     RoomForWaitingMessages m_room;
     bool m_are_complete { true };
+    bool m_keeps_all { false };
 };
 
 }

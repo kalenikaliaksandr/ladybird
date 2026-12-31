@@ -126,6 +126,20 @@ ParkedPorts::~ParkedPorts()
     all().remove_first_matching([&](auto* other) { return other == this; });
 }
 
+Vector<StoredPort> ParkedPorts::to_store_without_what_no_later_run_has() const
+{
+    Vector<StoredPort> stored_ports;
+    for (auto const& port : m_ports) {
+        StoredPort stored_port { .number = port->number, .link = port->other_end_is_gone || !port->has_everything ? 0 : port->link, .messages = {} };
+        for (auto const& message : port->messages) {
+            if (message.buffer().attachments().is_empty())
+                stored_port.messages.append(MUST(ByteBuffer::copy(message.buffer().data().span())));
+        }
+        stored_ports.append(move(stored_port));
+    }
+    return stored_ports;
+}
+
 ErrorOr<void> ParkedPorts::connect(Port& port, IPC::TransportHandle const& handle)
 {
     port.transport = TRY(handle.create_transport());

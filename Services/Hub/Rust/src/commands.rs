@@ -276,6 +276,17 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
+    fn view_bring_back_page_that_has_to_be_asked(
+        &mut self,
+        message: messages::ViewBringBackPageThatHasToBeAsked,
+        reply: Reply<messages::ViewBringBackPageThatHasToBeAskedResponse>,
+    ) -> Result<(), Misbehavior> {
+        if let Some(view) = self.browser.find(message.view_id) {
+            message.apply(view, reply);
+        }
+        Ok(())
+    }
+
     fn view_take_frame_snapshot(
         &mut self,
         message: messages::ViewTakeFrameSnapshot,
@@ -370,6 +381,13 @@ impl Handler for Rc<Service> {
     ) -> Result<messages::ViewClosePreflightStateResponse, Misbehavior> {
         let view = self.browser.with_traversable(message.view_id);
         Ok(message.apply(view))
+    }
+
+    fn session_tab_needs_beforeunload_check(
+        &mut self,
+        message: messages::SessionTabNeedsBeforeunloadCheck,
+    ) -> Result<messages::SessionTabNeedsBeforeunloadCheckResponse, Misbehavior> {
+        Ok(message.apply())
     }
 
     fn view_confirm_extension_close(
@@ -571,6 +589,8 @@ impl Handler for Rc<Service> {
         closed_tabs_changed => ClosedTabsChanged,
         session_tabs_of_last_run => SessionTabsOfLastRun,
         session_tab_did_close => SessionTabDidClose,
+        browser_is_about_to_quit => BrowserIsAboutToQuit,
+        browser_does_not_quit => BrowserDoesNotQuit,
         extension_keep_session_values => ExtensionKeepSessionValues,
         extension_release_session_values => ExtensionReleaseSessionValues,
         update_settings => UpdateSettings,

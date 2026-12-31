@@ -146,6 +146,9 @@ endpoint HubServer
     // The tabs that the last run left, all of which may come back. The saved pages of other tabs go.
     session_tabs_of_last_run(Vector<i64> session_tab_ids) =|
     session_tab_did_close(i64 session_tab_id) =|
+    // The user is asked whether each page may go. That can take a while, and end the quit.
+    browser_is_about_to_quit(Vector<i64> tabs_of_next_run) =|
+    browser_does_not_quit() =|
     // The browser quits, and these are the tabs that the next run has.
     leave_pages_to_next_run(Vector<i64> session_tab_ids) => async ()
     add_web_ui_page(String host, String title) =|
@@ -177,7 +180,9 @@ endpoint HubServer
     terminate_process(u64 child_id) => (bool terminated)
 
     view_needs_beforeunload_check(u64 view_id) => (bool needs_check)
-    view_close_preflight_state(u64 view_id) => (bool needs_check, Vector<Web::HTML::CrossProcessId> document_ids)
+    view_close_preflight_state(u64 view_id) => (bool needs_check, bool has_to_ask_page_that_is_away, bool has_to_have_page_back_before_it_closes, Vector<Web::HTML::CrossProcessId> document_ids)
+    // The tab is one of the last run, and has no view yet.
+    session_tab_needs_beforeunload_check(i64 session_tab_id) => (bool needs_check)
     view_confirm_extension_close(u64 view_id) => (bool confirmed)
     view_session_history_traversal_items(u64 view_id, i32 direction) => (Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> items)
     view_session_history_snapshot(u64 view_id) => (Optional<WebView::SessionHistorySnapshot> snapshot)
@@ -223,6 +228,8 @@ endpoint HubServer
     view_save_screenshot(u64 view_id, Gfx::ShareableBitmap bitmap) =|
     view_request_selected_text(u64 view_id) => async (ByteString text)
     view_request_close_preflight(u64 view_id) => async (bool may_close)
+    // Empty if the page is there and has yet to be asked. If it is lost, the user is asked without it.
+    view_bring_back_page_that_has_to_be_asked(u64 view_id) => async (Optional<bool> may_close)
     view_request_page_dumps(u64 view_id) => async (String dumps)
     request_platform_features_description() => async (ByteString description)
     view_prepare_for_immediate_close(u64 view_id) =|

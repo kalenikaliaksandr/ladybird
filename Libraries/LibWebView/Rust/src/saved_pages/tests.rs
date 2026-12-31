@@ -149,6 +149,7 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
         had_system_focus: true,
         had_user_edits: true,
         script_may_close_tab: true,
+        asks_before_it_closes: true,
         ports: vec![port()],
         shared_workers: vec![],
     }
@@ -226,9 +227,10 @@ fn keep_worker(directory: &Directory, store: &mut Store, number: u8, owners: &[u
     record
 }
 
-fn keep_page_with_worker(directory: &Directory, store: &mut Store, number: u8, worker: u8) {
+fn keep_page_with_worker(directory: &Directory, store: &mut Store, number: u8, worker: u8, had_user_edits: bool) {
     let mut record = keep(directory, store, number, i64::from(number));
     record.shared_workers = vec![Bytes(name(worker).into_bytes())];
+    record.had_user_edits = had_user_edits;
     write_record(store, number, &record);
 }
 
@@ -236,8 +238,8 @@ fn keep_page_with_worker(directory: &Directory, store: &mut Store, number: u8, w
 fn a_shared_worker_is_kept_for_its_pages() {
     let directory = Directory::new();
     let (mut store, _) = directory.open();
-    keep_page_with_worker(&directory, &mut store, 1, 9);
-    keep_page_with_worker(&directory, &mut store, 2, 9);
+    keep_page_with_worker(&directory, &mut store, 1, 9, false);
+    keep_page_with_worker(&directory, &mut store, 2, 9, false);
     let mut kept = keep_worker(&directory, &mut store, 9, &[1, 2, 3]);
     drop(store);
 
@@ -256,19 +258,22 @@ fn a_shared_worker_is_kept_for_its_pages() {
 }
 
 #[test]
-fn a_page_is_nothing_without_its_shared_worker() {
+fn only_a_page_with_what_the_user_typed_goes_on_without_its_shared_worker() {
     let directory = Directory::new();
     let (mut store, _) = directory.open();
-    keep_page_with_worker(&directory, &mut store, 1, 8);
-    keep_page_with_worker(&directory, &mut store, 2, 9);
+    keep_page_with_worker(&directory, &mut store, 1, 8, false);
+    keep_page_with_worker(&directory, &mut store, 2, 9, false);
+    keep_page_with_worker(&directory, &mut store, 3, 9, true);
     keep_worker(&directory, &mut store, 8, &[1]);
-    keep_worker(&directory, &mut store, 9, &[2]);
+    keep_worker(&directory, &mut store, 9, &[2, 3]);
     store.remove(&name(9));
     drop(store);
     let (_, pages, workers) = directory.open_with_workers();
-    assert_eq!(pages.iter().map(|page| page.record.tab).collect::<Vec<_>>(), [1]);
+    let mut tabs: Vec<_> = pages.iter().map(|page| page.record.tab).collect();
+    tabs.sort_unstable();
+    assert_eq!(tabs, [1, 3]);
     assert_eq!(workers.len(), 1);
-    assert_eq!(directory.files().len(), 4);
+    assert_eq!(directory.files().len(), 6);
 }
 
 #[test]

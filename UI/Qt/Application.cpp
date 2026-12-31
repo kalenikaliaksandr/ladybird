@@ -2178,6 +2178,8 @@ void Application::quit()
 
     for (auto* window : windows_to_quit(m_active_window))
         m_windows_awaiting_quit_preflight.append(&window->widget());
+    if (auto* hub = HubConnection::the_if_connected(); hub && m_hub_saves_pages)
+        hub->async_browser_is_about_to_quit(tabs_whose_pages_the_next_run_has());
     ask_next_window_to_close_for_quit();
 }
 
@@ -2291,16 +2293,23 @@ void Application::load_tab_of_last_run_in_background(SessionTabId session_tab_id
 }
 
 // Has the Hub save the pages of the tabs that the next launch brings back, which it does only if it was started to.
+Vector<SessionTabId> Application::tabs_whose_pages_the_next_run_has()
+{
+    // The next build refuses the files of this one. So the pages close as they do without files, and hear of it.
+    // FIXME: Leave them to the next build as well once it takes them.
+    auto next_run_is_another_build = first_is_one_of(m_restart, Restart::ByUpdater, Restart::ByInstaller) || m_installation_replaced;
+    if (next_run_is_another_build)
+        return {};
+    auto policy = m_restart == Restart::None ? launch_restore_policy() : SessionLaunchPolicy::Everything;
+    return session_store(WebView::IsPrivate::No).tabs_of_next_run(policy);
+}
+
 void Application::leave_pages_to_next_run(Function<void()> on_done)
 {
     auto* hub = HubConnection::the_if_connected();
     if (!hub || !m_hub_saves_pages)
         return on_done();
-    // The next build refuses the files of this one. So the pages close as they do without files, and hear of it.
-    // FIXME: Leave them to the next build as well once it takes them.
-    auto next_run_is_another_build = first_is_one_of(m_restart, Restart::ByUpdater, Restart::ByInstaller) || m_installation_replaced;
-    auto policy = m_restart == Restart::None ? launch_restore_policy() : SessionLaunchPolicy::Everything;
-    auto tabs = next_run_is_another_build ? Vector<i64> {} : session_store(WebView::IsPrivate::No).tabs_of_next_run(policy);
+    auto tabs = tabs_whose_pages_the_next_run_has();
     // NB: A Hub that hangs does not answer, and gives up on a page that hangs after three seconds.
     static constexpr int longest_wait_for_hub_in_milliseconds = 5000;
     m_on_pages_left_to_next_run = AK::move(on_done);
@@ -2320,6 +2329,8 @@ void Application::leave_pages_to_next_run(Function<void()> on_done)
 void Application::cancel_quit()
 {
     m_quit_in_progress = false;
+    if (auto* hub = HubConnection::the_if_connected(); hub && m_hub_saves_pages)
+        hub->async_browser_does_not_quit();
     m_stop_downloads_for_quit = {};
     // Once Sparkle has installed an update, it relaunches Ladybird whenever Ladybird next quits. A canceled quit calls
     // off every other restart. A running installer times out by itself if Ladybird stays open.

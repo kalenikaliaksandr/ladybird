@@ -39,7 +39,7 @@
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
-#include <LibWebView/ExtensionTheme.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Settings.h>
@@ -1745,6 +1745,18 @@ private:
     void start()
     {
         m_view->end_discard_request();
+        if (m_view->page_keeper().has_to_ask_page_that_is_away()) {
+            m_view->page_keeper().ask_page_that_is_away_whether_to_close([self = NonnullRefPtr { *this }](PageKeeper::AnswerOfPageThatWasAway answer) {
+                if (!self->m_view)
+                    return self->answer(true);
+                if (answer == PageKeeper::AnswerOfPageThatWasAway::AskItNow)
+                    return self->start();
+                if (answer == PageKeeper::AnswerOfPageThatWasAway::Closes)
+                    self->m_approved_documents = self->m_view->traversable().active_document_ids();
+                self->answer(answer == PageKeeper::AnswerOfPageThatWasAway::Closes);
+            });
+            return;
+        }
         auto& traversable = m_view->traversable();
         // NB: A tab that shows a dialog, or whose pages are asked whether they may unload by a check that can prompt,
         //     stays open, as the user decides about it already. Only a page that reported a beforeunload handler can

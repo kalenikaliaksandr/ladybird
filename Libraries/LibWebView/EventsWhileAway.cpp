@@ -110,7 +110,10 @@ void EventsWhileAway::add(NonnullRefPtr<SharedEvent const> event)
                 return m_room.add(message.serialized_message.size());
             return m_room.add(message.serialized_message.size() + message.handed_over->size(), message.handed_over->attachment_count());
         });
-    if (has_room)
+    // NB: The page gets all items of an area as it comes back, so that it only misses the events of a reset.
+    if (auto const* changed = event->event.get_pointer<StorageChanged>(); m_keeps_all && changed && changed->change.type == StorageChange::Type::Reset)
+        return;
+    if (has_room || m_keeps_all)
         return m_events.append(move(event));
     m_are_complete = false;
     m_events.clear();

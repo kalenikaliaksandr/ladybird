@@ -1614,6 +1614,15 @@ bool WorkerAgentManager::put_back_worker_whose_process_ended(WorkerAgent& agent)
     return true;
 }
 
+void WorkerAgentManager::page_that_came_back_lost_its_worker(Owner const& owner)
+{
+    auto& keeper = *page_keeper_of(owner);
+    if (keeper.page_goes_on_without_its_shared_workers())
+        notify_worker_death(owner);
+    else
+        keeper.fail_to_return("its shared worker is not loaded"sv);
+}
+
 // The pages that know the worker from before are loaded again, and the others get a worker that starts from the network.
 void WorkerAgentManager::state_of_worker_was_not_loaded(WorkerAgent& agent)
 {
@@ -1639,8 +1648,8 @@ void WorkerAgentManager::state_of_worker_was_not_loaded(WorkerAgent& agent)
         PageKeeper::forget_page_that_is_away(page, "its shared worker is not loaded"sv);
     // NB: A page only waits for a worker that is loaded in its own process, so it can have gone on already.
     for (auto const& owner : pages_that_came_back) {
-        if (auto* keeper = page_keeper_of(owner))
-            keeper->fail_to_return("its shared worker is not loaded"sv);
+        if (page_keeper_of(owner))
+            page_that_came_back_lost_its_worker(owner);
     }
 }
 
@@ -1679,8 +1688,8 @@ void WorkerAgentManager::start_worker_again_for_owners_that_wait(Web::HTML::Work
             client->async_start_worker_thread(started.worker_end.release_value(), Web::HTML::AgentType::SharedWorker, agent_id, {});
         if (started.agent_id != 0)
             continue;
-        if (auto* keeper = came_back ? page_keeper_of(owner) : nullptr)
-            keeper->fail_to_return("its shared worker is not loaded"sv);
+        if (came_back && page_keeper_of(owner))
+            page_that_came_back_lost_its_worker(owner);
         else
             notify_worker_script_load_failure(owner);
     }
@@ -1816,7 +1825,7 @@ void WorkerAgentManager::post_broadcast_channel_message(Web::HTML::PostedBroadca
     }
 
     for_each_client_with_inside_settings([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& inside_settings) {
-        if (&client != &source_connection && client.is_private() == is_private && obtain_a_storage_key_for_non_storage_purposes(inside_settings) == source_storage_key)
+        if (&client != &source_connection && client.is_private() == is_private && !waits_with_its_page(client) && obtain_a_storage_key_for_non_storage_purposes(inside_settings) == source_storage_key)
             client.async_broadcast_channel_message(message);
         return IterationDecision::Continue;
     });
@@ -1830,6 +1839,22 @@ Vector<String> WorkerAgentManager::storage_keys_that_workers_share_with_others(W
             append_storage_key_shared_with_others(storage_keys, *settings);
     }
     return storage_keys;
+}
+
+// NB: Such a worker hears of what is sent meanwhile with all else that its page missed.
+bool WorkerAgentManager::waits_with_its_page(WebWorkerClient const& worker) const
+{
+    auto is_shared_worker = any_of(m_agents, [&](auto const& entry) { return entry.value.client.ptr() == &worker || entry.value.client->has_dedicated_worker(worker); });
+    return !is_shared_worker && worker.host() && worker.host()->waits_for_saved_page();
+}
+
+void WorkerAgentManager::send_missed_message_to_dedicated_workers_of(WebContentPage const& page, Web::HTML::BroadcastChannelMessage const& message)
+{
+    for_each_client_with_inside_settings([&](WebWorkerClient& worker, CanonicalWorkerEnvironmentSettingsObject const& inside_settings) {
+        if (page.has_dedicated_worker(worker) && obtain_a_storage_key_for_non_storage_purposes(inside_settings) == message.storage_key)
+            worker.async_broadcast_channel_message(message);
+        return IterationDecision::Continue;
+    });
 }
 
 void WorkerAgentManager::for_each_request_server_site_bindings(Function<IterationDecision(RequestServerSiteBindings&)> const& callback)

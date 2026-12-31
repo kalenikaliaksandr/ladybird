@@ -8,6 +8,7 @@
 #include <AK/AnyOf.h>
 #include <AK/HashTable.h>
 #include <AK/MemoryStream.h>
+#include <AK/NumericLimits.h>
 #include <AK/Queue.h>
 #include <AK/QuickSort.h>
 #include <LibCore/Environment.h>
@@ -317,6 +318,9 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     page->had_system_focus = traversable.has_system_focus();
     page->had_user_edits = m_view.had_user_edits();
     page->script_may_close_tab = traversable.is_created_by_web_content();
+    if (page->had_user_edits)
+        page->events.keep_all();
+    page->asks_before_it_closes = page->had_user_edits && m_view.needs_beforeunload_check();
     page->session_tab_id = m_view.session_tab_id();
     page->may_outlive_the_run = page_may_be_stored();
 
@@ -620,7 +624,7 @@ void PageKeeper::did_keep_page(bool is_kept)
     m_saved_page = saving.page;
     // NB: The record was made before the page missed anything.
     if (!m_saved_page->events.is_empty())
-        store().outdate_record(*m_saved_page);
+        store().did_change_what_record_has(*m_saved_page);
     m_time_of_last_save = MonotonicTime::now();
     m_return_time.clear();
     m_is_to_return = saving.after_saving == Web::AfterSavingPage::StayFrozen;
@@ -737,7 +741,7 @@ bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_port
     if (outside_ports.is_empty())
         return true;
     auto ports = ParkedPorts::create(move(outside_ports), [this] {
-        forget_page("too much waits for it"sv);
+        too_much_waits_for_page();
     });
     if (ports.is_error()) {
         // NB: The page can't go on without its ports, and nothing else is left to do than to load it again. The end of its
@@ -751,6 +755,12 @@ bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_port
         PageWaker::the().wake(m_view);
     });
     return true;
+}
+
+void PageKeeper::too_much_waits_for_page()
+{
+    if (!m_saved_page || !m_is_to_return || !m_saved_page->had_user_edits)
+        forget_page("too much waits for it"sv);
 }
 
 bool PageKeeper::tell_frozen_page_to_go_on()
@@ -790,8 +800,26 @@ PageKeeper* PageKeeper::keeper_of(SavedPage const& page)
     return keeper;
 }
 
+bool PageKeeper::is_away_in_a_tab(SavedPage const& page)
+{
+    auto const* keeper = keeper_of(page);
+    return keeper && keeper->m_is_to_return && !keeper->m_is_returning;
+}
+
+bool PageKeeper::page_is_in_its_file_alone(WebContentPage const& page)
+{
+    auto const* view = page.view_if_exists();
+    if (!view || &view->page() != &page)
+        return false;
+    auto const& keeper = view->page_keeper();
+    return keeper.m_saved_page && keeper.m_is_to_return && !keeper.m_is_returning;
+}
+
 void PageKeeper::forget_page_that_is_away(SavedPage const& page, StringView why)
 {
+    // NB: It finds its shared worker closed.
+    if (page.had_user_edits)
+        return;
     // NB: No later run may have it either, also if the browser quits already.
     if (auto* keeper = keeper_of(page)) {
         keeper->store().outdate_record(*keeper->m_saved_page);
@@ -834,7 +862,7 @@ void PageKeeper::shared_worker_goes_on(SavedPage const& page)
     auto& store = *Application::the().saved_page_store();
     if (auto saved_page = keeper ? keeper->m_saved_page : store.page_of_earlier_run(page)) {
         saved_page->waits_for_somebody_to_go_away = true;
-        store.outdate_record(*saved_page);
+        store.did_change_what_record_has(*saved_page);
     }
 }
 
@@ -960,6 +988,7 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
                 .url = entry.url,
                 .was_visible = m_saved_page->was_visible,
                 .had_system_focus = m_saved_page->had_system_focus,
+                .goes_on_without_what_is_gone = m_saved_page->had_user_edits,
                 .restricted_frames = m_saved_page->restricted_frames,
                 .outside_ports = move(ports),
             },
@@ -1170,7 +1199,65 @@ void PageKeeper::run_once_page_is_back(Function<void()> steps)
 {
     if (m_runs_what_waited || (!m_is_returning && !keeps_input_that_acts()))
         return steps();
+    append_what_waits(Function<void(PageIsBack)> { [steps = move(steps)](PageIsBack) mutable { steps(); } });
+}
+
+void PageKeeper::run_once_page_is_back_or_lost(Function<void(PageIsBack)> steps)
+{
+    if (!page_is_awaited())
+        return steps(PageIsBack::No);
     append_what_waits(move(steps));
+}
+
+static bool next_run_has_page(SavedPage const& page)
+{
+    auto const& tabs_of_next_run = Application::the().tabs_of_next_run();
+    return page.has_record && tabs_of_next_run.has_value() && Application::the().saved_page_store()->may_outlive_the_run(page) && tabs_of_next_run->contains_slow(*page.session_tab_id);
+}
+
+bool PageKeeper::has_to_ask_page_that_is_away() const
+{
+    // NB: The record of a page that is on its way back is not valid.
+    return m_saved_page && m_is_to_return && !m_is_left_to_next_run && m_saved_page->asks_before_it_closes && (m_is_returning || !next_run_has_page(*m_saved_page));
+}
+
+bool PageKeeper::page_of_earlier_run_has_to_be_asked(i64 session_tab_id)
+{
+    auto const* store = store_if_any();
+    auto page = store ? store->pages_of_earlier_runs().get(session_tab_id) : OptionalNone {};
+    return page.has_value() && (*page)->asks_before_it_closes;
+}
+
+bool PageKeeper::has_steps_that_wait_for_page() const
+{
+    return any_of(m_waits_for_page, [](auto const& thing) { return thing.template has<Function<void(PageIsBack)>>(); });
+}
+
+void PageKeeper::bring_back_page_that_has_to_be_asked(Function<void(PageIsBack)> on_done)
+{
+    m_view.stop_being_awake_in_background();
+    m_view.load_if_deferred();
+    run_once_page_is_back_or_lost(move(on_done));
+}
+
+void PageKeeper::ask_page_that_is_away_whether_to_close(Function<void(AnswerOfPageThatWasAway)> on_answer)
+{
+    if (!has_to_ask_page_that_is_away())
+        return run_once_page_is_back([on_answer = move(on_answer)]() mutable { on_answer(AnswerOfPageThatWasAway::AskItNow); });
+    bring_back_page_that_has_to_be_asked([this, on_answer = move(on_answer)](PageIsBack page_is_back) mutable {
+        if (page_is_back == PageIsBack::Yes)
+            return on_answer(AnswerOfPageThatWasAway::AskItNow);
+        if (!m_view.on_request_to_leave_lost_page)
+            return on_answer(AnswerOfPageThatWasAway::Closes);
+        // NB: The question would go away with the process of the page.
+        m_view.run_once_loss_of_process_is_handled([this, on_answer = move(on_answer)]() mutable {
+            auto const& document = m_view.traversable().active_document();
+            auto source = document.origin().is_opaque() ? MUST(String::formatted("{}://", document.creation_url().scheme())) : document.origin().serialize();
+            m_view.on_request_to_leave_lost_page(source, [on_answer = move(on_answer)](bool closes) mutable {
+                on_answer(closes ? AnswerOfPageThatWasAway::Closes : AnswerOfPageThatWasAway::Stays);
+            });
+        });
+    });
 }
 
 void PageKeeper::did_stop_awaiting_page()
@@ -1207,12 +1294,12 @@ void PageKeeper::run_what_waited(PageHadTimeForInput page_had_time_for_input)
                 run_what_waited(PageHadTimeForInput::Yes);
             });
         }
-        if (!next_thing.has<Function<void()>>())
+        if (!next_thing.has<Function<void(PageIsBack)>>())
             page_had_time_for_input = PageHadTimeForInput::No;
         auto waited = m_waited_for_page.take_first();
         m_runs_what_waited = true;
         waited.thing.visit(
-            [](Function<void()>& steps) { steps(); },
+            [&](Function<void(PageIsBack)>& steps) { steps(waited.page_is_back); },
             [&](Web::InputEvent& event) {
                 if (waited.page_is_back == PageIsBack::Yes)
                     m_view.enqueue_input_event(move(event));
@@ -1245,9 +1332,14 @@ void PageKeeper::fail_to_return(StringView why)
     client->shutdown();
 }
 
+bool PageKeeper::page_goes_on_without_its_shared_workers() const
+{
+    return m_view.had_user_edits();
+}
+
 void PageKeeper::did_lose_shared_worker(StringView why)
 {
-    if (!m_page_is_frozen)
+    if (!m_page_is_frozen || page_goes_on_without_its_shared_workers())
         return;
     if (m_saving.has_value())
         m_saving->has_lost_shared_worker = true;
@@ -1431,11 +1523,12 @@ void PageKeeper::service_worker_ended_at_work()
 {
     if (auto const* store = store_if_any(); !store || !store->is_left_to_next_run())
         return service_worker_has_no_more_to_answer();
-    // NB: It ended because the browser quits. The page would wait for the answer in the next run.
+    // NB: It ended because the browser quits. The page would wait for the answer in the next run, which matters less than what
+    //     the user typed.
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         auto& keeper = view.page_keeper();
         auto forget_in_next_run = [](SavedPage& page) {
-            if (page.may_get_answer_of_service_worker)
+            if (page.may_get_answer_of_service_worker && !page.had_user_edits)
                 page.may_outlive_the_run = false;
         };
         if (keeper.m_saved_page)
@@ -1455,10 +1548,10 @@ void PageKeeper::service_worker_took_over_page(Web::HTML::EnvironmentId const& c
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         auto& keeper = view.page_keeper();
         if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken && is_controlled_from_now_on(keeper.m_saving->page))
-            keeper.store().outdate_record(keeper.m_saving->page);
+            keeper.store().did_change_what_record_has(keeper.m_saving->page);
         if (!keeper.m_saved_page || !is_controlled_from_now_on(*keeper.m_saved_page))
             return IterationDecision::Continue;
-        keeper.store().outdate_record(*keeper.m_saved_page);
+        keeper.store().did_change_what_record_has(*keeper.m_saved_page);
         if (!keeper.m_is_to_return)
             keeper.forget_copy_of_living_page("a service worker took it over since"sv);
         return IterationDecision::Continue;
@@ -1468,7 +1561,7 @@ void PageKeeper::service_worker_took_over_page(Web::HTML::EnvironmentId const& c
         return;
     for (auto const& page : store->pages_of_earlier_runs()) {
         if (is_controlled_from_now_on(*page.value))
-            store->outdate_record(*page.value);
+            store->did_change_what_record_has(*page.value);
     }
 }
 
@@ -1487,10 +1580,10 @@ void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16S
         if (page_goes_on && renderer && view.page().is_open() && renderer->ptr() == &view.page().client())
             return IterationDecision::Continue;
         if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken && had_url(keeper.m_saving->page))
-            keeper.store().outdate_record(keeper.m_saving->page);
+            keeper.store().did_change_what_record_has(keeper.m_saving->page);
         if (!had_url(keeper.m_saved_page))
             return IterationDecision::Continue;
-        keeper.store().outdate_record(*keeper.m_saved_page);
+        keeper.store().did_change_what_record_has(*keeper.m_saved_page);
         if (!keeper.m_is_to_return)
             keeper.forget_copy_of_living_page("a blob URL of it was revoked since"sv);
         return IterationDecision::Continue;
@@ -1500,7 +1593,7 @@ void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16S
         return;
     for (auto const& page : store->pages_of_earlier_runs()) {
         if (had_url(page.value))
-            store->outdate_record(*page.value);
+            store->did_change_what_record_has(*page.value);
     }
 }
 
@@ -1578,7 +1671,9 @@ void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key
             return IterationDecision::Continue;
         if (keeper.m_saving.has_value() && keeper.m_saving->page->has_open(storage_key, name))
             keeper.m_saving->is_outdated = true;
-        if (keeper.m_saved_page && keeper.m_saved_page->has_open(storage_key, name))
+        // NB: If what the user typed is in the page, it goes on with the other database, or finds the connection closed if that has
+        //     another version or other object stores.
+        if (keeper.m_saved_page && keeper.m_saved_page->has_open(storage_key, name) && !(keeper.m_is_to_return && keeper.m_saved_page->had_user_edits))
             keeper.forget_page("a database that it has open is another one now"sv);
         return IterationDecision::Continue;
     });
@@ -1605,15 +1700,18 @@ void PageKeeper::note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> co
         if (m_saving->snapshot_is_taken && m_saving->page->has_worker_that_hears_of(event->event))
             m_saving->is_outdated = true;
     }
-    if (m_saved_page && m_saved_page->has_worker_that_hears_of(event->event)) {
+    if (!m_saved_page)
+        return;
+    auto worker_hears_of_it = m_saved_page->has_worker_that_hears_of(event->event);
+    if (worker_hears_of_it && !(m_is_to_return && m_saved_page->had_user_edits)) {
         store().outdate_record(*m_saved_page);
         return forget_page("a worker of it would have heard of something"sv);
     }
-    if (!m_saved_page || !m_saved_page->hears_of(event->event))
+    if (!worker_hears_of_it && !m_saved_page->hears_of(event->event))
         return;
     if (!m_is_to_return)
         return forget_copy_of_living_page("it heard of something since"sv);
-    store().outdate_record(*m_saved_page);
+    store().did_change_what_record_has(*m_saved_page);
     m_saved_page->events.add(event);
     if (!m_saved_page->events.are_complete())
         return forget_page("too much happened while it was away"sv);
@@ -1640,14 +1738,17 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
             [&](EventsWhileAway::BroadcastMessagePosted const& posted) {
                 IPC::MessageDataType serialized_message;
                 serialized_message.append(posted.serialized_message.data(), posted.serialized_message.size());
-                client.will_send_event();
-                client.async_broadcast_channel_message(Web::HTML::BroadcastChannelMessage {
+                Web::HTML::BroadcastChannelMessage message {
                     .storage_key = posted.storage_key,
                     .channel_name = posted.channel_name,
                     .source_origin = posted.source_origin,
                     .serialized_message = Web::HTML::IPCSerializationRecord { move(serialized_message) },
                     .shared_store_lifeline = {},
-                });
+                };
+                client.will_send_event();
+                client.async_broadcast_channel_message(message);
+                if (m_saved_page->has_worker_that_hears_of(shared_event->event))
+                    WorkerAgentManager::the().send_missed_message_to_dedicated_workers_of(page, message);
             },
             [&](EventsWhileAway::ServiceWorkerMessagePosted const& posted) {
                 IPC::MessageDataType serialized_message;
@@ -1707,9 +1808,11 @@ void PageKeeper::find_page_of_earlier_run()
     if (!m_ports)
         return;
     if (m_ports->have_too_much())
-        return forget_page("too much waits for it"sv);
+        too_much_waits_for_page();
+    if (!m_ports)
+        return;
     m_ports->set_on_too_much([this] {
-        forget_page("too much waits for it"sv);
+        too_much_waits_for_page();
     });
     m_ports->set_on_half_full([this] {
         PageWaker::the().wake(m_view);
@@ -1760,7 +1863,9 @@ ErrorOr<void> PageKeeper::check_file_of_page_that_wakes()
 void PageKeeper::could_not_wake_page(StringView why)
 {
     m_could_not_be_woken = true;
-    if (m_saved_page)
+    if (m_saved_page && m_saved_page->had_user_edits)
+        dbgln("The page {} stays in its file: {}", page_for_log(), why);
+    else if (m_saved_page)
         forget_page(why);
     dbgln("The page {} is not saved: CouldNotBeWoken", page_for_log());
 }

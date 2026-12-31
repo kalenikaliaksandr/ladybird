@@ -85,6 +85,7 @@ struct Web::SavedPageToLoad {
     URL::URL url;
     bool was_visible;
     bool had_system_focus;
+    bool goes_on_without_what_is_gone;
     Vector<Web::RestrictedFrameToLoad> restricted_frames;
     Vector<Web::OutsidePort> outside_ports;
 }

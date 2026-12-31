@@ -15,6 +15,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
+#include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibIPC/Connection.h>
@@ -25,6 +26,7 @@
 #include <LibWebView/BuildInformation.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/IndexedDBRegistry.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageWaker.h>
 #include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
@@ -34,6 +36,9 @@
 namespace WebView {
 
 using Web::Fetch::Infrastructure::RequestReferrer;
+
+// What happens at once goes into one record.
+static constexpr auto time_to_write_record_again = AK::Duration::from_seconds(1);
 
 Vector<HTTP::Header> SavedPage::headers_to_keep(HTTP::HeaderList const& headers)
 {
@@ -383,6 +388,8 @@ static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 save
     page->open_broadcast_channels = things_of_sites({ record->open_broadcast_channels, record->open_broadcast_channel_count });
     page->open_broadcast_channels_of_workers = things_of_sites({ record->open_broadcast_channels_of_workers, record->open_broadcast_channel_of_workers_count });
     page->open_databases = things_of_sites({ record->open_databases, record->open_database_count });
+    if (record->had_user_edits)
+        page->events.keep_all();
     for (auto const& lent : ReadonlySpan<FFI::FfiMissedEvent> { record->missed_events, record->missed_event_count }) {
         auto event = missed_event(lent);
         if (event.is_error()) {
@@ -395,6 +402,7 @@ static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 save
     page->had_system_focus = record->had_system_focus;
     page->had_user_edits = record->had_user_edits;
     page->script_may_close_tab = record->script_may_close_tab;
+    page->asks_before_it_closes = record->asks_before_it_closes;
     for (auto shared_worker : ReadonlySpan<FFI::FfiBytes> { record->shared_workers, record->shared_worker_count })
         page->shared_workers.append(string_view(shared_worker));
     page->ports_of_earlier_run = ports_from_ffi(record->ports, record->port_count);
@@ -468,7 +476,9 @@ void SavedPageStore::have_ports_tell_of_their_page(SavedPage const& page)
 {
     if (!page.ports_of_earlier_run)
         return;
-    page.ports_of_earlier_run->set_on_too_much([this, tab = *page.session_tab_id] {
+    page.ports_of_earlier_run->set_on_too_much([this, tab = *page.session_tab_id, had_user_edits = page.had_user_edits] {
+        if (had_user_edits)
+            return;
         dbgln("The saved page of a tab of an earlier run is gone: too much waits for it");
         remove_page_of_tab(tab);
     });
@@ -593,14 +603,17 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         if (record.page != page)
             continue;
         // NB: Two threads would write to one file otherwise.
-        outdate_record(page);
+        if (!page->had_user_edits)
+            outdate_record(page);
         if (auto replaced = exchange(record.on_done_again, move(on_done)))
             replaced(false);
         return;
     }
-    page->has_record = false;
-    if (page->goes_once_its_record_is_written || !outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete() || page->may_get_answer_of_service_worker)
+    // NB: The older record of a page with what the user typed stays until the newer one takes its place.
+    page->has_record = page->has_record && page->had_user_edits;
+    if (page->goes_once_its_record_is_written || !outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete() || (page->may_get_answer_of_service_worker && !page->had_user_edits))
         return on_done(false);
+    page->record_lacks_something = false;
     auto headers = headers_to_ffi(page->response_headers);
     auto shared_workers = all_ffi_bytes(page->shared_workers);
     FFIPorts ports { page->ports_for_later_run };
@@ -681,6 +694,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .had_system_focus = page->had_system_focus,
         .had_user_edits = page->had_user_edits,
         .script_may_close_tab = page->script_may_close_tab,
+        .asks_before_it_closes = page->asks_before_it_closes,
         .ports = ports.data(),
         .port_count = ports.size(),
         .shared_workers = shared_workers.data(),
@@ -720,7 +734,9 @@ void SavedPageStore::did_write_record(u64 number, bool is_written)
     if (record.page) {
         auto& page = *record.page;
         page.record_is_being_written = false;
-        page.has_record = is_written;
+        page.has_record = page.has_record || is_written;
+        if (!is_written)
+            page.record_lacks_something = true;
         if (exchange(page.record_is_outdated_once_it_is_written, false))
             outdate_record(page);
         if (page.goes_once_its_record_is_written) {
@@ -762,6 +778,13 @@ void SavedPageStore::write_records_for_next_run(BrowsingSession& session)
 {
     m_event_loop_has_ended = true;
     for (auto& [tab, page] : m_pages_of_earlier_runs) {
+        // NB: The page finds its shared workers closed, if these can't go on in the next run.
+        if (page->had_user_edits && exchange(page->waits_for_somebody_to_go_away, false)) {
+            if (auto const& ports = page->ports_of_earlier_run)
+                page->ports_for_later_run = ports->to_store_without_what_no_later_run_has();
+            page->shared_workers.clear();
+            page->record_lacks_something = true;
+        }
         complete_record(page, session);
         if (!page->has_record)
             remove_page(page);
@@ -775,6 +798,27 @@ void SavedPageStore::outdate_record(SavedPage& page)
     else if (exchange(page.has_record, false) && m_store) {
         FFI::saved_pages_outdate(m_store, ffi_bytes(page.name));
         invalidate_outdated_records();
+    }
+}
+
+void SavedPageStore::did_change_what_record_has(SavedPage& page)
+{
+    if (!page.had_user_edits || !m_store)
+        return outdate_record(page);
+    if (exchange(page.record_lacks_something, true))
+        return;
+    m_pages_whose_records_lack_something.append(page);
+    if (!m_timer_to_write_records)
+        m_timer_to_write_records = Core::Timer::create_single_shot(time_to_write_record_again, [this] { write_records_that_lack_something(); });
+    if (!m_timer_to_write_records->is_active())
+        m_timer_to_write_records->start();
+}
+
+void SavedPageStore::write_records_that_lack_something()
+{
+    for (auto& page : exchange(m_pages_whose_records_lack_something, {})) {
+        if (outlives_the_run(page) && (page_of_earlier_run(page) || PageKeeper::is_away_in_a_tab(page)))
+            complete_record(page, Application::the().default_session());
     }
 }
 
@@ -864,7 +908,7 @@ void SavedPageStore::keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids, 
 {
     m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto const& page) {
         if (session_tab_ids.contains_slow(session_tab_id)) {
-            if (SharedDataState::of(session, page->storage_key) == page->shared_data)
+            if (page->had_user_edits || SharedDataState::of(session, page->storage_key) == page->shared_data)
                 return false;
             dbgln("The saved page {} is gone: its storage was changed after the last run", page->url);
         }
@@ -888,6 +932,8 @@ void SavedPageStore::remove_pages_with_session_cookies()
 void SavedPageStore::note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
     m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
+        if (page->has_worker_that_hears_of(event->event) && page->had_user_edits)
+            return !add_missed_event(session_tab_id, page, event);
         if (page->has_worker_that_hears_of(event->event)) {
             dbgln("A saved page of an earlier run is gone: a worker of it would have heard of something");
             let_go_of_page_of_earlier_run(page);
@@ -910,7 +956,7 @@ void SavedPageStore::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP
 // Returns false if the page can't be told of it any more, and is gone.
 bool SavedPageStore::add_missed_event(i64 session_tab_id, SavedPage& page, NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
-    outdate_record(page);
+    did_change_what_record_has(page);
     page.events.add(event);
     if (page.events.are_complete()) {
         if (page.events.take_half_of_the_room())
@@ -925,7 +971,7 @@ bool SavedPageStore::add_missed_event(i64 session_tab_id, SavedPage& page, Nonnu
 void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database)
 {
     m_pages_of_earlier_runs.remove_all_matching([&](auto, auto const& page) {
-        if (!page->has_open(storage_key, database))
+        if (!page->has_open(storage_key, database) || page->had_user_edits)
             return false;
         dbgln("A saved page of an earlier run is gone: a database that it has open is another one now");
         let_go_of_page_of_earlier_run(page);
@@ -941,11 +987,11 @@ void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session, 
     // NB: A page that asked nothing before it was saved waits for nothing, whoever its service worker works for by now.
     if (page.may_get_answer_of_service_worker) {
         page.may_get_answer_of_service_worker = session.service_worker_registry->clients_may_get_answer(page.storage_key);
-        if (page.may_get_answer_of_service_worker)
+        if (page.may_get_answer_of_service_worker && !page.had_user_edits)
             return outdate_record(page);
     }
     auto shared_data = SharedDataState::of(session, page.storage_key);
-    if (page.has_record && page.events.is_empty() && shared_data == page.shared_data)
+    if (page.has_record && !page.record_lacks_something && page.events.is_empty() && shared_data == page.shared_data)
         return;
     page.shared_data = move(shared_data);
     keep_page(page, [on_kept = move(on_kept)](bool is_kept) {

@@ -26,10 +26,11 @@ use crate::indexed_db::internal::algorithms::{
     KeyPath, close_a_database_connection, create_a_sorted_name_list, is_valid_key_path, queue_a_database_task,
 };
 use crate::indexed_db::internal::database::{Database, DatabaseRef};
-use crate::indexed_db::internal::function::{Function, call_function};
+use crate::indexed_db::internal::function::{Function, call_function, create_function};
 use crate::indexed_db::internal::object_store::{ObjectStore, ObjectStoreRef};
 use crate::indexed_db::remote;
 use crate::snapshot::prelude::*;
+use crate::snapshot::{once_loaded, workers};
 use libwebcommon_rust::indexed_db::backend::Operation as BackendOperation;
 
 /// The enumeration IDBTransactionDurability of IndexedDB/IDBDatabase.idl.
@@ -578,14 +579,18 @@ impl SavedInterface for IDBDatabase {
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
-        let connection = saved
+        let connection = match saved
             .is_open
             .then(|| remote::open_again(loader, &saved.name, saved.version))
-            .transpose()?;
+        {
+            // NB: The connection is one that is about to close, and does so once the page is loaded.
+            Some(Err(_)) if workers::goes_on_without_what_is_gone() => None,
+            connection => connection.transpose()?,
+        };
         let (remote_client, remote_id) = connection.unwrap_or((0, 0));
-        let state = match connection {
-            Some(_) => ConnectionState::Open,
-            None => ConnectionState::Closed,
+        let state = match saved.is_open {
+            true => ConnectionState::Open,
+            false => ConnectionState::Closed,
         };
         Ok(Self {
             event_target: saved.event_target,
@@ -604,9 +609,25 @@ impl SavedInterface for IDBDatabase {
     }
 
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
-        if this.state() == ConnectionState::Open {
-            remote::connected_again(loader.vm(), this);
+        match this.state() {
+            ConnectionState::Open if this.close_pending() => close_once_loaded(loader, this),
+            ConnectionState::Open => remote::connected_again(loader.vm(), this),
+            ConnectionState::Closed => {}
         }
         Ok(())
     }
+}
+
+/// Closes a connection of a page snapshot whose database is gone or has another shape by now, as if the user had removed it.
+pub(super) fn close_once_loaded(loader: &mut Loader<'_>, connection: Ref<IDBDatabase>) {
+    if !connection.close_pending() {
+        remote::close(loader.vm(), connection);
+        connection.set_close_pending(true);
+    }
+    once_loaded(loader, move |vm, _| {
+        let close = create_function(vm, connection, |vm, &connection, ()| {
+            close_a_database_connection(vm, connection, None, true);
+        });
+        queue_a_database_task(vm, connection.realm(), close);
+    });
 }

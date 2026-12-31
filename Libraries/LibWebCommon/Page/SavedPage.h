@@ -131,6 +131,9 @@ struct SavedPageToLoad {
     // What the documents of the page had last heard about the tab.
     bool was_visible { false };
     bool had_system_focus { false };
+    // Whether the page has what the user typed. Its databases and shared workers can be gone by now, and it finds them closed
+    // then instead of being refused.
+    bool goes_on_without_what_is_gone { false };
     Vector<RestrictedFrameToLoad> restricted_frames {};
     Vector<OutsidePort> outside_ports {};
 };

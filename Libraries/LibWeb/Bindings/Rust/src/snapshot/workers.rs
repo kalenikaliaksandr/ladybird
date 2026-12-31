@@ -253,6 +253,14 @@ impl WrittenChannels {
     }
 }
 
+/// What a page that is loaded had to do with others.
+pub(super) struct OutsideOfPage {
+    /// The ends of the channels that lead out of the page, with what came since they were handed over.
+    pub(super) ends_that_lead_out: HashMap<u64, HandedOverPort>,
+    /// Whether the page rather finds its databases and shared workers closed than is refused, if they are gone.
+    pub(super) goes_on_without_what_is_gone: bool,
+}
+
 /// The channels of a page that is loaded, by number.
 struct LoadedChannels {
     /// The end that waits for its port, or None once both have theirs.
@@ -261,14 +269,16 @@ struct LoadedChannels {
     ends_that_lead_out: Mutex<HashMap<u64, HandedOverPort>>,
     /// What stands for the ports outside of a shared worker with a file of its own, until it is certain that it goes on.
     stand_ins_for_outside_ports: Mutex<HashMap<u64, PortChannelEnd>>,
+    goes_on_without_what_is_gone: bool,
 }
 
 impl LoadedChannels {
-    fn new(ends_that_lead_out: HashMap<u64, HandedOverPort>) -> Arc<Self> {
+    fn new(outside: OutsideOfPage) -> Arc<Self> {
         Arc::new(Self {
             inside: Mutex::default(),
-            ends_that_lead_out: Mutex::new(ends_that_lead_out),
+            ends_that_lead_out: Mutex::new(outside.ends_that_lead_out),
             stand_ins_for_outside_ports: Mutex::default(),
+            goes_on_without_what_is_gone: outside.goes_on_without_what_is_gone,
         })
     }
 
@@ -283,6 +293,7 @@ impl LoadedChannels {
             inside: Mutex::new(inside),
             ends_that_lead_out: Mutex::default(),
             stand_ins_for_outside_ports: Mutex::new(stand_ins),
+            goes_on_without_what_is_gone: false,
         })
     }
 
@@ -300,6 +311,10 @@ impl LoadedChannels {
 
     /// Refuses a file that has not both ends of a channel, or not the one that was handed over.
     fn check_ends(&self) -> Result<(), Vec<Refusal>> {
+        if self.goes_on_without_what_is_gone {
+            // NB: The other end was in a shared worker that is not loaded. The port finds its channel closed.
+            lock(&self.inside).retain(|_, end| end.is_none());
+        }
         let has_lone_end = lock(&self.inside).values().any(Option::is_some);
         if has_lone_end || !lock(&self.ends_that_lead_out).is_empty() {
             return Err(vec![Refusal::damaged("a channel has one end")]);
@@ -1073,6 +1088,10 @@ fn join_shared(
         ))
     };
     if id_of_shared_worker(&agent).is_none() {
+        // NB: The SharedWorker gets an error event, as for a worker that ends while the page runs.
+        if goes_on_without_what_is_gone() {
+            return Ok(None);
+        }
         return Err(Refusal::new(
             "a shared worker that did not go on until the page came back",
         ));
@@ -1134,9 +1153,20 @@ pub(crate) fn start_shared(
                 .map_or(core::ptr::null(), |meeting| Arc::into_raw(meeting).cast()),
         ))
     };
-    let id = id_of_shared_worker(&agent)
-        .filter(|id| to_start.id.is_none_or(|started| started == *id))
-        .ok_or_else(|| Refusal::new("a shared worker that cannot go on, as one like it runs already"))?;
+    let id = id_of_shared_worker(&agent).filter(|id| to_start.id.is_none_or(|started| started == *id));
+    let Some(id) = id else {
+        if !goes_on_without_what_is_gone() {
+            return Err(Refusal::new(
+                "a shared worker that cannot go on, as one like it runs already",
+            ));
+        }
+        LOADING.with_borrow_mut(|loading| {
+            if let Some(loading) = loading {
+                loading.shared_workers.insert(number, to_start);
+            }
+        });
+        return Ok(None);
+    };
     to_start.id = Some(id);
     LOADING.with_borrow_mut(|loading| {
         let loading = loading
@@ -1219,14 +1249,23 @@ fn while_workers_load<T>(
     agent
 }
 
-/// Loads the agent of a page, and its workers. The ends of the channels that lead out of the page are as
-/// hand_ports_of_page_over() returned them, with what came since.
+/// Whether the page that is loaded, of which this agent is, rather finds its databases and shared workers closed than is
+/// refused, if they are gone.
+pub(crate) fn goes_on_without_what_is_gone() -> bool {
+    LOADING.with_borrow(|loading| {
+        loading
+            .as_ref()
+            .is_some_and(|loading| loading.channels.goes_on_without_what_is_gone)
+    })
+}
+
+/// Loads the agent of a page, and its workers.
 pub(super) fn load_page_with_workers<T>(
-    ends_that_lead_out: HashMap<u64, HandedOverPort>,
+    outside: OutsideOfPage,
     load: impl FnOnce() -> Result<T, Vec<Refusal>>,
     on_loaded: impl FnOnce(),
 ) -> Result<T, Vec<Refusal>> {
-    let channels = LoadedChannels::new(ends_that_lead_out);
+    let channels = LoadedChannels::new(outside);
     let mut result = Ok(());
     let agent = while_workers_load(channels.clone(), load, |loaded| {
         result = loaded.and_then(|()| channels.check_ends()).map(|()| on_loaded());

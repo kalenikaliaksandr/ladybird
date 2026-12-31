@@ -20,6 +20,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
+#include <LibCore/Forward.h>
 #include <LibHTTP/Header.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/File.h>
@@ -75,6 +76,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool record_is_being_written { false };
     bool record_is_outdated_once_it_is_written { false };
     bool goes_once_its_record_is_written { false };
+    // Whether the page has something to hear that the record does not have, which a later run would only not tell it.
+    bool record_lacks_something { false };
     u64 file_size { 0 };
     UnixDateTime saved_at;
 
@@ -147,9 +150,12 @@ struct SavedPage final : public RefCounted<SavedPage> {
 
     bool was_visible { false };
     bool had_system_focus { false };
+    // What the user typed is nowhere else, so the page is never given up for what others do.
     bool had_user_edits { false };
     // Whether web content created the tab. The page may close it then, however many history entries there are.
     bool script_may_close_tab { false };
+    // Whether the user would have been asked before the tab closes with what they typed.
+    bool asks_before_it_closes { false };
 
     // Whether something goes on that has sent to the page, or still can, so that no later run could go on with it.
     bool waits_for_somebody_to_go_away { false };
@@ -256,6 +262,9 @@ public:
     void write_records_for_next_run(BrowsingSession&);
     // This run knows something of the page that its record does not have, so that no later run may bring it back.
     void outdate_record(SavedPage&);
+    // The same, but a later run rather has a page with what the user typed as it was than not at all. Its record is written
+    // again soon.
+    void did_change_what_record_has(SavedPage&);
     // If the browser ends while a page is on its way back, the page may be why, and no later run tries it again.
     void did_start_to_return(SavedPage const&);
     void did_return(SavedPage const&);
@@ -301,6 +310,7 @@ private:
     void write_record(RecordBeingWritten, FFI::UnwrittenRecord*);
     void did_write_record(u64 number, bool is_written);
     void let_go_of_page_of_earlier_run(SavedPage&);
+    void write_records_that_lack_something();
 
     ByteString m_directory;
     // Null for a temporary store, from which nothing outlives the run.
@@ -318,6 +328,8 @@ private:
     HashMap<u64, RecordBeingWritten> m_records_being_written;
     u64 m_number_of_last_record { 0 };
     Function<void()> m_on_last_record_written;
+    Vector<NonnullRefPtr<SavedPage>> m_pages_whose_records_lack_something;
+    RefPtr<Core::Timer> m_timer_to_write_records;
     bool m_waits_for_disk { true };
     bool m_event_loop_has_ended { false };
     Vector<SharedWorkerOfEarlierRun> m_shared_workers_of_earlier_runs;

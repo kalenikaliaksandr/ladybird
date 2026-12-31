@@ -454,6 +454,16 @@ void RemoteView::request_close_preflight(Function<void(bool)> on_complete)
     }));
 }
 
+void RemoteView::bring_back_page_that_has_to_be_asked(Function<void(Optional<bool> may_close)> on_complete)
+{
+    HubConnection::the().async_view_bring_back_page_that_has_to_be_asked(view_id(), m_replies.track([on_complete = move(on_complete)](IPC::ReplyOr<Optional<bool>> reply) mutable {
+        if (reply.is_error() && reply.error() == IPC::ReplyError::Cancelled)
+            Core::deferred_invoke([on_complete = move(on_complete)] { on_complete(true); });
+        else
+            on_complete(reply.value_or(true));
+    }));
+}
+
 NonnullRefPtr<Core::Promise<String>> RemoteView::request_page_dumps()
 {
     auto promise = Core::Promise<String>::construct();

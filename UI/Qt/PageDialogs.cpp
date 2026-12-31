@@ -713,6 +713,21 @@ void PageDialogs::request_close_preflight(Function<void(bool)> on_complete)
         on_complete(true);
         return;
     }
+    // NB: The page has other documents once it is back.
+    if (state.has_to_have_page_back_before_it_closes()) {
+        m_view.bring_back_page_that_has_to_be_asked([weak_this = QPointer { this }, on_complete = AK::move(on_complete)](Optional<bool> may_close) mutable {
+            if (!weak_this)
+                return on_complete(true);
+            auto was_cancelled = weak_this->m_documents_to_close.is_empty();
+            if (was_cancelled)
+                return on_complete(false);
+            if (!may_close.has_value())
+                return weak_this->request_close_preflight(AK::move(on_complete));
+            weak_this->m_documents_to_close = weak_this->m_view.close_preflight_state().take_document_ids();
+            on_complete(*may_close);
+        });
+        return;
+    }
 
     m_view.request_close_preflight([weak_this = QPointer { this }, on_complete = AK::move(on_complete)](bool approved) {
         // The Hub also answers false when the page goes away. Choosing Stay clears the IDs before the reply arrives.
@@ -723,6 +738,11 @@ void PageDialogs::request_close_preflight(Function<void(bool)> on_complete)
 bool PageDialogs::is_close_preflight_current() const
 {
     return m_documents_to_close == m_view.close_preflight_state().document_ids();
+}
+
+bool PageDialogs::is_waiting_for_page_to_ask() const
+{
+    return m_already_requested_close && m_view.close_preflight_state().has_to_ask_page_that_is_away();
 }
 
 bool PageDialogs::is_asking_user_to_leave() const

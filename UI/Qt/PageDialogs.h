@@ -65,6 +65,8 @@ public:
     bool has_pending_close_request() const { return m_already_requested_close; }
     // Asks the page whether it may close, without closing it.
     void request_close_preflight(Function<void(bool approved)> on_complete);
+    // Whether the user asked to close a page that was unloaded, and it is not back yet to say whether that is fine.
+    bool is_waiting_for_page_to_ask() const;
     bool is_close_preflight_current() const;
     void cancel_close_preflight();
     // Whether the page was asked and leaves it to the user, who has not answered yet.

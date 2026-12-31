@@ -397,6 +397,7 @@ pub struct FfiPageRecord {
     had_system_focus: bool,
     had_user_edits: bool,
     script_may_close_tab: bool,
+    asks_before_it_closes: bool,
     ports: *const FfiStoredPort,
     port_count: usize,
     shared_workers: *const FfiBytes,
@@ -466,6 +467,7 @@ impl FfiPageRecord {
                 had_system_focus: self.had_system_focus,
                 had_user_edits: self.had_user_edits,
                 script_may_close_tab: self.script_may_close_tab,
+                asks_before_it_closes: self.asks_before_it_closes,
                 ports: ports_of(self.ports, self.port_count),
                 shared_workers: all_bytes_of(self.shared_workers, self.shared_worker_count),
             }
@@ -573,6 +575,7 @@ impl FfiPageRecord {
             had_system_focus: record.had_system_focus,
             had_user_edits: record.had_user_edits,
             script_may_close_tab: record.script_may_close_tab,
+            asks_before_it_closes: record.asks_before_it_closes,
             ports: ports.ports.as_ptr(),
             port_count: ports.ports.len(),
             shared_workers: shared_workers.as_ptr(),

@@ -25,7 +25,7 @@ use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, Wrapped};
 use crate::indexed_db::client;
-use crate::indexed_db::idb_database::IDBDatabase;
+use crate::indexed_db::idb_database::{IDBDatabase, close_once_loaded};
 use crate::indexed_db::idb_request::AnyIDBRequest;
 use crate::indexed_db::idb_transaction::{IDBTransaction, TransactionState};
 use crate::indexed_db::internal::algorithms::{
@@ -37,6 +37,7 @@ use crate::indexed_db::internal::index::{Index, IndexRef};
 use crate::indexed_db::internal::object_store::{ObjectStore, ObjectStoreRef};
 use crate::indexed_db::internal::storage::storage;
 use crate::snapshot::prelude::*;
+use crate::snapshot::workers;
 use crate::webidl::dom_exception::AnyDOMException;
 
 pub(crate) struct CellMap<K, V>(HashMap<K, V>);
@@ -947,9 +948,14 @@ pub(crate) fn open_again(loader: &mut Loader<'_>, name: &Utf16String, version: u
         let storage = remote(loader.vm());
         let connections = storage.remote().connections.borrow();
         let connection = connections.get(&(client_id, connection_id)).and_then(GcWeak::get);
+        drop(connections);
         let known = connection.map(|connection| metadata_from_database(loader.vm(), connection.associated_database()));
-        if known != Some(in_order_of_names(metadata)) {
-            return Err(refused(&name, "has other object stores or indexes"));
+        if known == Some(in_order_of_names(metadata)) {
+            return Ok(());
+        }
+        match connection {
+            Some(connection) if workers::goes_on_without_what_is_gone() => close_once_loaded(loader, connection),
+            _ => return Err(refused(&name, "has other object stores or indexes")),
         }
         Ok(())
     });

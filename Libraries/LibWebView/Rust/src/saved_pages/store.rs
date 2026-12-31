@@ -273,8 +273,9 @@ impl Store {
         store.retain(&mut pages, |page| tabs.insert(page.record.tab));
 
         let names: HashSet<_> = workers.iter().map(|worker| worker.name.clone().into_bytes()).collect();
+        // NB: A page with what the user typed goes on without its shared worker.
         store.retain(&mut pages, |page| {
-            page.record.shared_workers.iter().all(|name| names.contains(&name.0))
+            page.record.had_user_edits || page.record.shared_workers.iter().all(|name| names.contains(&name.0))
         });
         let names: HashSet<_> = pages.iter().map(|page| page.name.clone().into_bytes()).collect();
         for worker in &mut workers {

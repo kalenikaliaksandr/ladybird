@@ -5205,7 +5205,214 @@ TEST_CASE(clicks_on_an_unloaded_page_that_comes_back_reach_it)
     EXPECT_EQ(run_test_in_new_process("clicks_on_an_unloaded_page_that_comes_back_reach_it", environment), QProcess::NormalExit);
 }
 
+// Its title has what the user typed into it, and it asks before that goes.
+static constexpr auto page_with_a_draft = R"~~~(
+    <title>Draft</title>
+    <textarea></textarea>
+    <script>
+        const field = document.querySelector("textarea");
+        addEventListener("beforeunload", event => event.preventDefault());
+        field.addEventListener("input", () => document.title = `Draft ${field.value}`);
+        field.focus();
+    </script>
+)~~~"sv;
+
+static void type_into_draft(BrowserWindow& window, Tab& tab)
+{
+    window.activate_tab(window.tab_index(&tab));
+    auto expected_title = tab.title() == "Draft" ? QString { "Draft a" } : tab.title() + "a";
+    press_key_in_page(tab);
+    EXPECT(QTest::qWaitFor([&] { return tab.title() == expected_title && tab.view().needs_beforeunload_check(); }));
+}
+
+static void open_draft(BrowserWindow& window, Tab& tab, URL::URL const& url)
+{
+    window.activate_tab(window.tab_index(&tab));
+    tab.view().load(url);
+    VERIFY(QTest::qWaitFor([&] { return tab.title() == "Draft" && !tab.view().is_loading(); }));
+    type_into_draft(window, tab);
+}
+
+static void unload_draft(BrowserWindow& window, Tab& tab)
+{
+    // The last tab is a blank one.
+    window.activate_tab(window.tab_count() - 1);
+    // The system can still have to answer what it would write next, and a page that waits for that is not unloaded.
+    for (int tries = 0; tries < 5 && !tab.is_unloaded(); ++tries) {
+        window.unload_tab(tab);
+        (void)QTest::qWaitFor([&] { return tab.is_unloaded(); }, 1000);
+    }
+    VERIFY(tab.is_unloaded());
+}
+
+static void close_tabs_with_unloaded_drafts()
+{
+    size_t loads = 0;
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/"sv)
+            ++loads;
+        return Test::PageResponse { .body = page_with_a_draft };
+    } };
+    auto url = server.url("127.0.0.1"sv, "/"sv);
+    QPointer window = &new_window_with_blank_tabs(3);
+    QPointer tab = window->current_tab();
+    open_draft(*window, *tab, url);
+    QPointer prompt = &dialog_of_page(*tab);
+
+    // The user closes the tab, and its window, and goes to another page, but stays each time.
+    Array<Function<void()>, 5> const ways_to_leave {
+        [&] { tab->request_close(); },
+        // The page is still on its way back when the user asks again.
+        [&] { tab->request_close(); tab->request_close(); },
+        [&] { window->activate_tab(window->tab_index(tab)); tab->request_close(); },
+        [&] { window->close(); },
+        [&] { window->activate_tab(window->tab_index(tab)); tab->view().load(server.url("127.0.0.1"sv, "/other"sv)); },
+    };
+    for (auto const& leave : ways_to_leave) {
+        unload_draft(*window, *tab);
+        leave();
+        wait_for_close_prompt(prompt);
+        VERIFY(tab && window->isVisible());
+        prompt->dismiss();
+        type_into_draft(*window, *tab);
+    }
+    EXPECT(tab->title() == "Draft aaaaaa");
+    EXPECT_EQ(loads, 1u);
+
+    unload_draft(*window, *tab);
+    tab->request_close();
+    wait_for_close_prompt(prompt);
+    prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !tab; }));
+
+    // The browser asks by itself if the page is lost.
+    tab = window->current_tab();
+    open_draft(*window, *tab, url);
+    prompt = &dialog_of_page(*tab);
+    auto damage_file_of_page = [] {
+        QDirIterator files { qEnvironmentVariable("LADYBIRD_TEST_PROFILE"), { "*.page" }, QDir::Files, QDirIterator::Subdirectories };
+        VERIFY(files.hasNext());
+        QFile file { files.next() };
+        VERIFY(file.resize(file.size() / 2));
+    };
+    unload_draft(*window, *tab);
+    damage_file_of_page();
+    tab->request_close();
+    wait_for_close_prompt(prompt);
+    prompt->dismiss();
+    EXPECT(QTest::qWaitFor([&] { return tab->title() == "Draft" && !tab->view().is_loading(); }));
+    EXPECT_EQ(loads, 3u);
+    type_into_draft(*window, *tab);
+    unload_draft(*window, *tab);
+    damage_file_of_page();
+    tab->request_close();
+    wait_for_close_prompt(prompt);
+    prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !tab; }));
+
+    // A page without anything that the user typed is not shown first, and its tab is gone at once.
+    window->create_new_tab(Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    window->create_new_tab(Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    tab = window->current_tab();
+    tab->view().load(url);
+    VERIFY(QTest::qWaitFor([&] { return tab->title() == "Draft" && !tab->view().is_loading(); }));
+    unload_draft(*window, *tab);
+    QPointer shown_tab = window->current_tab();
+    tab->request_close();
+    EXPECT(QTest::qWaitFor([&] { return !tab; }));
+    EXPECT(window->current_tab() == shown_tab);
+    EXPECT_EQ(window->tab_count(), 2);
+
+    tab = window->tab_at(0);
+    open_draft(*window, *tab, url);
+    prompt = &dialog_of_page(*tab);
+    unload_draft(*window, *tab);
+    window->close();
+    wait_for_close_prompt(prompt);
+    prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+}
+
+TEST_CASE(unloaded_page_with_typed_text_is_asked_before_it_closes)
+{
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
+        close_tabs_with_unloaded_drafts();
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    EXPECT_EQ(run_test_in_new_process("unloaded_page_with_typed_text_is_asked_before_it_closes", environment), QProcess::NormalExit);
+}
+
 #if !defined(AK_OS_WINDOWS)
+static void click_and_close_while_a_page_comes_back()
+{
+    Atomic<u32> clicks { 0 };
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/clicked"sv)
+            ++clicks;
+        return Test::PageResponse {
+            .body = R"~~~(
+                <title>Loaded</title>
+                <script>
+                    // A page of some size is long enough on its way to be stopped there.
+                    const many = Array.from({ length: 2000000 }, (_, index) => ({ index }));
+                    addEventListener("click", () => {
+                        const request = new XMLHttpRequest();
+                        request.open("GET", "/clicked", false);
+                        request.send();
+                    });
+                </script>
+            )~~~"sv,
+        };
+    } };
+    for (auto closes_window : { false, true }) {
+        auto clicks_before = clicks.load();
+        QPointer window = &new_window_with_blank_tabs(2);
+        QPointer tab = window->current_tab();
+        tab->view().load(server.url("127.0.0.1"sv, "/"sv));
+        VERIFY(QTest::qWaitFor([&] { return tab->title().startsWith("Loaded") && !tab->view().is_loading(); }));
+        auto process_of_unloaded_page = tab->view().web_content_pid();
+        window->activate_tab(window->tab_index(tab) == 0 ? 1 : 0);
+        window->unload_tab(*tab);
+        VERIFY(QTest::qWaitFor([&] { return tab->is_unloaded(); }));
+        window->activate_tab(window->tab_index(tab));
+        // The new process says so of the empty document that it has first.
+        VERIFY(QTest::qWaitFor([&] {
+            auto process = tab->view().web_content_pid();
+            return process > 0 && process != process_of_unloaded_page && !tab->view().needs_beforeunload_check();
+        }));
+        auto process = tab->view().web_content_pid();
+        VERIFY(kill(process, SIGSTOP) == 0);
+        send_mouse_event(tab->view(), QEvent::MouseButtonPress, Qt::LeftButton);
+        send_mouse_event(tab->view(), QEvent::MouseButtonRelease, Qt::NoButton);
+        if (closes_window)
+            window->close();
+        else
+            tab->request_close();
+        QTest::qWait(300);
+        EXPECT(window && tab);
+        (void)kill(process, SIGCONT);
+        EXPECT(QTest::qWaitFor([&] { return !tab && (!closes_window || !window); }));
+        EXPECT_EQ(clicks.load(), clicks_before + 1);
+        if (window)
+            window->close();
+    }
+}
+
+TEST_CASE(page_on_its_way_back_hears_of_a_click_before_its_tab_or_window_closes)
+{
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
+        click_and_close_while_a_page_comes_back();
+        return;
+    }
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    EXPECT_EQ(run_test_in_new_process("page_on_its_way_back_hears_of_a_click_before_its_tab_or_window_closes", environment), QProcess::NormalExit);
+}
+
 static void use_a_tab_whose_page_is_slow_to_come_back()
 {
     Test::PageServer server { [](StringView) {
@@ -5314,9 +5521,11 @@ static void use_a_tab_whose_page_is_slow_to_come_back()
     click();
     auto window_may_close = false;
     window.request_close_preflight([&](bool is_approved) { window_may_close = is_approved; });
+    QTest::qWait(500);
+    EXPECT(!window_may_close);
+    VERIFY(kill(process, SIGCONT) == 0);
     EXPECT(QTest::qWaitFor([&] { return window_may_close; }));
     window.cancel_window_close_preflight();
-    VERIFY(kill(process, SIGCONT) == 0);
 
     load_page("closing-the-tab"sv);
     process = come_back_with_a_stopped_process();
@@ -5399,15 +5608,188 @@ TEST_CASE(tabs_restored_after_a_crash_bring_their_pages_back)
     EXPECT_EQ(run_test_in_new_process("tabs_restored_after_a_crash_bring_their_pages_back", environment), QProcess::NormalExit);
 }
 
-// The next run opens such a tab without being asked to.
-static void load_in_pinned_tab(BrowserWindow& window, URL::URL const& url)
+static void set_pinned(WebContentView& view, bool pinned)
 {
     WebView::WindowRequest pin;
     pin.kind = WebView::WindowRequest::Kind::SetTabPinned;
-    pin.view_id = window.view().view_id();
-    pin.pinned = true;
+    pin.view_id = view.view_id();
+    pin.pinned = pinned;
     VERIFY(!do_window_request(pin).has_value());
+}
+
+// The next run opens such a tab without being asked to.
+static void load_in_pinned_tab(BrowserWindow& window, URL::URL const& url)
+{
+    set_pinned(window.view(), true);
     window.view().load(url);
+}
+
+TEST_CASE(a_quit_asks_only_unloaded_pages_that_the_next_run_does_not_have)
+{
+    if (auto run = qEnvironmentVariable("LADYBIRD_TEST_QUIT"); run == "first") {
+        Test::PageServer server { [](StringView) {
+            return Test::PageResponse { .cache_control = "max-age=0"sv, .body = page_with_a_draft };
+        } };
+        auto url = server.url("127.0.0.1"sv, "/"sv);
+        QPointer window = &new_window_with_blank_tabs(3);
+        QPointer pinned_tab = window->tab_at(0);
+        QPointer tab = window->tab_at(1);
+        open_draft(*window, *pinned_tab, url);
+        open_draft(*window, *tab, url);
+        QPointer prompt = &dialog_of_page(*tab);
+        QPointer prompt_of_pinned_tab = &dialog_of_page(*pinned_tab);
+        // The browser unloads no tab that is pinned.
+        auto unload_pinned_tab = [&] {
+            set_pinned(pinned_tab->view(), false);
+            unload_draft(*window, *pinned_tab);
+            set_pinned(pinned_tab->view(), true);
+        };
+        unload_pinned_tab();
+        unload_draft(*window, *tab);
+
+        Application::the().quit();
+        wait_for_close_prompt(prompt);
+        prompt->dismiss();
+        EXPECT(QTest::qWaitFor([&] { return !Application::the().is_quit_in_progress(); }));
+        EXPECT(pinned_tab->is_unloaded());
+        type_into_draft(*window, *tab);
+
+        // The page that nobody asked at the quit is asked if the user closes its tab.
+        pinned_tab->request_close();
+        wait_for_close_prompt(prompt_of_pinned_tab);
+        prompt_of_pinned_tab->dismiss();
+        type_into_draft(*window, *pinned_tab);
+        unload_pinned_tab();
+        unload_draft(*window, *tab);
+
+        Application::the().quit();
+        wait_for_close_prompt(prompt);
+        EXPECT(pinned_tab->is_unloaded());
+        prompt->accept();
+        EXPECT(QTest::qWaitFor([&] { return !window; }, 10'000));
+        return;
+    } else if (run == "second") {
+        // The server is gone, so the page can only come from its file.
+        VERIFY(Application::the().restore_previous_session({}));
+        QPointer<BrowserWindow> window;
+        QPointer<Tab> tab;
+        VERIFY(QTest::qWaitFor([&] {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                auto* candidate = as_if<BrowserWindow>(widget);
+                for (int i = 0; candidate && i < candidate->tab_count(); ++i) {
+                    if (candidate->tab_at(i)->title() == "Draft aa") {
+                        window = candidate;
+                        tab = candidate->tab_at(i);
+                    }
+                }
+            }
+            return !tab.isNull();
+        }));
+        tab->request_close();
+        VERIFY(tab && tab->is_loaded());
+        QPointer prompt = &dialog_of_page(*tab);
+        wait_for_close_prompt(prompt);
+        prompt->dismiss();
+        type_into_draft(*window, *tab);
+        EXPECT(tab->title() == "Draft aaa");
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    for (auto const* run : { "first", "second" }) {
+        environment.insert("LADYBIRD_TEST_QUIT", run);
+        EXPECT_EQ(run_test_in_new_process("a_quit_asks_only_unloaded_pages_that_the_next_run_does_not_have", environment), QProcess::NormalExit);
+    }
+}
+
+TEST_CASE(a_quit_asks_unloaded_pages_one_after_the_other)
+{
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
+        size_t loads = 0;
+        Test::PageServer server { [&](StringView path) {
+            if (path == "/"sv)
+                ++loads;
+            return Test::PageResponse { .body = page_with_a_draft };
+        } };
+        QPointer window = &new_window_with_blank_tabs(4);
+        Vector<QPointer<Tab>> tabs;
+        Vector<QPointer<JavaScriptDialog>> prompts;
+        for (int i = 0; i < 3; ++i) {
+            tabs.append(window->tab_at(i));
+            open_draft(*window, *tabs.last(), server.url("127.0.0.1"sv, "/"sv));
+            prompts.append(&dialog_of_page(*tabs.last()));
+        }
+        auto index_of_open_prompt = [&] {
+            Optional<size_t> index;
+            VERIFY(QTest::qWaitFor([&] {
+                index = prompts.find_first_index_if([](auto const& prompt) { return prompt && prompt->type() == JavaScriptDialog::Type::BeforeUnload; });
+                return index.has_value();
+            }));
+            return *index;
+        };
+        for (auto& tab : tabs)
+            unload_draft(*window, *tab);
+
+        Application::the().quit();
+        auto first = index_of_open_prompt();
+        prompts[first]->accept();
+        auto second = index_of_open_prompt();
+        EXPECT(second != first);
+        prompts[second]->dismiss();
+        EXPECT(QTest::qWaitFor([&] { return !Application::the().is_quit_in_progress(); }));
+        EXPECT(tabs[3 - first - second]->is_unloaded());
+        for (auto& tab : tabs) {
+            VERIFY(tab);
+            type_into_draft(*window, *tab);
+            EXPECT(tab->title() == "Draft aa");
+        }
+        EXPECT_EQ(loads, 3u);
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    EXPECT_EQ(run_test_in_new_process("a_quit_asks_unloaded_pages_one_after_the_other", environment), QProcess::NormalExit);
+}
+
+TEST_CASE(a_quit_asks_an_unloaded_page_whose_file_the_next_run_can_not_use)
+{
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
+        // A shared worker that another tab uses goes on without the unloaded page, so that no later run may have the page.
+        auto page = ByteString::formatted("{}<script>window.worker = new SharedWorker('/worker.js');</script>", page_with_a_draft);
+        Test::PageServer server { [&](StringView path) {
+            if (path == "/worker.js"sv)
+                return Test::PageResponse { .content_type = "text/javascript"sv, .body = "onconnect = () => {};"sv };
+            return Test::PageResponse { .cache_control = "max-age=0"sv, .body = page };
+        } };
+        auto url = server.url("127.0.0.1"sv, "/"sv);
+        QPointer window = &new_window_with_blank_tabs(3);
+        QPointer tab = window->tab_at(0);
+        QPointer other_tab = window->tab_at(1);
+        window->activate_tab(1);
+        other_tab->view().load(url);
+        VERIFY(QTest::qWaitFor([&] { return other_tab->title() == "Draft" && !other_tab->view().is_loading(); }));
+        open_draft(*window, *tab, url);
+        QPointer prompt = &dialog_of_page(*tab);
+        unload_draft(*window, *tab);
+        // The next run has a pinned tab without any setting.
+        set_pinned(tab->view(), true);
+
+        Application::the().quit();
+        wait_for_close_prompt(prompt);
+        EXPECT(tab->title() == "Draft a");
+        prompt->accept();
+        EXPECT(QTest::qWaitFor([&] { return !window; }, 10'000));
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    EXPECT_EQ(run_test_in_new_process("a_quit_asks_an_unloaded_page_whose_file_the_next_run_can_not_use", environment), QProcess::NormalExit);
 }
 
 TEST_CASE(next_run_has_what_the_user_typed_right_before_the_quit)

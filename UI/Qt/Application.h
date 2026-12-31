@@ -308,6 +308,7 @@ private:
     void ask_next_window_to_close_for_quit();
     bool ask_windows_yet_to_agree_to_quit(bool recheck_documents = false);
     void finish_quit();
+    Vector<SessionTabId> tabs_whose_pages_the_next_run_has();
     void leave_pages_to_next_run(Function<void()> on_done);
     void load_tab_of_last_run_in_background(SessionTabId);
     void cancel_quit();
