@@ -367,6 +367,8 @@ private:
     Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match_reserved_client(Optional<Partition> const&, Web::HTML::EnvironmentId const& reserved_client, URL::URL const& url);
     static Optional<Partition> partition_of_reserved_client_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const&);
     RefPtr<Web::ServiceWorker::FetchEventChannel> fetch_channel_of_hub(ServiceWorkerRecord&);
+    ControlledClient* controlled_client(Web::HTML::EnvironmentId const&);
+    ControlledClient const* controlled_client(Web::HTML::EnvironmentId const&) const;
     bool is_using(ControlledClient const&, Registration const&) const;
     bool any_service_worker_client_is_using(Registration const&) const;
     void handle_service_worker_client_unload(Web::HTML::EnvironmentId const&);

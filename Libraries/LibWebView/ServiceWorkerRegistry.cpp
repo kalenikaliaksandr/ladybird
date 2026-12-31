@@ -219,6 +219,17 @@ void ServiceWorkerRegistry::handle_service_worker_client_unload(Web::HTML::Envir
     try_activate(*registration);
 }
 
+ServiceWorkerRegistry::ControlledClient* ServiceWorkerRegistry::controlled_client(Web::HTML::EnvironmentId const& id)
+{
+    auto client = m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == id; });
+    return client != m_controlled_clients.end() ? &*client : nullptr;
+}
+
+ServiceWorkerRegistry::ControlledClient const* ServiceWorkerRegistry::controlled_client(Web::HTML::EnvironmentId const& id) const
+{
+    return const_cast<ServiceWorkerRegistry&>(*this).controlled_client(id);
+}
+
 // https://w3c.github.io/ServiceWorker/#dfn-use
 bool ServiceWorkerRegistry::is_using(ControlledClient const& client, Registration const& registration) const
 {
@@ -367,9 +378,9 @@ void ServiceWorkerRegistry::control_client_of_saved_page(Web::Fetch::Infrastruct
             .active_service_worker = *registration->active_worker,
         });
     }
-    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == reserved_client.id; });
+    auto* client = controlled_client(reserved_client.id);
     auto const* claim = page.events.claim_of_page();
-    if (client == m_controlled_clients.end() || !claim)
+    if (!client || !claim)
         return;
     auto const* earlier_registration = claim->scope_url_of_earlier_service_worker.has_value() ? get_registration(*partition, *claim->scope_url_of_earlier_service_worker) : nullptr;
     client->is_news_to_page = true;
@@ -626,8 +637,7 @@ Optional<ServiceWorkerControllerMatch> ServiceWorkerRegistry::match_reserved_cli
     //         scope of the registration that matched the URL before it, and the client would otherwise keep using
     //         that registration.
     auto has_active_worker = registration && registration->active_worker.has_value();
-    auto used_registration = m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == reserved_client; });
-    if (used_registration != m_controlled_clients.end() && (!has_active_worker || !is_using(*used_registration, *registration)))
+    if (auto const* client = controlled_client(reserved_client); client && (!has_active_worker || !is_using(*client, *registration)))
         handle_service_worker_client_unload(reserved_client);
 
     // 9.7. If registration is null or registration's active worker is null, return null.
@@ -638,8 +648,7 @@ Optional<ServiceWorkerControllerMatch> ServiceWorkerRegistry::match_reserved_cli
     // 9.8. If request's destination is not "report", set reservedClient's active service worker to registration's
     //      active worker.
     // NB: Nothing fetches with the "report" destination.
-    auto existing_client = m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == reserved_client; });
-    if (existing_client != m_controlled_clients.end()) {
+    if (auto* existing_client = controlled_client(reserved_client)) {
         existing_client->active_service_worker = active_worker.id;
     } else {
         m_controlled_clients.append(ControlledClient {
@@ -698,8 +707,8 @@ void ServiceWorkerRegistry::finish_clients_gets_waiting_for(Web::HTML::Environme
 Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::client_inherits_active_service_worker(Web::HTML::EnvironmentId const& client_id, Web::HTML::EnvironmentId const& creator_id)
 {
     for (auto* registry : live_registries()) {
-        auto creator = registry->m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == creator_id; });
-        if (creator == registry->m_controlled_clients.end())
+        auto const* creator = registry->controlled_client(creator_id);
+        if (!creator)
             continue;
         auto active_service_worker = creator->active_service_worker_that_page_knows();
         if (!active_service_worker.has_value())
@@ -726,8 +735,7 @@ void ServiceWorkerRegistry::client_has_no_active_service_worker(Web::HTML::Envir
 Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::active_service_worker_of_client(Web::HTML::EnvironmentId const& client_id)
 {
     for (auto* registry : live_registries()) {
-        auto client = registry->m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == client_id; });
-        if (client != registry->m_controlled_clients.end())
+        if (auto const* client = registry->controlled_client(client_id))
             return registry->descriptor_of(client->active_service_worker);
     }
     return {};
@@ -794,8 +802,8 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(S
 
 Optional<URL::URL> ServiceWorkerRegistry::scope_url_of_service_worker_of_client(Web::HTML::EnvironmentId const& client_id)
 {
-    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == client_id; });
-    if (client == m_controlled_clients.end())
+    auto const* client = controlled_client(client_id);
+    if (!client)
         return {};
     auto worker = m_service_workers.get(client->active_service_worker);
     auto const* registration = worker.has_value() ? registration_by_id((*worker)->registration_id) : nullptr;
@@ -2802,8 +2810,8 @@ void ServiceWorkerRegistry::cache_storage_operation(ServiceWorkerClientEnvironme
 
 bool ServiceWorkerRegistry::is_active_service_worker_of_hosted_client(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, ServiceWorkerId worker_id) const
 {
-    auto client = m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == client_id; });
-    if (client == m_controlled_clients.end() || client->active_service_worker != worker_id)
+    auto const* client = controlled_client(client_id);
+    if (!client || client->active_service_worker != worker_id)
         return false;
     bool requester_hosts_client = false;
     for_each_hosted_client([&](HostedClient const& hosted_client) {
@@ -2929,16 +2937,16 @@ void ServiceWorkerRegistry::claim_clients(Registration const& registration, Func
             return IterationDecision::Continue;
 
         // 6. If client's active service worker is not the service worker, then:
-        auto controlled_client = m_controlled_clients.find_if([&](ControlledClient const& controlled_client) { return controlled_client.id == client.settings.id(); });
-        if (controlled_client == m_controlled_clients.end() || controlled_client->active_service_worker != worker_id)
+        auto const* client_with_service_worker = controlled_client(client.settings.id());
+        if (!client_with_service_worker || client_with_service_worker->active_service_worker != worker_id)
             clients_to_claim.append({ client.settings.id(), client.is_away() });
         return IterationDecision::Continue;
     });
 
     auto descriptor = *descriptor_of(worker_id);
     for (auto const& client : clients_to_claim) {
-        auto controlled_client = m_controlled_clients.find_if([&](auto const& controlled_client) { return controlled_client.id == client.id; });
-        auto active_service_worker_that_page_knows = controlled_client != m_controlled_clients.end() ? controlled_client->active_service_worker_that_page_knows() : OptionalNone {};
+        auto const* client_with_service_worker = controlled_client(client.id);
+        auto active_service_worker_that_page_knows = client_with_service_worker ? client_with_service_worker->active_service_worker_that_page_knows() : OptionalNone {};
 
         // 1. Invoke Handle Service Worker Client Unload with client as the argument.
         handle_service_worker_client_unload(client.id);
@@ -2976,8 +2984,8 @@ EventsWhileAway::ServiceWorkerClaimedClients ServiceWorkerRegistry::claim_for_pa
     if (partition_of(page) != registration.key.partition || match_service_worker_registration(registration.key.partition, page.creation_url) != &registration)
         return claim;
     // NB: A page of an earlier run becomes a controlled client once it is back.
-    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == page.environment_id; });
-    claim.takes_page = client != m_controlled_clients.end() ? client->active_service_worker != *registration.active_worker : page.scope_url_of_service_worker != registration.scope_url;
+    auto const* client = controlled_client(page.environment_id);
+    claim.takes_page = client ? client->active_service_worker != *registration.active_worker : page.scope_url_of_service_worker != registration.scope_url;
     if (claim.takes_page)
         claim.scope_url_of_earlier_service_worker = page.scope_url_of_service_worker;
     return claim;
@@ -2985,8 +2993,7 @@ EventsWhileAway::ServiceWorkerClaimedClients ServiceWorkerRegistry::claim_for_pa
 
 void ServiceWorkerRegistry::page_hears_of_claim(WebContentClient const& process, Web::HTML::EnvironmentId const& page, EventsWhileAway::ServiceWorkerClaimedClients const& claim)
 {
-    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == page; });
-    if (claim.takes_page && client != m_controlled_clients.end()) {
+    if (auto* client = controlled_client(page); claim.takes_page && client) {
         client->is_news_to_page = false;
         if (auto controller = descriptor_of(client->active_service_worker); controller.has_value())
             notify_controller_change(page, *controller);
