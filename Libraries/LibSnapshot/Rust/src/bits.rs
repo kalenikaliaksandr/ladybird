@@ -120,20 +120,6 @@ impl<F: Flags> StandsFor<Cell<F::Word>> for FlagsOf<F> {
     }
 }
 
-const fn same_name(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a.as_bytes()[i] != b.as_bytes()[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 #[doc(hidden)]
 pub const fn check(bits: &[Bit]) {
     let mut used = 0;
@@ -152,7 +138,7 @@ pub const fn check(bits: &[Bit]) {
             while j < i {
                 let other = &bits[j];
                 if matches!(other.verdict, Verdict::Saved) {
-                    assert!(!same_name(bit.text, other.text), "two saved flags share a name");
+                    assert!(!ak::const_str_eq(bit.text, other.text), "two saved flags share a name");
                 }
                 j += 1;
             }

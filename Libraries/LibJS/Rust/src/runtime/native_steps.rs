@@ -158,27 +158,15 @@ macro_rules! native_steps {
     (@listed $steps:path) => { <$steps as $crate::api::native_steps::Listed>::KIND };
 }
 
-const fn is_same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 pub const fn check_names(names: &[&str]) {
     let mut i = 0;
     while i < names.len() {
         let mut j = i + 1;
         while j < names.len() {
-            assert!(!is_same(names[i], names[j]), "two kinds of steps have the same name");
+            assert!(
+                !ak::const_str_eq(names[i], names[j]),
+                "two kinds of steps have the same name"
+            );
             j += 1;
         }
         i += 1;

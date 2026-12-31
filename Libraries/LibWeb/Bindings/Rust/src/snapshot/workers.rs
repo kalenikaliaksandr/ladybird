@@ -1728,19 +1728,10 @@ fn parts() -> impl Iterator<Item = &'static WindowPart> {
         .chain(window::all_parts().filter(|part| is_as_of_windows(part.name)))
 }
 
-const fn is_same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut index = 0;
-    while index < a.len() && index < b.len() && a[index] == b[index] {
-        index += 1;
-    }
-    index == a.len() && index == b.len()
-}
-
 const fn is_as_of_windows(name: &str) -> bool {
     let mut index = 0;
     while index < PARTS_AS_OF_WINDOWS.len() {
-        if is_same(PARTS_AS_OF_WINDOWS[index], name) {
+        if ak::const_str_eq(PARTS_AS_OF_WINDOWS[index], name) {
             return true;
         }
         index += 1;

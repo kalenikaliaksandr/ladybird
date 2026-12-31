@@ -9,6 +9,7 @@
 pub mod base64;
 pub mod character_types;
 mod column;
+mod const_strings;
 pub mod error;
 mod fast_hash;
 pub mod float_format;
@@ -60,6 +61,7 @@ mod zone_bit_set;
 mod zone_map;
 
 pub use column::{Column, ColumnFull};
+pub use const_strings::const_str_eq;
 pub use fast_hash::FastHasher;
 pub use generic_lexer::GenericLexer;
 pub use random::fill_with_random;

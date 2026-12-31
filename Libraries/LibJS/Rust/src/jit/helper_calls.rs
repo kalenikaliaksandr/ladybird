@@ -10,7 +10,7 @@
 //! declines, having done nothing observable.
 
 use crate::layout_forward::RawNativeFunctionPointer;
-use ak::Utf16String;
+use ak::{Utf16String, const_str_eq};
 use libjs_abi::Builtin;
 use libjs_abi::helper_call::NO_COLLECTION;
 use libjs_jit::ir::DateGetter;
@@ -228,30 +228,15 @@ impl From<Option<Value>> for EntryResult {
     }
 }
 
-const fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Whether `signature` (see `jit_function_signature!`) is that of a function of the types `parameters` that returns a
 /// `result`.
 pub(super) const fn signature_is(signature: (&[&str], &str), parameters: &[&str], result: &str) -> bool {
-    if signature.0.len() != parameters.len() || !same(signature.1, result) {
+    if signature.0.len() != parameters.len() || !const_str_eq(signature.1, result) {
         return false;
     }
     let mut i = 0;
     while i < parameters.len() {
-        if !same(signature.0[i], parameters[i]) {
+        if !const_str_eq(signature.0[i], parameters[i]) {
             return false;
         }
         i += 1;
@@ -274,7 +259,7 @@ const fn helper_takes(call: Option<&HelperCall>, (parameters, result): (&[&str],
         HelperResult::Lookup => "LookupResult",
         HelperResult::Entry => "EntryResult",
     };
-    if !same(result, result_type) || parameters.is_empty() || !same(parameters[0], "&Vm") {
+    if !const_str_eq(result, result_type) || parameters.is_empty() || !const_str_eq(parameters[0], "&Vm") {
         return false;
     }
     let mut parameter = 1;
@@ -296,7 +281,7 @@ const fn helper_takes(call: Option<&HelperCall>, (parameters, result): (&[&str],
         };
         let mut i = 0;
         while i < types.len() {
-            if parameter == parameters.len() || !same(parameters[parameter], types[i]) {
+            if parameter == parameters.len() || !const_str_eq(parameters[parameter], types[i]) {
                 return false;
             }
             parameter += 1;
