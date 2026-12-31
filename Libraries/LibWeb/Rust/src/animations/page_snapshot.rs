@@ -332,6 +332,14 @@ fn seek_to(animation: &AnimationHandle, time: TimeValue) {
     }
 }
 
+/// Brings an animation to its end, of which the page has heard. It tells the object of the animation at once, as nobody
+/// can have asked for that yet.
+fn finish_again(animation: &AnimationHandle) {
+    if let Ok(((), effects)) = procedures::run(animation, |procedures| procedures.finish_an_animation()) {
+        perform_host_effects(effects);
+    }
+}
+
 fn set_phase_by_events(animation: &AnimationHandle, phase: AnimationEffectPhase, iteration: f64) {
     if let Some(effect) = animation.borrow().effect() {
         let mut effect = effect.borrow_mut();
@@ -390,7 +398,9 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
         let has_ended = !is_endless && unfinished.is_none();
         if let Some(paused) = paused.filter(|paused| !paused.is_percentage) {
             seek_to(&animation, TimeValue::milliseconds(paused.current_time));
-        } else if has_ended || !is_endless {
+        } else if has_ended {
+            finish_again(&animation);
+        } else if !is_endless {
             seek_to(&animation, end);
         } else if has_begun {
             seek_to(&animation, max(start_delay, TimeValue::milliseconds(0.0)));

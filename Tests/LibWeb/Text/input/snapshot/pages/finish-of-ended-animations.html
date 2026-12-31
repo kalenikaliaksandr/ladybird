@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>A CSS animation that has ended, of which script asks for the first time</title>
+        <style>
+            @keyframes move {
+                to {
+                    margin-left: 10px;
+                }
+            }
+            #box {
+                animation: move 1ms forwards;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="box">box</div>
+        <script>
+            const heard = [];
+            document.addEventListener("animationend", ({ type }) => heard.push(type));
+
+            window.isReadyFor = step => step !== "save" || heard.length === 1;
+            function afterLoad() {
+                const [animation] = box.getAnimations();
+                animation.onfinish = ({ type }) => heard.push(type);
+                animation.finished.then(() => heard.push("finished"));
+                return { heard: heard.splice(0), state: animation.playState };
+            }
+            window.later = () => ({ heard });
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>
