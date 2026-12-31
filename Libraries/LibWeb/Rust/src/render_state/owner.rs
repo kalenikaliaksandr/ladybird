@@ -40,7 +40,7 @@ pub(crate) struct StateSeed {
 #[derive(Clone, Default)]
 pub(crate) struct SharedWithHost {
     /// The flag the state's style engine raises once any element has random base values, and never lowers.
-    pub(super) element_random_base_values_exist: Arc<AtomicBool>,
+    pub(super) random_base_values_exist: Arc<AtomicBool>,
     /// The flag the state's arena raises while any row has enrolled an SVG paint resource.
     pub(super) svg_paint_resources_enrolled: Arc<AtomicBool>,
     /// The flag the state's arena raises once any `::first-letter` box takes a style derived from the element

@@ -484,8 +484,9 @@ impl RareExtras {
             form_association: _,
             custom_element: _,
             custom_element_reaction_queue: _,
-            // FIXME: What a pseudo-element was scrolled to, and random() values of elements without a style, are lost.
+            // NB: What a pseudo-element was scrolled to is noted as lost.
             pseudo_elements: _,
+            // NB: The document refuses to be saved once random() has given a value.
             element_style: _,
             rarer,
         } = self;
@@ -509,26 +510,26 @@ impl RareExtras {
             custom_states: _,
             document_focus: _,
             element_scroll: _,
-            // FIXME: A date that is typed in part, the area that a scroller snapped to, highlighted text of the URL's
-            //        fragment, and what content-visibility was last reported are lost.
             date_time_fields: _,
+            content_visibility_auto_state: _,
+            // FIXME: The area that a scroller snapped to is found again from its offset, so if several areas are there,
+            //        the scroller can follow another one of them later.
             document_scroll_state: _,
             document_fragment: _,
-            content_visibility_auto_state: _,
+            canvas_context: _,
+            dialog_lists: _,
             // The rest is refused.
             explicitly_set_attr_elements,
             aria_references,
+            // NB: They are of use only while a popover is open.
             popover: _,
             popover_lists: _,
-            dialog_lists: _,
             top_layer: _,
-            pending_fullscreen_events: _,
+            pending_fullscreen_events,
             form_values,
-            // Written as a part of the node.
-            canvas_context: _,
             input_extras,
             document_scripts,
-            document_translator: _,
+            document_translator,
             navigable_container,
             manual_slot_assignment,
         } = &**rarer;
@@ -550,12 +551,17 @@ impl RareExtras {
         // NB: A page that is loaded has no element in fullscreen, and is told so.
         let is_in_fullscreen =
             |index| crate::dom::fullscreen::fullscreen_flag(crate::dom::top_layer::top_layer_element(node, index));
+        lack(
+            pending_fullscreen_events.has_events(),
+            "an event about fullscreen that is still to come",
+        );
         let mut top_layer = 0..if node.is_document() {
             crate::dom::top_layer::top_layer_len(node)
         } else {
             0
         };
         lack(!top_layer.all(is_in_fullscreen), "an element in the top layer");
+        lack(document_translator.is_set(), "a page that is translated");
         lack(form_values.is_set(), "a form value of a form-associated custom element");
         lack(input_extras.has_files(), "an input element with chosen files");
         lack(

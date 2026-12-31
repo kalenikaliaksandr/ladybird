@@ -349,6 +349,15 @@ unsafe impl Trace for DocumentTranslatorField {
     }
 }
 
+impl DocumentTranslatorField {
+    pub(crate) fn is_set(&self) -> bool {
+        let translator = self.0.take();
+        let is_set = translator.is_some();
+        self.0.set(translator);
+        is_set
+    }
+}
+
 fn translator(document: NodeRef) -> Option<Rc<DocumentTranslator>> {
     let field = &rare_extras(document)?.rarer()?.document_translator.0;
     let translator = field.take();

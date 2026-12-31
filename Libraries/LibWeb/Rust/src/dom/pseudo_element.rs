@@ -81,6 +81,16 @@ unsafe impl Trace for PseudoElementsField {
     }
 }
 
+/// Whether the user or script scrolled what a pseudo-element of `element` generates.
+pub(crate) fn has_scrolled_pseudo_element(element: NodeRef) -> bool {
+    pseudo_elements(element).is_some_and(|elements| {
+        let synthetic = elements.synthetic.borrow();
+        synthetic
+            .iter()
+            .any(|(_, pseudo_element)| !pseudo_element.scroll_offset.get().is_zero())
+    })
+}
+
 #[inline(always)]
 fn pseudo_elements<'a>(element: NodeRef) -> Option<&'a PseudoElements> {
     rare_extras(element)?

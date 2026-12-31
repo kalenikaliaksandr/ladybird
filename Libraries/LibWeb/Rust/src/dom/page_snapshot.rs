@@ -31,7 +31,7 @@ use super::element_core::{
 };
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
-use super::element_visibility::{ContentVisibilityAutoFlags, content_visibility_auto_state};
+use super::element_visibility::content_visibility_auto_state;
 use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_event_handlers};
 use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
 use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
@@ -1094,6 +1094,23 @@ pub fn restore_date_time_fields(cx: impl OnMainThread, input: &NodeCell, saved: 
     crate::html::date_time_fields::restore_fields(&mut main_thread, input, saved)
 }
 
+pub use super::element_visibility::ContentVisibilityAutoFlags;
+
+/// What a contentvisibilityautostatechange event told the page of the element last, if one did.
+pub fn saved_content_visibility_auto_state(element: NodeRef) -> Option<ContentVisibilityAutoFlags> {
+    let flags = super::element_visibility::saved_content_visibility_auto_state(element);
+    (flags.0 != 0).then_some(flags)
+}
+
+pub fn restore_content_visibility_auto_state(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+    flags: ContentVisibilityAutoFlags,
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    super::element_visibility::restore_content_visibility_auto_state(&mut main_thread, element, flags);
+}
+
 fn is_select(node: NodeRef) -> bool {
     node.class_id() == NodeClassId::HTMLSelectElement
 }
@@ -1248,6 +1265,11 @@ pub fn restore_what_elements_said_of_document(
         .document_core()
         .set_pragma_set_default_language(saved.pragma_set_default_language);
     crate::html::base::restore_frozen_base_url(&mut main_thread, document, saved.frozen_base_url);
+}
+
+/// Whether what a pseudo-element of the element generates is scrolled.
+pub fn has_scrolled_pseudo_element(element: NodeRef) -> bool {
+    super::pseudo_element::has_scrolled_pseudo_element(element)
 }
 
 /// Whether the text that the fragment of the document's URL names is still searched for.
@@ -1473,6 +1495,14 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
     let (main_thread, node) = main_thread_and_node(cx, this);
     let mut lacks = what_is_under_way(node);
     super::rare_extras::what_a_snapshot_lacks_of_extras(node, &mut lacks);
+    let has_random_values = node.is_document()
+        && node
+            .document_core()
+            .style_engine_host()
+            .is_some_and(|host| host.random_base_values_may_exist());
+    if has_random_values {
+        lacks.push("a style with random() in it, which would get other values");
+    }
     let class = node.class_id();
     if !node.is_element() || class_with_state_is_known(class) {
         return lacks;

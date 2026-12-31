@@ -44,7 +44,9 @@ use crate::html::navigable::replace_the_history_entry_of_a_loaded_frame;
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
 use libweb_rust::dom::node_core::DocumentLoadTimingInfo;
-use libweb_rust::dom::page_snapshot::{SavedDocumentFlags, ScriptFlags, TextControlFlagsOf};
+use libweb_rust::dom::page_snapshot::{
+    ContentVisibilityAutoFlags, SavedDocumentFlags, ScriptFlags, TextControlFlagsOf,
+};
 
 /// A part of the state of nodes.
 pub(super) trait NodePart: SnapshotField + 'static {
@@ -1038,6 +1040,9 @@ struct SmallThings {
     has_style_attribute_without_effect: bool,
     #[snapshot("style attribute is exempt from policies when the element is inserted")]
     is_detached_with_exempt_style_attribute: bool,
+    /// What an event told last. https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-change
+    #[snapshot("content-visibility: auto state")]
+    content_visibility_auto_state: Option<ContentVisibilityAutoFlags>,
 }
 
 impl NodePart for SmallThings {
@@ -1050,6 +1055,9 @@ impl NodePart for SmallThings {
         }
         if !node.is_element() {
             return None;
+        }
+        if dom_snapshot::has_scrolled_pseudo_element(node) {
+            note_loss("the scroll position of a pseudo-element");
         }
         let image_has_had_its_event = match dom_snapshot::saved_image(cx, node.cell()) {
             Some(Err(what)) => {
@@ -1073,6 +1081,7 @@ impl NodePart for SmallThings {
                 cx,
                 node.cell(),
             ),
+            content_visibility_auto_state: dom_snapshot::saved_content_visibility_auto_state(node),
         };
         let has_any = this.nonce.is_some()
             || this.custom_validity_message.is_some()
@@ -1081,7 +1090,8 @@ impl NodePart for SmallThings {
             || !this.custom_states.is_empty()
             || this.attached_internals.is_some()
             || this.has_style_attribute_without_effect
-            || this.is_detached_with_exempt_style_attribute;
+            || this.is_detached_with_exempt_style_attribute
+            || this.content_visibility_auto_state.is_some();
         has_any.then_some(this)
     }
 
@@ -1100,6 +1110,9 @@ impl NodePart for SmallThings {
             let cx = on_main_thread(loader.vm());
             if let Some(nonce) = self.nonce {
                 dom_snapshot::restore_nonce(cx, node.cell(), nonce);
+            }
+            if let Some(state) = self.content_visibility_auto_state {
+                dom_snapshot::restore_content_visibility_auto_state(cx, node.cell(), state);
             }
             if let Some(message) = &self.custom_validity_message {
                 dom_snapshot::restore_custom_validity_message(cx, node.cell(), message);

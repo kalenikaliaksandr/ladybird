@@ -680,12 +680,25 @@ libsnapshot_rust::state_bits! {
         /// Whether a contentvisibilityautostatechange event was fired at the element, of its CONTENT_VISIBILITY_AUTO_* flags.
         /// A task that finds the element disconnected clears them, so that the next event tells its state either way.
         CONTENT_VISIBILITY_AUTO_NOTIFIED = 0,
-            lost "whether script knows that the contents are skipped, so it is told again";
+            saved "content visibility auto state notified";
         /// The skipped attribute of the last contentvisibilityautostatechange event that was fired at the element.
-        CONTENT_VISIBILITY_AUTO_NOTIFIED_SKIPPED = 1, lost "what script was told of the contents last";
+        CONTENT_VISIBILITY_AUTO_NOTIFIED_SKIPPED = 1, saved "skipped at last notification";
         /// Whether a task that fires a contentvisibilityautostatechange event at the element is queued.
         CONTENT_VISIBILITY_AUTO_TASK_QUEUED = 2, quiet "EventIsQueued";
     }
+}
+
+/// What a contentvisibilityautostatechange event told the page of `element` last.
+pub(crate) fn saved_content_visibility_auto_state(element: NodeRef) -> ContentVisibilityAutoFlags {
+    ContentVisibilityAutoFlags(content_visibility_auto_state(element) & !CONTENT_VISIBILITY_AUTO_TASK_QUEUED)
+}
+
+pub(crate) fn restore_content_visibility_auto_state(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    ContentVisibilityAutoFlags(state): ContentVisibilityAutoFlags,
+) {
+    set_content_visibility_auto_state(main_thread, element, state);
 }
 
 pub(super) fn content_visibility_auto_state(element: NodeRef) -> u8 {

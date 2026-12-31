@@ -89,6 +89,12 @@ impl Drop for PendingFullscreenEvents {
 #[derive(Default)]
 pub(crate) struct PendingFullscreenEventsField(OnceCell<Box<PendingFullscreenEvents>>);
 
+impl PendingFullscreenEventsField {
+    pub(super) fn has_events(&self) -> bool {
+        self.0.get().is_some_and(|events| !events.elements.is_empty())
+    }
+}
+
 // SAFETY: Visits the elements of the list in place, in memory that the document owns, which only the algorithms here
 //         grow, write and free while it lives, never a finalizer or sweep callback.
 unsafe impl Trace for PendingFullscreenEventsField {
