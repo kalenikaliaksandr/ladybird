@@ -193,6 +193,10 @@ impl PromiseResolvingElementFunction {
         Refusal::damaged_unless(
             self.already_called.get() || self.index() < self.values().values.borrow().len(),
             "a function of a promise combinator has no place in the list of values",
+        )?;
+        Refusal::damaged_unless(
+            self.capability.get().has_resolving_functions(),
+            "a promise combinator cannot settle its promise",
         )
     }
 

@@ -78,6 +78,10 @@ fn is_settled_intrinsic_promise(vm: &Vm, realm: Gc<Realm>, promise: &Promise) ->
 }
 
 impl AsyncFunctionDriverWrapper {
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.context.borrow().is_some() && self.top_level_promise.is_only_settled_directly()
+    }
+
     // 15.8.4 Runtime Semantics: EvaluateAsyncFunctionBody, https://tc39.es/ecma262/#sec-runtime-semantics-evaluateasyncfunctionbody
     // 27.7.5.1 AsyncFunctionStart ( promiseCapability, asyncFuncBody ), https://tc39.es/ecma262/#sec-async-functions-abstract-operations-async-function-start
     /// Starts an async function whose bytecode just ran in its call's execution context until it first awaited,

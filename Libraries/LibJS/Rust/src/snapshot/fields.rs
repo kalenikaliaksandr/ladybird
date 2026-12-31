@@ -204,6 +204,10 @@ impl SnapshotField for ForeignCellSlot {
         let slot = ForeignCellSlot::empty();
         // SAFETY: The loader has only live cells.
         unsafe { slot.set(loader.read_host_defined(|kinds| kinds.job_callback)?) };
+        Refusal::damaged_unless(
+            slot.get().is_some() || super::kinds::embedder().is_none(),
+            "a JobCallback without what the host needs to call it",
+        )?;
         Ok(slot)
     }
 }

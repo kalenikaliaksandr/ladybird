@@ -79,6 +79,15 @@ impl PromiseCapability {
         })
     }
 
+    pub(crate) fn has_resolving_functions(&self) -> bool {
+        self.realm.get().is_none()
+    }
+
+    pub(crate) fn can_still_be_used(&self) -> bool {
+        self.as_intrinsic()
+            .is_none_or(|capability| capability.can_still_be_used())
+    }
+
     /// OPTIMIZATION: A capability whose [[Resolve]] and [[Reject]] no script can reach does not need them to be functions,
     ///               which take more time to create than the rest of a reaction together. Whoever uses this capability
     ///               settles `promise` directly, once, from within `realm`, or creates the functions there.
@@ -154,6 +163,10 @@ impl IntrinsicPromiseCapability {
 
     pub fn promise(&self) -> Gc<Promise> {
         self.promise
+    }
+
+    pub(crate) fn can_still_be_used(&self) -> bool {
+        self.promise.is_only_settled_directly()
     }
 
     pub fn call_resolve(&self, vm: &Vm, resolution: Value) -> ThrowCompletionOr<Value> {

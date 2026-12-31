@@ -17,6 +17,7 @@ use crate::runtime::async_generator::AsyncGenerator;
 use crate::runtime::job_callback::JobCallback;
 use crate::runtime::promise_capability::PromiseCapability;
 use crate::runtime::promise_jobs::{PromiseJob, PromiseJobAndRealm, create_promise_reaction_job};
+use crate::snapshot::{Loader, Refusal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Trace)]
 pub enum PromiseReactionType {
@@ -91,7 +92,7 @@ pub enum ThenFunctions {
 /// The fulfill reaction and the reject reaction of one PerformPromiseThen, which have the same [[Capability]].
 #[repr(C, align(8))]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "PromiseReaction")]
+#[snapshot(kind = "PromiseReaction", after = PromiseReaction::check_loaded)]
 pub struct PromiseReaction {
     header: CellHeader,
     #[snapshot("[[Capability]]")]
@@ -108,6 +109,22 @@ const _: () = assert!(size_of::<PromiseReaction>() == 32);
 define_cell!(PromiseReaction, Other);
 
 impl PromiseReaction {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let has_a_handler_that_waits = match &self.handlers {
+            PromiseReactionHandlers::JobCallbacks { .. } => true,
+            PromiseReactionHandlers::AsyncFunctionAwait(driver) => driver.get().is_suspended(),
+            PromiseReactionHandlers::AsyncGeneratorAwait(generator) => generator.get().is_awaiting(),
+        };
+        let has_a_capability_to_use = self
+            .capability
+            .get()
+            .is_none_or(|capability| capability.can_still_be_used());
+        Refusal::damaged_unless(
+            has_a_handler_that_waits && has_a_capability_to_use,
+            "a PromiseReaction is of something that does not wait for it",
+        )
+    }
+
     pub fn create(
         vm: &Vm,
         capability: Option<Gc<PromiseCapability>>,

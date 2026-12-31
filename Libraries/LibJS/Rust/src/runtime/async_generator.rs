@@ -85,7 +85,8 @@ impl HasPausedFunction for AsyncGenerator {
 impl AsyncGenerator {
     fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
         let is_paused = self.async_generator_context.borrow().is_some();
-        let has_requests = !self.async_generator_queue.borrow().is_empty();
+        let requests = self.async_generator_queue.borrow();
+        let has_requests = !requests.is_empty();
         let is_as_its_state_says = match self.async_generator_state.get() {
             AsyncGeneratorState::SuspendedStart | AsyncGeneratorState::SuspendedYield => is_paused,
             // NB: It awaits something.
@@ -94,9 +95,15 @@ impl AsyncGenerator {
             AsyncGeneratorState::Completed => true,
         };
         Refusal::damaged_unless(
-            is_as_its_state_says,
+            is_as_its_state_says && requests.iter().all(|request| request.capability.can_still_be_used()),
             "an async generator is not paused as its state says",
         )
+    }
+
+    // NB: Script has the generator only while it waits.
+    pub(crate) fn is_awaiting(&self) -> bool {
+        self.async_generator_state.get() == AsyncGeneratorState::Executing
+            && self.async_generator_context.borrow().is_some()
     }
 
     pub fn create(

@@ -383,6 +383,11 @@ const _: () = assert!(size_of::<Promise>() == 48);
 define_cell!(Promise, Object, extends: [Object]);
 
 impl Promise {
+    /// Whether the promise waits to be settled by whoever has its capability, as nothing else can.
+    pub(crate) fn is_only_settled_directly(&self) -> bool {
+        self.state() == PromiseState::Pending && !self.has_resolver.get()
+    }
+
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<Promise> {
         let shape = realm.intrinsics().new_promise_shape(vm);
         // NB: Promises have nothing to initialize.
