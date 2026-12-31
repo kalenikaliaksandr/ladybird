@@ -180,7 +180,6 @@ SameDocumentNavigationEntry create_same_document_navigation_entry(SessionHistory
 
 void apply_session_history_entry_descriptor_from_ui_process(SessionHistoryEntry& entry, SessionHistoryEntryDescriptor& entry_descriptor, RefPtr<SessionHistoryEntry> const& active_entry)
 {
-    entry.set_url(move(entry_descriptor.url));
     entry.set_step(entry_descriptor.step);
     entry.set_classic_history_api_state(move(entry_descriptor.classic_history_api_state));
     entry.set_navigation_api_key(move(entry_descriptor.navigation_api_key));
@@ -192,6 +191,7 @@ void apply_session_history_entry_descriptor_from_ui_process(SessionHistoryEntry&
         entry.set_directive_state(DirectiveState::create(entry_descriptor.directive_state_id, move(entry_descriptor.directive_state_value)));
 
     if (&entry != active_entry.ptr()) {
+        entry.set_url(move(entry_descriptor.url));
         entry.set_navigation_api_state(move(entry_descriptor.navigation_api_state));
         entry.set_scroll_restoration_mode(entry_descriptor.scroll_restoration_mode);
     }
