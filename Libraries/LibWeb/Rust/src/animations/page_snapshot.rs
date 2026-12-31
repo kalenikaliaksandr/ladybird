@@ -132,6 +132,17 @@ fn has_timeline(animation: &AnimationHandle) -> bool {
     animation.borrow().timeline().is_some()
 }
 
+/// Whether the animation was ready while its timeline had a time, which it no longer has. A new animation stays pending on
+/// such a timeline.
+fn is_ready_on_inactive_timeline(animation: &AnimationHandle) -> bool {
+    let record = animation.borrow();
+    !record.playback().pending()
+        && !record.playback().is_idle_at_any_timeline_time()
+        && record
+            .timeline()
+            .is_some_and(|timeline| timeline.current_time().is_none())
+}
+
 fn is_endless(animation: &AnimationHandle) -> bool {
     let effect = animation.borrow().effect().cloned();
     effect.is_some_and(|effect| timing::end_time(&effect.borrow().timing()).value.is_infinite())
@@ -208,6 +219,9 @@ pub fn saved_css_animations(
         }
         let phase = phase_by_events(animation);
         if !follows_document_timeline(element, animation) {
+            if is_ready_on_inactive_timeline(animation) {
+                return Err("a CSS animation whose timeline is no longer active");
+            }
             // NB: The scroll position says where it is.
             if phase != phase_and_iteration_of_now(animation).0 {
                 return Err("events of a CSS animation that are still to be delivered");
