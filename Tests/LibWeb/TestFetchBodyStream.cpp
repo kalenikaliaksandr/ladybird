@@ -90,7 +90,8 @@ NonnullRefPtr<FetchParams> create_sync_xhr_fetch_params(Web::Fetch::Infrastructu
 
 struct BodyStreamHarness {
     BodyStreamHarness()
-        : settings(create_test_document()->relevant_settings_object())
+        : document(create_test_document())
+        , settings(document->relevant_settings_object())
     {
     }
 
@@ -142,6 +143,7 @@ struct BodyStreamHarness {
             Core::EventLoop::current().pump(Core::EventLoop::WaitMode::PollForEvents);
     }
 
+    GC::Ref<Web::DOM::Document> document;
     GC::Ref<Web::HTML::EnvironmentSettingsObject> settings;
     RefPtr<FetchParams const> fetch_params;
     GC::Ptr<Web::Fetch::Infrastructure::FetchController> fetch_controller;
@@ -287,7 +289,7 @@ TEST_CASE(sniffing_waits_for_the_resource_header_and_leaves_it_in_the_channel)
     auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
-    harness.body->wait_for_sniff_bytes(waiter->callback(heap));
+    harness.body->wait_for_sniff_bytes(*harness.document, waiter->callback(heap));
 
     auto whole_body = make_bytes(2000, 0);
     EXPECT_EQ(harness.channel->write(whole_body.slice(0, 500)), FetchByteChannel::WriteResult::Accepted);
@@ -324,7 +326,7 @@ TEST_CASE(sniffing_a_body_set_up_during_a_pause_waits_for_the_resource_header)
 
     EXPECT_EQ(harness.channel->write(whole_body.slice(100, 400)), FetchByteChannel::WriteResult::Accepted);
     auto waiter = make_ref_counted<SniffWaiter>();
-    harness.body->wait_for_sniff_bytes(waiter->callback(heap));
+    harness.body->wait_for_sniff_bytes(*harness.document, waiter->callback(heap));
     run_wakes_and_tasks(heap);
     EXPECT_EQ(waiter->wake_count, 0u);
 
@@ -349,7 +351,7 @@ TEST_CASE(sniffing_a_body_that_ends_short_gives_all_of_it)
     auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
-    harness.body->wait_for_sniff_bytes(waiter->callback(heap));
+    harness.body->wait_for_sniff_bytes(*harness.document, waiter->callback(heap));
 
     EXPECT_EQ(harness.channel->write(MUST(Core::ImmutableBytes::copy("short"sv.bytes()))), FetchByteChannel::WriteResult::Accepted);
     (void)harness.channel->close();
@@ -369,7 +371,7 @@ TEST_CASE(sniffing_a_body_that_errors_fails)
     auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
-    harness.body->wait_for_sniff_bytes(waiter->callback(heap));
+    harness.body->wait_for_sniff_bytes(*harness.document, waiter->callback(heap));
 
     EXPECT_EQ(harness.channel->write(MUST(Core::ImmutableBytes::copy("partial"sv.bytes()))), FetchByteChannel::WriteResult::Accepted);
     (void)harness.channel->error({ .message = MUST(ByteBuffer::copy("failed"sv.bytes())) });
@@ -389,7 +391,7 @@ TEST_CASE(sniffing_keeps_a_complete_header_through_a_later_error)
     auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
-    harness.body->wait_for_sniff_bytes(waiter->callback(heap));
+    harness.body->wait_for_sniff_bytes(*harness.document, waiter->callback(heap));
 
     // The body fails once its resource header is complete, before the sniff waiter's wake has run.
     auto header = make_bytes(MAX_SNIFF_BYTES, 0);
@@ -416,7 +418,7 @@ static void check_a_channel_ending_fails_the_sniff_once(size_t written_byte_coun
     auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
-    harness.body->wait_for_sniff_bytes(waiter->callback(heap));
+    harness.body->wait_for_sniff_bytes(*harness.document, waiter->callback(heap));
     EXPECT_EQ(harness.channel->write(make_bytes(written_byte_count, 0)), FetchByteChannel::WriteResult::Accepted);
     if (transfer)
         (void)harness.channel->transfer_out();
@@ -463,7 +465,7 @@ TEST_CASE(a_body_over_bytes_sniffs_at_once)
     EXPECT_EQ(sniff_bytes->bytes, bytes.bytes().trim(MAX_SNIFF_BYTES));
 
     auto waiter = make_ref_counted<SniffWaiter>();
-    body->wait_for_sniff_bytes(waiter->callback(heap));
+    body->wait_for_sniff_bytes(*harness.document, waiter->callback(heap));
     EXPECT_EQ(waiter->wake_count, 1u);
 }
 
