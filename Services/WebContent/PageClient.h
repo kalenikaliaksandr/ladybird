@@ -412,8 +412,10 @@ private:
     virtual void disconnect_virtual_gamepad(Web::Gamepad::GamepadHandle) override;
     virtual Web::Gamepad::ReceivedRumbleEffects virtual_gamepad_received_rumble_effects(Web::Gamepad::GamepadHandle) override;
     virtual void pump_gamepad_events() override;
-    virtual Web::PageClient::StartedWorkerAgent start_worker_agent(Web::HTML::WorkerAgentStartRequest&&) override;
+    virtual Web::PageClient::StartedWorkerAgent start_worker_agent(Web::HTML::WorkerAgentStartRequest&&, Web::HTML::PageSnapshotMeeting saved_worker) override;
     virtual RefPtr<Web::HTML::DedicatedWorkerThreadLink> start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&&, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker) override;
+    virtual bool is_only_owner_of_shared_worker(Web::HTML::WorkerAgentId) override;
+    virtual bool call_shared_worker_to_rest_while_page_is_saved(Web::HTML::WorkerAgentId, Web::HTML::PageSnapshotMeeting) override;
     virtual void close_worker_agent(Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken) override;
     virtual void page_did_mutate_dom(Web::DOM::Node const& target, WebView::Mutation::Type) override;
     virtual void flush_pending_dom_mutations() override;

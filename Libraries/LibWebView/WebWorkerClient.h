@@ -79,13 +79,15 @@ public:
     void forget_inside_settings_of_closing_worker();
     Optional<URL::Origin> const& top_level_origin() const { return m_top_level_origin; }
     bool may_read_local_files() const { return m_may_read_local_files; }
+    // The worker of a saved page fetches no script, so what it was started with is what its file says.
+    void set_goes_on_from_saved_state() { m_goes_on_from_saved_state = true; }
     void keep_script_blob_url_until_script_loads(BlobURLHandle handle) { m_script_blob_url = move(handle); }
 
     virtual void did_close_worker() override;
     virtual void did_close_shared_worker() override;
+    virtual void finish_earlier_messages() override { }
     virtual void did_set_execution_ready_flag(Optional<URL::URL> creation_url) override;
     virtual void did_finish_loading_worker_script() override;
-    virtual void finish_earlier_messages() override { }
     virtual void did_fail_loading_worker_script() override;
     virtual void did_report_outside_settings_content_security_policy_violation(u64 policy_index, String effective_directive, URL::URL resource) override;
     virtual Messages::WebWorkerClient::DidRequestCookieResponse did_request_cookie(URL::URL, HTTP::Cookie::Source) override;
@@ -158,6 +160,7 @@ private:
     OwnPtr<CanonicalWorkerEnvironmentSettingsObject> m_inside_settings;
     Optional<URL::Origin> m_top_level_origin;
     bool m_may_read_local_files { false };
+    bool m_goes_on_from_saved_state { false };
     // Keeps the blob URL entry of the worker's script alive until the script is loaded, so that the owner can
     // revoke the URL right after constructing the worker.
     BlobURLHandle m_script_blob_url;

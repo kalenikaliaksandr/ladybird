@@ -390,8 +390,7 @@ void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type
         return;
 
     m_worker_host = make_ref_counted<WorkerHost>(move(url), type, move(name));
-    if (m_dedicated_worker_thread_link)
-        m_worker_host->set_saved_worker(m_dedicated_worker_thread_link->take_saved_worker());
+    m_worker_host->set_saved_worker(m_dedicated_worker_thread_link ? m_dedicated_worker_thread_link->take_saved_worker() : move(m_saved_worker));
 
     bool const is_shared = agent_type == Web::HTML::AgentType::SharedWorker;
     VERIFY(is_shared || agent_type == Web::HTML::AgentType::DedicatedWorker);
@@ -530,6 +529,12 @@ void ConnectionFromClient::connect_shared_worker(Web::HTML::TransferDataEncoder 
     if (!m_worker_host)
         return;
     m_worker_host->connect_shared_worker(move(message_port), move(outside_settings));
+}
+
+void ConnectionFromClient::add_owner_of_saved_shared_worker(Web::HTML::SerializedEnvironmentSettingsObject outside_settings)
+{
+    if (m_worker_host)
+        m_worker_host->add_owner_of_saved_shared_worker(outside_settings);
 }
 
 void ConnectionFromClient::web_lock_notice(Web::WebLocks::Notice notice)

@@ -48,7 +48,7 @@ unsafe extern "C" {
         r#type: WorkerType,
         credentials: RequestCredentials,
     ) -> *mut c_void;
-    fn web_html_terminate_worker_agent(agent: *mut c_void);
+    pub(crate) fn web_html_terminate_worker_agent(agent: *mut c_void);
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#workertype

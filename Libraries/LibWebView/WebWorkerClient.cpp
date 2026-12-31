@@ -103,7 +103,8 @@ void WebWorkerClient::did_set_execution_ready_flag(Optional<URL::URL> creation_u
         return;
 
     // 2. Set inside settings's creation URL to response's URL.
-    if (m_agent_type == Web::HTML::AgentType::DedicatedWorker && creation_url.has_value()) {
+    // NB: For another shared worker, the Hub knows it from the response.
+    if ((m_agent_type == Web::HTML::AgentType::DedicatedWorker || m_goes_on_from_saved_state) && creation_url.has_value()) {
         rebind_named_blob_url_entry(*creation_url);
 
         // NB: A worker's script is of the origin of the URL that was requested, wherever a redirect leads.

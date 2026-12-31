@@ -76,6 +76,8 @@ public:
     RefPtr<Web::WebRTC::TransformedAudioSink> audio_sink_of_rtc_transform(u64 transform_id);
 
     void rest_while_page_is_saved(Web::HTML::PageSnapshotMeeting const&);
+    // Has the shared worker that this is going to start go on from the state that it had in a saved page.
+    void set_saved_worker(Web::HTML::PageSnapshotMeeting saved_worker) { m_saved_worker = move(saved_worker); }
 
     void display_ticked();
     void display_tick_was_refused();
@@ -103,6 +105,7 @@ private:
     virtual void start_worker(URL::URL url, Web::HTML::WorkerType type, Web::HTML::RequestCredentials credentials, String name, Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject, Web::HTML::AgentType, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Web::HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker, Optional<Web::HTML::WorkerScriptResponse> script_response) override;
     virtual void start_service_worker(Web::ServiceWorker::ServiceWorkerStartRequest, IPC::Reply<Web::ServiceWorker::RunServiceWorkerResult, Vector<String>>) override;
     virtual void connect_shared_worker(Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject) override;
+    virtual void add_owner_of_saved_shared_worker(Web::HTML::SerializedEnvironmentSettingsObject) override;
     virtual void blob_url_entry_removed(Utf16String url) override;
     virtual void web_lock_notice(Web::WebLocks::Notice) override;
     virtual void broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) override;
@@ -134,6 +137,7 @@ private:
     // FIXME: Route console messages to the Browser UI using a ConsoleClient
 
     RefPtr<DedicatedWorkerThreadLink> m_dedicated_worker_thread_link;
+    Web::HTML::PageSnapshotMeeting m_saved_worker;
     HashMap<u64, GC::Root<Web::WebRTC::RTCRtpScriptTransformer>> m_transformers;
     HashMap<u64, Web::HTML::SerializedTransferRecord> m_pending_transform_inits;
     HashMap<u64, NonnullRefPtr<Web::WebRTC::TransformedAudioSink>> m_audio_sinks_of_transforms;

@@ -124,6 +124,9 @@ public:
     void update_preferred_languages(Vector<String> const&);
     void notify_compositor_process_reconnected(u64 compositor_generation);
 
+    // Whether nothing but the page keeps the worker, so that the worker ends with it.
+    bool is_page_the_only_owner_of_shared_worker(WebContentClient const&, Web::PageId, Web::HTML::WorkerAgentId) const;
+
     void close_worker_agent(WebContentClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
 
     void remove_web_content_owner(WebContentClient&);

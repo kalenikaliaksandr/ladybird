@@ -47,6 +47,9 @@ public:
     void run(GC::Ref<Web::Page>, Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const&, Web::HTML::RequestCredentials, bool is_shared, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Web::HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker, Optional<MainScriptResponse> script_response);
     void connect_shared_worker(Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject);
 
+    // Adds the owner of a SharedWorker of a saved page, to which the worker is connected already.
+    void add_owner_of_saved_shared_worker(Web::HTML::SerializedEnvironmentSettingsObject const&);
+
     // Has run() go on from the state that the worker of a saved page had, in which its script has run.
     void set_saved_worker(Web::HTML::PageSnapshotMeeting saved_worker) { m_saved_worker = move(saved_worker); }
 

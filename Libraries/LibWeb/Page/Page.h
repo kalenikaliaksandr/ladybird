@@ -1122,8 +1122,11 @@ public:
         HTML::WorkerAgentId agent_id { 0 };
         bool is_hosted_in_this_process { false };
     };
-    virtual StartedWorkerAgent start_worker_agent([[maybe_unused]] HTML::WorkerAgentStartRequest&& request) { return {}; }
+    virtual StartedWorkerAgent start_worker_agent([[maybe_unused]] HTML::WorkerAgentStartRequest&& request, [[maybe_unused]] HTML::PageSnapshotMeeting saved_worker) { return {}; }
     virtual RefPtr<HTML::DedicatedWorkerThreadLink> start_dedicated_worker([[maybe_unused]] HTML::WorkerAgentStartRequest&& request, [[maybe_unused]] Optional<CompositorContextId> display_tick_context_id, [[maybe_unused]] HTML::PageSnapshotMeeting saved_worker) { return {}; }
+    virtual bool is_only_owner_of_shared_worker([[maybe_unused]] HTML::WorkerAgentId agent_id) { return false; }
+    // Returns false for one that does not run in this process.
+    virtual bool call_shared_worker_to_rest_while_page_is_saved([[maybe_unused]] HTML::WorkerAgentId agent_id, [[maybe_unused]] HTML::PageSnapshotMeeting) { return false; }
     virtual void close_worker_agent([[maybe_unused]] HTML::WorkerAgentId agent_id, [[maybe_unused]] HTML::WorkerAgentOwnerToken owner_token) { }
 
     virtual void page_did_mutate_dom([[maybe_unused]] DOM::Node const& target, [[maybe_unused]] WebView::Mutation::Type) { }

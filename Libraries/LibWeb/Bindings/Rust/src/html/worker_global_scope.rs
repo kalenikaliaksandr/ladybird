@@ -211,7 +211,12 @@ impl WorkerGlobalScope {
     }
 
     pub(crate) fn internal_port(&self) -> Ref<MessagePort> {
-        self.internal_port.get().expect("a dedicated worker has an inside port")
+        self.inside_port().expect("a dedicated worker has an inside port")
+    }
+
+    /// The inside port, which a shared worker has none of.
+    pub(crate) fn inside_port(&self) -> Option<Ref<MessagePort>> {
+        self.internal_port.get()
     }
 
     pub(crate) fn set_internal_port(&self, port: Ref<MessagePort>) {

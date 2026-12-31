@@ -6,9 +6,11 @@
 
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
+#include <AK/HashMap.h>
 #include <AK/Mutex.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NonnullRefPtr.h>
+#include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
 #include <LibIPC/ChannelEnd.h>
@@ -27,6 +29,13 @@ namespace WebWorker {
 struct WorkerThreads {
     Mutex mutex;
     Vector<NonnullRefPtr<Core::WeakEventLoopReference>> event_loops;
+    // Those of the shared workers that start_shared_worker_thread() started. One whose thread is still starting has none.
+    HashMap<Web::HTML::WorkerAgentId, RefPtr<Core::WeakEventLoopReference>> event_loops_of_shared_workers;
+};
+
+struct SharedWorkerOfThread {
+    Web::HTML::WorkerAgentId agent_id;
+    Web::HTML::PageSnapshotMeeting saved_worker;
 };
 
 static WorkerThreads& worker_threads()
@@ -52,9 +61,16 @@ bool is_worker_thread()
     return s_is_worker_thread;
 }
 
-static intptr_t run_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> const& worker_end, Web::HTML::AgentType agent_type, RefPtr<DedicatedWorkerThreadLink> const& dedicated_worker_thread_link)
+static intptr_t run_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> const& worker_end, Web::HTML::AgentType agent_type, RefPtr<DedicatedWorkerThreadLink> const& dedicated_worker_thread_link, Optional<SharedWorkerOfThread>& shared_worker)
 {
     s_is_worker_thread = true;
+
+    ScopeGuard forget_shared_worker = [&] {
+        if (!shared_worker.has_value())
+            return;
+        MutexLocker locker(worker_threads().mutex);
+        worker_threads().event_loops_of_shared_workers.remove(shared_worker->agent_id);
+    };
 
     auto transport_or_error = worker_end.handle().create_transport();
     if (transport_or_error.is_error()) {
@@ -79,10 +95,14 @@ static intptr_t run_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> const
     {
         MutexLocker locker(worker_threads().mutex);
         worker_threads().event_loops.append(event_loop_reference);
+        if (shared_worker.has_value())
+            worker_threads().event_loops_of_shared_workers.set(shared_worker->agent_id, event_loop_reference);
     }
 
     auto client = ConnectionFromClient::construct(transport_or_error.release_value(), dedicated_worker_thread_link);
     client->set_up_agent_services();
+    if (shared_worker.has_value())
+        client->set_saved_worker(move(shared_worker->saved_worker));
     if (dedicated_worker_thread_link)
         dedicated_worker_thread_link->attach_worker_connection(*client);
 
@@ -103,10 +123,10 @@ static intptr_t run_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> const
     return exit_code;
 }
 
-static ErrorOr<void> start_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type, RefPtr<DedicatedWorkerThreadLink> dedicated_worker_thread_link)
+static ErrorOr<void> start_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type, RefPtr<DedicatedWorkerThreadLink> dedicated_worker_thread_link, Optional<SharedWorkerOfThread> shared_worker)
 {
-    auto thread = TRY(Threading::Thread::try_create("WebWorker"sv, [worker_end = move(worker_end), agent_type, dedicated_worker_thread_link = move(dedicated_worker_thread_link)] {
-        return run_worker_thread(worker_end, agent_type, dedicated_worker_thread_link);
+    auto thread = TRY(Threading::Thread::try_create("WebWorker"sv, [worker_end = move(worker_end), agent_type, dedicated_worker_thread_link = move(dedicated_worker_thread_link), shared_worker = move(shared_worker)] mutable {
+        return run_worker_thread(worker_end, agent_type, dedicated_worker_thread_link, shared_worker);
     }));
     thread->set_stack_size(Web::Bindings::agent_thread_stack_size());
 
@@ -123,7 +143,38 @@ static ErrorOr<void> start_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worke
 
 ErrorOr<void> start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type)
 {
-    return start_thread(move(worker_end), agent_type, nullptr);
+    return start_thread(move(worker_end), agent_type, nullptr, {});
+}
+
+ErrorOr<void> start_shared_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::WorkerAgentId agent_id, Web::HTML::PageSnapshotMeeting saved_worker)
+{
+    {
+        MutexLocker locker(worker_threads().mutex);
+        worker_threads().event_loops_of_shared_workers.set(agent_id, nullptr);
+    }
+    auto result = start_thread(move(worker_end), Web::HTML::AgentType::SharedWorker, nullptr, SharedWorkerOfThread { agent_id, move(saved_worker) });
+    if (result.is_error()) {
+        MutexLocker locker(worker_threads().mutex);
+        worker_threads().event_loops_of_shared_workers.remove(agent_id);
+    }
+    return result;
+}
+
+bool call_shared_worker_to_rest_while_page_is_saved(Web::HTML::WorkerAgentId agent_id, Web::HTML::PageSnapshotMeeting meeting)
+{
+    MutexLocker locker(worker_threads().mutex);
+    auto event_loop = worker_threads().event_loops_of_shared_workers.get(agent_id);
+    if (!event_loop.has_value())
+        return false;
+    if (!*event_loop) {
+        meeting.say_that_worker_is_busy();
+        return true;
+    }
+    (*event_loop)->deferred_invoke([meeting = move(meeting)] {
+        if (s_worker_client)
+            s_worker_client->rest_while_page_is_saved(meeting);
+    });
+    return true;
 }
 
 ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id, Web::HTML::PageSnapshotMeeting saved_worker)
@@ -133,7 +184,7 @@ ErrorOr<StartedDedicatedWorkerThread> start_dedicated_worker_thread(Web::HTML::W
 
     auto channel = TRY((IPC::create_channel<WebWorkerServerEndpoint, WebWorkerClientEndpoint>()));
     auto link = DedicatedWorkerThreadLink::create(owner_token, display_tick_context_id, move(saved_worker));
-    TRY(start_thread(move(channel.first), Web::HTML::AgentType::DedicatedWorker, link));
+    TRY(start_thread(move(channel.first), Web::HTML::AgentType::DedicatedWorker, link, {}));
     return StartedDedicatedWorkerThread { move(link), move(channel.second) };
 }
 

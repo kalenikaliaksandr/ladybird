@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
@@ -303,6 +304,16 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
             return {};
         }
 
+        // NB: The port of a SharedWorker of a saved page is entangled already, and its worker has had the connect event. What
+        //     the page brings the state of may not run already, as the page would find it further than it left it.
+        if (request.of_saved_page != Web::HTML::SharedWorkerOfSavedPage::No) {
+            if (request.of_saved_page == Web::HTML::SharedWorkerOfSavedPage::BringsState || worker_global_scope->client->host() != &owner_client)
+                return {};
+            worker_global_scope->client->async_add_owner_of_saved_shared_worker(outside_settings.serialize(request.outside_settings));
+            worker_global_scope->owners.append(owner);
+            return { worker_global_scope->id, {}, true };
+        }
+
         // 4. Associate worker with workerGlobalScope.
         // 5. Let insidePort be a new MessagePort in insideSettings's realm.
         // 6. Entangle outsidePort and insidePort.
@@ -325,6 +336,11 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     }
 
     if (m_next_agent_id == NumericLimits<u64>::max() || has_reached_worker_limit(is_private, outside_settings))
+        return {};
+
+    // NB: The state of a saved worker is in the process of its page.
+    auto goes_on_from_saved_state = request.of_saved_page == Web::HTML::SharedWorkerOfSavedPage::BringsState;
+    if (request.of_saved_page == Web::HTML::SharedWorkerOfSavedPage::JoinsOtherOfPage || (goes_on_from_saved_state && !owner_process_may_host_shared_worker(owner, outside_settings)))
         return {};
 
     // 11.6. Otherwise, in parallel, run a worker given worker, urlRecord, outsideSettings, outsidePort, and options.
@@ -378,7 +394,12 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
 
     set_up_worker(*client, request, outside_settings, owner_client.may_read_local_files());
     auto serialized_outside_settings = outside_settings.serialize(request.outside_settings);
-    run_a_shared_worker(owner_client.session(), m_agents.find(agent_id)->value, move(request), move(serialized_outside_settings), host_has_only_this_worker);
+    if (goes_on_from_saved_state) {
+        client->set_goes_on_from_saved_state();
+        start_worker(*client, move(request), serialized_outside_settings, false, Web::HighResolutionTime::unsafe_shared_current_time(), {});
+    } else {
+        run_a_shared_worker(owner_client.session(), m_agents.find(agent_id)->value, move(request), move(serialized_outside_settings), host_has_only_this_worker);
+    }
 
     // NB: The task manager lists a process with the site of its pages. One that has none left only runs on for its shared
     //     workers, so it goes by the site of their origin.
@@ -956,6 +977,14 @@ void WorkerAgentManager::notify_compositor_process_reconnected(u64 compositor_ge
         client.async_compositor_process_reconnected(compositor_generation);
         return IterationDecision::Continue;
     });
+}
+
+bool WorkerAgentManager::is_page_the_only_owner_of_shared_worker(WebContentClient const& client, Web::PageId page_id, Web::HTML::WorkerAgentId agent_id) const
+{
+    auto agent = m_agents.find(agent_id);
+    if (agent == m_agents.end() || agent->value.closing || agent->value.extended_lifetime)
+        return false;
+    return all_of(agent->value.owners, [&](Owner const& owner) { return owner.client.ptr() == &client && owner.page_id == page_id; });
 }
 
 void WorkerAgentManager::close_worker_agent(WebContentClient& client, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)

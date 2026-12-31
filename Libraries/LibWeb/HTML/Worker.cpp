@@ -29,6 +29,11 @@ u64 web_page_snapshot_token_of_worker(WorkerAgentParent*);
 void web_page_snapshot_call_worker(WorkerAgentParent*, void* meeting);
 void web_page_snapshot_describe_worker(WorkerAgentParent*, void* context, void (*)(void*, URL::FFI::RustUrl const*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials));
 WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget*, URL::FFI::RustUrl const*, EnvironmentSettingsObject*, MessagePort*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials, void* meeting);
+WorkerAgentParent* web_page_snapshot_run_shared_worker(DOM::EventTarget*, URL::FFI::RustUrl const*, EnvironmentSettingsObject*, MessagePort*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials, void* meeting);
+u64 web_page_snapshot_id_of_shared_worker(WorkerAgentParent*);
+bool web_page_snapshot_ends_shared_worker_with_page(WorkerAgentParent*);
+bool web_page_snapshot_is_shared_worker_still_to_be_connected(WorkerAgentParent*);
+bool web_page_snapshot_call_shared_worker(WorkerAgentParent*, void* meeting);
 bool web_page_snapshot_has_unhandled_messages_of_browser_process(EnvironmentSettingsObject*);
 
 // Defined in Bindings/Rust/src/snapshot/workers.rs.
@@ -107,12 +112,44 @@ WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget* worker, URL::F
     options.name = Utf16String::adopt_raw(name);
     options.type = type;
     options.credentials = credentials;
-    return WorkerAgentParent::create(move(url), options, false, outside_port, *outside_settings, *worker, AgentType::DedicatedWorker, PageSnapshotMeeting { meeting }).ptr();
+    return WorkerAgentParent::create(move(url), options, false, outside_port, *outside_settings, *worker, AgentType::DedicatedWorker, SharedWorkerOfSavedPage::No, PageSnapshotMeeting { meeting }).ptr();
+}
+
+WorkerAgentParent* web_page_snapshot_run_shared_worker(DOM::EventTarget* worker, URL::FFI::RustUrl const* rust_url, EnvironmentSettingsObject* outside_settings, MessagePort* outside_port, FlatPtr name, Bindings::WorkerType type, Bindings::RequestCredentials credentials, void* meeting)
+{
+    URL::URL url;
+    url.set_from_rust(*rust_url);
+    WorkerOptions options;
+    options.name = Utf16String::adopt_raw(name);
+    options.type = type;
+    options.credentials = credentials;
+    auto of_saved_page = meeting ? SharedWorkerOfSavedPage::BringsState : SharedWorkerOfSavedPage::JoinsOtherOfPage;
+    return WorkerAgentParent::create(move(url), options, false, outside_port, *outside_settings, *worker, AgentType::SharedWorker, of_saved_page, PageSnapshotMeeting { meeting }).ptr();
 }
 
 bool web_page_snapshot_has_unhandled_messages_of_browser_process(EnvironmentSettingsObject* settings_object)
 {
     return settings_object->page().client().has_unhandled_messages_of_browser_process();
+}
+
+u64 web_page_snapshot_id_of_shared_worker(WorkerAgentParent* agent)
+{
+    return agent->agent_id();
+}
+
+bool web_page_snapshot_ends_shared_worker_with_page(WorkerAgentParent* agent)
+{
+    return agent->page_client().is_only_owner_of_shared_worker(agent->agent_id());
+}
+
+bool web_page_snapshot_is_shared_worker_still_to_be_connected(WorkerAgentParent* agent)
+{
+    return agent->is_still_to_be_connected();
+}
+
+bool web_page_snapshot_call_shared_worker(WorkerAgentParent* agent, void* meeting)
+{
+    return agent->page_client().call_shared_worker_to_rest_while_page_is_saved(agent->agent_id(), PageSnapshotMeeting { meeting });
 }
 
 PageSnapshotMeeting::~PageSnapshotMeeting()

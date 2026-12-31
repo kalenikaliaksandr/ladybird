@@ -35,7 +35,7 @@ class WorkerAgentParent : public GC::Cell {
 public:
     static GC::Ref<WorkerAgentParent> create(URL::URL, WorkerOptions const&, bool extended_lifetime,
         GC::Ptr<MessagePort> outside_port, GC::Ref<EnvironmentSettingsObject> outside_settings,
-        GC::Ref<DOM::EventTarget> worker_event_target, AgentType, PageSnapshotMeeting saved_worker = {});
+        GC::Ref<DOM::EventTarget> worker_event_target, AgentType, SharedWorkerOfSavedPage = SharedWorkerOfSavedPage::No, PageSnapshotMeeting saved_worker = {});
 
     static WEB_API void did_fail_loading_worker_script(WorkerAgentOwnerToken);
     static WEB_API void did_report_worker_exception(WorkerAgentOwnerToken, Utf16String message, Utf16String filename, u32 lineno, u32 colno);
@@ -49,6 +49,11 @@ public:
     RefPtr<DedicatedWorkerThreadLink> dedicated_worker_thread_link() const { return m_dedicated_worker_thread_link; }
 
     WorkerAgentOwnerToken owner_token() const { return m_owner_token; }
+    // That of a shared worker, or 0 for another one or one that has ended.
+    WorkerAgentId agent_id() const { return m_agent_id; }
+    PageClient& page_client() const;
+    // Whether the worker has not taken the port that it is connected with yet, which only one in this process ever does.
+    bool is_still_to_be_connected() const;
     WorkerOptions const& worker_options() const { return m_worker_options; }
     URL::URL const& url() const { return m_url; }
 
@@ -69,7 +74,7 @@ private:
         GC::Ref<EnvironmentSettingsObject> outside_settings, GC::Ref<DOM::EventTarget> worker_event_target,
         AgentType);
 
-    void start(PageSnapshotMeeting saved_worker);
+    void start(SharedWorkerOfSavedPage, PageSnapshotMeeting saved_worker);
     void forget_agent();
     void give_up_on_parked_end();
     void dispatch_error_event();

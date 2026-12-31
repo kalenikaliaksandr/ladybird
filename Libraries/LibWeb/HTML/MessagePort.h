@@ -51,6 +51,8 @@ public:
     // Tells that the data holder is not going to arrive in this process, unless it did already: the port goes on over the
     // socket that the data holder carries, if it may leave the process, and otherwise its peer is gone.
     static void give_up_on_parked_end(u64 parked_end_token);
+    // Whether the data holder is still to arrive in this process, if it ever does.
+    static bool is_end_parked(u64 parked_end_token);
 
     size_t pending_outgoing_message_count() const;
 };

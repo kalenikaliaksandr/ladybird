@@ -38,6 +38,7 @@ struct WEBCOMMON_API WorkerAgentStartRequest {
     TransferDataEncoder outside_port;
     HostedEnvironmentSettings outside_settings;
     WorkerAgentOwnerToken owner_token { 0 };
+    SharedWorkerOfSavedPage of_saved_page { SharedWorkerOfSavedPage::No };
 };
 
 using WorkerScriptBody = Variant<NavigationResponseBodyHandle, IPC::ChannelEnd<ServiceWorkerResponseBodySinkEndpoint>, Core::AnonymousBuffer, IPC::BufferCopiedOnReceipt>;

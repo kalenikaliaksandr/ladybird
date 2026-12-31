@@ -14,6 +14,7 @@ use super::interfaces::interface;
 use crate::bindings::interface::Wrapped;
 use crate::html::broadcast_channel::BroadcastChannel;
 use crate::html::message_port::MessagePort;
+use crate::html::shared_worker::SharedWorker;
 use crate::html::worker::Worker;
 use crate::service_worker::service_worker::ServiceWorker;
 use crate::service_worker::service_worker_container::{PendingRequestRef, ServiceWorkerRequestKind, is_under_way};
@@ -26,6 +27,7 @@ pub(super) const GROUP: Group = Group {
         interface::<MessagePort>("MessagePort"),
         interface::<ServiceWorker>("ServiceWorker"),
         interface::<ServiceWorkerRegistration>("ServiceWorkerRegistration"),
+        interface::<SharedWorker>("SharedWorker"),
         interface::<Worker>("Worker"),
     ],
     window_parts: &[super::service_workers::PART],
@@ -37,6 +39,10 @@ pub(super) const GROUP: Group = Group {
         KeptByStandard {
             class: || <EmbedderCell<Wrapped<MessagePort>> as GcCell>::CLASS,
             is_kept: |cell| object::<MessagePort>(cell).is_kept_alive(),
+        },
+        KeptByStandard {
+            class: || <EmbedderCell<Wrapped<SharedWorker>> as GcCell>::CLASS,
+            is_kept: |cell| object::<SharedWorker>(cell).has_running_worker(),
         },
         KeptByStandard {
             class: || <EmbedderCell<Wrapped<Worker>> as GcCell>::CLASS,
@@ -53,6 +59,7 @@ pub(super) const GROUP: Group = Group {
         // One that is under way refuses the page, except for the one of the ready promise, which is asked for again. The
         // steps that read the body of a response for a cache keep theirs until they are collected.
         "ServiceWorkerPendingRequest",
+        "SharedWorkerGlobalScope",
         "WorkerAgentParent",
         "WorkerEnvironmentSettingsObject",
         "WorkerGlobalScopeState",

@@ -915,6 +915,97 @@ def test_page_whose_frame_made_a_history_entry_is_loaded_again(binary):
         assert server.requests_for_pages() == ["/page", "/frame", "/other-frame", "/page", "/frame"]
 
 
+# The numbers go both ways all the time, so that one that is lost, there twice or out of order shows.
+COUNTS_WITH_PAGES = """
+    const life = Math.random();
+    const count_with = port => {
+        let sent = 0;
+        let expected = 0;
+        let is_in_order = true;
+        port.onmessage = ({ data }) => {
+            if (data === "close")
+                close();
+            is_in_order &&= data === expected++;
+        };
+        setInterval(() => port.postMessage({ life, number: sent++, expected, is_in_order }), 5);
+    };
+    if (self.DedicatedWorkerGlobalScope)
+        count_with(self);
+    self.onconnect = ({ ports }) => count_with(ports[0]);
+"""
+
+
+def counts_with(worker):
+    return {
+        "types_text": False,
+        "more": f"""
+            window.port = {worker};
+            let sent = 0;
+            let expected = 0;
+            let is_in_order = true;
+            let last;
+            port.onmessage = ({{ data }}) => {{
+                is_in_order &&= data.number === expected++ && data.is_in_order && data.expected <= sent;
+                last = data;
+                if (expected === 20)
+                    tell("counted");
+            }};
+            setInterval(() => port.postMessage(sent++), 5);
+            window.describe_worker = () => ({{
+                is_in_order,
+                count: expected,
+                count_of_worker: last?.expected,
+                worker_life: last?.life,
+            }});
+            return;
+        """,
+    }
+
+
+COUNTS_WITH_WORKER = counts_with('new Worker("/worker.js")')
+COUNTS_WITH_SHARED_WORKER = counts_with('new SharedWorker("/worker.js").port')
+COUNTING_WORKER = {"contents": COUNTS_WITH_PAGES, "content_type": "text/javascript"}
+
+
+def check_that_page_and_worker_went_on(before, after):
+    for name in ("life", "worker_life"):
+        assert after[name] == before[name], (name, before, after)
+    assert before["is_in_order"] and after["is_in_order"], (before, after)
+    for name in ("turn", "count", "count_of_worker"):
+        assert after[name] > before[name], (name, before, after)
+
+
+def test_copy_of_a_page_has_its_workers(binary):
+    with running_browser(binary, pages={"/worker.js": COUNTING_WORKER}) as (browser, server):
+        path = browser.profile.with_name("saved-page")
+        result = path.with_name("saved-page.result")
+        saves_itself = f"""
+            const timer = setInterval(() => {{
+                if (describe_worker().count < 30)
+                    return;
+                clearInterval(timer);
+                internals.savePage("{path}");
+            }}, 5);
+        """
+        for kind, page in (("dedicated", COUNTS_WITH_WORKER), ("shared", COUNTS_WITH_SHARED_WORKER)):
+            browser.use_new_profile(browser.profile.with_name(f"profile-{kind}"))
+            server.add_page("/page", more=saves_itself + page["more"], types_text=False)
+            # NB: A renderer in its sandbox can't write the file.
+            browser.start("/page", options=["--disable-sandbox"])
+            before = server.report("/page", "counted")
+            wait_until(result.exists, "the page is saved")
+            assert result.read_text().startswith("saved "), result.read_text()
+            server.report("/page", "resumed")
+            browser.kill()
+            result.unlink()
+            assert server.requests_for_pages() == ["/page", "/worker.js"]
+
+            browser.start("/page#pushed", environment={"LADYBIRD_LOAD_PAGE": str(path)}, options=["--disable-sandbox"])
+            check_that_page_and_worker_went_on(before, server.report("/page", "resumed"))
+            assert server.requests_for_pages() == []
+            browser.stop()
+
+
 WRITES_DATABASE = {
     "more": """
         indexedDB.open("database").onupgradeneeded = event => {

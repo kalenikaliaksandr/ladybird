@@ -308,6 +308,11 @@ pub(crate) fn claim_parked_end(token: u64) -> Option<PortChannelEnd> {
     Some(parked_end.end)
 }
 
+/// Whether the end that the token stands for is still to be claimed.
+pub(crate) fn is_end_parked(token: u64) -> bool {
+    parked_ends().contains_key(&token)
+}
+
 /// For an end that nobody in this process is going to claim: the peer goes on over the transport that the data holder
 /// carries, if it has one, and otherwise finds its peer gone. An end that was claimed is left alone.
 pub(crate) fn give_up_on_parked_end(token: u64) {

@@ -158,7 +158,7 @@ void WorkerHost::run_saved_worker(GC::Ref<Web::Page> page, Web::HTML::RemoteEnvi
     inside_settings->set_creation_url(saved_worker.url);
     auto response = response_from_worker_script_response({ .url = saved_worker.url, .status = saved_worker.status, .header_list = move(saved_worker.header_list), .body = {} });
     auto ignore_script = GC::create_function(GC::Heap::the(), [](GC::Ref<Web::Fetch::Infrastructure::ResponseView>, Web::Fetch::Infrastructure::FetchAlgorithms::BodyBytes) { });
-    process_main_script_response(worker_global_scope, inside_settings, outside_settings, false, false, ignore_script, response, Empty {});
+    process_main_script_response(worker_global_scope, inside_settings, outside_settings, m_is_shared, false, ignore_script, response, Empty {});
 
     inside_settings->set_execution_ready(true);
     as<WebWorker::PageHost>(page->client()).did_set_execution_ready_flag(inside_settings->creation_url());
@@ -182,11 +182,18 @@ void WorkerHost::load_saved_worker(GC::Ref<Web::Page> page)
 {
     // NB: This waits until all of the page is loaded, and for the end of the process if the page can't be.
     if (!m_saved_worker.load_saved_worker(*m_worker_global_scope)) {
+        // NB: Another page may have become an owner of a shared worker meanwhile.
+        if (m_is_shared)
+            as<WebWorker::PageHost>(page->client()).did_fail_loading_worker_script();
         terminate();
         return;
     }
     m_saved_worker = {};
     notify_script_ran();
+    if (m_is_shared) {
+        m_accepting_shared_worker_connections = true;
+        flush_pending_shared_worker_connections();
+    }
     as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script();
     m_inside_settings->responsible_event_loop().schedule();
 }
@@ -439,6 +446,12 @@ void WorkerHost::connect_shared_worker(Web::HTML::TransferDataEncoder message_po
     }
 
     connect_shared_worker_impl(move(message_port_data), outside_settings, ShouldAppendOwner::Yes);
+}
+
+void WorkerHost::add_owner_of_saved_shared_worker(Web::HTML::SerializedEnvironmentSettingsObject const& outside_settings)
+{
+    if (m_worker_global_scope)
+        m_worker_global_scope->append_to_owner_set(relevant_owner_to_add(outside_settings));
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker

@@ -2825,9 +2825,8 @@ void PageClient::pump_gamepad_events()
     client().pump_and_dispatch_gamepad_events();
 }
 
-Web::PageClient::StartedWorkerAgent PageClient::start_worker_agent(Web::HTML::WorkerAgentStartRequest&& request)
+Web::PageClient::StartedWorkerAgent PageClient::start_worker_agent(Web::HTML::WorkerAgentStartRequest&& request, Web::HTML::PageSnapshotMeeting saved_worker)
 {
-    auto agent_type = request.agent_type;
     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::StartWorkerAgent>(m_id, move(request));
     if (!response) {
         dbgln("WebContent client disconnected during StartWorkerAgent. Exiting peacefully.");
@@ -2836,7 +2835,7 @@ Web::PageClient::StartedWorkerAgent PageClient::start_worker_agent(Web::HTML::Wo
 
     // NB: The UI process notices a transport that nobody takes up, and tells the owners that their worker is gone.
     if (auto worker_end = response->take_worker_end(); worker_end.has_value()) {
-        if (auto result = WebWorker::start_worker_thread(worker_end.release_value(), agent_type); result.is_error())
+        if (auto result = WebWorker::start_shared_worker_thread(worker_end.release_value(), response->agent_id(), move(saved_worker)); result.is_error())
             dbgln("Unable to start a thread for a worker: {}", result.error());
     }
 
@@ -2852,6 +2851,17 @@ RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageClient::start_dedicated_worker(
     }
     client().async_register_dedicated_worker(m_id, move(request), move(started_thread.value().browser_end));
     return move(started_thread.value().link);
+}
+
+bool PageClient::is_only_owner_of_shared_worker(Web::HTML::WorkerAgentId agent_id)
+{
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::IsPageTheOnlyOwnerOfSharedWorker>(m_id, agent_id);
+    return response && response->is_only_owner();
+}
+
+bool PageClient::call_shared_worker_to_rest_while_page_is_saved(Web::HTML::WorkerAgentId agent_id, Web::HTML::PageSnapshotMeeting meeting)
+{
+    return WebWorker::call_shared_worker_to_rest_while_page_is_saved(agent_id, move(meeting));
 }
 
 void PageClient::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)

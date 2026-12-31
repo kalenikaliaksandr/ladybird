@@ -115,6 +115,7 @@ public:
     virtual Messages::WebContentClient::DidLoadSavedPageResponse did_load_saved_page(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_loaded, String report) override;
     virtual Messages::WebContentClient::DidBringBackBlobUrlEntryResponse did_bring_back_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) override;
     virtual void did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) override;
+    virtual Messages::WebContentClient::IsPageTheOnlyOwnerOfSharedWorkerResponse is_page_the_only_owner_of_shared_worker(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id) override;
     virtual void close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) override;
     virtual Messages::WebContentClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;

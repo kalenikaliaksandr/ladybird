@@ -26,6 +26,8 @@ use crate::bindings::world::BrandedCallContext;
 use crate::fetch::request::RequestCredentials;
 use crate::html::message_port::MessagePort;
 use crate::html::worker::{WorkerOptions, WorkerType, web_html_run_a_worker};
+use crate::snapshot::prelude::*;
+use crate::snapshot::workers::{self, SavedSharedWorkerOfPage};
 use crate::trusted_types::trusted_script_url::TrustedScriptURLOrUSVString;
 use crate::trusted_types::trusted_type_policy::{
     SCRIPT_SINK_GROUP, TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_string,
@@ -69,6 +71,20 @@ impl Wrappable for SharedWorker {
 }
 
 impl SharedWorker {
+    /// The WorkerAgentParent that runs the worker.
+    pub(crate) fn agent(&self) -> Option<CppCell> {
+        self.agent.borrow().clone()
+    }
+
+    pub(crate) fn realm(&self) -> Gc<Realm> {
+        self.realm
+    }
+
+    pub(crate) fn has_running_worker(&self) -> bool {
+        self.agent()
+            .is_some_and(|agent| workers::is_shared_worker_running(&agent))
+    }
+
     // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
     pub(crate) fn construct(
         cx: &BrandedCallContext<'_>,
@@ -155,5 +171,56 @@ impl SharedWorker {
     pub(crate) fn port(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MessagePort>> {
         // The port getter steps are to return this's port.
         Ok(self.port)
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/workers.html#sharedworker
+#[derive(Snapshot)]
+pub(crate) struct SavedSharedWorker {
+    #[snapshot("event target")]
+    event_target: CppEventTarget,
+    #[snapshot("port")]
+    port: Ref<MessagePort>,
+    /// None for one that has ended.
+    #[snapshot("running worker")]
+    running_worker: Option<SavedSharedWorkerOfPage>,
+}
+
+impl SavedInterface for SharedWorker {
+    type Saved = SavedSharedWorker;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            event_target,
+            realm: made_again!("that of the record"),
+            port,
+            agent,
+        } = self;
+        let agent = agent.borrow().clone();
+        SavedSharedWorker {
+            event_target: event_target.clone(),
+            port: *port,
+            running_worker: agent.and_then(|agent| workers::saved_shared_worker(writer, &agent)),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        if let Some(running_worker) = saved.running_worker {
+            workers::start_shared_later(saved.port, running_worker)?;
+        }
+        Ok(Self {
+            event_target: saved.event_target,
+            realm: loader.realm(),
+            port: saved.port,
+            agent: GcRefCell::new(None),
+        })
+    }
+
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Observers, move |loader| {
+            *this.agent.borrow_mut(loader.vm()) = workers::start_shared(loader, this.event_target.cell(), this.port)?;
+            Ok(())
+        });
+        Ok(())
     }
 }

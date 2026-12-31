@@ -59,10 +59,10 @@ static Optional<CompositorContextId> display_tick_context_id_of_owner(Bindings::
 
 GC::Ref<WorkerAgentParent> WorkerAgentParent::create(URL::URL url, WorkerOptions const& options, bool extended_lifetime,
     GC::Ptr<MessagePort> outside_port, GC::Ref<EnvironmentSettingsObject> outside_settings,
-    GC::Ref<DOM::EventTarget> worker_event_target, AgentType agent_type, PageSnapshotMeeting saved_worker)
+    GC::Ref<DOM::EventTarget> worker_event_target, AgentType agent_type, SharedWorkerOfSavedPage of_saved_page, PageSnapshotMeeting saved_worker)
 {
     auto agent = GC::Heap::the().allocate<WorkerAgentParent>(move(url), options, extended_lifetime, outside_port, outside_settings, worker_event_target, agent_type);
-    agent->start(move(saved_worker));
+    agent->start(of_saved_page, move(saved_worker));
     return agent;
 }
 
@@ -80,13 +80,23 @@ WorkerAgentParent::WorkerAgentParent(URL::URL url, WorkerOptions const& options,
 {
 }
 
-void WorkerAgentParent::start(PageSnapshotMeeting saved_worker)
+PageClient& WorkerAgentParent::page_client() const
+{
+    return m_outside_settings->page().client();
+}
+
+bool WorkerAgentParent::is_still_to_be_connected() const
+{
+    return m_parked_end_token != 0 && MessagePort::is_end_parked(m_parked_end_token);
+}
+
+void WorkerAgentParent::start(SharedWorkerOfSavedPage of_saved_page, PageSnapshotMeeting saved_worker)
 {
     m_outside_settings->add_owned_worker_agent(*this);
 
     Optional<TransferDataEncoder> data_holder;
     // NB: The ports of a saved worker are entangled already.
-    if (!saved_worker) {
+    if (!saved_worker && of_saved_page == SharedWorkerOfSavedPage::No) {
         auto message_port = MessagePort::create(*m_outside_settings);
         message_port->entangle_with(*m_outside_port);
 
@@ -113,10 +123,11 @@ void WorkerAgentParent::start(PageSnapshotMeeting saved_worker)
         .outside_port = data_holder.has_value() ? data_holder.release_value() : TransferDataEncoder {},
         .outside_settings = m_outside_settings->settings_for_the_hub(),
         .owner_token = m_owner_token,
+        .of_saved_page = of_saved_page,
     };
 
     worker_agent_parents().set(m_owner_token, *this);
-    auto& page_client = m_outside_settings->page().client();
+    auto& page_client = this->page_client();
 
     if (m_agent_type == AgentType::DedicatedWorker) {
         m_dedicated_worker_thread_link = page_client.start_dedicated_worker(move(request), display_tick_context_id_of_owner(m_outside_settings->global_object_impl()), move(saved_worker));
@@ -129,7 +140,7 @@ void WorkerAgentParent::start(PageSnapshotMeeting saved_worker)
 
     // NB: This blocking IPC call may launch another process.
     //    If spinning the event loop for this can cause other javascript to execute, we're in trouble.
-    auto started_agent = page_client.start_worker_agent(move(request));
+    auto started_agent = page_client.start_worker_agent(move(request), move(saved_worker));
     m_agent_id = started_agent.agent_id;
     if (m_agent_id == 0) {
         dispatch_error_event();

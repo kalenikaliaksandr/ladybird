@@ -44,6 +44,8 @@ endpoint WebWorkerServer {
     connect_shared_worker(Web::HTML::TransferDataEncoder message_port,
                           Web::HTML::SerializedEnvironmentSettingsObject outside_settings) =|
 
+    add_owner_of_saved_shared_worker(Web::HTML::SerializedEnvironmentSettingsObject outside_settings) =|
+
     close_worker() =|
 
     web_lock_notice(Web::WebLocks::Notice notice) =|

@@ -27,6 +27,11 @@ namespace WebWorker {
 // workers with it, so it has to leave by Core::Process::terminate_immediately().
 ErrorOr<void> start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint>, Web::HTML::AgentType);
 
+// Starts the thread of a shared worker in the process of its owner, whose other owners in this process reach it by its ID.
+ErrorOr<void> start_shared_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint>, Web::HTML::WorkerAgentId, Web::HTML::PageSnapshotMeeting saved_worker);
+// Returns false for one that no owner in this process started.
+bool call_shared_worker_to_rest_while_page_is_saved(Web::HTML::WorkerAgentId, Web::HTML::PageSnapshotMeeting);
+
 struct StartedDedicatedWorkerThread {
     NonnullRefPtr<Web::HTML::DedicatedWorkerThreadLink> link;
     IPC::ChannelEnd<WebWorkerClientEndpoint> browser_end;

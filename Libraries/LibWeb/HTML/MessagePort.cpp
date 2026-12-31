@@ -19,6 +19,7 @@ void web_rust_message_port_enable(void* port);
 size_t web_rust_message_port_pending_outgoing_message_count(void* port);
 bool web_rust_message_port_transfer_steps(EnvironmentSettingsObject&, void* port, bool may_leave_process, TransferDataEncoder** out_data_holder, u64* out_parked_end_token);
 void web_rust_message_port_give_up_on_parked_end(u64 token);
+bool web_rust_message_port_is_end_parked(u64 token);
 void* web_rust_message_port_transfer_receiving_steps(EnvironmentSettingsObject&, TransferDataEncoder*);
 }
 
@@ -61,6 +62,11 @@ WebIDL::ExceptionOr<MessagePort::TransferredToWorker> MessagePort::transfer_to_w
 void MessagePort::give_up_on_parked_end(u64 parked_end_token)
 {
     web_rust_message_port_give_up_on_parked_end(parked_end_token);
+}
+
+bool MessagePort::is_end_parked(u64 parked_end_token)
+{
+    return web_rust_message_port_is_end_parked(parked_end_token);
 }
 
 size_t MessagePort::pending_outgoing_message_count() const

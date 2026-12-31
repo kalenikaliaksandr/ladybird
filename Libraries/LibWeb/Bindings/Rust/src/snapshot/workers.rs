@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The dedicated workers of a page, https://html.spec.whatwg.org/multipage/workers.html
+//! The dedicated and shared workers of a page, https://html.spec.whatwg.org/multipage/workers.html
 //!
 //! A worker has an agent, so a thread and a heap, of its own. It writes and loads itself as a file of its own, which the
-//! record of its Worker object has. Workers of workers are the same, one level deeper.
+//! record of its Worker object has. Workers of workers are the same, one level deeper. The state of a shared worker is in
+//! the record of the first SharedWorker of the page that leads to it, and only a page that is its only owner has it: with
+//! another one, the worker goes on while the page is away, and is not again what it was.
 //!
 //! An owner and each of its workers have a meeting. To save a page, its workers are called first and rest, and only when
 //! all of them do, the first one is written: so a message between two agents is either in the queue of the port that it
@@ -19,13 +21,15 @@
 
 use core::cell::RefCell;
 use core::ffi::c_void;
+use core::ptr::NonNull;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ak::Utf16String;
+use libgc_api::ForeignCellRoot;
 use libjs_rust::api::snapshot::{self, Kept};
-use libjs_rust::api::{DeferGc, MarkedVec, PropertyKey, Realm, Vm};
+use libjs_rust::api::{DeferGc, MarkedVec, PropertyKey, Realm, Vm, wrappable_of};
 use liburl_rust::RustUrl;
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::EventTargetCell;
@@ -52,7 +56,8 @@ use crate::fetch::request::RequestCredentials;
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
 use crate::html::message_port::{MessagePort, count_of_wakes_on_their_way};
 use crate::html::port_channel::PortChannelEnd;
-use crate::html::worker::{Worker, WorkerType};
+use crate::html::shared_worker::SharedWorker;
+use crate::html::worker::{Worker, WorkerType, web_html_terminate_worker_agent};
 use crate::html::worker_global_scope::{WorkerGlobalScope, WorkerGlobalScopeRef};
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use crate::service_worker::service_worker_container::active_service_worker_of;
@@ -79,6 +84,24 @@ unsafe extern "C" {
         credentials: RequestCredentials,
         meeting: *const c_void,
     ) -> *mut c_void;
+    /// The same for the worker of a SharedWorker. The first one of the page brings the meeting, and the others null.
+    fn web_page_snapshot_run_shared_worker(
+        worker: *mut c_void,
+        url: &RustUrl,
+        outside_settings: *mut c_void,
+        outside_port: *mut c_void,
+        name: Utf16String,
+        r#type: WorkerType,
+        credentials: RequestCredentials,
+        meeting: *const c_void,
+    ) -> *mut c_void;
+    /// What tells the shared workers of all pages apart, or 0 for one that has ended.
+    fn web_page_snapshot_id_of_shared_worker(agent: *mut c_void) -> u64;
+    /// Asks the browser process whether nothing keeps the worker once the page is gone.
+    fn web_page_snapshot_ends_shared_worker_with_page(agent: *mut c_void) -> bool;
+    fn web_page_snapshot_is_shared_worker_still_to_be_connected(agent: *mut c_void) -> bool;
+    /// As web_page_snapshot_call_worker(). Returns false for a worker of another process.
+    fn web_page_snapshot_call_shared_worker(agent: *mut c_void, meeting: *const c_void) -> bool;
     /// How many events that other threads and processes sent wait for this thread, besides the one that runs now.
     safe fn web_page_snapshot_waiting_event_count() -> usize;
     /// Waits until the browser process has all messages of the agent, and what it sent before is here. Returns whether some
@@ -93,6 +116,8 @@ const LIMIT_TO_LOAD: Duration = Duration::from_secs(30);
 
 pub(super) const WORKER_IS_BUSY: &str = "a worker that has something to do";
 pub(super) const SOMETHING_IS_ON_ITS_WAY: &str = "something that may be on its way between a page and its workers";
+const SHARED_WORKER_GOES_ON: &str = "SharedWorker: one whose worker goes on without the page";
+const SHARED_WORKER_IS_ELSEWHERE: &str = "SharedWorker: one whose worker runs in another process";
 
 super::fields::named_values!(WorkerType {
     WorkerType::Classic => "classic",
@@ -134,6 +159,16 @@ pub(crate) struct SavedRunningWorker {
     name: Utf16String,
     #[snapshot("worker global scope")]
     agent: SavedAgent,
+}
+
+/// The worker of a SharedWorker. Those of a page that lead to the same one have the same number.
+#[derive(Snapshot)]
+pub(crate) struct SavedSharedWorkerOfPage {
+    #[snapshot("number")]
+    number: u64,
+    /// Only the first one has it.
+    #[snapshot("worker")]
+    worker: Option<SavedRunningWorker>,
 }
 
 /// The numbers that the channels between the agents of a page have in its file, as the ends of them are written.
@@ -231,9 +266,27 @@ unsafe fn meeting_of<'a>(meeting: *const c_void) -> &'a Meeting {
     unsafe { &*meeting.cast::<Meeting>() }
 }
 
+/// What tells the workers of a process apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerId {
+    Dedicated(u64),
+    Shared(u64),
+}
+
 /// The workers of an agent that all rest, and go on when this is dropped.
 struct RestingWorkers {
-    workers: Vec<(u64, Arc<Meeting>)>,
+    workers: Vec<(WorkerId, Arc<Meeting>)>,
+}
+
+/// The id of the shared worker, or None if it has ended.
+fn id_of_shared_worker(agent: &CppCell) -> Option<u64> {
+    // SAFETY: The agent is live.
+    let id = unsafe { web_page_snapshot_id_of_shared_worker(agent.as_ptr()) };
+    (id != 0).then_some(id)
+}
+
+pub(crate) fn is_shared_worker_running(agent: &CppCell) -> bool {
+    id_of_shared_worker(agent).is_some()
 }
 
 impl Drop for RestingWorkers {
@@ -245,12 +298,13 @@ impl Drop for RestingWorkers {
 }
 
 impl RestingWorkers {
-    /// Calls the workers of the realm, or of all windows of its page, and waits until they rest, and theirs. None if one of
-    /// them has something to do.
-    fn call(vm: &Vm, realm: Gc<Realm>, channels: &Arc<WrittenChannels>) -> Option<Self> {
+    /// Calls the workers of the realm, or of all windows of its page, and waits until they rest, and theirs. Returns why
+    /// they do not if one of them has something to do, or goes on without the page.
+    fn call(vm: &Vm, realm: Gc<Realm>, channels: &Arc<WrittenChannels>) -> Result<Self, &'static str> {
         let page_of =
             |realm: Gc<Realm>| window_from_global_object(realm.global_object()).map(|window| window.page_id());
         let agents = MarkedVec::new(vm);
+        let agents_of_shared_workers = MarkedVec::new(vm);
         cells::for_each_cell(&mut |cell| {
             if interfaces::is_of_interface::<Worker>(cell) {
                 let worker = object::<Worker>(cell);
@@ -259,9 +313,19 @@ impl RestingWorkers {
                 {
                     agents.push(agent);
                 }
+            } else if interfaces::is_of_interface::<SharedWorker>(cell) {
+                let worker = object::<SharedWorker>(cell);
+                if page_of(worker.realm()) == page_of(realm)
+                    && let Some(agent) = worker.agent()
+                {
+                    agents_of_shared_workers.push(agent);
+                }
             }
         });
         let mut resting = Self { workers: Vec::new() };
+        for agent in agents_of_shared_workers.values().iter() {
+            resting.call_shared_worker(agent, channels)?;
+        }
         for agent in agents.values().iter() {
             // SAFETY: The agent is live, and the share is given away once.
             unsafe {
@@ -269,7 +333,7 @@ impl RestingWorkers {
                 if token != 0 {
                     let meeting = Meeting::new(Purpose::ToSave(channels.clone()));
                     web_page_snapshot_call_worker(agent.as_ptr(), Arc::into_raw(meeting.clone()).cast());
-                    resting.workers.push((token, meeting));
+                    resting.workers.push((WorkerId::Dedicated(token), meeting));
                 }
             }
         }
@@ -278,26 +342,52 @@ impl RestingWorkers {
             let progress = meeting.wait_while(Some(limit), |progress| matches!(progress, Progress::Called));
             matches!(progress.as_deref(), Some(Progress::Rests))
         });
-        all_rest.then_some(resting)
+        all_rest.then_some(resting).ok_or(WORKER_IS_BUSY)
+    }
+
+    fn call_shared_worker(&mut self, agent: &CppCell, channels: &Arc<WrittenChannels>) -> Result<(), &'static str> {
+        let Some(id) = id_of_shared_worker(agent) else {
+            return Ok(());
+        };
+        // SAFETY: The agent is live, and the share is given away once.
+        unsafe {
+            if web_page_snapshot_is_shared_worker_still_to_be_connected(agent.as_ptr()) {
+                return Err(WORKER_IS_BUSY);
+            }
+            if self.workers.iter().any(|(other, _)| *other == WorkerId::Shared(id)) {
+                return Ok(());
+            }
+            if !web_page_snapshot_ends_shared_worker_with_page(agent.as_ptr()) {
+                return Err(SHARED_WORKER_GOES_ON);
+            }
+            let meeting = Meeting::new(Purpose::ToSave(channels.clone()));
+            if !web_page_snapshot_call_shared_worker(agent.as_ptr(), Arc::into_raw(meeting.clone()).cast()) {
+                return Err(SHARED_WORKER_IS_ELSEWHERE);
+            }
+            self.workers.push((WorkerId::Shared(id), meeting));
+        }
+        Ok(())
     }
 
     /// Has all of them write themselves, each on its own thread.
-    fn write(&self) -> Vec<(u64, Result<SavedAgent, String>)> {
+    fn write(&self) -> WrittenWorkers {
         for (_, meeting) in &self.workers {
             meeting.set(Progress::IsToBeWritten);
         }
         let mut written = Vec::with_capacity(self.workers.len());
-        for (token, meeting) in &self.workers {
+        for (id, meeting) in &self.workers {
             let progress = meeting.wait_while(None, |progress| matches!(progress, Progress::IsToBeWritten));
             if let Some(mut progress) = progress
                 && let Progress::Written(result) = &mut *progress
             {
-                written.push((*token, core::mem::replace(result, Err(String::new()))));
+                written.push((*id, core::mem::replace(result, Err(String::new()))));
             }
         }
         written
     }
 }
+
+type WrittenWorkers = Vec<(WorkerId, Result<SavedAgent, String>)>;
 
 /// What the agent of this thread keeps while it is written.
 struct Saving {
@@ -305,8 +395,10 @@ struct Saving {
     /// Whether another agent of the page sent this one something that is not in the queue of a port: an exception that a
     /// worker reports, or a message of a BroadcastChannel, which goes by way of the browser process.
     is_something_on_its_way: bool,
-    /// None if one of them has something to do. A record takes the one that it is about.
-    workers: Option<Vec<(u64, Result<SavedAgent, String>)>>,
+    /// Why they do not rest, if they do not. A record takes the one that it is about.
+    workers: Result<WrittenWorkers, &'static str>,
+    /// The ids of the shared workers that are in the file, by their numbers.
+    shared_workers: Vec<u64>,
 }
 
 /// What the agent of this thread keeps while it is loaded.
@@ -314,7 +406,18 @@ struct Loading {
     channels: Arc<LoadedChannels>,
     /// Workers whose records are read, by the addresses of their outside ports.
     to_start: Vec<(usize, SavedRunningWorker)>,
+    /// The numbers of the workers of each SharedWorker, in the same way.
+    shared_to_start: Vec<(usize, u64)>,
+    shared_workers: HashMap<u64, SharedWorkerToStart>,
     started: Vec<Arc<Meeting>>,
+    /// What runs the shared workers for this page, of which others may be owners by now.
+    agents_of_shared_workers: Vec<ForeignCellRoot>,
+}
+
+struct SharedWorkerToStart {
+    saved: SavedRunningWorker,
+    /// Its id, once the first SharedWorker started it.
+    id: Option<u64>,
 }
 
 thread_local! {
@@ -332,15 +435,16 @@ pub(super) fn while_workers_rest<T, A, E>(
 ) -> Result<T, E> {
     let channels = Arc::default();
     let resting = RestingWorkers::call(vm, realm, &channels);
-    let has_resting_workers = resting.as_ref().is_some_and(|resting| !resting.workers.is_empty());
+    let has_resting_workers = resting.as_ref().is_ok_and(|resting| !resting.workers.is_empty());
     // NB: This is before the question to the browser process, which can leave an event of its own.
     let is_something_on_its_way = has_resting_workers && is_event_waiting();
     let answer = ask_browser_process()?;
-    let workers = resting.as_ref().map(RestingWorkers::write);
+    let workers = resting.as_ref().map(RestingWorkers::write).map_err(|why| *why);
     SAVING.set(Some(Saving {
         channels,
         is_something_on_its_way,
         workers,
+        shared_workers: Vec::new(),
     }));
     let result = write(answer);
     SAVING.set(None);
@@ -364,13 +468,13 @@ fn has_unhandled_messages_of_browser_process(realm: Gc<Realm>) -> bool {
 
 /// Refuses an agent one of whose workers has something to do, or that something is on its way to.
 fn check_workers(writer: &mut Writer<'_>) {
-    let (is_something_on_its_way, is_busy) = SAVING.with_borrow(|saving| {
-        saving.as_ref().map_or((false, false), |saving| {
-            (saving.is_something_on_its_way, saving.workers.is_none())
+    let (is_something_on_its_way, why_they_do_not_rest) = SAVING.with_borrow(|saving| {
+        saving.as_ref().map_or((false, None), |saving| {
+            (saving.is_something_on_its_way, saving.workers.as_ref().err().copied())
         })
     });
-    if is_busy {
-        writer.refuse(WORKER_IS_BUSY);
+    if let Some(why) = why_they_do_not_rest {
+        writer.refuse(why);
     }
     if is_something_on_its_way {
         writer.refuse(SOMETHING_IS_ON_ITS_WAY);
@@ -383,7 +487,7 @@ pub(super) fn check_page(writer: &mut Writer<'_>) {
     let leads_out = SAVING.with_borrow(|saving| {
         saving.as_ref().is_some_and(|saving| {
             let channels = lock(&saving.channels.0);
-            saving.workers.is_some() && channels.iter().any(|channel| channel.is_end_written != [true, true])
+            saving.workers.is_ok() && channels.iter().any(|channel| channel.is_end_written != [true, true])
         })
     });
     if leads_out {
@@ -431,8 +535,10 @@ pub(crate) fn is_event_target_of_worker(vm: &Vm, target: &EventTargetCell) -> bo
     owner.is_some_and(|owner| interfaces::is_of_interface::<Worker>(unsafe { Gc::from_non_null(owner.cast()) }))
 }
 
-/// The worker that the agent runs, or None if it has ended.
-pub(crate) fn saved_running_worker(writer: &mut Writer<'_>, agent: &CppCell) -> Option<SavedRunningWorker> {
+type DescribedWorker = (SavedBytes, Utf16String, WorkerType, RequestCredentials);
+
+/// What the worker was started with.
+fn describe_worker(agent: &CppCell) -> Option<DescribedWorker> {
     unsafe extern "C" fn on_worker(
         context: *mut c_void,
         url: &RustUrl,
@@ -443,24 +549,31 @@ pub(crate) fn saved_running_worker(writer: &mut Writer<'_>, agent: &CppCell) -> 
         // SAFETY: The context is the Option below, and LibWeb lends a valid URL.
         unsafe {
             let url = url.to_url().serialize(ExcludeFragment::No).as_bytes().to_vec();
-            *context.cast::<Option<(SavedBytes, Utf16String, WorkerType, RequestCredentials)>>() =
+            *context.cast::<Option<DescribedWorker>>() =
                 Some((SavedBytes(url), name.to_utf16_string(), r#type, credentials));
         }
     }
-    // SAFETY: The agent is live.
-    let token = unsafe { web_page_snapshot_token_of_worker(agent.as_ptr()) };
-    if token == 0 || writer.is_searching() {
-        return None;
-    }
+    let mut described = None;
+    // SAFETY: The agent is live, and the description outlives the call.
+    unsafe { web_page_snapshot_describe_worker(agent.as_ptr(), (&raw mut described).cast(), on_worker) };
+    described
+}
+
+/// Takes the state that the worker wrote, for the record that has it. None if the page is refused.
+fn take_written_worker(writer: &mut Writer<'_>, id: WorkerId, agent: &CppCell) -> Option<SavedRunningWorker> {
     let written = SAVING.with_borrow_mut(|saving| {
-        let workers = saving.as_mut()?.workers.as_mut()?;
-        let index = workers.iter().position(|(other, _)| *other == token)?;
-        Some(workers.swap_remove(index).1)
+        let workers = saving.as_mut()?.workers.as_mut().ok()?;
+        let index = workers.iter().position(|(other, _)| *other == id);
+        Some(index.map(|index| workers.swap_remove(index).1))
     });
     let agent_state = match written {
         // NB: check_page() refuses the page then.
         None => return None,
-        Some(Err(refusals)) => {
+        Some(None) => {
+            writer.refuse("a worker that did not rest");
+            return None;
+        }
+        Some(Some(Err(refusals))) => {
             for line in refusals.lines() {
                 match line.strip_prefix(leftovers::HELD) {
                     Some(way) => leftovers::HELD_IN_WORKERS
@@ -470,18 +583,51 @@ pub(crate) fn saved_running_worker(writer: &mut Writer<'_>, agent: &CppCell) -> 
             }
             return None;
         }
-        Some(Ok(state)) => state,
+        Some(Some(Ok(state))) => state,
     };
-    let mut described: Option<(SavedBytes, Utf16String, WorkerType, RequestCredentials)> = None;
-    // SAFETY: The agent is live, and the description outlives the call.
-    unsafe { web_page_snapshot_describe_worker(agent.as_ptr(), (&raw mut described).cast(), on_worker) };
-    let (constructor_url, name, r#type, credentials) = described?;
+    let (constructor_url, name, r#type, credentials) = describe_worker(agent)?;
     Some(SavedRunningWorker {
         constructor_url,
         r#type,
         credentials,
         name,
         agent: agent_state,
+    })
+}
+
+/// The worker that the agent runs, or None if it has ended.
+pub(crate) fn saved_running_worker(writer: &mut Writer<'_>, agent: &CppCell) -> Option<SavedRunningWorker> {
+    // SAFETY: The agent is live.
+    let token = unsafe { web_page_snapshot_token_of_worker(agent.as_ptr()) };
+    if token == 0 || writer.is_searching() {
+        return None;
+    }
+    take_written_worker(writer, WorkerId::Dedicated(token), agent)
+}
+
+/// The same for the agent of a SharedWorker.
+pub(crate) fn saved_shared_worker(writer: &mut Writer<'_>, agent: &CppCell) -> Option<SavedSharedWorkerOfPage> {
+    let id = id_of_shared_worker(agent)?;
+    if writer.is_searching() {
+        return None;
+    }
+    let (number, is_first) = SAVING.with_borrow_mut(|saving| {
+        let shared_workers = &mut saving.as_mut()?.shared_workers;
+        let known = shared_workers.iter().position(|other| *other == id);
+        Some(known.map_or_else(
+            || {
+                shared_workers.push(id);
+                (shared_workers.len() - 1, true)
+            },
+            |number| (number, false),
+        ))
+    })?;
+    Some(SavedSharedWorkerOfPage {
+        number: number as u64,
+        worker: match is_first {
+            true => Some(take_written_worker(writer, WorkerId::Shared(id), agent)?),
+            false => None,
+        },
     })
 }
 
@@ -538,6 +684,77 @@ pub(crate) fn start(
     Ok(Some(agent))
 }
 
+/// Keeps what start_shared() needs, for each SharedWorker of the page.
+pub(crate) fn start_shared_later(port: Ref<MessagePort>, worker: SavedSharedWorkerOfPage) -> Result<(), Refusal> {
+    LOADING.with_borrow_mut(|loading| {
+        let loading = loading.as_mut().expect("a SharedWorker is read while a page is loaded");
+        loading.shared_to_start.push((port.as_ptr().addr(), worker.number));
+        if let Some(saved) = worker.worker {
+            let worker_to_start = SharedWorkerToStart { saved, id: None };
+            if loading.shared_workers.insert(worker.number, worker_to_start).is_some() {
+                return Err(Refusal::damaged("a shared worker has two states"));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Starts the shared worker that start_shared_later() keeps for the SharedWorker, if there is one, or joins it if another
+/// SharedWorker started it, and returns the WorkerAgentParent that runs it.
+pub(crate) fn start_shared(
+    loader: &mut Loader<'_>,
+    worker: &EventTargetCell,
+    port: Ref<MessagePort>,
+) -> Result<Option<CppCell>, Refusal> {
+    let started = LOADING.with_borrow_mut(|loading| {
+        let loading = loading
+            .as_mut()
+            .expect("a SharedWorker is loaded while a page is loaded");
+        let ports = &mut loading.shared_to_start;
+        let index = ports.iter().position(|(other, _)| *other == port.as_ptr().addr())?;
+        let number = ports.swap_remove(index).1;
+        Some((number, loading.shared_workers.remove(&number), loading.channels.clone()))
+    });
+    let Some((number, to_start, channels)) = started else {
+        return Ok(None);
+    };
+    let mut to_start = to_start.ok_or_else(|| Refusal::damaged("a shared worker has no state"))?;
+    let url = parse_url(&to_start.saved.constructor_url)?;
+    parse_url(&to_start.saved.agent.url)?;
+    let meeting = to_start.id.is_none().then(|| {
+        let state = Arc::new(to_start.saved.agent.clone());
+        Meeting::new(Purpose::ToLoad(channels, state))
+    });
+    // SAFETY: As in start(). Null stands for no meeting.
+    let agent = unsafe {
+        CppCell::from_raw(web_page_snapshot_run_shared_worker(
+            core::ptr::from_ref(worker).cast_mut().cast(),
+            &RustUrl::from_url(&url),
+            settings_object_of_realm(loader.vm(), loader.realm()).as_ptr(),
+            cell_into_abi(port),
+            to_start.saved.name.clone(),
+            to_start.saved.r#type,
+            to_start.saved.credentials,
+            meeting
+                .clone()
+                .map_or(core::ptr::null(), |meeting| Arc::into_raw(meeting).cast()),
+        ))
+    };
+    let id = id_of_shared_worker(&agent)
+        .filter(|id| to_start.id.is_none_or(|started| started == *id))
+        .ok_or_else(|| Refusal::new("a shared worker that cannot go on, as one like it runs already"))?;
+    to_start.id = Some(id);
+    LOADING.with_borrow_mut(|loading| {
+        let loading = loading
+            .as_mut()
+            .expect("a SharedWorker is loaded while a page is loaded");
+        loading.shared_workers.insert(number, to_start);
+        loading.agents_of_shared_workers.push(root_of(&agent));
+        loading.started.extend(meeting);
+    });
+    Ok(Some(agent))
+}
+
 fn parse_url(url: &SavedBytes) -> Result<liburl_rust::Url, Refusal> {
     let text = String::from_utf8_lossy(&url.0);
     liburl_rust::basic_parse(&*text, liburl_rust::BasicParseOptions::new())
@@ -552,6 +769,12 @@ fn refusals_in_worker(refusals: &str) -> Vec<Refusal> {
     refusals.collect()
 }
 
+fn root_of(agent: &CppCell) -> ForeignCellRoot {
+    let agent = NonNull::new(agent.as_ptr()).expect("a CppCell holds a cell");
+    // SAFETY: The CppCell keeps the cell alive.
+    unsafe { ForeignCellRoot::new(agent) }
+}
+
 /// Loads an agent with its workers, and has those go on if `goes_on` says so, which is asked once all of them are loaded.
 /// Returns what `load` did if they go on.
 fn while_workers_load<T>(
@@ -562,10 +785,15 @@ fn while_workers_load<T>(
     LOADING.set(Some(Loading {
         channels,
         to_start: Vec::new(),
+        shared_to_start: Vec::new(),
+        shared_workers: HashMap::new(),
         started: Vec::new(),
+        agents_of_shared_workers: Vec::new(),
     }));
     let loaded = load();
-    let started = LOADING.take().map_or_else(Vec::new, |loading| loading.started);
+    let (started, agents_of_shared_workers) = LOADING.take().map_or_else(Default::default, |loading| {
+        (loading.started, loading.agents_of_shared_workers)
+    });
     let mut agent = None;
     let loaded = loaded.and_then(|loaded| {
         agent = Some(loaded);
@@ -583,6 +811,11 @@ fn while_workers_load<T>(
         Ok(())
     });
     if !goes_on(loaded) {
+        // NB: The page is loaded from the network next, and its SharedWorker objects must not find these workers.
+        for agent in agents_of_shared_workers {
+            // SAFETY: The agent is live.
+            unsafe { web_html_terminate_worker_agent(agent.cell().as_ptr()) };
+        }
         return None;
     }
     for meeting in started {
@@ -697,7 +930,7 @@ pub unsafe extern "C" fn web_page_snapshot_rest(meeting: *const c_void, global_s
     }
     let vm = Vm::of_this_thread();
     let realm = global_scope.relevant_settings_object().realm();
-    let Some(resting) = RestingWorkers::call(vm, realm, channels) else {
+    let Ok(resting) = RestingWorkers::call(vm, realm, channels) else {
         return meeting.set(Progress::IsBusy);
     };
     // NB: This is before the question to the browser process, which can leave an event of its own.
@@ -714,7 +947,8 @@ pub unsafe extern "C" fn web_page_snapshot_rest(meeting: *const c_void, global_s
         channels: channels.clone(),
         // NB: All agents of the page rest by now, so what they sent is here.
         is_something_on_its_way: is_event_waiting || has_unhandled_messages_of_browser_process(realm),
-        workers: Some(resting.write()),
+        workers: Ok(resting.write()),
+        shared_workers: Vec::new(),
     }));
     let written = write_worker(vm, global_scope);
     SAVING.set(None);
@@ -841,6 +1075,12 @@ pub(super) fn check_kinds(loader: &Loader<'_>) -> Result<(), Refusal> {
 
 fn global_scope_of(realm: Gc<Realm>) -> WorkerGlobalScopeRef {
     worker_global_scope_from_global_object(realm.global_object()).expect("the global object is that of a worker")
+}
+
+fn is_shared_worker(realm: Gc<Realm>) -> bool {
+    let global_scope = wrappable_of(&realm.global_object()).expect("the global object of a worker wraps it");
+    // SAFETY: The realm keeps the global scope alive, which is the start of a cell.
+    super::name_of_cell(unsafe { Gc::from_non_null(global_scope.cast()) }) == "SharedWorkerGlobalScope"
 }
 
 /// The parts of a window that a worker has as well.
@@ -1023,11 +1263,16 @@ const PARTS: &[WindowPart] = &[
     },
     WindowPart {
         name: "inside port",
-        wire: || Wire::Reference,
-        write: |writer, _| global_scope_of(writer.realm()).internal_port().write(writer),
+        wire: Option::<Ref<MessagePort>>::wire,
+        write: |writer, _| global_scope_of(writer.realm()).inside_port().write(writer),
         read: |loader, wire| {
-            let port = Ref::<MessagePort>::read(loader, wire)?;
-            global_scope_of(loader.realm()).set_internal_port(port);
+            let port = Option::<Ref<MessagePort>>::read(loader, wire)?;
+            if port.is_none() != is_shared_worker(loader.realm()) {
+                return Err(Refusal::damaged("only a dedicated worker has an inside port"));
+            }
+            if let Some(port) = port {
+                global_scope_of(loader.realm()).set_internal_port(port);
+            }
             Ok(())
         },
     },

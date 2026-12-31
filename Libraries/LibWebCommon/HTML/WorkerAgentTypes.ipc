@@ -13,6 +13,7 @@ struct Web::HTML::WorkerAgentStartRequest {
     Web::HTML::TransferDataEncoder outside_port;
     Web::HTML::HostedEnvironmentSettings outside_settings;
     Web::HTML::WorkerAgentOwnerToken owner_token;
+    Web::HTML::SharedWorkerOfSavedPage of_saved_page;
 }
 
 [ExistingCpp]

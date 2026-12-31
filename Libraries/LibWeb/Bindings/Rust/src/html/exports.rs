@@ -44,7 +44,7 @@ use crate::css::highlight_registry;
 use crate::dom::event::EventInit;
 use crate::dom::event_hooks;
 use crate::dom::mutation_observer;
-use crate::html::port_channel::give_up_on_parked_end;
+use crate::html::port_channel::{give_up_on_parked_end, is_end_parked};
 use crate::html::structured_serialize::cpp::SerializedTransferRecord;
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder, TransferPayload};
@@ -184,6 +184,12 @@ pub extern "C" fn web_rust_message_port_transfer_steps(
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_message_port_give_up_on_parked_end(token: u64) {
     give_up_on_parked_end(token);
+}
+
+/// Whether the channel end of the token is still to be claimed.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_is_end_parked(token: u64) -> bool {
+    is_end_parked(token)
 }
 
 /// The transfer-receiving steps of a MessagePort that C++ runs outside StructuredDeserializeWithTransfer, which wrap the
