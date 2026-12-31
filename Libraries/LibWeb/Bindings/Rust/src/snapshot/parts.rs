@@ -35,12 +35,13 @@ use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{StoredValue, on_main_thread};
 use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper_and_allow_cached_additions, wrapper_is_preserved};
+use crate::dom::document::CppDocument;
 use crate::dom::dom_event_listener::{DomEventListener, DomEventListenerInit, event_listener_ref};
 use crate::dom::event_handler_processing::create_event_handler_listener_function;
 use crate::dom::mutation_observer::MutationObserver;
 use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::element_internals::ElementInternals;
-use crate::html::navigable::replace_the_history_entry_of_a_loaded_frame;
+use crate::html::navigable::{CppNavigable, replace_the_history_entry_of_a_loaded_frame};
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
 use libweb_rust::dom::node_core::DocumentLoadTimingInfo;
@@ -806,6 +807,18 @@ pub(super) fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) 
     of_window.is_some_and(|of_window| core::ptr::eq(of_window.cell(), document.cell()))
 }
 
+fn is_document_of_page(writer: &mut Writer<'_>, node: NodeRef) -> bool {
+    page_writer(writer).windows[0]
+        .document
+        .as_ref()
+        .is_some_and(|document| core::ptr::eq(node.cell(), document.cell()))
+}
+
+fn has_name_and_opaque_origin(document: &CppDocument) -> bool {
+    let has_name = |navigable: CppNavigable| !navigable.target_name().is_empty();
+    document.origin().is_opaque() && document.navigable().is_some_and(has_name)
+}
+
 /// The moments of the load timing info of a document after its navigation start time.
 fn load_moments(info: &mut DocumentLoadTimingInfo) -> [&mut f64; 7] {
     let DocumentLoadTimingInfo {
@@ -860,6 +873,10 @@ impl NodePart for DocumentState {
             return None;
         }
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
+        // NB: Where the browser loads the page again, it has a new opaque origin, for which its window loses the name.
+        if is_document_of_page(writer, node) && has_name_and_opaque_origin(&as_document(node)) {
+            writer.refuse("a window with a name, whose origin is opaque");
+        }
         let mut load_timing = dom_bindings::document_load_timing_info(on_main_thread(writer.vm()), node.cell());
         Some(Self {
             mode: Utf16FlyString::from_utf8(saved.mode),
