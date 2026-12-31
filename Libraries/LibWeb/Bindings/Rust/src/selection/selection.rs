@@ -589,15 +589,18 @@ impl KindByHand for SelectionKind {
                 return Ok(());
             };
             after_insertion(loader, Stage::Interaction, move |loader| {
-                dom_snapshot::restore_selection_in_control(
+                let is_restored = dom_snapshot::restore_selection_in_control(
                     crate::bindings::world::on_main_thread(loader.vm()),
                     &selection.core,
                     control.0.cell(),
                     &start.into(),
                     &end.into(),
-                )
-                .then_some(())
-                .ok_or_else(|| Refusal::damaged("a selection in another tree of a text control"))
+                );
+                // NB: The shadow tree of a loaded control need not have each node that the one of the page had by then.
+                if !is_restored {
+                    ak::warnln!("A selection is not loaded: its text control has no such place");
+                }
+                Ok(())
             });
         } else {
             let direction = String::from_utf8_lossy(loader.read_bytes()?).into_owned();
