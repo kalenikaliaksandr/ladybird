@@ -449,7 +449,7 @@ struct Hub::ViewState {
     Utf16String title;
     String handle;
     bool is_loading;
-    WebView::ViewImplementation::PagePresence presence;
+    bool looks_unloaded;
     bool crash_overlay_active;
     String crash_overlay_failed_url;
     bool crash_overlay_is_for_memory_limit;

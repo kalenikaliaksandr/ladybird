@@ -453,7 +453,7 @@ void Tab::initialize(Optional<u64> hub_view_id, InitialTabState state)
     view().on_state_change = [this](Hub::ViewState const& previous_state) {
         if (previous_state.url != view().url() || previous_state.extension_document_url != view().extension_document_url())
             emit url_changed();
-        if (previous_state.presence != view().presence()) {
+        if (previous_state.looks_unloaded != view().looks_unloaded()) {
             m_is_loaded_without_being_shown = false;
             emit loading_changed();
         }
@@ -678,7 +678,7 @@ bool Tab::is_unloaded() const
         return true;
     // NB: Without saved pages only an extension unloads a page whose tab keeps its view, and such a tab looks loaded.
     return Application::the().hub_saves_pages()
-        && (m_is_loaded_without_being_shown || view().presence() == WebView::ViewImplementation::PagePresence::Unloaded);
+        && (m_is_loaded_without_being_shown || view().looks_unloaded());
 }
 
 void Tab::ensure_loaded(IsShown is_shown)

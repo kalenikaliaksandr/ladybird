@@ -321,13 +321,8 @@ public:
     // NB: Nobody hears that the discard is over if the view goes with the page.
     void request_discard(DiscardReason, Function<void()> on_complete = {});
     void discard_for_extension(Function<void()> on_complete);
-    // Whether others see the tab as one with a page.
-    enum class PagePresence : u8 {
-        Live,
-        Unloaded,
-    };
     // NB: Nobody hears of a page that is only awake to hear of what others did.
-    PagePresence presence() const { return is_discarded() || m_is_awake_in_background ? PagePresence::Unloaded : PagePresence::Live; }
+    bool looks_unloaded() const { return is_discarded() || m_is_awake_in_background; }
     bool has_discarded_document() const { return m_document_discarded; }
     bool is_discarded() const { return m_deferred_first_load.has_value() || has_discarded_document(); }
     // Whether the user came back to a document that is still to be loaded.

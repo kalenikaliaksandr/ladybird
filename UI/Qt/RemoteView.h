@@ -119,7 +119,7 @@ public:
     void set_next_history_visit_transition(WebView::HistoryVisitTransition transition) { HubConnection::the().async_view_set_next_history_visit_transition(view_id(), move(transition)); }
     void reload(WebView::BypassCache bypass_cache = WebView::BypassCache::No);
     void stop_loading() { HubConnection::the().async_view_stop_loading(view_id()); }
-    WebView::ViewImplementation::PagePresence presence() const { return m_state.presence; }
+    bool looks_unloaded() const { return m_state.looks_unloaded; }
     bool is_loading() const { return m_state.is_loading; }
     bool crash_overlay_active() const { return m_state.crash_overlay_active; }
     String crash_overlay_failed_url() const { return m_state.crash_overlay_failed_url; }

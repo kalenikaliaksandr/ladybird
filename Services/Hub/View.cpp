@@ -623,7 +623,7 @@ ViewState View::current_state() const
     state.title = title();
     state.handle = handle();
     state.is_loading = is_loading();
-    state.presence = presence();
+    state.looks_unloaded = looks_unloaded();
     state.zoom_level = zoom_level();
     state.can_navigate_back = can_navigate_back();
     state.can_navigate_forward = can_navigate_forward();

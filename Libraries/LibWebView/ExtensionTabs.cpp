@@ -235,7 +235,7 @@ static TabState state_of(ViewImplementation const& view)
         .pinned = view.is_pinned(),
         .audible = view.is_playing_audio(),
         .muted = view.page_mute_state() == Web::HTML::MuteState::Muted,
-        .discarded = view.presence() == ViewImplementation::PagePresence::Unloaded,
+        .discarded = view.looks_unloaded(),
         .auto_discardable = view.is_auto_discardable(),
         .sharing_state = sharing_state_of(view),
         .zoom = view.zoom_level(),
