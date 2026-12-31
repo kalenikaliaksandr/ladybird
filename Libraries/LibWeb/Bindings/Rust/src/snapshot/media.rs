@@ -368,12 +368,10 @@ impl NodePart for MediaState {
                 ..saved
             };
             let has_enabled_audio_track = audio_tracks.is_some_and(|tracks| tracks.has_enabled_track());
-            dom_snapshot::restore_media(
-                on_main_thread(loader.vm()),
-                node.cell(),
-                &saved,
-                has_enabled_audio_track,
-            );
+            dom_snapshot::restore_media(on_main_thread(loader.vm()), node.cell(), &saved);
+            once_loaded(loader, move |vm, _| {
+                dom_snapshot::load_media_again(on_main_thread(vm), node.cell(), has_enabled_audio_track);
+            });
             Ok(())
         });
         Ok(())

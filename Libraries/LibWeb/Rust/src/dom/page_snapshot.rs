@@ -112,9 +112,6 @@ pub use crate::html::media_snapshot::{SavedMedia, SavedSourceSelection, media_st
 
 thread_local! {
     static IS_LOADING: Cell<bool> = const { Cell::new(false) };
-    static FRAMES_THAT_LOAD_AGAIN: core::cell::RefCell<Vec<(NodeRef, Url)>> = const { core::cell::RefCell::new(Vec::new()) };
-    static MEDIA_THAT_LOADS_AGAIN: core::cell::RefCell<Vec<(NodeRef, bool)>> =
-        const { core::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether a saved page is being loaded.
@@ -128,20 +125,6 @@ pub fn while_loading_a_page<R>(steps: impl FnOnce() -> R) -> R {
     let before = IS_LOADING.replace(true);
     let result = steps();
     IS_LOADING.set(before);
-    // NB: Inserting the trees is such a part of loading, too.
-    if before {
-        return result;
-    }
-    for (element, is_audible) in MEDIA_THAT_LOADS_AGAIN.take() {
-        // SAFETY: Pages are loaded on the main thread.
-        let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
-        crate::html::media_snapshot::load_media_again(&mut main_thread, element, is_audible);
-    }
-    for (element, url) in FRAMES_THAT_LOAD_AGAIN.take() {
-        // SAFETY: Pages are loaded on the main thread.
-        let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
-        crate::html::iframe::load_again_in_silence(&mut main_thread, element, &url);
-    }
     result
 }
 
@@ -153,9 +136,10 @@ pub fn outside_of_the_page_being_loaded<R>(steps: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Has the frame of an iframe element load the document that it showed again once the page is loaded.
-pub fn load_frame_again_later(element: NodeRef, url: Url) {
-    FRAMES_THAT_LOAD_AGAIN.with_borrow_mut(|frames| frames.push((element, url)));
+/// Has the frame of an iframe element of a loaded page load the document that it showed again.
+pub fn load_frame_again(cx: impl OnMainThread, element: &NodeCell, url: &Url) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    crate::html::iframe::load_again_in_silence(&mut main_thread, element, url);
 }
 
 /// The URL of the document that another process had for the frame of an iframe element of a loaded page, while it is still
@@ -267,13 +251,18 @@ pub fn saved_media(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<S
     is_media_element(element).then(|| crate::html::media_snapshot::saved_media(&mut main_thread, element))
 }
 
-/// Restores a video or audio element, whose media resource loads again once the page is loaded, as nothing is fetched
-/// before. `has_enabled_audio_track` says whether it can be heard while it plays.
-pub fn restore_media(cx: impl OnMainThread, element: &NodeCell, saved: &SavedMedia, has_enabled_audio_track: bool) {
+/// Restores a video or audio element, whose media resource is still to load again, see load_media_again().
+pub fn restore_media(cx: impl OnMainThread, element: &NodeCell, saved: &SavedMedia) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
     crate::html::media_snapshot::restore_media(&mut main_thread, element, saved);
+}
+
+/// Has a video or audio element of a loaded page load its media resource again. `has_enabled_audio_track` says whether it
+/// can be heard while it plays.
+pub fn load_media_again(cx: impl OnMainThread, element: &NodeCell, has_enabled_audio_track: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
     let is_audible = has_enabled_audio_track && crate::html::media_snapshot::is_loud(element);
-    MEDIA_THAT_LOADS_AGAIN.with_borrow_mut(|media| media.push((element, is_audible)));
+    crate::html::media_snapshot::load_media_again(&mut main_thread, element, is_audible);
 }
 
 /// The cells of the audioTracks, videoTracks and textTracks lists of a video or audio element.

@@ -11,7 +11,7 @@ use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::snapshot::{self, EmbedderDecision};
-use libjs_rust::api::{CellHeader, Gc};
+use libjs_rust::api::{CellHeader, DeferGc, Gc, Vm};
 use libweb_rust::animation_snapshot;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
@@ -548,7 +548,11 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
             let kind_of_frame = FrameOfSavedPage::OfAnotherProcess;
             let (element, _) =
                 dom_snapshot::make_frame(cx, node_document.cell(), attributes, kind_of_frame, None, |_| {});
-            dom_snapshot::load_frame_again_later(element, url_to_load_again.expect("the guard looked for it"));
+            let url = url_to_load_again.expect("the guard looked for it");
+            let load_again = move |vm: &Vm, _: &DeferGc<'_>| {
+                dom_snapshot::load_frame_again(on_main_thread(vm), element.cell(), &url);
+            };
+            page_loader(loader).frames_that_load_again.push(Box::new(load_again));
             element
         }
         node => {

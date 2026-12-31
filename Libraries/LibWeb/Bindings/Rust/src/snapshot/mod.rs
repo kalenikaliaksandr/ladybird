@@ -203,6 +203,9 @@ pub(crate) struct PageLoader<'a> {
     event_targets: HashMap<Gc<CellHeader>, CppEventTarget>,
     /// What can only be done once the nodes are in the document, in the order in which the records asked for it.
     after_insertion: Vec<AfterInsertion>,
+    /// The navigations of the frames whose documents another process had. The browser process has to know of them before
+    /// it hears that the page is back, and before the entries that the other frames have in the session history.
+    frames_that_load_again: Vec<StepsOnceLoaded>,
     /// What the browser process has to know of the page before it hears that the page is back.
     before_page_is_back: Vec<StepsOnceLoaded>,
     /// What starts something, which nothing does while a page is loaded.
@@ -857,6 +860,7 @@ static EMBEDDER: Embedder = Embedder {
             nodes: nodes::NodeLoader::default(),
             event_targets: HashMap::new(),
             after_insertion: Vec::new(),
+            frames_that_load_again: Vec::new(),
             before_page_is_back: Vec::new(),
             once_loaded: Vec::new(),
             remembered_sizes: Vec::new(),
@@ -1174,7 +1178,9 @@ fn load_page(
         let load = || {
             let mut state = load_agent(vm, defer_gc, realm, file)?;
             run_steps(vm, realm, &mut state, |loader| {
-                core::mem::take(&mut loader.before_page_is_back)
+                let mut steps = core::mem::take(&mut loader.frames_that_load_again);
+                steps.append(&mut loader.before_page_is_back);
+                steps
             });
             Ok(state)
         };
