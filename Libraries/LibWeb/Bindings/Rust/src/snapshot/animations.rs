@@ -107,12 +107,14 @@ fn properties_of_script<T: Interface>(object: &Wrapped<T>) -> Option<&'static st
 }
 
 /// The CSS animations and transitions of an element. Its style makes the animations again, one with an end at its end and
-/// one without at its start, so this names only the ones with events that the page has still to be sent.
+/// one without at its start, so this names only the ones with events that the page has still to be sent, and paused ones.
 /// https://drafts.csswg.org/css-animations-2/#event-dispatch
 #[derive(Snapshot)]
 struct CssAnimations {
     #[snapshot("animations with events to come")]
     animations: Vec<UnfinishedCssAnimation>,
+    #[snapshot("paused animations")]
+    paused: Vec<PausedCssAnimation>,
     #[snapshot("transitions with events to come")]
     transitions: Vec<UnfinishedCssTransition>,
 }
@@ -128,6 +130,19 @@ struct UnfinishedCssAnimation {
     position: u32,
     #[snapshot("animationstart was fired")]
     has_begun: bool,
+}
+
+/// https://drafts.csswg.org/css-animations/#animation-play-state
+#[derive(Snapshot)]
+struct PausedCssAnimation {
+    #[snapshot("pseudo-element")]
+    pseudo_element: Utf16String,
+    #[snapshot("animationName")]
+    name: Utf16String,
+    #[snapshot("position in animation-name")]
+    position: u32,
+    #[snapshot("currentTime")]
+    current_time: f64,
 }
 
 /// https://drafts.csswg.org/css-transitions-2/#the-CSSTransition-interface
@@ -160,6 +175,7 @@ impl NodePart for CssAnimations {
         let saved = animation_snapshot::saved_css_animations(on_main_thread(writer.vm()), node.cell());
         let SavedCssAnimations {
             unfinished,
+            paused,
             transitions,
         } = saved.unwrap_or_else(|what| {
             writer.refuse(what);
@@ -173,6 +189,15 @@ impl NodePart for CssAnimations {
                     name: animation.name,
                     position: animation.position,
                     has_begun: animation.has_begun,
+                })
+                .collect(),
+            paused: paused
+                .into_iter()
+                .map(|animation| PausedCssAnimation {
+                    pseudo_element: animation.pseudo_element,
+                    name: animation.name,
+                    position: animation.position,
+                    current_time: animation.current_time,
                 })
                 .collect(),
             transitions: transitions
@@ -218,8 +243,18 @@ impl NodePart for CssAnimations {
                 position: animation.position,
                 has_begun: animation.has_begun,
             });
+        let paused = self
+            .paused
+            .into_iter()
+            .map(|animation| animation_snapshot::PausedCssAnimation {
+                pseudo_element: animation.pseudo_element,
+                name: animation.name,
+                position: animation.position,
+                current_time: animation.current_time,
+            });
         let saved = SavedCssAnimations {
             unfinished: unfinished.collect(),
+            paused: paused.collect(),
             transitions,
         };
         restore_css_animations_later(loader, node, saved);

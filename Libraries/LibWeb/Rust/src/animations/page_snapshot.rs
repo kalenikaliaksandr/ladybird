@@ -6,7 +6,8 @@
 
 //! What a page snapshot has of the CSS animations and transitions of an element. The style of a loaded page makes its
 //! CSS animations anew, and where they are then is no more than time that passed: one with an end is at its end, and
-//! one without starts over. So a file only names those whose events are still to come, as pages wait for these.
+//! one without starts over. So a file only names those whose events are still to come, as pages wait for these, and those
+//! that are paused, with their times.
 
 use core::ptr::NonNull;
 
@@ -53,6 +54,15 @@ pub struct UnfinishedCssAnimation {
     pub has_begun: bool,
 }
 
+/// A CSS animation that `animation-play-state` holds.
+pub struct PausedCssAnimation {
+    pub pseudo_element: Utf16String,
+    pub name: Utf16String,
+    pub position: u32,
+    /// In milliseconds.
+    pub current_time: f64,
+}
+
 /// A CSS transition whose events were not all fired.
 pub struct UnfinishedCssTransition {
     pub pseudo_element: Utf16String,
@@ -63,6 +73,7 @@ pub struct UnfinishedCssTransition {
 
 pub struct SavedCssAnimations {
     pub unfinished: Vec<UnfinishedCssAnimation>,
+    pub paused: Vec<PausedCssAnimation>,
     pub transitions: Vec<UnfinishedCssTransition>,
 }
 
@@ -114,6 +125,10 @@ fn follows_document_timeline(element: NodeRef, animation: &AnimationHandle) -> b
         .is_none_or(|timeline| timeline.ptr_eq(&default_document_timeline(document)))
 }
 
+fn has_timeline(animation: &AnimationHandle) -> bool {
+    animation.borrow().timeline().is_some()
+}
+
 fn is_endless(animation: &AnimationHandle) -> bool {
     let effect = animation.borrow().effect().cloned();
     effect.is_some_and(|effect| timing::end_time(&effect.borrow().timing()).value.is_infinite())
@@ -159,10 +174,11 @@ pub fn saved_css_animations(
         .unwrap_or_default();
     let mut saved = SavedCssAnimations {
         unfinished: Vec::new(),
+        paused: Vec::new(),
         transitions: Vec::new(),
     };
     for animation in &animations {
-        let (name, position, flags, playback_rate) = {
+        let (name, position, flags, playback_rate, is_paused, current_time) = {
             let record = animation.borrow();
             let state = record.css_animation();
             (
@@ -170,6 +186,8 @@ pub fn saved_css_animations(
                 state.name_index,
                 state.flags,
                 record.playback().playback_rate,
+                state.last_css_play_state == Some(CSS_ANIMATION_PLAY_STATE_PAUSED),
+                record.current_time(),
             )
         };
         let ignores_css_keyframes = {
@@ -181,6 +199,12 @@ pub fn saved_css_animations(
         if flags != 0 || playback_rate != 1.0 || ignores_css_keyframes {
             return Err("a CSS animation that script changed");
         }
+        if !has_timeline(animation) {
+            if animation.borrow().playback().is_idle_at_any_timeline_time() {
+                continue;
+            }
+            return Err("a CSS animation with a time, but without a timeline");
+        }
         let phase = phase_by_events(animation);
         if !follows_document_timeline(element, animation) {
             // NB: The scroll position says where it is.
@@ -188,6 +212,14 @@ pub fn saved_css_animations(
                 return Err("events of a CSS animation that are still to be delivered");
             }
             continue;
+        }
+        if is_paused && let Some(current_time) = current_time {
+            saved.paused.push(PausedCssAnimation {
+                pseudo_element: pseudo_element_of(animation),
+                name: name.clone(),
+                position,
+                current_time: current_time.value,
+            });
         }
         let has_begun = matches!(phase, AnimationEffectPhase::Active | AnimationEffectPhase::After);
         if !has_begun || (!is_endless(animation) && phase != AnimationEffectPhase::After) {
@@ -267,6 +299,9 @@ fn set_phase_by_events(animation: &AnimationHandle, phase: AnimationEffectPhase,
 pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: SavedCssAnimations) {
     let (_main_thread, element) = main_thread_and_node(cx, element);
     for animation in css_animations(element) {
+        if !has_timeline(&animation) {
+            continue;
+        }
         if !follows_document_timeline(element, &animation) {
             if let Some(effect) = animation.borrow().effect() {
                 effect
@@ -275,7 +310,7 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
             }
             continue;
         }
-        let (name, position, is_paused, start_delay, end) = {
+        let (name, position, start_delay, end) = {
             let record = animation.borrow();
             let state = record.css_animation();
             let Some(timing) = record.effect().map(|effect| effect.borrow().timing()) else {
@@ -284,7 +319,6 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
             (
                 to_utf16_string(&state.name),
                 state.name_index,
-                state.last_css_play_state == Some(CSS_ANIMATION_PLAY_STATE_PAUSED),
                 timing.start_delay,
                 timing::end_time(&timing),
             )
@@ -300,15 +334,22 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
         let is_endless = end.value.is_infinite();
         let has_begun = unfinished.is_none_or(|unfinished| unfinished.has_begun);
         let has_ended = !is_endless && unfinished.is_none();
-        if has_ended || !(is_paused || is_endless) {
+        let paused = saved
+            .paused
+            .iter()
+            .find(|saved| saved.position == position && saved.name == name && saved.pseudo_element == pseudo_element);
+        if let Some(paused) = paused {
+            seek_to(&animation, TimeValue::milliseconds(paused.current_time));
+        } else if has_ended || !is_endless {
             seek_to(&animation, end);
         } else if has_begun {
             seek_to(&animation, max(start_delay, TimeValue::milliseconds(0.0)));
         } else {
             continue;
         }
-        if has_ended || is_paused || is_endless {
-            let (phase, iteration) = phase_and_iteration_of_now(&animation);
+        let (phase, iteration) = phase_and_iteration_of_now(&animation);
+        let was_told_of_phase_of_now = has_begun && phase != AnimationEffectPhase::After;
+        if has_ended || was_told_of_phase_of_now {
             set_phase_by_events(&animation, phase, iteration);
         } else if has_begun {
             set_phase_by_events(&animation, AnimationEffectPhase::Active, 0.0);
