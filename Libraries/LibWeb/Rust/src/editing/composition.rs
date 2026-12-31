@@ -209,7 +209,10 @@ fn dispatch_beforeinput(main_thread: &mut MainThread<'_>, document: NodeRef, tex
     // https://w3c.github.io/input-events/#event-order-during-composition
     // The beforeinput and input events:
     // - Have a targetRange that surrounds the active text passage of the composition
+    // https://w3c.github.io/input-events/#dfn-target-ranges
+    // NB: The target ranges of what happens in anything but a contenteditable node MUST be empty.
     let target_range = get_selection(document)
+        .filter(|_| !focused_area(document).is_some_and(is_text_entry_control))
         .and_then(|selection| selection.points(main_thread))
         .map_or_else(TargetRange::none, |(start, end)| TargetRange::new(start, end));
     let event = PlatformInputEvent {
