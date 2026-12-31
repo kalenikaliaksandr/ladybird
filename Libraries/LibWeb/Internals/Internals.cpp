@@ -26,6 +26,7 @@
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Cursor.h>
 #include <LibHTTP/Cache/Utilities.h>
@@ -2164,7 +2165,7 @@ void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, doubl
         TRY(write_file(ByteString::formatted("{}.response", path_of_page), response.bytes()));
         auto path_of_restricted_frames = ByteString::formatted("{}.frames", path_of_page);
         if (restricted_frames.is_empty()) {
-            (void)Core::System::unlink(path_of_restricted_frames);
+            (void)::FileSystem::remove(path_of_restricted_frames, ::FileSystem::RecursionMode::Disallowed);
         } else {
             auto restrictions = TRY(encode_restrictions_of_frames(document, restricted_frames));
             TRY(write_file(path_of_restricted_frames, restrictions));
@@ -2178,11 +2179,11 @@ void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, doubl
     };
     auto finish = [path_of_page, write_file, write_what_belongs_to_it, document = GC::make_root(document)](PageSavingResult result, ReadonlySpan<RestrictedFrame> restricted_frames) {
         if (!result.is_saved)
-            (void)Core::System::unlink(path_of_page);
+            (void)::FileSystem::remove(path_of_page, ::FileSystem::RecursionMode::Disallowed);
         else if (auto written = write_what_belongs_to_it(*document, restricted_frames); written.is_error())
             result.report = MUST(String::formatted("not written: {}\n", written.error()));
         auto partial_path = ByteString::formatted("{}.partial", path_of_page);
-        if (write_file(partial_path, result.report.bytes()).is_error() || Core::System::rename(partial_path, ByteString::formatted("{}.result", path_of_page)).is_error())
+        if (write_file(partial_path, result.report.bytes()).is_error() || ::FileSystem::move_file(ByteString::formatted("{}.result", path_of_page), partial_path).is_error())
             warnln("Unable to say what became of the page {}", path_of_page);
     };
     auto file = Core::File::open(path_of_page, Core::File::OpenMode::ReadWrite | Core::File::OpenMode::Truncate);
