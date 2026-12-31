@@ -661,6 +661,8 @@ pub struct CodeLoader<'a> {
     kept_executables: std::collections::HashSet<(u32, u32)>,
     shapes: HashMap<*const EnvironmentLayout, Gc<EnvironmentShape>, RandomState>,
     paused_codes: Vec<String>,
+    /// The code of each cell that has a paused function, which its head says, or None for one that has no code.
+    code_of_paused_functions: HashMap<Gc<CellHeader>, Option<Gc<SharedFunctionInstanceData>>, RandomState>,
     private_scopes: HashMap<Gc<SharedFunctionInstanceData>, Rc<PrivateScope>, RandomState>,
     /// The sources of evals, by their addresses. A class around a direct eval is in another source.
     sources_of_evals: std::collections::HashSet<*const SourceCode>,
@@ -680,6 +682,7 @@ impl<'a> CodeLoader<'a> {
             kept_executables: std::collections::HashSet::new(),
             shapes: HashMap::default(),
             paused_codes: Vec::new(),
+            code_of_paused_functions: HashMap::default(),
             private_scopes: HashMap::default(),
             sources_of_evals: std::collections::HashSet::new(),
             misfits: HashMap::default(),
@@ -776,6 +779,16 @@ impl<'a> CodeLoader<'a> {
             .get(number as usize)
             .map(String::as_str)
             .ok_or_else(|| Refusal::damaged("the code of a paused function is out of bounds"))
+    }
+
+    pub fn set_code_of_paused_function(&mut self, cell: Gc<CellHeader>, code: Option<Gc<SharedFunctionInstanceData>>) {
+        self.code_of_paused_functions.insert(cell, code);
+    }
+
+    /// What the head of a cell says that its paused function has for code, if the cell is one that can have such a
+    /// function.
+    pub fn code_of_paused_function(&self, cell: Gc<CellHeader>) -> Option<Option<Gc<SharedFunctionInstanceData>>> {
+        self.code_of_paused_functions.get(&cell).copied()
     }
 
     fn source(&self, number: u32) -> Result<&LoadedSource<'a>, Refusal> {

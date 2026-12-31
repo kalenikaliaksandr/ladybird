@@ -34,6 +34,7 @@ use crate::interpreter::execution_context::OwnedExecutionContext;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::environment::{DeclarativeEnvironment, Environment, EnvironmentShape};
 use crate::layout::execution_context::ExecutionContext;
+use crate::layout::function_object::SharedFunctionInstanceData;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
 use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
@@ -77,15 +78,18 @@ fn executable_of(context: &ExecutionContext) -> Option<Gc<Executable>> {
     context.executable.get().map(Executable::from_head)
 }
 
-/// The code that a function runs, described, if it is one of a source or one that is written in JavaScript.
-fn described_code_of(function: Gc<FunctionObject>, executable: &Executable) -> Option<DescribedCode> {
-    let shared = as_ecmascript_function_object(function)
+/// What the code of a function is made from, if it is one of a source or one that is written in JavaScript.
+fn shared_data_of(function: Gc<FunctionObject>) -> Option<Gc<SharedFunctionInstanceData>> {
+    as_ecmascript_function_object(function)
         .map(|function| function.shared_data())
         .or_else(|| {
             let function = function.downcast::<NativeJavaScriptBackedFunction>()?;
             Some(function.shared_data())
-        })?;
-    Some(describe_code(shared, executable))
+        })
+}
+
+fn described_code_of(function: Gc<FunctionObject>, executable: &Executable) -> Option<DescribedCode> {
+    Some(describe_code(shared_data_of(function)?, executable))
 }
 
 /// Writes which code a paused function goes on in, and the number of the text of it.
@@ -111,10 +115,10 @@ fn write_code(writer: &mut Writer<'_>, context: &ExecutionContext) {
 }
 
 /// Compiles the function that the next code belongs to, and compares its text with that of the code that was paused.
-fn read_code(loader: &mut Loader<'_>) -> Result<(), Refusal> {
+fn read_code(loader: &mut Loader<'_>) -> Result<Option<Gc<SharedFunctionInstanceData>>, Refusal> {
     let (wire, choice) = (loader.head_wire(), loader.read_index()?);
     let (executable, shared, name) = match wire.choice(choice)?.0 {
-        "native steps" => return Ok(()),
+        "native steps" => return Ok(None),
         "function" => {
             let number = loader.read_index()?;
             let executable = CodeLoader::executable_to_go_on_in(loader, number)?;
@@ -140,7 +144,7 @@ fn read_code(loader: &mut Loader<'_>) -> Result<(), Refusal> {
             "this build compiles {name} differently, and the function is paused: \"{before}\" is now \"{now}\""
         )));
     }
-    Ok(())
+    Ok(Some(shared))
 }
 
 /// A kind of cell that has a paused function. The head has the code, which is compared before any cell gets its state.
@@ -171,8 +175,10 @@ pub const fn kind_with_paused_function<T: SnapshotState + GcCell + Extends<CellH
             }]
         },
         make: |loader| {
-            read_code(loader)?;
-            Ok(make_cell::<T>(loader).as_non_null().cast())
+            let code = read_code(loader)?;
+            let cell = make_cell::<T>(loader).upcast();
+            loader.js_mut().code.set_code_of_paused_function(cell, code);
+            Ok(cell.as_non_null().cast())
         },
         ..kinds::of::<T>()
     }
@@ -611,18 +617,18 @@ impl SnapshotField for OwnedExecutionContext {
             .map(|_| loader.read_value())
             .collect::<Result<Vec<Value>, _>>()?;
 
-        // NB: read_code() compiled the code for the head of the cell that has this context.
-        let executable = match (has_code, as_ecmascript_function_object(function)) {
-            (false, _) => None,
-            (true, Some(function)) => function.shared_data().executable(),
-            (true, None) => function
-                .downcast::<NativeJavaScriptBackedFunction>()
-                .and_then(|function| function.shared_data().executable()),
-        };
-        if executable.is_none() && has_code {
+        let cell = header(loader.cell_of_record().expect("a record is being read"));
+        let code_of_head = loader.js().code.code_of_paused_function(cell);
+        let shared = has_code.then(|| shared_data_of(function)).flatten();
+        if code_of_head != Some(shared) || has_code != shared.is_some() {
             return Err(Refusal::damaged(
                 "a paused function has another code than its cell says",
             ));
+        }
+        // NB: read_code() compiled the code.
+        let executable = shared.and_then(|shared| shared.executable());
+        if executable.is_none() && (has_code || !registers.is_empty() || !arguments.is_empty()) {
+            return Err(Refusal::damaged("a function without code has registers or arguments"));
         }
         let constants = executable.as_ref().map_or(&[][..], |executable| executable.constants());
         let register_count = executable.map_or(0, |executable| executable.registers_and_locals_count() as usize);
