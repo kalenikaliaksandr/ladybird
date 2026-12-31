@@ -331,15 +331,6 @@ WebContentClient::~WebContentClient()
     for (auto& page : m_pages)
         page.value->close();
     cancel_navigation_transactions();
-    release_registrations();
-    clients().remove(this);
-    session().remove_browsing_owner();
-}
-
-void WebContentClient::release_registrations()
-{
-    if (exchange(m_released_registrations, true))
-        return;
     forget_screen_capture_server();
     remove_blob_url_entries();
     StorageAreaRegistry::the().remove_listener(*this);
@@ -347,6 +338,8 @@ void WebContentClient::release_registrations()
     WorkerAgentManager::the().remove_web_content_owner(*this);
     GamepadManager::the().client_disconnected(*this);
     forget_webdriver_bidi_observed_fetches();
+    clients().remove(this);
+    session().remove_browsing_owner();
 }
 
 Optional<WebContentClient&> WebContentClient::client_for_compositor_context_id(Web::CompositorContextId context_id)
