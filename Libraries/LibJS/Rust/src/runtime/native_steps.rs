@@ -10,6 +10,8 @@
 //! Each is a type, whose fields are what the algorithm captures. The list of its crate, native_steps!, gives it the name
 //! that files know it by, and says what a page snapshot does with it.
 
+use core::any::Any;
+
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -38,11 +40,16 @@ pub trait Lose {
 }
 
 pub trait Losses {
-    fn add(&mut self, algorithm: &'static str, owner: &dyn core::any::Any);
+    fn add(&mut self, algorithm: &'static str, owner: &dyn Any);
 }
 
 /// The part of the list that can be queried through a trait object.
-pub trait Kept: Trace + 'static {
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` waits, but does not say what a snapshot of the page does with it",
+    label = "steps that wait have to be listed",
+    note = "add a line for `{Self}` to the native_steps! of its crate: written, part_of, lost, made_again, waited_for or refused"
+)]
+pub trait Kept: Trace + Any {
     fn name(&self) -> &'static str;
     fn answer(&self) -> Answer<'_>;
 
@@ -197,7 +204,7 @@ pub trait OnceSteps: Listed + Clone {
 }
 
 /// The behaviour and the captures of a built-in function that script can retain.
-pub trait NativeClosure: Listed {
+pub trait NativeClosure: Kept {
     fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value>;
 
     fn has_constructor(&self) -> bool {

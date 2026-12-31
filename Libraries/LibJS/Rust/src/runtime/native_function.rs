@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use core::any::Any;
 use core::cell::Cell;
 use core::ptr::NonNull;
 
@@ -269,14 +270,14 @@ impl NativeFunction {
     fn allocate_closure<S: NativeClosure>(vm: &Vm, realm: Gc<Realm>, steps: S) -> Gc<NativeFunction> {
         allocate_object(vm, |_| CapturingNativeFunction {
             base: Self::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, None),
-            native_function: Box::new(steps),
+            steps: Box::new(steps),
         })
         .upcast()
     }
 
     pub fn steps(&self) -> Option<&dyn Kept> {
         let function = crate::gc::class::downcast_ref::<Object, CapturingNativeFunction>(self)?;
-        Some(function.native_function.steps())
+        Some(&*function.steps)
     }
 
     fn initialize_name_and_length(
@@ -316,7 +317,7 @@ impl NativeFunction {
                 realm.function_prototype(),
                 Some(name.clone()),
             ),
-            native_function: Box::new(steps),
+            steps: Box::new(steps),
         })
         .upcast()
     }
@@ -325,7 +326,7 @@ impl NativeFunction {
     /// others, as an internal slot of its own would.
     pub fn captures_if<S: NativeClosure>(object: &Object) -> Option<&S> {
         let function = crate::gc::class::downcast_ref::<Object, CapturingNativeFunction>(object)?;
-        function.native_function.as_any().downcast_ref::<S>()
+        function.steps_if()
     }
 
     /// The entry JIT code can call in an already initialized native frame, if this is a capturing native function.
@@ -562,37 +563,6 @@ impl FunctionObject {
     }
 }
 
-/// The steps of a native function, of any type.
-trait NativeFunctionBehaviour: Trace + 'static {
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value>;
-    fn has_constructor(&self) -> bool;
-    fn construct(&self, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>>;
-    fn steps(&self) -> &dyn Kept;
-    fn as_any(&self) -> &dyn core::any::Any;
-}
-
-impl<S: NativeClosure> NativeFunctionBehaviour for S {
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        NativeClosure::call(self, vm)
-    }
-
-    fn has_constructor(&self) -> bool {
-        NativeClosure::has_constructor(self)
-    }
-
-    fn construct(&self, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
-        NativeClosure::construct(self, vm, new_target)
-    }
-
-    fn steps(&self) -> &dyn Kept {
-        self
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
 /// A native function whose behaviour captures state.
 #[repr(C)]
 #[derive(Trace, Snapshot)]
@@ -600,7 +570,7 @@ impl<S: NativeClosure> NativeFunctionBehaviour for S {
 pub(crate) struct CapturingNativeFunction {
     base: NativeFunction,
     #[snapshot(made_again = "read_captures() puts the steps in", init = Box::new(NotLoaded))]
-    native_function: Box<dyn NativeFunctionBehaviour>,
+    steps: Box<dyn NativeClosure>,
 }
 
 /// What a function of a page snapshot does until its captures are read.
@@ -628,7 +598,7 @@ pub const fn kind_of_native_function<S: NativeClosure + SnapshotField>(name: &'s
                         writer.enter_field("captures");
                         // SAFETY: The cell is a function with steps of this type, which its kind says.
                         let function = unsafe { cell.cast::<CapturingNativeFunction>().as_ref() };
-                        let steps = function.native_function.as_any().downcast_ref::<S>();
+                        let steps = function.steps_if::<S>();
                         steps.expect("the kind is that of the steps").write(writer);
                     },
                     read_field: |cell, _, loader, wire| {
@@ -637,7 +607,7 @@ pub const fn kind_of_native_function<S: NativeClosure + SnapshotField>(name: &'s
                         //         while a page is loaded.
                         unsafe {
                             let function = cell.cast::<CapturingNativeFunction>().as_ptr();
-                            (&raw mut (*function).native_function).replace(Box::new(steps));
+                            (&raw mut (*function).steps).replace(Box::new(steps));
                         }
                         Ok(())
                     },
@@ -653,7 +623,7 @@ static CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = Native
     call: CapturingNativeFunction::call,
     construct: |function, vm, new_target| {
         let function: &CapturingNativeFunction = cast_ref(function);
-        function.native_function.construct(vm, new_target)
+        function.steps.construct(vm, new_target)
     },
     ..NATIVE_FUNCTION_VIRTUAL_METHODS
 };
@@ -661,7 +631,7 @@ static CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = Native
 static CAPTURING_NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
     has_constructor: |object| {
         let function: &CapturingNativeFunction = cast_ref(object);
-        function.native_function.has_constructor()
+        function.steps.has_constructor()
     },
     native_function: Some(&CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS),
     ..NATIVE_FUNCTION_METHODS
@@ -677,9 +647,13 @@ define_cell!(
 impl CapturingNativeFunction {
     fn call(function: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
         let function: &CapturingNativeFunction = cast_ref(function);
-        // NB: The behaviour is borrowed for the whole call. That is sound: the function is the [[Function]] of the
-        //     running execution context, which keeps it and its behaviour alive, and the behaviour is never replaced.
-        function.native_function.call(vm)
+        // NB: The steps are borrowed for the whole call. That is sound: the function is the [[Function]] of the running
+        //     execution context, which keeps it and its steps alive, and the steps are never replaced.
+        function.steps.call(vm)
+    }
+
+    fn steps_if<S: NativeClosure>(&self) -> Option<&S> {
+        (&*self.steps as &dyn Any).downcast_ref()
     }
 }
 
