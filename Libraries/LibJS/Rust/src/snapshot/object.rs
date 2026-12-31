@@ -390,48 +390,25 @@ fn shape_of_list(vm: &Vm, root: Gc<Shape>, list: &PropertyList<'_>) -> Option<Gc
     Some(shape)
 }
 
-/// Makes the shape without properties that an object with a prototype starts from.
-type MakeRootShape = fn(&Loader<'_>, Gc<Object>, Option<Gc<Object>>) -> Gc<Shape>;
-
-/// What the constructor of a class starts its objects with, or None for the classes that have it from their property
-/// list. Property lookup caches and compiled code go by the shape alone, so an object that answers in another way than
-/// ordinary objects must not have a shape that those can have.
-fn root_shape_of_class(class: ClassId) -> Option<MakeRootShape> {
-    match class {
-        ClassId::Object | ClassId::ArgumentsObject => None,
-        ClassId::ProxyObject => Some(|loader, _, prototype| {
-            let shape = loader.realm().intrinsics().proxy_object_shape(loader.vm());
-            if shape.prototype() == prototype {
-                return shape;
-            }
-            shape.create_prototype_transition(loader.vm(), prototype)
-        }),
-        // NB: Only ordinary objects start with the shape of `{}`.
-        _ => Some(|loader, _, prototype| {
-            Object::shape_for_new_object_with_prototype(loader.vm(), loader.realm(), prototype)
-        }),
-    }
-}
-
-/// Gives a new object the state of the next record. `root` is for classes whose objects may not share shapes with others.
-pub fn read_object_from_root(
-    loader: &mut Loader<'_>,
-    object: Gc<Object>,
-    root: Option<MakeRootShape>,
-) -> Result<(), Refusal> {
+/// Gives a new object the state of the next record.
+pub fn read_object(loader: &mut Loader<'_>, object: Gc<Object>) -> Result<(), Refusal> {
     let vm = loader.vm();
     let index = loader.read_index()?;
     let list = loader.js().property_lists.list(index)?;
     let (count, flags, prototype) = (list.properties.len(), list.flags, list.prototype_object);
-    let shape = match root {
-        None => list.shape.get().unwrap_or_else(|| {
+    let shape = match class_of(object).id {
+        // NB: Only these start with the shape of `{}`, or with a parameter map.
+        ClassId::Object | ClassId::ArgumentsObject => list.shape.get().unwrap_or_else(|| {
             let root = root_shape_with_prototype(loader, prototype, flags);
             let shape = shape_of_list(vm, root, list);
             list.shape.set(Some(shape));
             shape
         }),
-        Some(root) => {
-            let root = root(loader, object, prototype);
+        _ => {
+            let mut root = object.root_shape_of_class(vm, loader.realm());
+            if root.prototype() != prototype {
+                root = root.create_prototype_transition(vm, prototype);
+            }
             match list.shape_of_root.get() {
                 Some((shape_root, shape)) if shape_root == root => Some(shape),
                 _ => {
@@ -630,7 +607,7 @@ unsafe impl SnapshotState for Object {
     unsafe fn read_field(this: *mut Self, _: usize, loader: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
         // SAFETY: The caller passes a live object.
         let object = unsafe { Gc::from_non_null(NonNull::new_unchecked(this)) };
-        read_object_from_root(loader, object, root_shape_of_class(class_of(object).id))
+        read_object(loader, object)
     }
 }
 
@@ -713,22 +690,7 @@ pub const ARRAY: Kind = Kind {
                 array.set_length_is_writable(loader.read_boolean()?);
                 return Ok(());
             }
-            read_object_from_root(
-                loader,
-                array.upcast(),
-                Some(|loader, _, prototype| {
-                    let shape = loader
-                        .js()
-                        .realm
-                        .intrinsics()
-                        .new_array_shape_if_created()
-                        .expect("a new realm has the shape of arrays");
-                    if shape.prototype() == prototype {
-                        return shape;
-                    }
-                    shape.create_prototype_transition(loader.vm(), prototype)
-                }),
-            )
+            read_object(loader, array.upcast())
         },
         set_initial: |_, _, _| {},
     }],

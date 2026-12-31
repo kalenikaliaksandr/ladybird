@@ -295,6 +295,10 @@ pub type InternalConstruct = fn(&Object, &Vm, &ExecutionContext, Gc<FunctionObje
 /// an ordinary internal method is whether it is `None`: the addresses of functions tell nothing, since the compiler
 /// may give one function several and several functions one.
 pub struct ObjectMethods {
+    /// The shape without properties that the class starts its objects with. A loaded object gets it from here, so it has
+    /// to be the one of the constructor: property lookup caches and compiled code go by the shape alone, and an object
+    /// that answers in another way than ordinary objects must not have a shape that those can have.
+    pub root_shape: fn(&Vm, Gc<Realm>, &Object) -> Gc<Shape>,
     /// What Realm::create_object() runs once it allocates an object, which defines the properties of built-in objects.
     /// Subclasses call the method of the class they extend first.
     pub initialize: fn(&Object, &Vm, Gc<Realm>),
@@ -363,6 +367,7 @@ pub type InternalGetPrototypeOf = fn(&Object, &Vm) -> ThrowCompletionOr<Option<G
 pub type InternalGetOwnPropertyMethod = fn(&Object, &Vm, &PropertyKey) -> ThrowCompletionOr<Option<PropertyDescriptor>>;
 
 pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
+    root_shape: |_, realm, _| realm.empty_object_shape(),
     initialize: |_, _, _| {},
     internal_get_prototype_of: None,
     internal_set_prototype_of: None,
@@ -1064,6 +1069,10 @@ impl Object {
         self.class()
             .object_methods
             .expect("an object class has internal methods")
+    }
+
+    pub(crate) fn root_shape_of_class(&self, vm: &Vm, realm: Gc<Realm>) -> Gc<Shape> {
+        (self.methods().root_shape)(vm, realm, self)
     }
 
     pub fn unsafe_set_shape(&self, shape: Gc<Shape>) {

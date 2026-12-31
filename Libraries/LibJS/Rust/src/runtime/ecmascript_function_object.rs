@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::snapshot::JsLoader;
 use core::cell::{Cell, OnceCell, Ref};
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
@@ -95,6 +94,7 @@ unsafe impl Trace for EcmascriptFunctionObjectStorage {
 }
 
 pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
+    root_shape: |_, realm, object| as_ecmascript_function(object).root_shape(realm),
     internal_get_own_property: Some(EcmascriptFunctionObject::internal_get_own_property),
     // NB: Functions answer for "length", "name" and "prototype" before creating them lazily, whatever their shape
     //     holds. They answer for other names like ordinary objects.
@@ -343,26 +343,16 @@ impl EcmascriptFunctionObject {
         .upcast()
     }
 
-    /// The shape that a function of a snapshot has before it gets its properties, for the prototype it has.
-    pub(crate) fn root_shape_for_loading(
-        loader: &crate::snapshot::Loader<'_>,
-        object: Gc<Object>,
-        prototype: Option<Gc<Object>>,
-    ) -> Gc<Shape> {
-        let function = as_ecmascript_function(&object);
-        let shape = match function.kind() {
-            // NB: These start with their properties, which are those of the snapshot here.
-            FunctionKind::Generator | FunctionKind::AsyncGenerator => loader.realm().empty_object_shape(),
+    fn root_shape(&self, realm: Gc<Realm>) -> Gc<Shape> {
+        match self.kind() {
+            // NB: The premade shapes of these have properties already. They come from the empty shape.
+            FunctionKind::Generator | FunctionKind::AsyncGenerator => realm.empty_object_shape(),
             FunctionKind::Normal | FunctionKind::Async => Self::premade_shape(
-                loader.realm(),
-                function.shared_data(),
-                function.has_flag(ecmascript_function_flags::IS_METHOD),
+                realm,
+                self.shared_data(),
+                self.has_flag(ecmascript_function_flags::IS_METHOD),
             ),
-        };
-        if shape.prototype() == prototype {
-            return shape;
         }
-        shape.create_prototype_transition(loader.vm(), prototype)
     }
 
     pub(crate) fn set_loaded_private_environment(&self, private_environment: Option<Gc<PrivateEnvironment>>) {

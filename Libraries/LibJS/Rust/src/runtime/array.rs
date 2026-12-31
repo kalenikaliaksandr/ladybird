@@ -55,6 +55,12 @@ const ARRAY_CELL_SIZES: [u32; ARRAY_INLINE_NAMED_CAPACITIES.len()] = {
 };
 
 pub static ARRAY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
+    root_shape: |_, realm, _| {
+        realm
+            .intrinsics()
+            .new_array_shape_if_created()
+            .expect("a new realm has the shape of arrays")
+    },
     internal_get_own_property: Some(Array::internal_get_own_property),
     is_cacheable_for_absence_of: |_, _, property_key| !property_key.is_number() && *property_key != NAMES.length,
     internal_set: Some(Array::internal_set),

@@ -150,6 +150,7 @@ const _: () = assert!(size_of::<ProxyObject>() == 48);
 /// IsConstructor only reach them for a proxy whose target has them, since the proxy keeps the IsFunction flag only if
 /// its target is callable and has_constructor() asks the target.
 pub static PROXY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
+    root_shape: |vm, realm, _| realm.intrinsics().proxy_object_shape(vm),
     internal_get_prototype_of: Some(ProxyObject::internal_get_prototype_of),
     internal_set_prototype_of: Some(ProxyObject::internal_set_prototype_of),
     internal_is_extensible: Some(ProxyObject::internal_is_extensible),

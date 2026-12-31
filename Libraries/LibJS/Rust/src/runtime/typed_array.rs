@@ -51,7 +51,7 @@ use crate::runtime::realm::Realm;
 use crate::runtime::uint8_array::{Uint8ArrayConstructorHelpers, Uint8ArrayPrototypeHelpers};
 use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
-use crate::snapshot::object::read_object_from_root;
+use crate::snapshot::object::read_object;
 use crate::snapshot::{Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
 
 pub use crate::layout::object::TypedArrayBase;
@@ -139,6 +139,7 @@ pub struct TypedArrayBaseStorage {
 }
 
 pub static TYPED_ARRAY_BASE_METHODS: ObjectMethods = ObjectMethods {
+    root_shape: |vm, realm, _| realm.intrinsics().typed_array_root_shape(vm),
     internal_prevent_extensions: Some(TypedArrayBase::internal_prevent_extensions),
     internal_get_own_property: Some(TypedArrayBase::internal_get_own_property),
     // As in [[HasProperty]], avoid reading the element and possibly allocating a BigInt.
@@ -227,19 +228,7 @@ unsafe impl SnapshotState for TypedArrayBase {
         let typed_array: Gc<TypedArrayBase> = unsafe { Gc::from_non_null(NonNull::new_unchecked(this)) };
         match index - Object::FIELD_COUNT.min(index) {
             _ if index < Object::FIELD_COUNT => {
-                return read_object_from_root(
-                    loader,
-                    typed_array.upcast(),
-                    Some(|loader, _, prototype| {
-                        let (vm, intrinsics) = (loader.vm(), loader.realm().intrinsics());
-                        match prototype {
-                            Some(prototype) => intrinsics.shape_for_new_typed_array(vm, prototype),
-                            None => intrinsics
-                                .shape_for_new_typed_array(vm, loader.realm().object_prototype())
-                                .create_prototype_transition(vm, None),
-                        }
-                    }),
-                );
+                return read_object(loader, typed_array.upcast());
             }
             0 => typed_array
                 .storage

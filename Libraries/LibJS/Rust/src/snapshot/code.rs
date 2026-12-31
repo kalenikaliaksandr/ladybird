@@ -1974,11 +1974,7 @@ pub const FUNCTION: Kind = Kind {
                     function.set_loaded_class_data(loader.defer_gc(), class_data);
                 }
                 _ => {
-                    return super::object::read_object_from_root(
-                        loader,
-                        function.upcast(),
-                        Some(EcmascriptFunctionObject::root_shape_for_loading),
-                    );
+                    return super::object::read_object(loader, function.upcast());
                 }
             }
             Ok(())

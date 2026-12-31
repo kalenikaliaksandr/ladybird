@@ -1677,16 +1677,21 @@ impl Intrinsics {
         shape
     }
 
-    /// The shape of a new typed array with `prototype`. Typed arrays of every kind answer for all canonical numeric
-    /// strings themselves, whatever their prototype chain holds, so they start from a root shape of their own (see
-    /// the NB at `typed_array_root_shape`).
-    pub fn shape_for_new_typed_array(&self, vm: &Vm, prototype: Gc<Object>) -> Gc<Shape> {
-        let root = self.typed_array_root_shape.get().unwrap_or_else(|| {
+    /// The root shape of typed arrays. Typed arrays of every kind answer for all canonical numeric strings themselves,
+    /// whatever their prototype chain holds, so they start from a root shape of their own (see the NB at
+    /// `typed_array_root_shape`).
+    pub(crate) fn typed_array_root_shape(&self, vm: &Vm) -> Gc<Shape> {
+        self.typed_array_root_shape.get().unwrap_or_else(|| {
             let root = Shape::create(vm, self.realm);
             self.typed_array_root_shape.set(Some(root));
             root
-        });
-        root.create_prototype_transition(vm, Some(prototype))
+        })
+    }
+
+    /// The shape of a new typed array with `prototype`.
+    pub fn shape_for_new_typed_array(&self, vm: &Vm, prototype: Gc<Object>) -> Gc<Shape> {
+        self.typed_array_root_shape(vm)
+            .create_prototype_transition(vm, Some(prototype))
     }
 
     /// The shape of a new host object of `host_class`, whose own lookup answers for names itself, with `prototype`.
