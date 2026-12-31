@@ -7,7 +7,8 @@
 //! The fonts that the @font-face rules of a document had loaded, https://drafts.csswg.org/css-font-loading/
 //!
 //! Without them, the first layout of a loaded page would have the text in a fallback font. The faces come back with
-//! their style sheets, and one whose font is not in the file loads it again.
+//! their style sheets, and one whose font is not in the file loads it again. One whose font could not be loaded, or is
+//! installed on the system, loads nothing, so no event tells the page of it a second time.
 
 use ak::Utf16String;
 use libgfx_rust::font_data::FontData;
@@ -18,7 +19,7 @@ use super::groups::{Group, NOTHING, object};
 use super::parts::{NodePart, is_document_of_window, part};
 use super::prelude::*;
 use super::{as_document, name_of_cell};
-use crate::css::font_face::{FaceOfRule, FontFace};
+use crate::css::font_face::{FaceOfRule, FontFace, FontFaceLoadStatus};
 use crate::css::font_face_set::SavedFontFaceSet;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 
@@ -76,10 +77,20 @@ struct LoadedFont {
 struct LoadedFace {
     #[snapshot("rule")]
     rule: FaceOfRule,
-    #[snapshot("place of the font")]
-    font: u64,
+    #[snapshot("font")]
+    font: FontOfFace,
     #[snapshot("in the failure period")]
     is_in_failure_period: bool,
+}
+
+#[derive(Snapshot)]
+enum FontOfFace {
+    #[snapshot("in the file")]
+    InTheFile(#[snapshot("place")] u64),
+    #[snapshot("installed on the system")]
+    Installed,
+    #[snapshot("none, as loading failed")]
+    None,
 }
 
 impl NodePart for LoadedFonts {
@@ -97,37 +108,46 @@ impl NodePart for LoadedFonts {
         let mut places = std::collections::HashMap::new();
         let font_computer = as_document(node).font_computer();
         for face in font_computer.fonts().faces_of_rules(writer.defer_gc()) {
-            let (Some(font), Some(rule)) = (face.loaded_font(), face.face_of_rule(writer.vm())) else {
+            let Some(rule) = face.face_of_rule(writer.vm()) else {
                 continue;
             };
-            // NB: A rule finds the installed font that it names again at once.
-            let Some(file) = font.file_of_page() else {
-                continue;
-            };
-            if face.font_must_not_be_stored() {
-                note_loss("a web font that is not in the file and loads again");
-                continue;
-            }
-            // NB: The faces of a font that is loaded once, such as a variable one, lend the same bytes.
-            let place = places.entry(file.as_ptr_range()).or_insert_with(|| {
-                if file.len() > LARGEST_FONT || size + file.len() > LARGEST_FONTS_OF_DOCUMENT {
+            let loaded_font = face.loaded_font();
+            let font = match loaded_font.as_ref().map(|font| font.file_of_page()) {
+                None if face.load_status() == FontFaceLoadStatus::Error => FontOfFace::None,
+                None => continue,
+                Some(None) => FontOfFace::Installed,
+                Some(Some(_)) if face.font_must_not_be_stored() => {
                     note_loss("a web font that is not in the file and loads again");
-                    return None;
+                    continue;
                 }
-                size += file.len();
-                saved.fonts.push(LoadedFont {
-                    file: SavedBytes(file.to_vec()),
-                    fetched_urls: font_computer.urls_fetched_for_font(&font),
-                });
-                Some(saved.fonts.len() as u64 - 1)
+                Some(Some(file)) => {
+                    // NB: The faces of a font that is loaded once, such as a variable one, lend the same bytes.
+                    let place = places.entry(file.as_ptr_range()).or_insert_with(|| {
+                        if file.len() > LARGEST_FONT || size + file.len() > LARGEST_FONTS_OF_DOCUMENT {
+                            note_loss("a web font that is not in the file and loads again");
+                            return None;
+                        }
+                        size += file.len();
+                        saved.fonts.push(LoadedFont {
+                            file: SavedBytes(file.to_vec()),
+                            fetched_urls: loaded_font
+                                .iter()
+                                .flat_map(|font| font_computer.urls_fetched_for_font(font))
+                                .collect(),
+                        });
+                        Some(saved.fonts.len() as u64 - 1)
+                    });
+                    let Some(place) = *place else {
+                        continue;
+                    };
+                    FontOfFace::InTheFile(place)
+                }
+            };
+            saved.faces.push(LoadedFace {
+                rule,
+                font,
+                is_in_failure_period: face.is_in_failure_period(),
             });
-            if let Some(font) = *place {
-                saved.faces.push(LoadedFace {
-                    rule,
-                    font,
-                    is_in_failure_period: face.is_in_failure_period(),
-                });
-            }
         }
         (!saved.faces.is_empty()).then_some(saved)
     }
@@ -155,9 +175,24 @@ impl NodePart for LoadedFonts {
                     continue;
                 };
                 let saved = self.faces.remove(index);
-                let font = usize::try_from(saved.font).ok().and_then(|place| fonts.get(place));
-                let font = font.ok_or_else(|| Refusal::damaged("a font face has a font that is none"))?;
-                face.restore_loaded_font(vm, font.clone(), saved.is_in_failure_period);
+                let font = match saved.font {
+                    FontOfFace::InTheFile(place) => {
+                        let font = usize::try_from(place).ok().and_then(|place| fonts.get(place));
+                        Some(
+                            font.ok_or_else(|| Refusal::damaged("a font face has a font that is none"))?
+                                .clone(),
+                        )
+                    }
+                    // NB: Without it, the face loads what its other sources name, as on a new page.
+                    FontOfFace::Installed => face.installed_font(),
+                    FontOfFace::None => {
+                        face.restore_failed_load(vm);
+                        None
+                    }
+                };
+                if let Some(font) = font {
+                    face.restore_loaded_font(vm, font, saved.is_in_failure_period);
+                }
             }
             let realm = loader.realm();
             once_loaded(loader, move |vm, _| {

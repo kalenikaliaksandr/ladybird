@@ -1243,9 +1243,22 @@ impl FontFace {
         self.font_download_completed.set(true);
         self.set_parsed_font(Some(font));
         self.status.set(FontFaceLoadStatus::Loaded);
-        if let Some(font_computer) = self.font_computer(vm) {
-            font_computer.did_load_font(vm, &self.family_name());
-        }
+        self.invalidate_font_display(vm);
+    }
+
+    /// Has the face of a rule be one whose sources gave no font when its page was saved, so that nobody asks them again.
+    pub(crate) fn restore_failed_load(&self, vm: &Vm) {
+        self.font_download_completed.set(true);
+        self.status.set(FontFaceLoadStatus::Error);
+        self.invalidate_font_display(vm);
+    }
+
+    /// The font of the first local() source that the system has.
+    pub(crate) fn installed_font(&self) -> Option<Arc<Typeface>> {
+        let provider = &FontDatabase::of_process().provider;
+        let sources = self.urls.borrow();
+        let mut names = sources.iter().filter_map(LoadableFontSource::local_name);
+        names.find_map(|name| provider.typeface_by_local_name(&name))
     }
 }
 
@@ -1283,18 +1296,13 @@ impl FontFace {
             status => status,
         };
         face.status.set(status_until_the_document_gives_its_font);
-        if rule.has_installed_font && saved.status == FontFaceLoadStatus::Loaded {
-            let names: Vec<_> = descriptors
-                .sources()
-                .iter()
-                .filter_map(LoadableFontSource::local_name)
-                .collect();
-            let provider = &FontDatabase::of_process().provider;
-            if let Some(font) = names.iter().find_map(|name| provider.typeface_by_local_name(name)) {
-                face.font_download_completed.set(true);
-                face.set_parsed_font(Some(font));
-                face.status.set(FontFaceLoadStatus::Loaded);
-            }
+        if rule.has_installed_font
+            && saved.status == FontFaceLoadStatus::Loaded
+            && let Some(font) = face.installed_font()
+        {
+            face.font_download_completed.set(true);
+            face.set_parsed_font(Some(font));
+            face.status.set(FontFaceLoadStatus::Loaded);
         }
         Ok(face)
     }
