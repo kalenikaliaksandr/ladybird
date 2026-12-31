@@ -1455,13 +1455,15 @@ SavedPageStore* PageKeeper::store_if_any()
 // NB: Everybody who writes to storage or sends a message asks this, and mostly there is none.
 bool PageKeeper::any_page_is_in_a_file()
 {
-    bool is_any = false;
+    auto const* store = store_if_any();
+    if (!store)
+        return false;
+    bool is_any = !store->pages_of_earlier_runs().is_empty();
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        is_any = view.page_keeper().m_saved_page || view.page_keeper().m_saving.has_value();
+        is_any |= view.page_keeper().m_saved_page || view.page_keeper().m_saving.has_value();
         return is_any ? IterationDecision::Break : IterationDecision::Continue;
     });
-    auto const* store = store_if_any();
-    return is_any || (store && !store->pages_of_earlier_runs().is_empty());
+    return is_any;
 }
 
 void PageKeeper::storage_was_changed(StorageJar const& jar, EventsWhileAway::StorageChanged const& changed, StorageAreaListener const* writer)
