@@ -82,7 +82,9 @@ use crate::bindings::world::on_main_thread;
 use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_window};
 use crate::bindings::wrapper_world::{extension_world, forget_extension_world};
 use crate::dom::document::CppDocument;
-use libweb_rust::animation_snapshot::{SavedCssAnimations, finish_restoring_css_animations, restore_css_animations};
+use libweb_rust::animation_snapshot::{
+    SavedCssAnimations, finish_restoring_css_animations, restore_css_animations, sample_scroll_driven_animations,
+};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
 
@@ -618,6 +620,9 @@ static EMBEDDER: Embedder = Embedder {
             }
             // SAFETY: The document is live.
             unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
+        }
+        for document in &documents {
+            sample_scroll_driven_animations(cx, document.cell());
         }
         let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
         if !css_animations.is_empty() {

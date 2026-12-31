@@ -389,6 +389,28 @@ pub fn finish_restoring_css_animations(cx: impl OnMainThread, document: &NodeCel
     prepare_to_observe_css_animation_events(document);
 }
 
+/// Has the style of a loaded document show its animations that follow a scroll position. When its style was computed
+/// first, there was no layout yet to tell the position from, and the next frame finds that the page saw it already.
+pub fn sample_scroll_driven_animations(cx: impl OnMainThread, document: &NodeCell) {
+    let (_main_thread, document) = main_thread_and_node(cx, document);
+    // SAFETY: The document is live, and the borrow ends here.
+    let timelines = unsafe { &*animations_of(document) }.timelines.clone();
+    // NB: Nothing is collected while a page is loaded.
+    let host = TimelineUpdateHost {
+        keep_alive: &|_| {},
+        perform: web_animation_perform_host_effect,
+    };
+    for timeline in timelines.iter().filter(|timeline| timeline.borrow().scroll().is_some()) {
+        update_current_time_from_layout(timeline, false, &host);
+        let animations: Vec<_> = timeline.associated_animations().borrow().iter().collect();
+        for animation in animations {
+            if let Some(effect) = animation.borrow().effect() {
+                set_needs_animated_style_update(effect);
+            }
+        }
+    }
+}
+
 /// Whether the document has events of animations to dispatch in its next frame.
 pub fn has_animation_events_to_dispatch(cx: impl OnMainThread, document: &NodeCell) -> bool {
     let (_main_thread, document) = main_thread_and_node(cx, document);
