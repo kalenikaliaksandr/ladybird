@@ -161,6 +161,8 @@ private:
         Web::HTML::WorkerAgentOwnerToken token { 0 };
         // Whether its page came from a file, and knows the worker from before.
         bool is_page_that_came_back { false };
+
+        bool is_page(WebContentClient const&, Web::PageId) const;
     };
 
     struct DedicatedWorkerOwner {
@@ -299,6 +301,8 @@ private:
     static bool has_what_no_file_has(WorkerAgent const&);
     void save_shared_worker(WorkerAgent&);
     void answer_saved_worker_once_complete(Web::HTML::WorkerAgentId);
+    void have_worker_go_on_unsaved(WorkerAgent&, AnswerToSavedWorker const&, StringView why, Vector<Web::OutsidePort> const&);
+    static void end_worker_that_lost_its_ports(WorkerAgent const&, AnswerToSavedWorker const&);
     void note_broadcast_message_for_workers_that_are_away(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
     RefPtr<WorkerThatIsAway> find_worker_that_is_away(SharedWorkerKey const&);
     void forget_worker_that_is_away(WorkerThatIsAway const&, StringView why);

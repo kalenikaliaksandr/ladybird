@@ -911,7 +911,7 @@ bool WorkerAgentManager::is_page_the_only_owner_of_shared_worker(WebContentClien
     auto agent = m_agents.find(agent_id);
     if (agent == m_agents.end() || agent->value.closing || agent->value.extended_lifetime || !agent->value.owners_that_are_away.is_empty())
         return false;
-    return all_of(agent->value.owners, [&](Owner const& owner) { return owner.client.ptr() == &client && owner.page_id == page_id; });
+    return all_of(agent->value.owners, [&](Owner const& owner) { return owner.is_page(client, page_id); });
 }
 
 void WorkerAgentManager::remove_file_of(WorkerThatIsAway const& worker)
@@ -924,7 +924,7 @@ void WorkerAgentManager::remove_file_of(WorkerThatIsAway const& worker)
 bool WorkerAgentManager::owns_shared_worker(WebContentPage const& page) const
 {
     return any_of(m_agents, [&](auto const& entry) {
-        return any_of(entry.value.owners, [&](Owner const& owner) { return owner.client.ptr() == &page.client() && owner.page_id == page.id(); });
+        return any_of(entry.value.owners, [&](Owner const& owner) { return owner.is_page(page.client(), page.id()); });
     });
 }
 
@@ -932,7 +932,7 @@ void WorkerAgentManager::keep_as_owner_while_away(WebContentPage const& page, Sa
 {
     for (auto& entry : m_agents) {
         auto& agent = entry.value;
-        if (any_of(agent.owners, [&](Owner const& owner) { return owner.client.ptr() == &page.client() && owner.page_id == page.id(); }))
+        if (any_of(agent.owners, [&](Owner const& owner) { return owner.is_page(page.client(), page.id()); }))
             agent.owners_that_are_away.append(saved_page);
     }
 }
@@ -1061,6 +1061,20 @@ void WorkerAgentManager::shared_worker_was_saved(Web::HTML::WorkerAgentId agent_
     answer_saved_worker_once_complete(agent_id);
 }
 
+void WorkerAgentManager::have_worker_go_on_unsaved(WorkerAgent& agent, AnswerToSavedWorker const& answer, StringView why, Vector<Web::OutsidePort> const& ports)
+{
+    dbgln("The shared worker {} is not saved: {}", agent.shared_worker_key.url, why.trim_whitespace());
+    save_in_a_while(agent);
+    answer(true, ports);
+}
+
+// NB: A worker can't go on without its ports.
+void WorkerAgentManager::end_worker_that_lost_its_ports(WorkerAgent const& agent, AnswerToSavedWorker const& answer)
+{
+    answer(false, {});
+    forget_pages_that_are_away(agent, "the ports of its shared worker are lost"sv);
+}
+
 void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgentId agent_id)
 {
     auto* agent = &m_agents.find(agent_id)->value;
@@ -1074,18 +1088,9 @@ void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgen
     auto session = agent->client->session();
 
     auto have_it_go_on = [&](StringView why, Vector<Web::OutsidePort> const& ports) {
-        dbgln("The shared worker {} is not saved: {}", agent->shared_worker_key.url, why.trim_whitespace());
         if (store)
             store->remove_file(being_saved.file.name);
-        save_in_a_while(*agent);
-        (*being_saved.answer)(true, ports);
-    };
-    // NB: The worker can't go on without its ports.
-    auto give_it_up = [&](Error const& error) {
-        warnln("Unable to keep the ports of the shared worker {}: {}", agent->shared_worker_key.url, error);
-        store->remove_file(being_saved.file.name);
-        (*being_saved.answer)(false, {});
-        forget_pages_that_are_away(*agent, "the ports of its shared worker are lost"sv);
+        have_worker_go_on_unsaved(*agent, *being_saved.answer, why, ports);
     };
 
     if (!result.is_saved || !result.environment.has_value())
@@ -1166,8 +1171,11 @@ void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgen
     auto ports_or_error = ParkedPorts::create(move(result.outside_ports), [this, worker = worker.ptr()] {
         forget_worker_that_is_away(*worker, "too much waits for it"sv);
     });
-    if (ports_or_error.is_error())
-        return give_it_up(ports_or_error.error());
+    if (ports_or_error.is_error()) {
+        warnln("Unable to keep the ports of the shared worker {}: {}", key.url, ports_or_error.error());
+        store->remove_file(being_saved.file.name);
+        return end_worker_that_lost_its_ports(*agent, *being_saved.answer);
+    }
     worker->ports = ports_or_error.release_value();
     agent->worker_in_file = move(worker);
     agent->answer_once_all_are_at_rest = being_saved.answer.release_value();
@@ -1184,14 +1192,10 @@ void WorkerAgentManager::have_workers_at_rest_go_away()
         remove_file_of(*worker);
         auto ports = worker->ports->take();
         if (ports.is_error()) {
-            // NB: The worker can't go on without its ports.
             warnln("Unable to give the ports of the shared worker {} back: {}", worker->key.url, ports.error());
-            answer(false, {});
-            return forget_pages_that_are_away(agent, "the ports of its shared worker are lost"sv);
+            return end_worker_that_lost_its_ports(agent, answer);
         }
-        dbgln("The shared worker {} is not saved: {}", worker->key.url, why);
-        save_in_a_while(agent);
-        answer(true, ports.value());
+        have_worker_go_on_unsaved(agent, answer, why, ports.value());
     };
     // NB: The end of a worker that has to go on can be that of others, after which each agent is at another place.
     auto for_each_agent_at_rest = [&](auto steps) {
@@ -1229,8 +1233,7 @@ void WorkerAgentManager::have_workers_at_rest_go_away()
         if (auto result = worker->ports->let_go_of_transports(); result.is_error()) {
             warnln("Unable to keep the ports of the shared worker {}: {}", worker->key.url, result.error());
             remove_file_of(*worker);
-            answer(false, {});
-            return forget_pages_that_are_away(agent, "the ports of its shared worker are lost"sv);
+            return end_worker_that_lost_its_ports(agent, answer);
         }
         worker->owners = move(agent.owners_that_are_away);
         m_shared_workers_that_are_away.append(worker);
@@ -1567,7 +1570,7 @@ void WorkerAgentManager::remove_web_content_page_owner(WebContentClient& client,
     for (auto& entry : m_agents) {
         auto& agent = entry.value;
         auto did_remove_owner = agent.owners.remove_all_matching([&](Owner const& owner) {
-            return owner.client.ptr() == &client && owner.page_id == page_id;
+            return owner.is_page(client, page_id);
         });
         if (!did_remove_owner)
             continue;
@@ -1730,7 +1733,7 @@ ErrorOr<void> WorkerAgentManager::simulate_request_server_connection_loss_for_te
 {
     auto is_owned_by_page = [&](WorkerAgent const& agent) {
         return any_of(agent.owners, [&](Owner const& candidate) {
-            return candidate.client.ptr() == &owner && candidate.page_id == page_id;
+            return candidate.is_page(owner, page_id);
         });
     };
     auto runs_a_shared_worker = [&](WebWorkerClient const& client) {
@@ -2017,6 +2020,11 @@ void WorkerAgentManager::worker_thread_did_exit(WebWorkerClient& client)
     }
     // NB: The client is still tearing down its connection, so the last references to it go once it is done.
     Core::deferred_invoke([exited_clients = move(exited_clients)] { });
+}
+
+bool WorkerAgentManager::Owner::is_page(WebContentClient const& process_of_page, Web::PageId id_of_page) const
+{
+    return client.ptr() == &process_of_page && page_id == id_of_page;
 }
 
 bool WorkerAgentManager::is_same_owner(Owner const& owner, Owner const& identity)
