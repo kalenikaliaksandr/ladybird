@@ -518,6 +518,11 @@ class Browser:
         with contextlib.closing(sqlite3.connect(self.session_database)) as database, database:
             database.execute("UPDATE SessionLifecycle SET consecutive_unclean_exits = 0")
 
+    def kill_and_start_again(self):
+        self.kill()
+        self.forget_that_it_was_killed()
+        self.start()
+
     def renderers_of_failed_loads(self):
         # A renderer says so as the last thing it does.
         log = self.log.read_text(errors="replace")
@@ -619,6 +624,13 @@ def check_that_page_went_on(before, after):
     assert after["heard"] == ["hidden", "freeze", "resume", "visible"], after
 
 
+def unload_and_show_page(browser, server):
+    assert server.run("unload", "/page#pushed") is True
+    assert len(browser.files()) == 1
+    server.run("show", "/page#pushed")
+    return server.report("/page", "shown")
+
+
 def test_page_goes_on(binary):
     with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
         before = server.report("/page", "loaded")
@@ -666,10 +678,7 @@ def test_page_goes_on_with_its_frame(binary):
         before = server.report("/page", "framed")
         assert before["frame"] == 1, before
         for _ in range(2):
-            assert server.run("unload", "/page#pushed") is True
-            assert len(browser.files()) == 1
-            server.run("show", "/page#pushed")
-            after = server.report("/page", "shown")
+            after = unload_and_show_page(browser, server)
             check_that_page_went_on(before, after)
             assert after["frame"] == before["frame"] + 1, after
             before = after
@@ -715,10 +724,7 @@ def test_page_goes_on_with_frames_that_were_created_while_others_navigated(binar
     with running_browser(binary, "/page", pages=pages) as (browser, server):
         before = server.report("/page", "framed")
         assert before["frame"] == "1" * 30, before
-        assert server.run("unload", "/page#pushed") is True
-        assert len(browser.files()) == 1
-        server.run("show", "/page#pushed")
-        after = server.report("/page", "shown")
+        after = unload_and_show_page(browser, server)
         check_that_page_went_on(before, after)
         assert after["frame"] == "2" * 30, after
         assert server.requests_for_pages() == ["/page", *["/frame"] * 12]
@@ -783,10 +789,7 @@ def test_page_goes_on_after_navigations_of_its_frame_ended(binary):
     with running_browser(binary, "/page", pages=pages) as (browser, server):
         before = server.report("/page", "navigated")
         assert before["frame"] == 101, before
-        assert server.run("unload", "/page#pushed") is True
-        assert len(browser.files()) == 1
-        server.run("show", "/page#pushed")
-        after = server.report("/page", "shown")
+        after = unload_and_show_page(browser, server)
         check_that_page_went_on(before, after)
         assert after["frame"] == 102, after
         assert server.requests_for_pages() == ["/page", "/frame", "/other-frame"]
@@ -849,10 +852,7 @@ def test_frame_of_saved_page_navigates_and_goes_back(binary):
     with running_browser(binary, "/page", pages=pages) as (browser, server):
         before = server.report("/page", "has /frame")
         assert (before["frame"], before["history"]) == (1, 2), before
-        assert server.run("unload", "/page#pushed") is True
-        assert len(browser.files()) == 1
-        server.run("show", "/page#pushed")
-        shown = server.report("/page", "shown")
+        shown = unload_and_show_page(browser, server)
         check_that_page_went_on(before, shown)
         assert shown["frame"] == 2, shown
         moved = server.report("/page", "has /other-frame")
@@ -909,9 +909,7 @@ def test_frames_of_saved_page_reload_as_they_loaded(binary):
         with running_browser(binary, "/page", pages=pages) as (browser, server):
             if is_loaded_in_the_next_run:
                 before = unload_for_next_run(browser, server)
-                browser.kill()
-                browser.forget_that_it_was_killed()
-                browser.start()
+                browser.kill_and_start_again()
             else:
                 before = server.report("/page", "loaded")
                 assert server.run("unload", "/page#pushed") is True
@@ -1060,10 +1058,7 @@ def test_page_goes_on_with_its_worker(binary):
     with running_browser(binary, "/page", pages=pages) as (browser, server):
         before = server.report("/page", "counted")
         for _ in range(3):
-            assert server.run("unload", "/page#pushed") is True
-            assert len(browser.files()) == 1
-            server.run("show", "/page#pushed")
-            after = server.report("/page", "shown")
+            after = unload_and_show_page(browser, server)
             check_that_page_and_worker_went_on(before, after)
             before = after
         assert server.requests_for_pages() == ["/page", "/worker.js"]
@@ -1239,9 +1234,7 @@ def test_shared_worker_goes_on_after_a_kill_and_a_quit(binary):
         for path in before:
             server.run("pin", f"{path}#pushed")
             browser.wait_for_session(f"{path}#pushed", "pinned")
-        browser.kill()
-        browser.forget_that_it_was_killed()
-        browser.start()
+        browser.kill_and_start_again()
         show_and_check(server, before, "/other", "/page")
         browser.stop()
         assert len(browser.files("worker")) == 1
@@ -3990,11 +3983,8 @@ def test_page_with_typed_text_that_asks_before_it_closes_goes_on(binary):
     with running_browser(binary, "/page", pages={"/page": page}) as (browser, server):
         text = server.report("/page", "loaded")["text"]
         for _ in range(3):
-            assert server.run("unload", "/page#pushed") is True
-            assert len(browser.files()) == 1
-            server.run("show", "/page#pushed")
             text += "?"
-            assert server.report("/page", "shown")["text"] == text
+            assert unload_and_show_page(browser, server)["text"] == text
         assert server.requests_for_pages() == ["/page"]
 
 
@@ -4228,9 +4218,7 @@ def test_page_goes_on_after_a_kill(binary):
     with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
         before = unload_for_next_run(browser, server)
         for _ in range(3):
-            browser.kill()
-            browser.forget_that_it_was_killed()
-            browser.start()
+            browser.kill_and_start_again()
             server.run("show", "/page#pushed")
             after = server.report("/page", "shown")
             check_that_page_went_on(before, after)
@@ -4379,9 +4367,7 @@ def test_page_may_still_close_its_tab_after_a_kill(binary):
         assert server.run("unload", "/page#pushed") is True
         assert len(browser.files("record")) == 1
         pin_unloaded_page(browser, server)
-        browser.kill()
-        browser.forget_that_it_was_killed()
-        browser.start()
+        browser.kill_and_start_again()
         server.run("show", "/page#pushed")
         check_that_page_went_on(before, server.report("/page", "shown"))
         server.run("wait_for_tabs", None, paths=["/other"])
