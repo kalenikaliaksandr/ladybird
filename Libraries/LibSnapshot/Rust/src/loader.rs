@@ -243,11 +243,6 @@ impl<'a> Loader<'a> {
     }
 
     #[inline]
-    pub fn read_signed(&mut self) -> Result<i64, Refusal> {
-        self.input.signed()
-    }
-
-    #[inline]
     pub fn read_double(&mut self) -> Result<f64, Refusal> {
         self.input.double()
     }

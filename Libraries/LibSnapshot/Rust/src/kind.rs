@@ -221,30 +221,6 @@ impl Part {
             },
         }
     }
-
-    /// A part that many cells have none of, which is as good as one that nothing changed.
-    pub const fn of_optional<T: Snapshot + Default, P: PlaceOf<T>>() -> Self {
-        Self {
-            write: |cell, writer| match P::place(cell) {
-                // SAFETY: The place is that of a live T.
-                Some(place) => unsafe { &*place }.write_state(writer),
-                None => T::default().write_state(writer),
-            },
-            ..Self::of::<T, P>()
-        }
-    }
-
-    /// For the kinds that are records about cells which something else makes, as those of elements, of which the file
-    /// has the names and the tree in one place: which cell the record is about.
-    /// The head of such a kind is `|| Wire::Reference`.
-    pub const ABOUT: Self = Self {
-        answers: &[],
-        fields: |_| {},
-        count: 0,
-        write: |cell, writer| writer.write_head(|writer| writer.write_reference(cell)),
-        read_field: |_, _, _, _| Ok(()),
-        set_initial: |_, _, _| {},
-    };
 }
 
 impl PartialEq for Kind {

@@ -467,16 +467,6 @@ impl<'a> Writer<'a> {
         Some(reference)
     }
 
-    /// Gives the file a record of a kind that has Part::ABOUT.
-    pub fn add_record(&mut self, kind: &'static Kind, about: AnyCell) {
-        let section = usize::from(self.section_of(kind));
-        self.sections[section].cells.push(Met {
-            cell: about,
-            by: self.writing,
-            context: self.context_of_record,
-        });
-    }
-
     pub fn write_everything_met(&mut self) {
         loop {
             let mut done = true;

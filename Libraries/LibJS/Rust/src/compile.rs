@@ -1281,10 +1281,6 @@ pub enum SourceContext {
 
 #[cfg(not(test))]
 impl SourceContext {
-    pub fn of_script() -> Self {
-        Self::Script
-    }
-
     pub fn of(script: &ScriptData) -> Self {
         use libjs_parser::base::ctx;
         let context = &script.program_context;

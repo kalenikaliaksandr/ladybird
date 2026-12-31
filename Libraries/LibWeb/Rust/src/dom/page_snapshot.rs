@@ -559,19 +559,9 @@ pub fn custom_element_state_of(cx: impl OnMainThread, element: &NodeCell) -> (Cu
     (custom_element_state(element), uses_registry_of_document)
 }
 
-pub fn restore_custom_element_state(cx: impl OnMainThread, element: &NodeCell, state: CustomElementState) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
-    set_custom_element_state(&mut main_thread, element, state);
-}
-
 /// All nodes of the tree that `root` is the root of, in tree order.
 pub fn nodes_of_tree(cx: impl OnMainThread, root: &NodeCell) -> Vec<NodeRef> {
     node(cx, root).inclusive_descendants().collect()
-}
-
-/// The cell of a node.
-pub fn pointer_to(node: NodeRef) -> NonNull<NodeCell> {
-    NonNull::from(node.cell())
 }
 
 /// The event listener list and the event handlers of an event target.
