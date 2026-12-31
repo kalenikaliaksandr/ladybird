@@ -124,6 +124,13 @@ pub(super) struct Fullscreen {
     is_processing: Cell<bool>,
 }
 
+impl Fullscreen {
+    /// Whether an element is still to enter or to leave fullscreen.
+    pub(super) fn is_changing(&self) -> bool {
+        !self.operations.borrow().is_empty()
+    }
+}
+
 fn hosted_root_of(document: &CppDocument) -> Option<CrossProcessId> {
     let mut id = CrossProcessId::default();
     // SAFETY: The document is live.

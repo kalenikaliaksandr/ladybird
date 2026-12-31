@@ -91,6 +91,10 @@ impl Pickers {
         self.shown.borrow().as_ref().and_then(ShownPicker::target) == Some(element)
     }
 
+    pub(super) fn shows_any(&self) -> bool {
+        self.shown.borrow().is_some()
+    }
+
     fn shows_select(&self) -> bool {
         matches!(&*self.shown.borrow(), Some(shown) if matches!(shown.picker, Picker::Select))
     }

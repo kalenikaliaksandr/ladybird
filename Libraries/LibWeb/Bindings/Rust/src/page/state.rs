@@ -80,6 +80,14 @@ impl PageState {
         unsafe { Gc::from_non_null(web_page_state_of_document(document.as_ptr()).cast()) }
     }
 
+    /// What the page or the user is waiting for, which neither would get from the page once it is loaded.
+    pub(crate) fn what_would_be_lost(&self) -> Option<&'static str> {
+        if self.fullscreen.is_changing() {
+            return Some("a change of fullscreen that is still under way");
+        }
+        self.pickers.shows_any().then_some("a picker that the user has open")
+    }
+
     pub(crate) fn page(&self) -> *mut c_void {
         self.page.as_ptr()
     }

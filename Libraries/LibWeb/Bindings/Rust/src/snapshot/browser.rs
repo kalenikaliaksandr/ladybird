@@ -9,6 +9,7 @@
 use super::groups::{Group, NOTHING, object};
 use super::window;
 use crate::html::navigation::Navigation;
+use crate::page::state::PageStateRef;
 
 pub(super) const GROUP: Group = Group {
     kinds: &[crate::html::microtask_queue::JOB_CALLBACK_HOST_DEFINED],
@@ -103,6 +104,11 @@ pub(super) const GROUP: Group = Group {
             object::<Navigation>(cell)
                 .has_navigation_to_finish()
                 .then(|| "a navigation whose handlers are under way".to_string())
+        }),
+        ("PageState", |cell| {
+            // SAFETY: The name is that of the class.
+            let page: PageStateRef = unsafe { cell.cast_unchecked() };
+            page.what_would_be_lost().map(str::to_string)
         }),
         (
             "ModuleScript",
