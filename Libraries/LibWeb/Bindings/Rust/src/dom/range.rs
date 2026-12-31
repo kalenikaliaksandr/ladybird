@@ -23,8 +23,8 @@ use libweb_rust::dom::bindings::{
 use libweb_rust::dom::cssom_view::ClientRect;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::range::{
-    LiveRangeCore, RangeCore, is_in_its_node, new_live_range_core, new_live_range_core_in_nodes_without_children_yet,
-    register_live_range,
+    LiveRangeCore, RangeCore, are_in_order, is_in_its_node, new_live_range_core,
+    new_live_range_core_in_nodes_without_children_yet, register_live_range,
 };
 
 use crate::bindings::cpp_cell::vm_of_cell;
@@ -575,6 +575,9 @@ impl SavedInterface for Range {
             let (start, end) = range.boundary_points();
             if !is_in_its_node(cx, start) || !is_in_its_node(cx, end) {
                 return Err(Refusal::damaged("a range begins or ends behind the end of a node"));
+            }
+            if !are_in_order(cx, start, end) {
+                return Err(Refusal::damaged("a range begins behind its end, or in another tree"));
             }
             // SAFETY: The range is live, and holds the core.
             unsafe { register_live_range(this.as_non_null().cast(), &this.core) };
