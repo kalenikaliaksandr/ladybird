@@ -65,6 +65,7 @@ use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_input;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+use crate::css::style_value::{StyleValueData, optional_style_values_equal};
 use crate::css::typed_om::{parse_declaration_value, property_from_name};
 use crate::html::custom_element_registry::{
     CustomElementDefinition, CustomElementRegistry, custom_element_definition, is_value,
@@ -1913,7 +1914,8 @@ pub fn remove_all_children(cx: impl OnMainThread, parent: &NodeCell) {
     }
 }
 
-/// A declaration that script set in place of a longhand which a shorthand with variables had set before.
+/// A declaration that is set by itself, as script did in place of a longhand which a shorthand with variables had set
+/// before.
 pub struct SavedOverride {
     pub property: Utf16String,
     pub value: Utf16String,
@@ -1927,7 +1929,9 @@ pub struct SavedInlineStyle {
 }
 
 impl SavedInlineStyle {
-    fn of(block: &NativeDeclarationBlock) -> Self {
+    /// The text makes longhands in the order that their shorthands have. Those that script set in another order come
+    /// back in theirs only `one_by_one`.
+    fn of(block: &NativeDeclarationBlock, one_by_one: bool) -> Self {
         let data = block.data();
         let declarations: Vec<_> = data.properties().iter().collect();
         let rest = NativeDeclarationBlock::new(block.data());
@@ -1939,7 +1943,7 @@ impl SavedInlineStyle {
                 })
             };
             if written_shorthand_of(declaration.value).is_some()
-                || !declarations[index..].iter().any(is_overridden_part_of)
+                || !one_by_one && !declarations[index..].iter().any(is_overridden_part_of)
             {
                 continue;
             }
@@ -1980,6 +1984,26 @@ pub fn is_in_quirks_mode(cx: impl OnMainThread, element: &NodeCell) -> bool {
     node(cx, element).document().document_core().in_quirks_mode()
 }
 
+/// Whether two blocks whose texts are the same have the same values too. The text of a relative color, for one, can leave
+/// out what the hue of its origin color was.
+fn declare_equal_values(first: &NativeDeclarationBlock, second: &NativeDeclarationBlock) -> bool {
+    let (first, second) = (first.data(), second.data());
+    let (first, second) = (first.properties(), second.properties());
+    let is_told_by_its_text = |value: &StyleValueData| {
+        matches!(
+            value,
+            StyleValueData::Unresolved(_) | StyleValueData::PendingSubstitution { .. }
+        )
+    };
+    first.iter().count() == second.iter().count()
+        && first.iter().zip(second.iter()).all(|(first, second)| {
+            first.property_id == second.property_id
+                && first.important == second.important
+                && (is_told_by_its_text(first.value) && is_told_by_its_text(second.value)
+                    || optional_style_values_equal(Some(first.value), Some(second.value)))
+        })
+}
+
 /// The inline style of an element, if its style attribute does not say all of it: the attribute has what script set
 /// with rounded numbers, and without what a shorthand with variables has left where script overrode a part of it. Fails
 /// if what would be saved does not make the same block again.
@@ -2007,12 +2031,16 @@ pub fn inline_style_beyond_attribute(
         (while_serializing_without_loss(|| block.cssom_serialized()), text)
     };
     let texts = texts_of(&block);
-    if texts_of(&copy) == texts {
+    if texts_of(&copy) == texts && declare_equal_values(&copy, &block) {
         return Ok(None);
     }
-    let saved = SavedInlineStyle::of(&block);
-    let is_same = saved.put_into(&copy, in_quirks_mode) && texts_of(&copy) == texts;
-    is_same
-        .then_some(Some(saved))
+    let makes_the_same = |saved: &SavedInlineStyle| {
+        saved.put_into(&copy, in_quirks_mode) && texts_of(&copy) == texts && declare_equal_values(&copy, &block)
+    };
+    [false, true]
+        .into_iter()
+        .map(|one_by_one| SavedInlineStyle::of(&block, one_by_one))
+        .find(makes_the_same)
+        .map(Some)
         .ok_or("an inline style that its text does not make again")
 }
