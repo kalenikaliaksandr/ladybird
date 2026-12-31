@@ -1622,6 +1622,7 @@ const PARTS_AS_OF_WINDOWS: &[&str] = &[
     "fetch() calls whose connection is lost",
     "locks",
     "module map",
+    "navigator.languages",
     "outstanding rejected promises weak set",
     "performance entries",
     "service workers",

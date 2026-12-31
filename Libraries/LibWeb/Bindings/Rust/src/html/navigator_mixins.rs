@@ -19,14 +19,18 @@ use core::cell::RefCell;
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::{DeferGc, Gc, Realm, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{FrozenArray, WorldArrays};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::global_object::{window_from_global_object, worker_global_scope_from_global_object};
 use crate::bindings::interface::{NavigatorCompatibilityMode, Ref, navigator_compatibility_mode};
 use crate::bindings::world::BrandedCallContext;
-use crate::html::window_or_worker_global_scope::global_scope_object_in;
+use crate::html::navigator::Navigator;
+use crate::html::window_or_worker_global_scope::{global_scope_object_in, global_scope_objects_if_any};
+use crate::html::worker_navigator::WorkerNavigator;
+use crate::snapshot::prelude::*;
 use crate::storage_api::storage_manager::StorageManager;
 use crate::web_locks::lock_manager::LockManager;
 
@@ -247,6 +251,47 @@ impl Languages {
         }
         self.arrays
             .get_or_create(cx, || FrozenArray::from_values(cx, languages))
+    }
+
+    fn saved(&self, defer_gc: &DeferGc<'_>) -> Option<SavedLanguages> {
+        (!self.arrays.arrays_for_snapshot(defer_gc).is_empty()).then(|| SavedLanguages {
+            values: self.values.borrow().clone(),
+            arrays: self.arrays.clone_for_snapshot(defer_gc),
+        })
+    }
+}
+
+/// What navigator.languages returned last, for a page snapshot.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedLanguages {
+    #[snapshot("languages")]
+    #[gc(untraced)]
+    values: Vec<Utf16String>,
+    #[snapshot("arrays")]
+    arrays: WorldArrays,
+}
+
+impl SavedLanguages {
+    pub(crate) fn of(vm: &Vm, defer_gc: &DeferGc<'_>, realm: Gc<Realm>) -> Option<Self> {
+        let objects = global_scope_objects_if_any(vm, realm)?;
+        if let Some(navigator) = objects.navigator.get() {
+            return navigator.languages_for_snapshot().saved(defer_gc);
+        }
+        objects.worker_navigator.get()?.languages_for_snapshot().saved(defer_gc)
+    }
+
+    pub(crate) fn restore(self, vm: &Vm, _: &DeferGc<'_>, realm: Gc<Realm>) {
+        let restore = |languages: &Languages| {
+            languages.values.replace(self.values);
+            languages.arrays.take_those_of(vm, &self.arrays);
+        };
+        match worker_global_scope_from_global_object(realm.global_object()) {
+            Some(worker) => restore(WorkerNavigator::of(vm, worker, realm).languages_for_snapshot()),
+            None => {
+                let window = window_from_global_object(realm.global_object()).expect("it is no worker");
+                restore(Navigator::of_window(vm, &window).languages_for_snapshot());
+            }
+        }
     }
 }
 

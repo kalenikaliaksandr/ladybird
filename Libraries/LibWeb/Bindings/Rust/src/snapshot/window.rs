@@ -28,6 +28,7 @@ use crate::css::css::SavedRegisteredProperty;
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
 use crate::html::import_map::SavedImportMap;
 use crate::html::module_map::{SavedModule, restore_module_map, saved_module_map};
+use crate::html::navigator_mixins::SavedLanguages;
 use crate::html::timers::{GlobalTimers, SavedTimers, timers_of};
 use crate::html::window::Window;
 use crate::html::window_or_worker_global_scope::{global_scope_objects, global_scope_objects_if_any, trusted_types};
@@ -107,6 +108,10 @@ const PARTS_ABSENT_BEFORE: &[(&str, &str)] = &[
     (
         MIRRORS_OF_PROMISES.name,
         "no page with a script of another world was saved",
+    ),
+    (
+        LANGUAGES.name,
+        "the attribute returns another array with the same languages",
     ),
 ];
 
@@ -232,6 +237,21 @@ const MODULE_MAP: WindowPart = WindowPart {
         let saved = Vec::<SavedModule>::read(loader, wire)?;
         let data = realm_data(loader.vm(), loader.realm());
         restore_module_map(loader.defer_gc(), &mut data.module_map.borrow_mut(loader.vm()), saved);
+        Ok(())
+    },
+};
+
+const LANGUAGES: WindowPart = WindowPart {
+    name: "navigator.languages",
+    wire: || Wire::optional(SavedLanguages::wire()),
+    write: |writer, _| {
+        let languages = SavedLanguages::of(writer.vm(), writer.defer_gc(), writer.realm());
+        languages.write(writer);
+    },
+    read: |loader, wire| {
+        if let Some(languages) = Option::<SavedLanguages>::read(loader, wire)? {
+            languages.restore(loader.vm(), loader.defer_gc(), loader.realm());
+        }
         Ok(())
     },
 };
@@ -378,6 +398,7 @@ pub(super) const PARTS: &[WindowPart] = &[
         },
     },
     MODULE_MAP,
+    LANGUAGES,
     WindowPart {
         name: "outstanding rejected promises weak set",
         wire: Vec::<GcWeak<Promise>>::wire,

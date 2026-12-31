@@ -1738,6 +1738,10 @@ impl WorldArrays {
         self.0.borrow_mut(vm).clear();
     }
 
+    pub(crate) fn take_those_of(&self, vm: &Vm, other: &Self) {
+        *self.0.borrow_mut(vm) = other.0.borrow_mut(vm).drain(..).collect();
+    }
+
     /// The arrays of the worlds, each of a realm of its world, for a page snapshot.
     pub(crate) fn arrays_for_snapshot(&self, _: &DeferGc<'_>) -> Vec<Gc<Object>> {
         let arrays = self.0.borrow();

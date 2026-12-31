@@ -13,7 +13,7 @@
 //! Navigator shares.
 
 use ak::Utf16String;
-use libjs_rust::api::{RecordedOnceCell, Trace, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedOnceCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::FrozenArray;
@@ -21,6 +21,7 @@ use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject,
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::navigator_mixins;
+use crate::html::window_or_worker_global_scope::global_scope_object_in;
 use crate::html::worker_global_scope::WorkerGlobalScopeRef;
 use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities};
 use crate::permissions_api::permissions::Permissions;
@@ -119,6 +120,10 @@ impl WorkerNavigator {
         self.languages.get(cx)
     }
 
+    pub(super) fn languages_for_snapshot(&self) -> &navigator_mixins::Languages {
+        &self.languages
+    }
+
     pub(crate) fn on_line(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(navigator_mixins::on_line())
     }
@@ -153,5 +158,15 @@ impl WorkerNavigator {
             media_capabilities: RecordedOnceCell::new(),
             permissions: RecordedOnceCell::new(),
         })
+    }
+
+    /// The one of the WorkerGlobalScope, whose realm the realm is.
+    pub(super) fn of(vm: &Vm, global_scope: WorkerGlobalScopeRef, realm: Gc<Realm>) -> Ref<Self> {
+        global_scope_object_in(
+            vm,
+            realm,
+            |objects| &objects.worker_navigator,
+            || Self::create(vm, global_scope),
+        )
     }
 }

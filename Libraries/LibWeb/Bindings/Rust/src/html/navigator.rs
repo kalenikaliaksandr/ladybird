@@ -318,6 +318,10 @@ impl Navigator {
         self.languages.get(cx)
     }
 
+    pub(super) fn languages_for_snapshot(&self) -> &navigator_mixins::Languages {
+        &self.languages
+    }
+
     pub(crate) fn on_line(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(navigator_mixins::on_line())
     }
