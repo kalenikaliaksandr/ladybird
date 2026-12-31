@@ -1107,7 +1107,7 @@ void WebContentClient::did_lose_process()
             continue;
         if (auto view = ViewImplementation::find_view_by_id(*lost.view_id); view.has_value()) {
             lost.crash_state = view->crash_state_for_web_content_process_crash();
-            view->is_about_to_hear_of_lost_process();
+            view->will_hear_of_lost_process();
         }
     }
 

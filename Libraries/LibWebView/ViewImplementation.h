@@ -1191,7 +1191,7 @@ protected:
     struct CrashState;
     void discard_input_for_web_content_process_crash();
     CrashState crash_state_for_web_content_process_crash() const;
-    void is_about_to_hear_of_lost_process() { m_is_about_to_hear_of_lost_process = true; }
+    void will_hear_of_lost_process() { m_is_about_to_hear_of_lost_process = true; }
     void handle_web_content_process_crash(WebContentCrashReason, CrashState);
     void did_save_crash_report(ByteString report_name);
     [[nodiscard]] bool respawn_web_content_process_after_crash();
