@@ -35,8 +35,8 @@ use crate::dom::static_range::StaticRange;
 use crate::snapshot::prelude::*;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
-fn object_of_range(range: &RangeCell) -> Ref<Range> {
-    // SAFETY: The range of a selection is a live Range.
+pub(crate) fn object_of_range(range: &RangeCell) -> Ref<Range> {
+    // SAFETY: The range of a selection or a document is a live Range.
     unsafe { cell_from_abi(core::ptr::from_ref(range).cast_mut().cast()) }
 }
 

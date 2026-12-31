@@ -411,6 +411,9 @@ void Page::tell_documents_to_resume()
     for (auto& document : fully_active_hosted_documents()) {
         if (document->is_fully_active() && document->was_told_to_freeze())
             document->fire_resume_event();
+        // NB: The document of a page that was loaded from a file has the visibility state that it was saved with.
+        if (document->is_fully_active())
+            document->update_the_visibility_state(m_system_visibility_state);
     }
 }
 

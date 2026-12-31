@@ -35,6 +35,7 @@ use super::element_visibility::{ContentVisibilityAutoFlags, content_visibility_a
 use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_event_handlers};
 use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
 use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
+use super::find_in_page::FoundRange;
 use super::insert::insert_as_children_of_unobservable_fragment;
 use super::links::{append_loaded_child, finish_element_for_parser};
 use super::mutation_observers;
@@ -1147,6 +1148,62 @@ pub fn restore_what_elements_said_of_document(
         .document_core()
         .set_pragma_set_default_language(saved.pragma_set_default_language);
     crate::html::base::restore_frozen_base_url(&mut main_thread, document, saved.frozen_base_url);
+}
+
+/// Whether the text that the fragment of the document's URL names is still searched for.
+pub fn searches_for_text_of_fragment(document: NodeRef) -> bool {
+    crate::html::fragment_scrolling::has_pending_text_directives(document)
+}
+
+/// The text that is highlighted because the fragment of the document's URL named it.
+pub fn text_fragment_ranges(document: NodeRef) -> Vec<NonNull<RangeCell>> {
+    let mut ranges = Vec::new();
+    crate::html::fragment_scrolling::for_each_text_fragment_range(document, |range| ranges.push(NonNull::from(range)));
+    ranges
+}
+
+pub fn restore_text_fragment_ranges(cx: impl OnMainThread, document: &NodeCell, ranges: &[&RangeCell]) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let ranges: Vec<_> = ranges
+        .iter()
+        .map(|range| FoundRange::new(NonNull::from(*range)))
+        .collect();
+    crate::html::fragment_scrolling::restore_text_fragment_ranges(&mut main_thread, document, &ranges);
+}
+
+/// Where the user is in a document of a window.
+pub struct SavedPlaceInDocument {
+    pub is_visible: bool,
+    pub target_element: Option<NodeRef>,
+    /// For a node in a shadow tree of the user agent, the element that has the tree.
+    pub sequential_focus_navigation_starting_point: Option<NodeRef>,
+}
+
+pub fn saved_place_in_document(document: NodeRef) -> SavedPlaceInDocument {
+    let core = document.document_core();
+    let mut starting_point = core.sequential_focus_navigation_starting_point();
+    while let Some(root) = starting_point
+        .map(NodeRef::root)
+        .filter(|root| is_user_agent_shadow_root(*root))
+    {
+        starting_point = root.host();
+    }
+    SavedPlaceInDocument {
+        is_visible: !core.is_hidden(),
+        target_element: core.target_element(),
+        sequential_focus_navigation_starting_point: starting_point,
+    }
+}
+
+/// Restores the place without events. A document whose visibility state is another one now gets it with an event once the
+/// page resumes, see Page::tell_documents_to_resume().
+pub fn restore_place_in_document(cx: impl OnMainThread, document: &NodeCell, saved: &SavedPlaceInDocument) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    crate::html::document_lifecycle::restore_visibility(&mut main_thread, document, saved.is_visible);
+    crate::html::fragment_scrolling::set_target_element(&mut main_thread, document, saved.target_element);
+    document
+        .document_core()
+        .set_sequential_focus_navigation_starting_point(saved.sequential_focus_navigation_starting_point);
 }
 
 /// Gives the document of a loaded page its mode, which the nodes that are made next depend on.

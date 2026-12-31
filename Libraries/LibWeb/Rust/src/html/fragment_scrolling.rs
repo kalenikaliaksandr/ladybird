@@ -125,7 +125,7 @@ fn ensure_document_fragment<'a>(main_thread: &mut MainThread<'_>, document: Node
         .get_or_init(Box::default)
 }
 
-pub(super) fn has_pending_text_directives(document: NodeRef) -> bool {
+pub(crate) fn has_pending_text_directives(document: NodeRef) -> bool {
     document_fragment(document).is_some_and(|fragment| {
         let text_directives = fragment.pending_text_directives.borrow();
         text_directives
@@ -162,7 +162,7 @@ pub(crate) fn has_text_fragment_ranges(document: NodeRef) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
-fn set_target_element(main_thread: &mut MainThread<'_>, document: NodeRef, element: Option<NodeRef>) {
+pub(crate) fn set_target_element(main_thread: &mut MainThread<'_>, document: NodeRef, element: Option<NodeRef>) {
     let old_target_element = document.document_core().target_element();
     if old_target_element == element {
         return;
@@ -197,6 +197,14 @@ fn invalidate_text_fragment_range_paint(main_thread: &mut MainThread<'_>, docume
             }
         }
     });
+}
+
+/// Indicates the text that text directives had found before the page of `document` was saved.
+pub(crate) fn restore_text_fragment_ranges(main_thread: &mut MainThread<'_>, document: NodeRef, ranges: &[FoundRange]) {
+    set_text_fragment_ranges(main_thread, document, ranges);
+    if !ranges.is_empty() {
+        update_text_fragment_indication_visibility(main_thread, document, true);
+    }
 }
 
 fn set_text_fragment_ranges(main_thread: &mut MainThread<'_>, document: NodeRef, ranges: &[FoundRange]) {

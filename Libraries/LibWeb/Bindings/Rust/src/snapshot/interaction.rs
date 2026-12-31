@@ -4,20 +4,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! What the user and the page are in the middle of: dialogs that are open, and what closes them.
+//! What the user and the page are in the middle of: where in the document the user is, dialogs that are open, and what
+//! closes them.
 
 use libjs_rust::api::{DeferGc, Trace};
 use libweb_rust::dom::node_ref::NodeRef;
-use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedCloseWatchers, SavedDialog};
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedCloseWatchers, SavedDialog, SavedPlaceInDocument};
 
 use super::groups::{Group, NOTHING};
-use super::parts::{NodePart, part};
+use super::parts::{NodePart, is_document_of_window, part};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
+use crate::bindings::interface::Ref;
 use crate::bindings::world::on_main_thread;
+use crate::dom::abstract_range::cell_of_range;
+use crate::dom::range::Range;
+use crate::selection::selection::object_of_range;
 
 pub(super) const GROUP: Group = Group {
-    node_parts: &[part::<DialogState>(), part::<OpenDialogs>()],
+    node_parts: &[part::<DialogState>(), part::<OpenDialogs>(), part::<PlaceInDocument>()],
     window_parts: &[WindowPart {
         name: "close watcher manager",
         wire: CloseWatchers::wire,
@@ -164,6 +169,66 @@ impl NodePart for OpenDialogs {
             &open_dialogs,
             pointerdown_target,
         );
+        Ok(())
+    }
+}
+
+#[derive(Snapshot, Trace)]
+struct PlaceInDocument {
+    /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+    #[snapshot("is visible")]
+    is_visible: bool,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
+    #[snapshot("target element")]
+    target_element: Option<SavedNodeRef>,
+    /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
+    #[snapshot("sequential focus navigation starting point")]
+    sequential_focus_navigation_starting_point: Option<SavedNodeRef>,
+    /// https://wicg.github.io/scroll-to-text-fragment/#indicating-the-text-match
+    #[snapshot("text that the fragment of the URL names")]
+    text_fragment_ranges: Vec<Ref<Range>>,
+}
+
+impl NodePart for PlaceInDocument {
+    const NAME: &'static str = "place in the document";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() || !is_document_of_window(writer, node) {
+            return None;
+        }
+        if dom_snapshot::searches_for_text_of_fragment(node) {
+            writer.refuse("a search for the text that the fragment of a URL names");
+        }
+        let saved = dom_snapshot::saved_place_in_document(node);
+        Some(Self {
+            is_visible: saved.is_visible,
+            target_element: saved.target_element.map(SavedNodeRef),
+            sequential_focus_navigation_starting_point: saved
+                .sequential_focus_navigation_starting_point
+                .map(SavedNodeRef),
+            text_fragment_ranges: dom_snapshot::text_fragment_ranges(node)
+                .into_iter()
+                // SAFETY: The document keeps the ranges, which are Range objects, alive.
+                .map(|range| object_of_range(unsafe { range.as_ref() }))
+                .collect(),
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let starting_point = self.sequential_focus_navigation_starting_point;
+        let saved = SavedPlaceInDocument {
+            is_visible: self.is_visible,
+            target_element: self.target_element.map(|element| element.0),
+            sequential_focus_navigation_starting_point: starting_point.map(|node| node.0),
+        };
+        // NB: Moving the focus forgets the starting point, so this is after the stage of the focus.
+        after_insertion(loader, Stage::Listeners, move |loader| {
+            let cx = on_main_thread(loader.vm());
+            dom_snapshot::restore_place_in_document(cx, node.cell(), &saved);
+            let ranges: Vec<_> = self.text_fragment_ranges.iter().map(cell_of_range).collect();
+            dom_snapshot::restore_text_fragment_ranges(cx, node.cell(), &ranges);
+            Ok(())
+        });
         Ok(())
     }
 }

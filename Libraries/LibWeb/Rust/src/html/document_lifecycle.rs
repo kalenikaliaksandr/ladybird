@@ -308,6 +308,18 @@ fn set_the_initial_visibility_state(main_thread: &mut MainThread<'_>, document: 
     record_initial_viewport_sizes(main_thread, document);
 }
 
+/// Gives the document of a saved page the visibility state that the page knows, without the event and the entry of a
+/// change.
+pub(crate) fn restore_visibility(main_thread: &mut MainThread<'_>, document: NodeRef, is_visible: bool) {
+    document.document_core().set_visibility_state(if is_visible {
+        DOCUMENT_VISIBILITY_STATE_VISIBLE
+    } else {
+        DOCUMENT_VISIBILITY_STATE_HIDDEN
+    });
+    run(main_thread, document, Operation::RenderingPendingDocumentChanged);
+    run(main_thread, document, Operation::RunPageVisibilityChangeStepsForTimers);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_set_the_initial_visibility_state(document: EntryNode<'_>, visibility_state: u8) {
     let (mut main_thread, document) = document.enter();
