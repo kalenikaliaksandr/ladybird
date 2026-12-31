@@ -32,7 +32,9 @@ use super::pending_animation_events::{
 use super::procedures;
 use super::timeline_host::default_document_timeline;
 use super::timing::time_value::{max, min};
-use super::timing::{self, AnimationEffectPhase, OptionalTimeValue, TimeValue, TimeValueType};
+use super::timing::{
+    self, AnimationEffectPhase, AnimationPlayState, FillMode, OptionalTimeValue, TimeValue, TimeValueType,
+};
 use crate::css::property_metadata::{property_id, property_id_from_name};
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style_value::RetainedStyleValueData;
@@ -232,6 +234,9 @@ pub fn saved_css_animations(
         }
     }
     for transition in &transitions {
+        if script_changed_transition(transition) {
+            return Err("a CSS transition that script changed");
+        }
         let events_to_come = events_to_come_of_transition(transition);
         if !events_to_come.is_empty() {
             saved.transitions.push(UnfinishedCssTransition {
@@ -242,6 +247,22 @@ pub fn saved_css_animations(
         }
     }
     Ok((!animations.is_empty() || !saved.transitions.is_empty()).then_some(saved))
+}
+
+/// Whether time does not bring the transition to an end from which the element has the style that it led to.
+fn script_changed_transition(transition: &AnimationHandle) -> bool {
+    let record = transition.borrow();
+    if record.playback().is_idle_at_any_timeline_time() {
+        return false;
+    }
+    let ends_with_style_of_element = record.effect().is_none_or(|effect| {
+        let effect = effect.borrow();
+        let timing = effect.timing();
+        matches!(timing.fill_mode, FillMode::Backwards) && timing::end_time(&timing).value.is_finite()
+    });
+    record.play_state() == AnimationPlayState::Paused
+        || record.playback().playback_rate <= 0.0
+        || !ends_with_style_of_element
 }
 
 /// https://drafts.csswg.org/css-transitions-2/#event-dispatch
