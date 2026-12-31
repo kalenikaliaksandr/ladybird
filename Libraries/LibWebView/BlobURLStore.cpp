@@ -9,6 +9,7 @@
 #include <AK/Random.h>
 #include <LibWebCommon/FileAPI/BlobURLStore.h>
 #include <LibWebView/BlobURLStore.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebWorkerClient.h>
 
@@ -37,15 +38,30 @@ Web::FileAPI::AddedBlobURLEntry BlobURLStore::add_an_entry(Web::FileAPI::Seriali
     return add_an_entry_with_url(move(url), move(entry), settings_origin, move(added_by), added_by_local_file_content, move(content_script_precursor));
 }
 
-Optional<Web::FileAPI::AddedBlobURLEntry> BlobURLStore::bring_back_an_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent added_by_local_file_content, String content_script_precursor)
+// NB: Only the UUID at the end differs between the blob URLs of an origin.
+static bool may_be_blob_url_of(URL::Origin const& origin, Utf16String const& url)
 {
-    // NB: Only the UUID at the end differs between the blob URLs of an origin, so a page can name none of another one.
     auto prefix_of = [](Utf16String const& url) {
         auto utf8 = url.to_utf8();
         auto view = utf8.bytes_as_string_view();
         return ByteString { view.substring_view(0, view.find_last('/').value_or(0)) };
     };
-    if (prefix_of(url) != prefix_of(Web::FileAPI::generate_a_new_blob_url(settings_origin)) || m_entries.contains(url))
+    return prefix_of(url) == prefix_of(Web::FileAPI::generate_a_new_blob_url(origin));
+}
+
+Optional<Web::FileAPI::AddedBlobURLEntry> BlobURLStore::bring_back_an_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent added_by_local_file_content, String content_script_precursor, BlobURLsOfSavedPage* kept_for_page)
+{
+    if (!may_be_blob_url_of(settings_origin, url))
+        return {};
+    if (kept_for_page) {
+        auto kept = m_entries.get(url);
+        if (!kept.has_value() || kept->revoked || owner_pointer(kept->added_by) != kept_for_page)
+            return {};
+        kept->added_by = move(added_by);
+        auto token = token_of(kept->entry).value_or(0);
+        return Web::FileAPI::AddedBlobURLEntry { .url = move(url), .token = token };
+    }
+    if (m_entries.contains(url))
         return {};
     return add_an_entry_with_url(move(url), move(entry), settings_origin, move(added_by), added_by_local_file_content, move(content_script_precursor));
 }
@@ -68,6 +84,29 @@ Web::FileAPI::AddedBlobURLEntry BlobURLStore::add_an_entry_with_url(Utf16String 
 
     // 5. Return url.
     return { .url = move(url), .token = token };
+}
+
+void BlobURLStore::hand_over_entries(BlobURLEntryOwner const& from, BlobURLEntryOwner const& to)
+{
+    auto const* previous_owner = owner_pointer(from);
+    if (!previous_owner)
+        return;
+    for (auto& [url, entry] : m_entries) {
+        if (owner_pointer(entry.added_by) == previous_owner && !entry.revoked)
+            entry.added_by = to;
+    }
+}
+
+BlobURLsOfSavedPage::BlobURLsOfSavedPage(BlobURLStore& store, BlobURLEntryOwner const& renderer)
+    : m_store(store.make_weak_ptr())
+{
+    store.hand_over_entries(renderer, make_weak_ptr());
+}
+
+BlobURLsOfSavedPage::~BlobURLsOfSavedPage()
+{
+    if (m_store)
+        m_store->remove_entries_added_by(make_weak_ptr());
 }
 
 Vector<ParkedBlobURL> BlobURLStore::entries_added_by(BlobURLEntryOwner const& owner) const
@@ -126,7 +165,13 @@ void BlobURLStore::remove_entries(Vector<Utf16String> const& urls, URL::Origin c
         auto entry = m_entries.get(url);
 
         // 4. If entry is null, return.
-        if (!entry.has_value() || entry->revoked)
+        if (!entry.has_value()) {
+            // NB: The entries of a page that an earlier run left come back with the page.
+            if (!environment_origin.is_opaque() && may_be_blob_url_of(environment_origin, url))
+                PageKeeper::blob_url_was_revoked(*this, url, removed_by);
+            continue;
+        }
+        if (entry->revoked)
             continue;
 
         // 5. Let isAuthorized be the result of checking for same-partition blob URL usage with entry and the current settings object.
@@ -140,13 +185,16 @@ void BlobURLStore::remove_entries(Vector<Utf16String> const& urls, URL::Origin c
         auto added_by = entry->added_by;
         auto handles = entry->handles;
         entry->revoked = true;
+        PageKeeper::blob_url_was_revoked(*this, url, removed_by);
 
         // NB: The process that added the entry keeps it for its parser. Tell it, unless it is the one revoking.
         if (owner_pointer(added_by) != owner_pointer(removed_by)) {
-            added_by.visit([&](auto const& client) {
-                if (client)
-                    client->async_blob_url_entry_removed(url);
-            });
+            added_by.visit(
+                [](WeakPtr<BlobURLsOfSavedPage> const&) { },
+                [&](auto const& client) {
+                    if (client)
+                        client->async_blob_url_entry_removed(url);
+                });
         }
 
         if (handles == 0)

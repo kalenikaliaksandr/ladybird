@@ -5750,13 +5750,17 @@ Messages::WebContentClient::DidBringBackBlobUrlEntryResponse WebContentPage::did
 {
     auto document = document_with_hosted_environment(environment_id);
     if (!document.has_value())
-        return { {}, 0 };
+        return { false, false, 0 };
+
+    auto* view = view_if_exists();
+    if (view && view->page_keeper().returning_page_has_lost_blob_url(url))
+        return { true, true, 0 };
 
     auto added_by_local_file_content = client().may_read_local_files() ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    auto added_entry = client().session().blob_url_store->bring_back_an_entry(move(url), move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor());
+    auto added_entry = client().session().blob_url_store->bring_back_an_entry(move(url), move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor(), view ? view->page_keeper().blob_urls_of_returning_page() : nullptr);
     if (!added_entry.has_value())
-        return { {}, 0 };
-    return { move(added_entry->url), added_entry->token };
+        return { false, false, 0 };
+    return { true, false, added_entry->token };
 }
 
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL

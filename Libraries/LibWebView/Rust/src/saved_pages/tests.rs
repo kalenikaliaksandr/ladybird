@@ -99,6 +99,7 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
             ever_populated: true,
         }],
         observed_local_storage: vec![text("https://example.com"), text("https://frame.example")],
+        usable_blob_urls: vec![text("blob:https://example.com/a-uuid")],
         observes_cookies: true,
         open_broadcast_channels: vec![OfSite {
             storage_key: text("https://example.com"),

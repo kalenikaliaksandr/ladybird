@@ -59,14 +59,14 @@ pub(crate) fn bring_back_blob_url_entries(loader: &Loader<'_>, entries: Vec<Save
     let environment = settings_object_of_realm(loader.vm(), loader.realm());
     for SavedBlobUrlEntry { url, object } in entries {
         // SAFETY: The settings object and the Blob are live, and the URL is lent for the call.
-        let is_back = unsafe {
+        let may_have_url = unsafe {
             web_page_snapshot_bring_back_blob_url_entry(
                 environment.as_ptr(),
                 url.raw_identity(),
                 object.cell_into_abi(),
             )
         };
-        if !is_back {
+        if !may_have_url {
             return Err(Refusal::new("a blob URL of the page belongs to something else by now"));
         }
     }

@@ -104,7 +104,7 @@ Messages::WebContentClient::DidBringBackBlobUrlEntryResponse WebContentClient::d
     if (auto* page = this->page(page_id))
         return page->did_bring_back_blob_url_entry(move(environment_id), move(url), move(entry));
 
-    return { {}, 0 };
+    return { false, false, 0 };
 }
 
 Messages::WebContentClient::DidLoadSavedPageResponse WebContentClient::did_load_saved_page(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_loaded, String report)

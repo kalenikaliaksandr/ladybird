@@ -17,6 +17,13 @@
 
 namespace Web::FileAPI {
 
+// What the user agent's store has for a URL that a page had when a page snapshot was made.
+struct BroughtBackBlobURLEntry {
+    // Then nothing has the URL.
+    bool was_revoked { false };
+    URL::BlobURLEntry::Token token { 0 };
+};
+
 struct AddedBlobURLEntry {
     Utf16String url;
     URL::BlobURLEntry::Token token { 0 };

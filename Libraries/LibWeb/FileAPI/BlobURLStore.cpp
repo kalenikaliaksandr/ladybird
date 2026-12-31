@@ -236,7 +236,7 @@ Optional<Utf16String> add_url_for_blob_of_revoked_url(DOM::Document& document, U
     return page.client().page_did_add_blob_url_entry(settings, *entry).map([](auto const& added_entry) { return added_entry.url; });
 }
 
-Optional<AddedBlobURLEntry> (*bring_back_blob_url_entry_in_the_user_agent_store)(HTML::EnvironmentSettingsObject&, Utf16String const& url, SerializedBlobURLEntry const&) = nullptr;
+Optional<BroughtBackBlobURLEntry> (*bring_back_blob_url_entry_in_the_user_agent_store)(HTML::EnvironmentSettingsObject&, Utf16String const& url, SerializedBlobURLEntry const&) = nullptr;
 
 // Called by Bindings/Rust/src/file_api/blob_url_store.rs.
 extern "C" {
@@ -264,6 +264,7 @@ void web_page_snapshot_for_each_blob_url_entry(HTML::EnvironmentSettingsObject& 
     }
 }
 
+// Returns false if the page may not have the URL. One that was revoked while the page was away stays revoked.
 bool web_page_snapshot_bring_back_blob_url_entry(HTML::EnvironmentSettingsObject& environment, FlatPtr raw_url, Blob& blob)
 {
     auto url = Utf16String::from_raw(raw_url);
@@ -271,10 +272,12 @@ bool web_page_snapshot_bring_back_blob_url_entry(HTML::EnvironmentSettingsObject
     auto serialized_entry = serialize_blob_url_entry(entry);
     if (serialized_entry.is_error() || !bring_back_blob_url_entry_in_the_user_agent_store)
         return false;
-    auto added_entry = bring_back_blob_url_entry_in_the_user_agent_store(environment, url, serialized_entry.release_value());
-    if (!added_entry.has_value())
+    auto brought_back = bring_back_blob_url_entry_in_the_user_agent_store(environment, url, serialized_entry.release_value());
+    if (!brought_back.has_value())
         return false;
-    entry.token = added_entry->token;
+    if (brought_back->was_revoked)
+        return true;
+    entry.token = brought_back->token;
     blob_url_store().set(url, move(entry));
     return true;
 }

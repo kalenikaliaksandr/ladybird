@@ -268,6 +268,8 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
             }
             for (auto storage_key : ReadonlySpan<FFI::FfiBytes> { record->observed_local_storage, record->observed_local_storage_count })
                 page->observed_local_storage.append(MUST(String::from_utf8(string_view(storage_key))));
+            for (auto url : ReadonlySpan<FFI::FfiBytes> { record->usable_blob_urls, record->usable_blob_url_count })
+                page->usable_blob_urls.append(Utf16String::from_utf8(string_view(url)));
             page->observes_cookies = record->observes_cookies;
             page->open_broadcast_channels = things_of_sites({ record->open_broadcast_channels, record->open_broadcast_channel_count });
             page->open_databases = things_of_sites({ record->open_databases, record->open_database_count });
@@ -400,6 +402,12 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     Vector<FFI::FfiBytes> observed_local_storage;
     for (auto const& storage_key : page->observed_local_storage)
         observed_local_storage.append(ffi_bytes(storage_key));
+    Vector<ByteString> blob_urls;
+    for (auto const& url : page->usable_blob_urls)
+        blob_urls.append(url.to_utf8().to_byte_string());
+    Vector<FFI::FfiBytes> lent_blob_urls;
+    for (auto const& url : blob_urls)
+        lent_blob_urls.append(ffi_bytes(url));
     auto channels = lend_things_of_sites(page->open_broadcast_channels);
     auto databases = lend_things_of_sites(page->open_databases);
     auto url = page->url.serialize();
@@ -432,6 +440,8 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .entry_of_frame_count = entries_of_frames.size(),
         .observed_local_storage = observed_local_storage.data(),
         .observed_local_storage_count = observed_local_storage.size(),
+        .usable_blob_urls = lent_blob_urls.data(),
+        .usable_blob_url_count = lent_blob_urls.size(),
         .observes_cookies = page->observes_cookies,
         .open_broadcast_channels = channels.data(),
         .open_broadcast_channel_count = channels.size(),

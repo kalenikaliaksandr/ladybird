@@ -2528,13 +2528,13 @@ Optional<Web::FileAPI::AddedBlobURLEntry> PageClient::page_did_add_blob_url_entr
     return Web::FileAPI::AddedBlobURLEntry { .url = response->take_url().release_value(), .token = response->token() };
 }
 
-Optional<Web::FileAPI::AddedBlobURLEntry> PageClient::bring_back_blob_url_entry(Web::HTML::EnvironmentSettingsObject& environment, Utf16String const& url, Web::FileAPI::SerializedBlobURLEntry const& entry)
+Optional<Web::FileAPI::BroughtBackBlobURLEntry> PageClient::bring_back_blob_url_entry(Web::HTML::EnvironmentSettingsObject& environment, Utf16String const& url, Web::FileAPI::SerializedBlobURLEntry const& entry)
 {
     auto& page_client = as<PageClient>(environment.page().client());
     auto response = page_client.client().send_sync_but_allow_failure<Messages::WebContentClient::DidBringBackBlobUrlEntry>(page_client.id(), environment.id(), url, entry);
-    if (!response || !response->url().has_value())
+    if (!response || !response->may_have_url())
         return {};
-    return Web::FileAPI::AddedBlobURLEntry { .url = response->take_url().release_value(), .token = response->token() };
+    return Web::FileAPI::BroughtBackBlobURLEntry { .was_revoked = response->was_revoked(), .token = response->token() };
 }
 
 void PageClient::page_did_remove_blob_url_entries(Web::HTML::EnvironmentSettingsObject const& environment, Vector<Utf16String> const& urls)

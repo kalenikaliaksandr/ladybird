@@ -1254,6 +1254,13 @@ def pin_unloaded_page(browser, server):
     browser.wait_for_session("/page#pushed", "pinned")
 
 
+def close_tabs_beside_unopened_page(server, *paths):
+    # A tab that nobody has selected since the browser started has no page yet, and extensions do not know it. The browser
+    # selects it once those that were opened after it are closed. Unloading the page had opened the first of them.
+    for path in (*paths, "about:blank"):
+        server.run("close", path)
+
+
 def check_that_page_gets_answers(server, before):
     after = report_after_others(server, "messages")
     assert after["life"] == before["life"], after
@@ -1505,6 +1512,112 @@ def test_page_with_a_frame_that_listens_to_service_workers_is_not_saved(binary):
             if is_saved:
                 server.run("show", "/page#pushed")
                 assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+
+
+MAKES_BLOB_URL = """
+    const url = URL.createObjectURL(new Blob(["text of the page"]));
+    localStorage.setItem("url", url);
+    const tell_blob = async () => {
+        heard.push(url, await fetch(url).then(response => response.text(), error => error.name));
+        tell("blob");
+    };
+    document.addEventListener("visibilitychange", () => document.hidden || tell_blob());
+    await tell_blob();
+"""
+
+
+def test_blob_urls_of_a_page_come_back(binary):
+    with running_browser(binary, "/page", pages={"/page": {"more": MAKES_BLOB_URL}}) as (browser, server):
+        before = server.report("/page", "blob")
+        server.report("/page", "loaded")
+        for end in (None, browser.stop, browser.kill):
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files("record")) == 1
+            pin_unloaded_page(browser, server)
+            if end:
+                end()
+                browser.start()
+            server.run("pin", "/page#pushed", pinned=False)
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "blob")
+            assert after["life"] == before["life"], after
+            assert after["heard"][-2:] == before["heard"], after
+
+
+def test_others_use_the_blob_urls_of_a_page_that_is_away(binary):
+    uses_blob_url = """
+        const url = localStorage.getItem("url");
+        heard.push(await fetch(url).then(response => response.text(), error => error.name));
+    """
+    pages = {
+        "/page": {"more": MAKES_BLOB_URL},
+        "/uses": {"more": uses_blob_url, "types_text": False},
+        "/revokes": {"more": uses_blob_url + "URL.revokeObjectURL(url);", "types_text": False},
+        "/uses-again": {"more": uses_blob_url, "types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "blob")
+        server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        for path, heard in (
+            ("/uses", "text of the page"),
+            ("/revokes", "text of the page"),
+            ("/uses-again", "TypeError"),
+        ):
+            server.run("open", path)
+            assert server.wait_for_report(path, "loaded")["heard"] == [heard], path
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "blob")
+        assert after["life"] == before["life"], after
+        assert after["heard"][-2:] == [before["heard"][-2], "TypeError"], after
+
+
+def test_blob_url_that_was_revoked_while_its_page_was_away_stays_revoked(binary):
+    makes_another_url = """
+        const other_url = URL.createObjectURL(new Blob(["another text"]));
+        const tell_other = async () => {
+            heard.push(await (await fetch(other_url)).text());
+            tell("other blob");
+        };
+        document.addEventListener("visibilitychange", () => document.hidden || tell_other());
+    """
+    uses = 'heard.push(await fetch(localStorage.getItem("url")).then(() => "it is there", error => error.name));'
+    pages = {
+        "/page": {"more": MAKES_BLOB_URL + makes_another_url},
+        "/revokes": {"more": 'URL.revokeObjectURL(localStorage.getItem("url"));', "types_text": False},
+        "/uses": {"more": uses, "types_text": False},
+    }
+    # The run that knows of it is the one of the page, or one in which nobody has come back to the page yet.
+    for runs_before, runs_after in ((0, 1), (0, 2), (1, 1)):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+
+            def go_on_in_later_run(number_of_runs):
+                for _ in range(number_of_runs):
+                    browser.stop()
+                    browser.start()
+                    server.run("describe", "about:blank")
+
+            before = server.report("/page", "blob")
+            server.report("/page", "loaded")
+            assert server.run("unload", "/page#pushed") is True
+            go_on_in_later_run(runs_before)
+            server.run("open", "/revokes")
+            server.wait_for_report("/revokes", "loaded")
+            server.run("close", "/revokes#pushed")
+            go_on_in_later_run(runs_after)
+            close_tabs_beside_unopened_page(server)
+            # The page asks for both at once.
+            heard = []
+            missing = {"blob", "other blob"}
+            while missing:
+                after = server.reports.get(timeout=TIMEOUT)
+                if after["path"] == "/page":
+                    assert after["life"] == before["life"], after
+                    heard += after["heard"]
+                    missing.discard(after["why"])
+            assert "TypeError" in heard and "another text" in heard and "text of the page" not in heard, heard
+            server.run("open", "/uses")
+            assert server.wait_for_report("/uses", "loaded")["heard"] == ["TypeError"]
 
 
 def unload_and_tell(browser, server):

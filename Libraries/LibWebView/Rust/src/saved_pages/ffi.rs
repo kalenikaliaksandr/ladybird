@@ -174,6 +174,8 @@ pub struct FfiPageRecord {
     entry_of_frame_count: usize,
     observed_local_storage: *const FfiBytes,
     observed_local_storage_count: usize,
+    usable_blob_urls: *const FfiBytes,
+    usable_blob_url_count: usize,
     observes_cookies: bool,
     open_broadcast_channels: *const FfiOfSite,
     open_broadcast_channel_count: usize,
@@ -197,6 +199,7 @@ impl FfiPageRecord {
             let items = ak::slice_from_raw_parts(self.session_storage, self.session_storage_count);
             let entries_of_frames = ak::slice_from_raw_parts(self.entries_of_frames, self.entry_of_frame_count);
             let observed = ak::slice_from_raw_parts(self.observed_local_storage, self.observed_local_storage_count);
+            let blob_urls = ak::slice_from_raw_parts(self.usable_blob_urls, self.usable_blob_url_count);
             let missed_events = ak::slice_from_raw_parts(self.missed_events, self.missed_event_count);
             PageRecord {
                 tab: self.tab,
@@ -239,6 +242,7 @@ impl FfiPageRecord {
                     })
                     .collect(),
                 observed_local_storage: observed.iter().map(|&storage_key| text(storage_key)).collect(),
+                usable_blob_urls: blob_urls.iter().map(|&url| text(url)).collect(),
                 observes_cookies: self.observes_cookies,
                 open_broadcast_channels: to_things_of_sites(
                     self.open_broadcast_channels,
@@ -302,11 +306,14 @@ impl FfiPageRecord {
             indexed_db,
             local_storage,
         ] = texts.each_ref().map(|text| FfiBytes::from_slice(text.as_bytes()));
+        let lend_texts = |texts: &[String]| -> Vec<_> {
+            let lent = texts.iter().map(|text| FfiBytes::from_slice(text.as_bytes()));
+            lent.collect()
+        };
         let observed_texts: Vec<_> = record.observed_local_storage.iter().map(to_utf8).collect();
-        let observed: Vec<_> = observed_texts
-            .iter()
-            .map(|text| FfiBytes::from_slice(text.as_bytes()))
-            .collect();
+        let observed = lend_texts(&observed_texts);
+        let blob_url_texts: Vec<_> = record.usable_blob_urls.iter().map(to_utf8).collect();
+        let blob_urls = lend_texts(&blob_url_texts);
         let keys_of_channels = storage_keys_of(&record.open_broadcast_channels);
         let channels = lend_things(&record.open_broadcast_channels, &keys_of_channels);
         let keys_of_databases = storage_keys_of(&record.open_databases);
@@ -338,6 +345,8 @@ impl FfiPageRecord {
             entry_of_frame_count: entries_of_frames.len(),
             observed_local_storage: observed.as_ptr(),
             observed_local_storage_count: observed.len(),
+            usable_blob_urls: blob_urls.as_ptr(),
+            usable_blob_url_count: blob_urls.len(),
             observes_cookies: record.observes_cookies,
             open_broadcast_channels: channels.as_ptr(),
             open_broadcast_channel_count: channels.len(),

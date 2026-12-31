@@ -6166,6 +6166,7 @@ void ViewImplementation::close_page_to_discard()
         }
     });
 
+    m_page_keeper->take_over_blob_urls();
     discard_document();
     end_discard_request();
     session().service_worker_registry->stop_workers_of_partitions_without_clients();

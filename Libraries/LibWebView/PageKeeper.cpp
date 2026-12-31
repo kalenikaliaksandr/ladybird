@@ -180,7 +180,6 @@ Vector<StringView> PageKeeper::refusals() const
     refuse_if(has_extension_scripts, "ExtensionWorld"sv);
     refuse_if(has_frame_with_service_worker_of_its_own, "FrameHasServiceWorkerOfItsOwn"sv);
 
-    refuse_if(m_view.session().blob_url_store && !m_view.session().blob_url_store->entries_added_by(client.make_weak_ptr<WebContentClient>()).is_empty(), "BlobURL"sv);
     refuse_if(WebLockRegistry::the().has_locks(page), "LockHeld"sv);
     refuse_if(!NotificationManager::the().shown_notifications(page).is_empty(), "NotificationShown"sv);
     return refusals;
@@ -404,6 +403,10 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
     for (auto const& area : StorageAreaRegistry::the().areas_of(client)) {
         if (listens_to.storage_events && area.location.storage_endpoint == StorageEndpointType::LocalStorage)
             saved_page.observed_local_storage.append(area.location.storage_key);
+    }
+    for (auto& entry : m_view.session().blob_url_store->entries_added_by(client.make_weak_ptr<WebContentClient>())) {
+        if (!entry.revoked)
+            saved_page.usable_blob_urls.append(move(entry.url));
     }
     saved_page.observes_cookies = listens_to.cookie_changes;
     // NB: The page gets to hear what others post on these.
@@ -1056,6 +1059,54 @@ void PageKeeper::service_worker_ended_at_work()
             forget_in_next_run(keeper.m_saving->page);
         return IterationDecision::Continue;
     });
+}
+
+void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16String const& url, BlobURLEntryOwner const& revoked_by)
+{
+    if (!any_page_is_in_a_file())
+        return;
+    auto had_url = [&](RefPtr<SavedPage> const& page) { return page && page->usable_blob_urls.remove_first_matching([&](auto const& other) { return other == url; }); };
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto& keeper = view.page_keeper();
+        if (view.session().blob_url_store.ptr() != &blob_url_store)
+            return IterationDecision::Continue;
+        // NB: The copy of a page that goes on is of the time before the page did this.
+        auto page_goes_on = keeper.m_saving.has_value() ? keeper.m_saving->after_saving == Web::AfterSavingPage::GoOn : !keeper.m_is_to_return;
+        auto const* renderer = revoked_by.get_pointer<WeakPtr<WebContentClient>>();
+        if (page_goes_on && renderer && view.page().is_open() && renderer->ptr() == &view.page().client())
+            return IterationDecision::Continue;
+        if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken && had_url(keeper.m_saving->page))
+            keeper.store().outdate_record(keeper.m_saving->page);
+        if (!had_url(keeper.m_saved_page))
+            return IterationDecision::Continue;
+        keeper.store().outdate_record(*keeper.m_saved_page);
+        if (!keeper.m_is_to_return)
+            keeper.forget_copy_of_living_page("a blob URL of it was revoked since"sv);
+        return IterationDecision::Continue;
+    });
+    auto* store = store_if_any();
+    if (!store || Application::the().default_session().blob_url_store.ptr() != &blob_url_store)
+        return;
+    for (auto const& page : store->pages_of_earlier_runs()) {
+        if (had_url(page.value))
+            store->outdate_record(*page.value);
+    }
+}
+
+bool PageKeeper::returning_page_has_lost_blob_url(Utf16String const& url) const
+{
+    return m_is_returning && m_saved_page && !m_saved_page->usable_blob_urls.contains_slow(url);
+}
+
+void PageKeeper::take_over_blob_urls()
+{
+    if (m_saved_page && m_is_to_return)
+        m_saved_page->blob_urls = make<BlobURLsOfSavedPage>(*m_view.session().blob_url_store, m_view.page().client().make_weak_ptr<WebContentClient>());
+}
+
+BlobURLsOfSavedPage* PageKeeper::blob_urls_of_returning_page()
+{
+    return m_is_returning && m_saved_page ? m_saved_page->blob_urls.ptr() : nullptr;
 }
 
 CanonicalEnvironmentSettingsObject const* PageKeeper::environment_of_sleeping_page() const

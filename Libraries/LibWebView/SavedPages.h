@@ -27,6 +27,7 @@
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebView/BlobURLStore.h>
 #include <LibWebView/EventsWhileAway.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
@@ -119,7 +120,11 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool hears_of(EventsWhileAway::Event const&) const;
     bool has_open(String const& storage_key, Optional<Utf16String> const& database) const;
 
+    // Those that nobody has revoked since.
+    Vector<Utf16String> usable_blob_urls;
+
     // What the tab keeps for the page in this run.
+    OwnPtr<BlobURLsOfSavedPage> blob_urls;
     Vector<StorageItem> session_storage;
     // The frames that the renderer named, with what the Hub had of them. A page that has any comes back in this run only.
     Vector<Web::RestrictedFrameToLoad> restricted_frames;

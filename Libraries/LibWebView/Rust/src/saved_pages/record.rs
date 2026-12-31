@@ -149,6 +149,9 @@ pub struct PageRecord {
     /// The storage keys of the local storage areas whose changes the page listens to.
     #[snapshot("observed local storage")]
     pub observed_local_storage: Vec<Utf16String>,
+    /// Those that nobody has revoked since the page was saved.
+    #[snapshot("usable blob URLs")]
+    pub usable_blob_urls: Vec<Utf16String>,
     #[snapshot("observes cookies")]
     pub observes_cookies: bool,
     #[snapshot("open broadcast channels")]

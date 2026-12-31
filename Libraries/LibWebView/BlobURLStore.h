@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/HashMap.h>
+#include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
@@ -19,7 +20,9 @@
 
 namespace WebView {
 
-using BlobURLEntryOwner = Variant<WeakPtr<WebContentClient>, WeakPtr<WebWorkerClient>>;
+class BlobURLsOfSavedPage;
+
+using BlobURLEntryOwner = Variant<WeakPtr<WebContentClient>, WeakPtr<WebWorkerClient>, WeakPtr<BlobURLsOfSavedPage>>;
 
 enum class AddedByLocalFileContent : u8 {
     No,
@@ -42,8 +45,10 @@ public:
     Web::FileAPI::AddedBlobURLEntry add_an_entry(Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent = AddedByLocalFileContent::No, String content_script_precursor = {});
     Vector<ParkedBlobURL> entries_added_by(BlobURLEntryOwner const&) const;
     ErrorOr<void> put_back(ParkedBlobURL, BlobURLEntryOwner);
-    // As add_an_entry(), for an entry of a page that a snapshot brings back, which had a URL. Null if no such entry can have it.
-    Optional<Web::FileAPI::AddedBlobURLEntry> bring_back_an_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent, String content_script_precursor);
+    // As add_an_entry(), for an entry of a page that a snapshot brings back, which had a URL. Null if no such entry can have
+    // it.
+    Optional<Web::FileAPI::AddedBlobURLEntry> bring_back_an_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent, String content_script_precursor, BlobURLsOfSavedPage* kept_for_page);
+    void hand_over_entries(BlobURLEntryOwner const& from, BlobURLEntryOwner const& to);
     void remove_entries(Vector<Utf16String> const& urls, URL::Origin const& environment_origin, BlobURLEntryOwner const& removed_by);
     void remove_entries_added_by(BlobURLEntryOwner const&);
     void remove_entries_added_by(Vector<Utf16String> const& urls, BlobURLEntryOwner const&);
@@ -77,6 +82,21 @@ private:
 
     HashMap<Utf16String, Entry> m_entries;
     HashMap<URL::BlobURLEntry::Token, Utf16String> m_entry_urls_by_token;
+};
+
+// Keeps the entries that a page added while the page is in a file, since other pages can still use them.
+class WEBVIEW_API BlobURLsOfSavedPage : public Weakable<BlobURLsOfSavedPage> {
+    AK_MAKE_NONCOPYABLE(BlobURLsOfSavedPage);
+    AK_MAKE_NONMOVABLE(BlobURLsOfSavedPage);
+
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    BlobURLsOfSavedPage(BlobURLStore&, BlobURLEntryOwner const& renderer);
+    ~BlobURLsOfSavedPage();
+
+private:
+    WeakPtr<BlobURLStore> m_store;
 };
 
 // NB: A renderer-supplied blob URL entry may have an incorrect origin.

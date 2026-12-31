@@ -103,6 +103,11 @@ public:
     // The environment of a page that is in its file alone, or null if the tab has none. Service workers still find it among
     // their clients.
     CanonicalEnvironmentSettingsObject const* environment_of_sleeping_page() const;
+    static void blob_url_was_revoked(BlobURLStore const&, Utf16String const& url, BlobURLEntryOwner const& revoked_by);
+    bool returning_page_has_lost_blob_url(Utf16String const& url) const;
+    // Before the renderer of the saved page goes.
+    void take_over_blob_urls();
+    BlobURLsOfSavedPage* blob_urls_of_returning_page();
 
     bool later_run_may_have_page() const;
     // The tab is one of the last run, whose page may be there.
