@@ -68,13 +68,14 @@ pub(crate) struct ContextCreation {
 }
 
 pub(crate) struct RemoteContext {
-    connection: Rc<CompositorConnection>,
+    /// None only for a context that is lost from the start.
+    connection: Option<Rc<CompositorConnection>>,
     canvas_id: Cell<Option<CanvasId>>,
 }
 
 impl RemoteContext {
     /// What a context that is lost from the start has in place of one in the Compositor.
-    pub(crate) fn of_lost_context(connection: Rc<CompositorConnection>) -> Self {
+    pub(crate) fn of_lost_context(connection: Option<Rc<CompositorConnection>>) -> Self {
         Self {
             connection,
             canvas_id: Cell::new(None),
@@ -86,10 +87,10 @@ impl RemoteContext {
         creation: &ContextCreation,
     ) -> Option<(Self, Vec<Vec<u8>>)> {
         let context = Self {
-            connection,
+            connection: Some(connection),
             canvas_id: Cell::new(None),
         };
-        let response = context.connection.request(CreateWebglContext {
+        let response = context.connection().request(CreateWebglContext {
             webgl_version: if creation.webgl2 {
                 Compositing_WebGL_WebGLVersion::WebGL2
             } else {
@@ -114,6 +115,12 @@ impl RemoteContext {
         Some((context, supported_extensions))
     }
 
+    fn connection(&self) -> &CompositorConnection {
+        self.connection
+            .as_deref()
+            .expect("a context that is in the Compositor has a connection to it")
+    }
+
     fn image_sources_of(&self, frames: &[Frame]) -> Option<Vec<ImageSource>> {
         let image_frames: Vec<&ImageFrameHandle> = frames
             .iter()
@@ -122,8 +129,8 @@ impl RemoteContext {
                 Frame::Video(_) | Frame::Canvas2D(_) => None,
             })
             .collect();
-        if !image_frames.is_empty() && !self.connection.register_image_frames(&image_frames) {
-            self.connection.lose_compositor();
+        if !image_frames.is_empty() && !self.connection().register_image_frames(&image_frames) {
+            self.connection().lose_compositor();
             return None;
         }
         Some(
@@ -147,7 +154,7 @@ impl RemoteContext {
         let Some(canvas_id) = self.canvas_id.get() else {
             return;
         };
-        if !self.connection.can_reach_compositor() {
+        if !self.connection().can_reach_compositor() {
             return;
         }
         let Some(image_sources) = self.image_sources_of(frames) else {
@@ -184,13 +191,13 @@ impl Transport for RemoteContext {
 
     fn destroy_context(&self) {
         if let Some(canvas_id) = self.canvas_id.take() {
-            self.connection.post(DestroyWebglContext { canvas_id });
+            self.connection().post(DestroyWebglContext { canvas_id });
         }
     }
 
     fn set_shared_command_buffer(&self, buffer: &SharedBuffer) {
         if let Some(canvas_id) = self.canvas_id.get() {
-            self.connection.post_or_lose_compositor(WebglSetCommandBuffer {
+            self.connection().post_or_lose_compositor(WebglSetCommandBuffer {
                 canvas_id,
                 command_buffer: buffer.for_message(),
             });
@@ -205,13 +212,14 @@ impl Transport for RemoteContext {
         frames: &[Frame],
     ) {
         self.post_commands(frames, |canvas_id, image_sources| {
-            self.connection.post_or_lose_compositor(WebglCommandsFromSharedBuffer {
-                canvas_id,
-                offset,
-                size_in_bytes,
-                flush_sequence_number,
-                image_sources,
-            })
+            self.connection()
+                .post_or_lose_compositor(WebglCommandsFromSharedBuffer {
+                    canvas_id,
+                    offset,
+                    size_in_bytes,
+                    flush_sequence_number,
+                    image_sources,
+                })
         });
     }
 
@@ -219,7 +227,9 @@ impl Transport for RemoteContext {
         let Some(canvas_id) = self.canvas_id.get() else {
             return false;
         };
-        self.connection.request(WebglDrainCommandBuffer { canvas_id }).is_some()
+        self.connection()
+            .request(WebglDrainCommandBuffer { canvas_id })
+            .is_some()
     }
 
     fn send_commands(&self, commands: &[u8], frames: &[Frame]) {
@@ -233,7 +243,7 @@ impl Transport for RemoteContext {
 
     fn send_commands_written_to(&self, memory: &SharedBuffer, size_in_bytes: usize, frames: &[Frame]) {
         self.post_commands(frames, |canvas_id, image_sources| {
-            self.connection.post_or_lose_compositor(WebglCommands {
+            self.connection().post_or_lose_compositor(WebglCommands {
                 canvas_id,
                 commands: memory.for_message(),
                 size_in_bytes: size_in_bytes as u64,
@@ -244,7 +254,7 @@ impl Transport for RemoteContext {
 
     fn present_canvas(&self, preserve_drawing_buffer: bool) {
         if let Some(canvas_id) = self.canvas_id.get() {
-            self.connection.post(WebglPresentCanvas {
+            self.connection().post(WebglPresentCanvas {
                 canvas_id,
                 preserve_drawing_buffer,
             });
@@ -253,7 +263,7 @@ impl Transport for RemoteContext {
 
     fn clear_drawing_buffer(&self) {
         if let Some(canvas_id) = self.canvas_id.get() {
-            self.connection.post(WebglClearDrawingBuffer { canvas_id });
+            self.connection().post(WebglClearDrawingBuffer { canvas_id });
         }
     }
 
@@ -261,7 +271,7 @@ impl Transport for RemoteContext {
         let Some(canvas_id) = self.canvas_id.get() else {
             return;
         };
-        if let Some(response) = self.connection.request(WebglSyncCall {
+        if let Some(response) = self.connection().request(WebglSyncCall {
             canvas_id,
             request: request.to_vec(),
         }) {
@@ -287,7 +297,7 @@ impl Transport for RemoteContext {
             libcompositing_rust::ipc_types::Core_AnonymousBuffer { shared_memory: None },
             SharedBuffer::for_message,
         );
-        self.connection
+        self.connection()
             .request(WebglReadPixels {
                 canvas_id,
                 x,
@@ -310,7 +320,7 @@ impl Transport for RemoteContext {
         let Some(canvas_id) = self.canvas_id.get() else {
             return false;
         };
-        self.connection
+        self.connection()
             .request(WebglReadBufferSubData {
                 canvas_id,
                 target,
@@ -329,7 +339,7 @@ impl Transport for RemoteContext {
             .checked_mul(usize::try_from(rect.height).ok()?)?
             .checked_mul(4)?;
         let pixels = SharedBuffer::create(size)?;
-        let response = self.connection.request(WebglReadBackDrawingBuffer {
+        let response = self.connection().request(WebglReadBackDrawingBuffer {
             canvas_id,
             rect,
             pixels: pixels.for_message(),

@@ -491,8 +491,8 @@ impl ContextState {
         Ok(())
     }
 
-    /// Enables the extensions of a context that is new again, or returns the name of one that it does not have any more.
-    pub(super) fn enable_extensions_again(&self) -> Result<(), &'static str> {
+    /// Enables the extensions of a context that is new again. Returns false if it does not have all of them any more.
+    pub(super) fn enable_extensions_again(&self) -> bool {
         let with_interface = self.enabled_extensions.borrow();
         let empty = self.enabled_empty_extensions.borrow();
         let names = with_interface.iter().map(|enabled| enabled.name);
@@ -500,13 +500,13 @@ impl ContextState {
             let extension = AVAILABLE_WEBGL_EXTENSIONS
                 .iter()
                 .find(|extension| extension.name == name);
-            let extension = extension
-                .filter(|extension| is_supported(self, extension))
-                .ok_or(name)?;
+            let Some(extension) = extension.filter(|extension| is_supported(self, extension)) else {
+                return false;
+            };
             for required_extension in extension.required_angle_extensions {
                 self.proxy.request_extension_angle(required_extension.as_bytes());
             }
         }
-        Ok(())
+        true
     }
 }

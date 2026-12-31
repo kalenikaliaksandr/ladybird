@@ -4361,6 +4361,37 @@ def test_page_goes_on_after_a_kill(binary):
         assert server.requests_for_pages() == []
 
 
+def test_page_goes_on_with_a_lost_webgl_context_if_the_graphics_card_is_gone(binary):
+    pages = {
+        "/page": {
+            "more": """
+                const context = document.createElement("canvas").getContext("webgl");
+                const events = [];
+                context.canvas.addEventListener("webglcontextlost", ({ type }) => events.push(type));
+                window.describe_worker = () => ({
+                    webgl: { is_lost: context.isContextLost(), error: context.getError(), events },
+                });
+            """
+        }
+    }
+    has_context = {"is_lost": False, "error": 0, "events": []}
+    lost_context = {"is_lost": True, "error": 0x9242, "events": ["webglcontextlost"]}
+    # Only the EGL of Linux can be told that there is no graphics driver.
+    without_graphics_driver = {"__EGL_VENDOR_LIBRARY_FILENAMES": "/nonexistent"}
+    for environment, expected in (({}, has_context), (without_graphics_driver, lost_context)):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = unload_for_next_run(browser, server)
+            assert before["webgl"] == has_context, before
+            browser.kill()
+            browser.forget_that_it_was_killed()
+            browser.start(environment=environment)
+            server.run("show", "/page#pushed")
+            after = server.report("/page", "shown")
+            check_that_page_went_on(before, after)
+            assert after["webgl"] == expected, after
+            assert server.requests_for_pages() == []
+
+
 def test_older_page_stays_gone_if_a_power_failure_brings_its_files_back(binary):
     sends_message = """
         document.addEventListener("visibilitychange", () => {

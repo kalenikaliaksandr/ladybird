@@ -6,7 +6,7 @@
 
 //! WebGL contexts in page snapshots. What a context has in GL cannot be read back, so it is lost, and the page hears of it
 //! as of a Compositor that is gone. The canvas of a page that does not listen stays empty. A context that was only asked
-//! questions is as a new one, and is made again.
+//! questions is as a new one, and is made again, or is lost as well if the machine cannot make it any more.
 
 use libjs_rust::api::{DeferGc, Trace};
 
@@ -176,28 +176,29 @@ impl ContextState {
         self.error.set(errors.get(1).copied().unwrap_or(GL_NO_ERROR));
     }
 
-    /// Makes a context that is as new again, of which the page hears nothing.
-    fn make_again(
-        &self,
-        loader: &Loader<'_>,
-        errors: &[u32],
-        compressed_texture_formats: Vec<u32>,
-    ) -> Result<(), Refusal> {
-        let remote_context = create_remote_context(self.canvas, self.is_webgl2(), &self.actual_context_parameters);
-        let (remote_context, supported_opengl_extensions) =
-            remote_context.ok_or_else(|| Refusal::new("a WebGL context cannot be made again"))?;
+    /// Makes a context that is as new again, of which the page hears nothing. Returns false if the graphics card or the
+    /// Compositor has none with what the page uses, and the context stays lost.
+    fn make_again(&self, loader: &Loader<'_>, errors: &[u32], compressed_texture_formats: Vec<u32>) -> bool {
+        let Some((remote_context, supported_opengl_extensions)) =
+            create_remote_context(self.canvas, self.is_webgl2(), &self.actual_context_parameters)
+        else {
+            return false;
+        };
         let extensions = core::mem::take(&mut *self.enabled_extensions.borrow_mut(loader.vm()));
         let empty_extensions = self.enabled_empty_extensions.take();
         self.restore(loader.vm(), remote_context, supported_opengl_extensions);
         self.enabled_extensions.replace(extensions);
         self.enabled_empty_extensions.replace(empty_extensions);
-        self.enable_extensions_again()
-            .map_err(|name| Refusal::new(format!("a new WebGL context does not have {name}, which the page uses")))?;
+        if !self.enable_extensions_again() {
+            self.mark_lost();
+            self.proxy.destroy_context();
+            return false;
+        }
         self.enabled_compressed_texture_formats
             .replace(compressed_texture_formats);
         self.set_pending_errors(errors);
         self.canvas.did_create_backing_storage();
-        Ok(())
+        true
     }
 }
 
@@ -296,8 +297,7 @@ where
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
         let canvas = saved.canvas.into_canvas()?;
         let connection =
-            compositor_connection_for_settings_object(&settings_object_of_realm(loader.vm(), loader.realm()))
-                .ok_or_else(|| Refusal::new("a WebGL context without a Compositor"))?;
+            compositor_connection_for_settings_object(&settings_object_of_realm(loader.vm(), loader.realm()));
         let parameters = ContextParameters {
             proxy: Proxy::new_lost(RemoteContext::of_lost_context(connection)),
             version: V::VERSION,
@@ -327,9 +327,11 @@ where
                 SavedState::AsNew {
                     errors,
                     compressed_texture_formats,
-                } => context
-                    .state()
-                    .make_again(loader, &errors, compressed_texture_formats)?,
+                } => {
+                    if !context.state().make_again(loader, &errors, compressed_texture_formats) {
+                        queue_task_to_announce_loss(loader.vm(), context);
+                    }
+                }
                 SavedState::LostWithSnapshot => queue_task_to_announce_loss(loader.vm(), context),
                 SavedState::Lost { .. } => restore_context_if_wanted(loader.vm(), context),
             }
