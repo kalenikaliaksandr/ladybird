@@ -722,51 +722,6 @@ void ServiceWorkerRegistry::client_has_no_active_service_worker(Web::HTML::Envir
         registry->handle_service_worker_client_unload(client_id);
 }
 
-ServiceWorkerRegistry::ClientState ServiceWorkerRegistry::client_state(Web::HTML::EnvironmentId const& id) const
-{
-    ClientState state;
-    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == id; });
-    if (client != m_controlled_clients.end())
-        state.controller = client->active_service_worker;
-    state.cache_objects = m_cache_storage.cache_objects_of(id);
-    return state;
-}
-
-ErrorOr<Optional<ServiceWorkerDescriptor>> ServiceWorkerRegistry::take_back_client(CanonicalEnvironmentSettingsObject const& settings, Optional<ServiceWorkerId> controller, ReadonlySpan<CacheId> cache_objects)
-{
-    auto const& id = settings.id();
-    if (id.is_empty() || active_service_worker_of_client(id).has_value() || !m_cache_storage.cache_objects_of(id).is_empty())
-        return Error::from_string_literal("ServiceWorkerClientAlreadyRegistered");
-    if (!controller.has_value() && cache_objects.is_empty())
-        return Optional<ServiceWorkerDescriptor> {};
-    auto partition = partition_of(settings);
-    if (!partition.has_value())
-        return Error::from_string_literal("MissingServiceWorkerPartition");
-
-    Optional<ServiceWorkerId> current;
-    if (controller.has_value()) {
-        auto url = settings.creation_url();
-        if (!url.has_value() || !controller.value())
-            return Error::from_string_literal("InvalidServiceWorkerController");
-        if (auto worker = m_service_workers.get(*controller); worker.has_value()) {
-            if ((*worker)->partition != *partition)
-                return Error::from_string_literal("ServiceWorkerPartitionMismatch");
-            auto* registration = registration_by_id((*worker)->registration_id);
-            if (!registration)
-                return Error::from_string_literal("MissingServiceWorkerRegistration");
-            current = registration->active_worker;
-        } else if (auto* registration = match_service_worker_registration(*partition, *url)) {
-            current = registration->active_worker;
-        }
-    }
-    if (current.has_value() && !m_service_workers.contains(*current))
-        return Error::from_string_literal("MissingActiveServiceWorker");
-    TRY(m_cache_storage.take_back_client(*partition, id, cache_objects));
-    if (current.has_value())
-        m_controlled_clients.append({ id, *current });
-    return descriptor_of(current);
-}
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
 Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::active_service_worker_of_client(Web::HTML::EnvironmentId const& client_id)
 {

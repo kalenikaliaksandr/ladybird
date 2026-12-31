@@ -78,7 +78,6 @@ public:
 
     void connect_client(u64 client_id, StringView storage_key);
     ErrorOr<Vector<ParkedConnection>> connections_of(u64 client_id) const;
-    ErrorOr<void> connect_again(u64 client_id, StringView storage_key, ReadonlySpan<ParkedConnection>);
     void disconnect_client(u64 client_id);
 
     // Returns false for bytes that don't decode as a request.

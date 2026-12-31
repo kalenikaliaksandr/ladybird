@@ -13,9 +13,7 @@ use libipc_rust::wire::{Decoder, Encoder};
 
 use crate::indexed_db::backend::inspection::Inspection;
 use crate::indexed_db::backend::persistence::{DatabaseRowSink, Persistence, RecordRowSink, RowValue, Write};
-use crate::indexed_db::backend::{
-    Backend, ClientId, Error, ErrorKind, Event, IndexedDbRestoreError, Limits, ParkedConnection, Request,
-};
+use crate::indexed_db::backend::{Backend, ClientId, Error, ErrorKind, Event, IndexedDbRestoreError, Limits, Request};
 use crate::rust_panic::abort_on_panic;
 
 pub struct IndexedDbBackend(Backend);
@@ -362,37 +360,6 @@ pub unsafe extern "C" fn rust_indexed_db_backend_connections_of(
             };
         }
         IndexedDbRestoreError::None
-    })
-}
-
-/// # Safety
-///
-/// The caller lends the backend exclusively and all spans for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_indexed_db_backend_connect_again(
-    backend: *mut IndexedDbBackend,
-    client: ClientId,
-    key: ak::Span<'_, u8>,
-    connections: ak::Span<'_, IndexedDbConnection<'_>>,
-) -> IndexedDbRestoreError {
-    abort_on_panic(|| {
-        let Ok(key) = str::from_utf8(key.as_slice()) else {
-            return IndexedDbRestoreError::InvalidStorageKey;
-        };
-        let saved: Vec<_> = connections
-            .as_slice()
-            .iter()
-            .map(|connection| ParkedConnection {
-                id: connection.id,
-                name: libipc_rust::wire::Utf16String(connection.name.as_slice().to_vec()),
-                version: connection.version,
-            })
-            .collect();
-        // SAFETY: The caller lends the backend exclusively.
-        match unsafe { &mut *backend }.0.connect_again(client, key.to_owned(), &saved) {
-            Ok(()) => IndexedDbRestoreError::None,
-            Err(error) => error,
-        }
     })
 }
 

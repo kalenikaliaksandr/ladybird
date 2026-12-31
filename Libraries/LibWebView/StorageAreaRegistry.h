@@ -14,7 +14,6 @@
 #include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/StorageAPI/StorageAreaId.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
@@ -43,7 +42,6 @@ public:
 struct ParkedStorageArea {
     Web::StorageAPI::StorageAreaId id;
     StorageBottleLocation location;
-    Optional<Web::HTML::CrossProcessId> session_storage_owner;
 };
 
 // The storage areas the browser process hands out: one per bottle of one jar, each knowing the processes that mirror
@@ -66,9 +64,8 @@ public:
     // even to an area others mirror too: a message meant for a connection that has since gone must never reach the
     // one that took its place. Only web storage is mirrored; asking for any other endpoint gets nothing, so no
     // process can write to a bottle whose endpoint has no quota.
-    Optional<Connection> connect(StorageAreaListener&, StorageJar&, StorageEndpointType, String const& storage_key, Optional<Web::StorageAPI::StorageAreaId> = {}, Optional<Web::HTML::CrossProcessId> session_storage_owner = {});
+    Optional<Connection> connect(StorageAreaListener&, StorageJar&, StorageEndpointType, String const& storage_key);
     Vector<ParkedStorageArea> areas_of(StorageAreaListener const&) const;
-    ErrorOr<Connection> connect_again(StorageAreaListener&, StorageJar&, ParkedStorageArea const&);
     void disconnect(StorageAreaListener&, Web::StorageAPI::StorageAreaId);
     // The listener's connection is gone.
     void remove_listener(StorageAreaListener&);
@@ -106,7 +103,6 @@ private:
     struct LiveConnection {
         StorageJar* jar { nullptr };
         StorageBottleLocation location;
-        Optional<Web::HTML::CrossProcessId> session_storage_owner;
         StorageAreaListener* listener { nullptr };
     };
 

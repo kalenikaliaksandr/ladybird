@@ -29,15 +29,6 @@ CanonicalEnvironmentSettingsObject const& CanonicalWindow::relevant_settings_obj
     return *m_relevant_settings_object;
 }
 
-ErrorOr<void> CanonicalWindow::take_back_environment(Web::HTML::EnvironmentId id, URL::URL top_level_creation_url, bool execution_ready)
-{
-    if (m_relevant_settings_object || id.is_empty() || CanonicalEnvironmentSettingsObject::id_is_in_use(id))
-        return Error::from_string_literal("InvalidWindowEnvironment");
-    set_up_a_window_environment_settings_object(move(id), move(top_level_creation_url));
-    m_relevant_settings_object->set_execution_ready_flag(execution_ready);
-    return {};
-}
-
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
 void CanonicalWindow::set_up_a_window_environment_settings_object(Optional<Web::HTML::EnvironmentId> id, URL::URL top_level_creation_url)
 {

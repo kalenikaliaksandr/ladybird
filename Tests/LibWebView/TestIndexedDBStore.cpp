@@ -201,25 +201,12 @@ TEST_CASE(a_durable_write_is_stored_like_any_other)
     EXPECT_EQ(databases, 1u);
 }
 
-TEST_CASE(parked_database_connections_cross_the_backend_boundary)
+TEST_CASE(connections_of_a_client_cross_the_backend_boundary)
 {
     Web::IndexedDB::Backend backend;
-    Vector<Web::IndexedDB::ParkedConnection> saved;
-    saved.append({ 7, { 'd', 'b', 0xd800 }, 1 });
-    saved.append({ 7, { 'd', 'b', 0xd800 }, 1 });
-    EXPECT(backend.connect_again(1, "origin"sv, saved).is_error());
-    EXPECT(backend.connections_of(1).is_error());
-    saved.remove(1);
-    TRY_OR_FAIL(backend.connect_again(1, "origin"sv, saved));
-    auto pending = backend.connections_of(1);
-    EXPECT(pending.is_error());
-    EXPECT_EQ(pending.error().string_literal(), "IndexedDBClientBusy"sv);
-    size_t events = 0;
-    backend.take_events([&](u64 client, ReadonlyBytes bytes) {
-        EXPECT_EQ(client, 1u);
-        EXPECT(!bytes.is_empty());
-        ++events;
-    });
+    auto connections_of_unknown_client = backend.connections_of(1);
+    EXPECT(connections_of_unknown_client.is_error());
+    EXPECT_EQ(connections_of_unknown_client.error().string_literal(), "InvalidIndexedDBClient"sv);
+    backend.connect_client(1, "origin"sv);
     EXPECT(TRY_OR_FAIL(backend.connections_of(1)).is_empty());
-    EXPECT_EQ(events, 1u);
 }

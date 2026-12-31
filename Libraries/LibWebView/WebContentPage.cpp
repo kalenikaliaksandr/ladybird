@@ -1430,10 +1430,7 @@ Messages::WebContentClient::ConnectToStorageAreaResponse WebContentPage::connect
     if (!canonical_key.has_value() || !storage_jar)
         return { {}, {}, {}, 0 };
 
-    Optional<Web::HTML::CrossProcessId> session_storage_owner;
-    if (storage_endpoint == Web::StorageAPI::StorageEndpointType::SessionStorage)
-        session_storage_owner = traversable().top_level_traversable().id();
-    auto connection = StorageAreaRegistry::the().connect(client(), *storage_jar, storage_endpoint, *canonical_key, {}, session_storage_owner);
+    auto connection = StorageAreaRegistry::the().connect(client(), *storage_jar, storage_endpoint, *canonical_key);
     if (!connection.has_value())
         return { {}, {}, {}, 0 };
 

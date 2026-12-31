@@ -58,20 +58,6 @@ ErrorOr<Vector<ParkedIndexedDBClient>> IndexedDBRegistry::clients_of(IndexedDBCl
     return clients;
 }
 
-ErrorOr<void> IndexedDBRegistry::connect_again(BrowsingSession& session, ParkedIndexedDBClient const& client, IndexedDBClientOwner& owner)
-{
-    if (!client.id || client.id == NumericLimits<u64>::max() || m_clients.contains(client.id))
-        return Error::from_string_literal("InvalidIndexedDBClient");
-    if (client.storage_key.is_empty())
-        return Error::from_string_literal("InvalidIndexedDBStorageKey");
-    auto& backend = backend_for_session(session);
-    TRY(backend.connect_again(client.id, client.storage_key, client.connections));
-    m_next_client_id = max(m_next_client_id, client.id);
-    m_clients.set(client.id, { session.id(), client.storage_key, &owner });
-    deliver_events(backend);
-    return {};
-}
-
 bool IndexedDBRegistry::handle_request(IndexedDBClientOwner& owner, u64 client_id, ReadonlyBytes request)
 {
     auto client = m_clients.get(client_id);

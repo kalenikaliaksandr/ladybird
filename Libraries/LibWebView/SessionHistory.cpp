@@ -274,32 +274,8 @@ TraversableSessionHistory::TraversableSessionHistory(Vector<Visit> visits, i32 c
 {
 }
 
-static bool parked_history_ids_are_valid(Vector<Web::HTML::SessionHistoryEntryDescriptor> const& entries, Web::HTML::CrossProcessId navigable, HashMap<Web::HTML::CrossProcessId, Web::HTML::CrossProcessId>& owners)
+ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content)
 {
-    for (auto const& entry : entries) {
-        auto const& state = entry.document_state;
-        if (!state.id.namespace_id || !state.id.local_id || owners.ensure(state.id, [&] { return navigable; }) != navigable)
-            return false;
-        HashTable<Web::HTML::CrossProcessId> children;
-        for (auto const& nested : state.nested_histories) {
-            if (!nested.id.namespace_id || !nested.id.local_id || children.set(nested.id) != HashSetResult::InsertedNewEntry)
-                return false;
-            if (owners.ensure(nested.id, [&] { return state.id; }) != state.id || !parked_history_ids_are_valid(nested.entries, nested.id, owners))
-                return false;
-        }
-    }
-    return true;
-}
-
-ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content, RestoreIds ids)
-{
-    if (ids == RestoreIds::Keep) {
-        HashMap<Web::HTML::CrossProcessId, Web::HTML::CrossProcessId> owners;
-        if (!nesting_depth_is_valid(entries) || !parked_history_ids_are_valid(entries, {}, owners))
-            return Error::from_string_literal("InvalidParkedHistoryIds");
-    } else if (!allocate_cross_process_id) {
-        return Error::from_string_literal("MissingHistoryIdAllocator");
-    }
     m_visits = TRY(visits_from_snapshot(entries, used_steps, current_used_step_index));
     m_current_session_history_step = used_steps[current_used_step_index];
 
@@ -308,11 +284,8 @@ ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HT
         ids_holding_local_file_content.set(id);
     for_each_document_state(m_visits, [&](CanonicalDocumentState& document_state) {
         document_state.held_local_file_content = ids_holding_local_file_content.contains(document_state.id);
-        if (ids == RestoreIds::Allocate)
-            document_state.id = allocate_cross_process_id();
+        document_state.id = allocate_cross_process_id();
     });
-    if (ids == RestoreIds::Keep)
-        return {};
 
     HashMap<Web::HTML::CrossProcessId, Web::HTML::CrossProcessId> assigned_navigable_ids;
     for (auto& visit : m_visits) {

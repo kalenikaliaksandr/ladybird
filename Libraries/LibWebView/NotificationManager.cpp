@@ -10,7 +10,6 @@
 #include <AK/Random.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
-#include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/NotificationAttribution.h>
@@ -307,32 +306,6 @@ Vector<u64> NotificationManager::shown_notifications(WebContentPage const& page)
     }
     quick_sort(ids);
     return ids;
-}
-
-ErrorOr<Vector<u64>> NotificationManager::page_came_back(WebContentPage& page, ReadonlySpan<u64> shown)
-{
-    Vector<u64> closed;
-    Vector<Record*> returning;
-    HashTable<u64> seen;
-    for (auto id : shown) {
-        if (seen.set(id) != HashSetResult::InsertedNewEntry)
-            return Error::from_string_literal("DuplicateNotificationId");
-        auto record = m_records.find_if([&](auto const& entry) { return entry.page_id == page.id() && entry.page_notification_id == id; });
-        if (record == m_records.end()) {
-            closed.append(id);
-            continue;
-        }
-        auto document = page.hosted_document_with_id(record->document_id);
-        auto origin = document ? document->top_level_origin() : Optional<URL::Origin> {};
-        if (record->page || record->show_reply.has_value() || record->is_private != page.view().session().is_private() || !origin.has_value() || !record->origin.is_same_origin(*origin))
-            return Error::from_string_literal("NotificationOwnerMismatch");
-        returning.append(&*record);
-    }
-    for (auto* record : returning) {
-        record->page = page;
-        record->traversable = page.traversable().make_weak_ptr<CanonicalTraversable>();
-    }
-    return closed;
 }
 
 void NotificationManager::page_did_close(WebContentPage& page)

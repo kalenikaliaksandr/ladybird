@@ -32,8 +32,6 @@ public:
     void set_source(OwnPtr<GamepadSource>);
 
     void page_did_start_using_gamepads(WebContentPage&);
-    bool page_uses_gamepads(WebContentPage const&) const;
-    ErrorOr<void> page_came_back(WebContentPage&);
     void page_closed(WebContentPage&);
     void client_disconnected(WebContentClient&);
     void client_did_connect_test_endpoint(WebContentClient&);

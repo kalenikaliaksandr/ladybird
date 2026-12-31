@@ -28,13 +28,10 @@
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Permissions/Permissions.h>
-#include <LibWebCommon/ServiceWorker/ServiceWorkerDescriptor.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/ParkedPorts.h>
 #include <LibWebView/SavedPageReceiver.h>
 #include <LibWebView/SavedPages.h>
@@ -65,41 +62,6 @@ public:
 
         bool operator==(SharedWorkerKey const&) const = default;
     };
-
-    struct ParkedOwner {
-        u64 renderer_namespace;
-        Web::PageId page_id;
-        Web::HTML::WorkerAgentOwnerToken token;
-    };
-
-    struct ParkedSharedWorker {
-        SharedWorkerKey key;
-        Vector<ParkedOwner> owners;
-        Web::HTML::WorkerType type;
-        Web::HTML::RequestCredentials credentials;
-        bool extended_lifetime;
-    };
-
-    struct ParkedWorker {
-        Web::HTML::WorkerAgentId agent_id;
-        Web::HTML::AgentType agent_type;
-        Web::HTML::EnvironmentId environment_id;
-        CanonicalWorkerEnvironmentSettingsObject::Records environment;
-        Web::HTML::EnvironmentId outside_settings_id;
-        Vector<URL::Origin> permission_origins;
-        Optional<ParkedSharedWorker> shared_worker;
-        Vector<ParkedIndexedDBClient> indexed_db_clients;
-        Vector<ParkedBlobURL> blob_urls;
-        Optional<u64> controller;
-        Vector<u64> cache_objects;
-    };
-
-    ErrorOr<Vector<ParkedWorker>> workers_of(WebContentClient const&) const;
-    struct ReturnedWorker {
-        NonnullRefPtr<WebWorkerClient> client;
-        Optional<Web::ServiceWorker::ServiceWorkerDescriptor> controller;
-    };
-    ErrorOr<ReturnedWorker> take_back_worker(WebContentClient& host, ParkedWorker, IPC::ChannelEnd<WebWorkerClientEndpoint>);
 
     // A shared worker that is to run on a thread of its owner's process comes with the transport that thread is to use.
     struct StartedWorkerAgent {

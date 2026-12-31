@@ -36,7 +36,6 @@ public:
     Web::HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode() const { return m_agent_cluster_cross_origin_isolation_mode; }
 
 private:
-    friend class CanonicalBrowsingContextGroup;
     explicit CanonicalSimilarOriginWindowAgent(Web::HTML::CrossOriginIsolationMode, bool agent_cluster_is_origin_keyed);
 
     WeakPtr<WebContentClient> m_hosting_process;
@@ -49,8 +48,6 @@ private:
 class WEBVIEW_API CanonicalBrowsingContextGroup : public RefCounted<CanonicalBrowsingContextGroup> {
 public:
     static NonnullRefPtr<CanonicalBrowsingContextGroup> create();
-    static ErrorOr<NonnullRefPtr<CanonicalBrowsingContextGroup>> take_back_group(u64 id);
-    ErrorOr<NonnullRefPtr<CanonicalSimilarOriginWindowAgent>> take_back_agent(URL::Origin const&, bool origin_keyed, u64 id);
     static void append_to_user_agent_browsing_context_group_set(CanonicalBrowsingContextGroup&);
 
     u64 id() const { return m_id; }

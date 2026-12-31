@@ -44,7 +44,6 @@ public:
 
     Web::FileAPI::AddedBlobURLEntry add_an_entry(Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent = AddedByLocalFileContent::No, String content_script_precursor = {});
     Vector<ParkedBlobURL> entries_added_by(BlobURLEntryOwner const&) const;
-    ErrorOr<void> put_back(ParkedBlobURL, BlobURLEntryOwner);
     // As add_an_entry(), for an entry of a page that a snapshot brings back, which had a URL. Null if no such entry can have
     // it.
     Optional<Web::FileAPI::AddedBlobURLEntry> bring_back_an_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry, URL::Origin const& settings_origin, BlobURLEntryOwner added_by, AddedByLocalFileContent, String content_script_precursor, BlobURLsOfSavedPage* kept_for_page);

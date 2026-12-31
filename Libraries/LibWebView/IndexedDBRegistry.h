@@ -43,7 +43,6 @@ public:
     Optional<u64> connect(BrowsingSession&, String const& storage_key, IndexedDBClientOwner&);
 
     ErrorOr<Vector<ParkedIndexedDBClient>> clients_of(IndexedDBClientOwner const&) const;
-    ErrorOr<void> connect_again(BrowsingSession&, ParkedIndexedDBClient const&, IndexedDBClientOwner&);
 
     // Returns false for a request that doesn't decode, which marks the process that sent it as misbehaving.
     bool handle_request(IndexedDBClientOwner&, u64 client_id, ReadonlyBytes request);

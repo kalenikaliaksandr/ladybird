@@ -44,34 +44,14 @@ Vector<ParkedStorageArea> StorageAreaRegistry::areas_of(StorageAreaListener cons
     Vector<ParkedStorageArea> areas;
     for (auto const& [id, connection] : m_live_connections) {
         if (connection.listener == &listener)
-            areas.append({ id, connection.location, connection.session_storage_owner });
+            areas.append({ id, connection.location });
     }
     quick_sort(areas, [](auto const& a, auto const& b) { return a.id < b.id; });
     return areas;
 }
 
-ErrorOr<StorageAreaRegistry::Connection> StorageAreaRegistry::connect_again(StorageAreaListener& listener, StorageJar& jar, ParkedStorageArea const& area)
+Optional<StorageAreaRegistry::Connection> StorageAreaRegistry::connect(StorageAreaListener& listener, StorageJar& jar, StorageEndpointType storage_endpoint, String const& storage_key)
 {
-    if (area.location.storage_key.is_empty() || (area.session_storage_owner.has_value() && (!area.session_storage_owner->namespace_id || !area.session_storage_owner->local_id)))
-        return Error::from_string_literal("InvalidStorageAreaLocation");
-    if (area.session_storage_owner.has_value() != (area.location.storage_endpoint == StorageEndpointType::SessionStorage))
-        return Error::from_string_literal("InvalidStorageAreaOwner");
-    auto connection = connect(listener, jar, area.location.storage_endpoint, area.location.storage_key, area.id, area.session_storage_owner);
-    if (!connection.has_value())
-        return Error::from_string_literal("CannotReconnectStorageArea");
-    return connection.release_value();
-}
-
-Optional<StorageAreaRegistry::Connection> StorageAreaRegistry::connect(StorageAreaListener& listener, StorageJar& jar, StorageEndpointType storage_endpoint, String const& storage_key, Optional<Web::StorageAPI::StorageAreaId> saved_id, Optional<Web::HTML::CrossProcessId> session_storage_owner)
-{
-    if (saved_id.has_value()) {
-        if (!saved_id->value() || saved_id->value() == NumericLimits<u64>::max() || m_live_connections.contains(*saved_id) || was_issued_to(listener, *saved_id))
-            return {};
-        if (auto* area = area_for(jar, { storage_endpoint, storage_key }); area && area->listener_ids.contains(&listener))
-            return {};
-    } else if (m_next_id == NumericLimits<u64>::max()) {
-        return {};
-    }
     if (storage_endpoint != StorageEndpointType::LocalStorage && storage_endpoint != StorageEndpointType::SessionStorage)
         return {};
 
@@ -90,10 +70,9 @@ Optional<StorageAreaRegistry::Connection> StorageAreaRegistry::connect(StorageAr
     if (auto previous = area.listener_ids.get(&listener); previous.has_value())
         m_live_connections.remove(*previous);
 
-    auto id = saved_id.value_or(Web::StorageAPI::StorageAreaId { m_next_id });
-    m_next_id = max(m_next_id, id.value() + 1);
+    Web::StorageAPI::StorageAreaId id { m_next_id++ };
     area.listener_ids.set(&listener, id);
-    m_live_connections.set(id, LiveConnection { &jar, location, session_storage_owner, &listener });
+    m_live_connections.set(id, LiveConnection { &jar, location, &listener });
     m_issued_ids.ensure(&listener).set(id);
 
     return Connection { id, items.release_value(), usage.value() };
