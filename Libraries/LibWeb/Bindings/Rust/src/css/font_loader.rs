@@ -191,6 +191,18 @@ impl FontLoader {
         of.is_some_and(|of| of.as_ptr() == document.as_ptr())
     }
 
+    pub(crate) fn has_loaded(&self, font: &Arc<Typeface>) -> bool {
+        self.typeface
+            .borrow()
+            .as_ref()
+            .is_some_and(|typeface| Arc::ptr_eq(typeface, font))
+    }
+
+    /// Whether no source gave a font. The loaded page knows that and asks none of them again.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.has_completed.get() && self.typeface.borrow().is_none()
+    }
+
     /// The URLs whose fetches ended.
     pub(crate) fn fetched_urls(&self) -> Vec<Utf16String> {
         let context = self.style_resource_context();

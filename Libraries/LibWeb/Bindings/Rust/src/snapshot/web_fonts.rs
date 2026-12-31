@@ -9,6 +9,7 @@
 //! Without them, the first layout of a loaded page would have the text in a fallback font. The faces come back with
 //! their style sheets, and one whose font is not in the file loads it again.
 
+use ak::Utf16String;
 use libgfx_rust::font_data::FontData;
 use libjs_rust::api::{CellHeader, Gc};
 use libweb_rust::dom::node_ref::NodeRef;
@@ -19,6 +20,7 @@ use super::prelude::*;
 use super::{as_document, name_of_cell};
 use crate::css::font_face::{FaceOfRule, FontFace};
 use crate::css::font_face_set::SavedFontFaceSet;
+use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 
 pub(super) const GROUP: Group = Group {
     node_parts: &[part::<SavedFontFaceSet>(), part::<LoadedFonts>()],
@@ -55,11 +57,19 @@ impl NodePart for SavedFontFaceSet {
 
 #[derive(Snapshot)]
 struct LoadedFonts {
-    /// As SFNT files.
     #[snapshot("fonts")]
-    fonts: Vec<SavedBytes>,
+    fonts: Vec<LoadedFont>,
     #[snapshot("faces")]
     faces: Vec<LoadedFace>,
+}
+
+#[derive(Snapshot)]
+struct LoadedFont {
+    #[snapshot("SFNT file")]
+    file: SavedBytes,
+    /// The loaded page does not fetch these again for the font.
+    #[snapshot("fetched URLs")]
+    fetched_urls: Vec<Utf16String>,
 }
 
 #[derive(Snapshot)]
@@ -85,11 +95,8 @@ impl NodePart for LoadedFonts {
         };
         let mut size = 0;
         let mut places = std::collections::HashMap::new();
-        let faces = as_document(node)
-            .font_computer()
-            .fonts()
-            .faces_of_rules(writer.defer_gc());
-        for face in faces {
+        let font_computer = as_document(node).font_computer();
+        for face in font_computer.fonts().faces_of_rules(writer.defer_gc()) {
             let (Some(font), Some(rule)) = (face.loaded_font(), face.face_of_rule(writer.vm())) else {
                 continue;
             };
@@ -108,7 +115,10 @@ impl NodePart for LoadedFonts {
                     return None;
                 }
                 size += file.len();
-                saved.fonts.push(SavedBytes(file.to_vec()));
+                saved.fonts.push(LoadedFont {
+                    file: SavedBytes(file.to_vec()),
+                    fetched_urls: font_computer.urls_fetched_for_font(&font),
+                });
                 Some(saved.fonts.len() as u64 - 1)
             });
             if let Some(font) = *place {
@@ -129,13 +139,14 @@ impl NodePart for LoadedFonts {
             let fonts = self
                 .fonts
                 .iter()
-                .map(|file| FontData::unpack(&file.0).and_then(|font| font.typeface(0, None)))
+                .map(|font| FontData::unpack(&font.file.0).and_then(|font| font.typeface(0, None)))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(Refusal::damaged)?;
-            let faces = as_document(node)
-                .font_computer()
-                .fonts()
-                .faces_of_rules(loader.defer_gc());
+            let font_computer = as_document(node).font_computer();
+            for (font, saved) in fonts.iter().zip(&self.fonts) {
+                font_computer.add_font_of_saved_page(font, saved.fetched_urls.clone());
+            }
+            let faces = font_computer.fonts().faces_of_rules(loader.defer_gc());
             for face in faces {
                 let Some(rule) = face.face_of_rule(vm) else {
                     continue;
@@ -148,6 +159,13 @@ impl NodePart for LoadedFonts {
                 let font = font.ok_or_else(|| Refusal::damaged("a font face has a font that is none"))?;
                 face.restore_loaded_font(vm, font.clone(), saved.is_in_failure_period);
             }
+            let realm = loader.realm();
+            once_loaded(loader, move |vm, _| {
+                let timeline = PerformanceTimeline::of(vm, realm);
+                for url in self.fonts.iter().flat_map(|font| &font.fetched_urls) {
+                    timeline.forget_resource_that_loads_again_unnoticed(url);
+                }
+            });
             Ok(())
         });
         Ok(())

@@ -83,7 +83,7 @@ pub(crate) struct DocumentPaintTimingState {
     /// A current largest contentful paint candidate, a largest contentful paint candidate or null, initially null.
     #[gc(untraced = "the reference to the element is weak")]
     pub(crate) current_largest_contentful_paint_candidate: RefCell<Option<LargestContentfulPaintCandidate>>,
-    /// The images that had finished loading when the page was saved, and finish once more in the loaded page.
+    /// The images that had finished loading when the page was saved.
     #[gc(untraced = "the references to the elements are weak")]
     images_of_saved_page: RefCell<Vec<ImageOfSavedPage>>,
 }
@@ -93,6 +93,8 @@ struct ImageOfSavedPage {
     url: Utf16String,
     /// The request and loadTime of the record that the image has among the images pending rendering, if it has one.
     pending: Option<(ImageRequestInfo, f64)>,
+    /// Whether the image is still to finish loading once more, as it was not in the page's file.
+    finishes_again: bool,
 }
 
 static DOCUMENT_PAINT_TIMING_STATE_CLASS: EmbedderClass<DocumentPaintTimingState> =
@@ -193,7 +195,11 @@ pub(crate) fn process_an_image_that_finished_loading(
     let state = paint_timing_state(vm, &window, &root);
     let element = CppCell::of_node(element);
     let mut images_of_saved_page = state.images_of_saved_page.borrow_mut();
-    if let Some(image) = images_of_saved_page.iter_mut().find(|image| image.is(&element, &url)) {
+    if let Some(image) = images_of_saved_page
+        .iter_mut()
+        .find(|image| image.finishes_again && image.is(&element, &url))
+    {
+        image.finishes_again = false;
         if let Some((request, load_time)) = image.pending.take() {
             state.add_pending_image_record(vm, element, request, load_time);
         }
@@ -568,15 +574,15 @@ impl SavedPaintTiming {
                     (request, load_time)
                 },
             );
-            if url_of_available_image(cx, element.0.cell()).as_ref() == Some(&url)
-                && let Some((request, load_time)) = pending.take()
-            {
+            let is_available = url_of_available_image(cx, element.0.cell()).as_ref() == Some(&url);
+            if is_available && let Some((request, load_time)) = pending.take() {
                 state.add_pending_image_record(vm, element.to_cell(), request, load_time);
             }
             state.images_of_saved_page.borrow_mut().push(ImageOfSavedPage {
                 element: WeakCppCell::new(vm, &element.to_cell()),
                 url,
                 pending,
+                finishes_again: !is_available,
             });
         }
     }

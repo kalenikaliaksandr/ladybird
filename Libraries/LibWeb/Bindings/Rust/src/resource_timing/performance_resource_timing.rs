@@ -525,10 +525,11 @@ pub(crate) fn images_and_fonts_that_were_fetched(
     let mut urls = images.fetched;
     urls.extend(images.fetching.into_iter().filter(had_entry_before));
     for_each_embedder_cell::<FontLoader>(writer, |_, loader| {
-        if loader.is_of_document(document) {
+        if loader.is_of_document(document) && !loader.has_failed() {
             urls.extend(loader.fetched_urls());
         }
     });
+    urls.extend(document.font_computer().urls_fetched_for_fonts_of_saved_page());
     urls
 }
 

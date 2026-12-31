@@ -10,13 +10,15 @@
 //! The document holds the cell of its font computer, and the objects of its global scope that of a worker. Only their
 //! thread uses it. What it publishes for the style passes of other threads is in its FontComputerState.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
-use ak::Utf16FlyString;
+use ak::{Utf16FlyString, Utf16String};
+use libgfx_rust::typeface::Typeface;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Visitor, Vm};
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::node::NodeCell;
@@ -78,6 +80,12 @@ unsafe impl Trace for FontLoaders {
     }
 }
 
+/// A font that came with a saved page, for which no loader fetched anything here.
+struct FontOfSavedPage {
+    typeface: Weak<Typeface>,
+    fetched_urls: Vec<Utf16String>,
+}
+
 #[derive(Trace)]
 pub(crate) struct FontComputer {
     source: FontSource,
@@ -85,6 +93,8 @@ pub(crate) struct FontComputer {
     font_faces: GcRefCell<FontFaces>,
     connected_font_faces: GcRefCell<ConnectedFontFaces>,
     loaders: GcRefCell<FontLoaders>,
+    #[gc(untraced)]
+    fonts_of_saved_page: RefCell<Vec<FontOfSavedPage>>,
     #[gc(untraced)]
     state: FontComputerState,
     has_completed_initial_paint: Cell<bool>,
@@ -118,6 +128,7 @@ impl FontComputer {
             font_faces: GcRefCell::default(),
             connected_font_faces: GcRefCell::default(),
             loaders: GcRefCell::default(),
+            fonts_of_saved_page: RefCell::default(),
             state: FontComputerState::default(),
             has_completed_initial_paint: Cell::new(false),
             initial_paint_had_pending_fonts: Cell::new(false),
@@ -281,6 +292,37 @@ impl FontComputer {
         let loader = FontLoader::create(vm, this, connection, sources.clone(), font_face);
         this.loaders.borrow_mut(vm).0.insert(key, loader);
         Some(loader)
+    }
+
+    /// The URLs that were fetched to load `font`.
+    pub(crate) fn urls_fetched_for_font(&self, font: &Arc<Typeface>) -> Vec<Utf16String> {
+        let loaders = self.loaders.borrow();
+        let loaders_of_font = loaders.0.values().filter(|loader| loader.has_loaded(font));
+        let mut urls = loaders_of_font
+            .flat_map(|loader| loader.fetched_urls())
+            .collect::<Vec<_>>();
+        for saved in self.fonts_of_saved_page.borrow().iter() {
+            if core::ptr::eq(saved.typeface.as_ptr(), Arc::as_ptr(font)) {
+                urls.extend_from_slice(&saved.fetched_urls);
+            }
+        }
+        urls
+    }
+
+    pub(crate) fn add_font_of_saved_page(&self, font: &Arc<Typeface>, fetched_urls: Vec<Utf16String>) {
+        self.fonts_of_saved_page.borrow_mut().push(FontOfSavedPage {
+            typeface: Arc::downgrade(font),
+            fetched_urls,
+        });
+    }
+
+    /// The URLs that were fetched for the fonts that came with a saved page and are still in use.
+    pub(crate) fn urls_fetched_for_fonts_of_saved_page(&self) -> Vec<Utf16String> {
+        let fonts = self.fonts_of_saved_page.borrow();
+        let fonts_in_use = fonts.iter().filter(|saved| saved.typeface.strong_count() > 0);
+        fonts_in_use
+            .flat_map(|saved| saved.fetched_urls.iter().cloned())
+            .collect()
     }
 
     pub(crate) fn connected_font_face(&self, rule: FontFaceRuleId) -> Option<Ref<FontFace>> {
