@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use super::animated_style_updates::animations_of;
 use super::animation::{AnimationCell, AnimationHandle, AnimationKind, AnimationRecordRef, HostTaskId};
+use super::animation_effect::ELEMENT_REFERENCE_PSEUDO_ELEMENT_KINDS;
 use super::composite_order::composite_order;
 use super::easing::CompactEasing;
 use super::effect::{AnimationEffectCell, EffectHandle};
@@ -635,6 +636,16 @@ impl EffectRecordRef {
             .borrow()
             .pseudo_element()
             .map(|pseudo_element| ak::Utf16String::from_utf16(&pseudo_element.serialization.to_utf16()))
+    }
+
+    /// Whether the pseudo-element that the effect targets is an element of the shadow tree that the target has from the
+    /// browser.
+    #[must_use]
+    pub fn targets_element_reference_pseudo_element(&self) -> bool {
+        let record = self.0.borrow();
+        let pseudo_element = record.pseudo_element();
+        pseudo_element
+            .is_some_and(|pseudo_element| ELEMENT_REFERENCE_PSEUDO_ELEMENT_KINDS.contains(&pseudo_element.kind))
     }
 
     /// Sets the target pseudo-selector of the effect.

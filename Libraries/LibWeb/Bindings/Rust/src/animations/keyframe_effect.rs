@@ -1757,6 +1757,9 @@ impl SavedInterface for KeyframeEffect {
         if self.is_of_css() {
             writer.refuse("the KeyframeEffect of a CSS animation or transition");
         }
+        if record.targets_element_reference_pseudo_element() {
+            writer.refuse("an effect of script on a pseudo-element that is an element of the browser");
+        }
         let SpecifiedEffectTiming {
             start_delay,
             end_delay,

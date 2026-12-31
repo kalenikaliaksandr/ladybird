@@ -49,7 +49,7 @@ use crate::svg::svg_element;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-const ELEMENT_REFERENCE_PSEUDO_ELEMENT_KINDS: std::ops::RangeInclusive<u8> =
+pub(super) const ELEMENT_REFERENCE_PSEUDO_ELEMENT_KINDS: std::ops::RangeInclusive<u8> =
     FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND..=LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND;
 
 struct ElementData {
