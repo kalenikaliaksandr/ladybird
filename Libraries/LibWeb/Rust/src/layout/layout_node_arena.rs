@@ -1330,6 +1330,9 @@ struct StyleNodeTables {
     /// `scrollTop` with, and publishes it here as it changes, arrives and changes identity. Zero is
     /// the absence of an entry, which is nearly every element.
     element_scroll_offsets: CowMap<StyleNodeID, CssPixelPoint>,
+    /// What each element had scrolled to when its page was saved, while that stays in the element's scroll range. See
+    /// dom/saved_scroll_offsets.rs.
+    saved_scroll_offsets_in_range: CowMap<StyleNodeID, CssPixelPoint>,
     /// What each element's pseudo-elements have scrolled to, held against the element's identity,
     /// since a pseudo-element has none of its own, and published the way the element's offset is.
     pseudo_element_scroll_offsets: CowMap<StyleNodeID, PseudoElementScrollOffsets>,
@@ -1562,6 +1565,7 @@ pub(crate) struct LayoutNodeArena {
     bound_rows: BoundRows,
     /// What the navigable has scrolled the viewport to, which the viewport's row holds.
     viewport_scroll_offset: CssPixelPoint,
+    saved_viewport_scroll_offset_in_range: Option<CssPixelPoint>,
     /// The style node of the document the last layout tree build was for. The style mirror names
     /// the document element as its first DOM child.
     document_style_node: Option<StyleNodeID>,
@@ -1848,6 +1852,7 @@ impl LayoutNodeArena {
             first_rows_by_style_node: RowsByStyleNode::default(),
             bound_rows: Default::default(),
             viewport_scroll_offset: CssPixelPoint::default(),
+            saved_viewport_scroll_offset_in_range: None,
             document_style_node: (None),
             style_engine: ArenaStyleEngine(crate::css::style::StyleEngineHandle::null()),
             box_presence_host: None,
@@ -3132,6 +3137,53 @@ impl LayoutNodeArena {
         }
     }
 
+    /// Keeps what the viewport, or the element, had scrolled to when the page was saved in its scroll range.
+    pub(crate) fn keep_saved_scroll_offset_in_range(&mut self, element: Option<StyleNodeID>, offset: CssPixelPoint) {
+        match element {
+            None => self.saved_viewport_scroll_offset_in_range = Some(offset),
+            Some(element) => {
+                let offsets = &mut self.style_node_tables.saved_scroll_offsets_in_range;
+                offsets.insert(element, offset);
+            }
+        }
+        self.invalidate_overflow_of_boxes_that_scroll_for(element);
+    }
+
+    pub(crate) fn let_go_of_saved_scroll_offsets(&mut self) {
+        if self.saved_viewport_scroll_offset_in_range.take().is_some() {
+            self.invalidate_overflow_of_boxes_that_scroll_for(None);
+        }
+        let offsets = std::mem::take(&mut self.style_node_tables.saved_scroll_offsets_in_range);
+        for element in offsets.keys() {
+            self.invalidate_overflow_of_boxes_that_scroll_for(Some(*element));
+        }
+    }
+
+    pub(crate) fn saved_scroll_offset_in_range(&self, slot: NodeSlotId) -> Option<CssPixelPoint> {
+        if self.node_kind_if_live(slot)? == NodeKind::Viewport {
+            return self.saved_viewport_scroll_offset_in_range;
+        }
+        let offsets = &self.style_node_tables.saved_scroll_offsets_in_range;
+        if offsets.is_empty() || self.fieldset_scroll_box(slot).is_some() {
+            return None;
+        }
+        offsets
+            .get(&self.dom_node_style_node(self.scroll_owner(slot))?)
+            .copied()
+    }
+
+    fn invalidate_overflow_of_boxes_that_scroll_for(&mut self, element: Option<StyleNodeID>) {
+        let first = element.map_or(self.layout_root(), |element| self.bound_row(element));
+        let mut cursor = (!first.is_invalid()).then_some(first);
+        while let Some(row) = cursor {
+            cursor = element.and_then(|_| self.next_row_sharing_dom_node_with(first, row));
+            let row = self.fieldset_scroll_box(row).unwrap_or(row);
+            // NB: No cached layout of the box or its ancestors may hold the overflow that this makes stale.
+            self.invalidate_fragments_of_self_and_ancestors_for_change_that_sizes_no_box(row);
+            self.request_fragment_overflow_recalculation(row);
+        }
+    }
+
     /// https://drafts.csswg.org/css-anchor-position-1/#determine-position-fallback-styles
     /// Marks the boxes laid out with position options for relayout, as whether an option fits depends on where its
     /// anchors are scrolled to, and which option a name refers to can depend on the cascade layer order. Their boxes stay,
@@ -3214,6 +3266,7 @@ impl LayoutNodeArena {
             implicit_anchor_candidates,
             identities_in_focused_text_control,
             element_scroll_offsets,
+            saved_scroll_offsets_in_range,
             pseudo_element_scroll_offsets,
             last_successful_position_options,
             last_remembered_sizes,
@@ -3234,6 +3287,7 @@ impl LayoutNodeArena {
             implicit_anchor_elements.retain(|element, anchor| *element != style_node && *anchor != style_node);
             let removed_implicit_anchor = implicit_anchor_candidates.remove(&style_node);
             element_scroll_offsets.remove(&style_node);
+            saved_scroll_offsets_in_range.remove(&style_node);
             pseudo_element_scroll_offsets.remove(&style_node);
             last_successful_position_options.retain(|node, _| {
                 !matches!(*node, BoundNode::Identity(id) | BoundNode::PseudoElement(id, _) if id == style_node)

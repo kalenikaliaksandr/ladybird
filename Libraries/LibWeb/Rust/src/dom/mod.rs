@@ -88,6 +88,7 @@ pub mod remove;
 pub mod render_state_testing;
 pub mod replace;
 pub mod rooted_nodes;
+mod saved_scroll_offsets;
 pub mod scroll_hooks;
 pub mod selectionchange_event_dispatching;
 pub(crate) mod selector_query;

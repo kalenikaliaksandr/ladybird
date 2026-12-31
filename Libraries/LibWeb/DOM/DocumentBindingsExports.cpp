@@ -47,6 +47,7 @@ GC::ForeignCell* web_dom_document_font_computer(Document* document)
 void web_css_record_loading_fonts(Document const& document, size_t count)
 {
     set_rendering_pending(document, RenderingPendingReason::FontLoads, count);
+    RustFFI::rust_dom_document_set_is_loading_fonts(&document, count > 0);
 }
 
 bool web_css_fonts_are_pending_on_the_environment(Document const& document, bool was_pending)

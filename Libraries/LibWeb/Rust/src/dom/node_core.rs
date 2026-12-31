@@ -1201,6 +1201,9 @@ pub struct DocumentCore {
     deferred_parser_start: ParserStartMember,
     parser_start_hold_cap: TimerMember,
     active_refresh_timer: TimerMember,
+    /// See dom/saved_scroll_offsets.rs.
+    longest_time_of_saved_scroll_offsets: TimerMember,
+    #[snapshot(in_part = "DocumentMetadata: HTTP status")]
     pub(crate) http_status: Cell<u16>,
     /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
     #[gc(untraced = "the times hold no cells")]
@@ -1484,6 +1487,7 @@ impl DocumentCore {
             deferred_parser_start: ParserStartMember(WrappableMember::null()),
             parser_start_hold_cap: TimerMember::null(),
             active_refresh_timer: TimerMember::null(),
+            longest_time_of_saved_scroll_offsets: TimerMember::null(),
             http_status: Cell::new(0),
             load_timing_info: Cell::default(),
             previous_document_unload_timing: Cell::default(),
@@ -1685,6 +1689,10 @@ impl DocumentCore {
 
     pub(crate) fn active_refresh_timer(&self) -> &TimerMember {
         &self.active_refresh_timer
+    }
+
+    pub(crate) fn longest_time_of_saved_scroll_offsets(&self) -> &TimerMember {
+        &self.longest_time_of_saved_scroll_offsets
     }
 
     /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks

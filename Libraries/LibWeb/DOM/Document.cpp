@@ -1441,6 +1441,7 @@ void Document::schedule_html_parser_end_check()
         HTML::Parser::rust_html_the_end_schedule_progress_check(*this);
     if (auto parser = this->parser())
         parser->schedule_resume_check();
+    RustFFI::rust_dom_document_something_has_loaded(this);
 
     // NB: Whatever unblocked this document's load event may also have been the last thing delaying the load event of
     //     an ancestor document, since a container delays it while anything delays the load event of its active

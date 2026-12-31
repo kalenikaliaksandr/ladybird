@@ -374,6 +374,7 @@ pub(crate) fn initial_scrollable_overflow(arena: &LayoutNodeArena, fragment: &Fr
         && fragment.line_data.is_none()
         && fragment.payload.is_none()
         && !fragment.line_clamp.has_line_clamp_point()
+        && arena.saved_scroll_offset_in_range(fragment.node).is_none()
     {
         return FragmentScrollableOverflow::padding_box_only(BoxesRelativeToOwnPaddingBox::of(fragment).padding_box);
     }
@@ -754,6 +755,11 @@ fn scrollable_overflow_of<'link>(
             clip_in_flow(in_flow_and_floated_content_bounds),
             fragment.sides.padding,
         ));
+
+        // AD-HOC: What the box showed when its page was saved stays reachable while the page is loading.
+        if let Some(offset) = arena.saved_scroll_offset_in_range(node) {
+            scrollable_overflow_rect.unite(own.padding_box.translated_by(offset));
+        }
     }
 
     // The padding box starts at the origin. If no content expanded it, no edge can

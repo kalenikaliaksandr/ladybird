@@ -100,6 +100,12 @@ pub(crate) enum LayoutChange {
         element: StyleNodeID,
         offset: CssPixelPoint,
     },
+    /// Keeps what the viewport, or an element, had scrolled to when the page was saved in its scroll range.
+    KeepSavedScrollOffsetInRange {
+        element: Option<StyleNodeID>,
+        offset: CssPixelPoint,
+    },
+    LetGoOfSavedScrollOffsets,
     /// The writing suggestion showing after the caret, or none.
     SetWritingSuggestion(Option<super::layout_node_arena::PublishedWritingSuggestion>),
     /// What the pseudo-element of kind `generated_for` on `generator` has scrolled to.
@@ -237,6 +243,8 @@ impl LayoutChange {
             | Self::StopLayingOutSkippedContents
             | Self::DiscardLayoutOfSkippedContents
             | Self::SetElementScrollOffset { .. }
+            | Self::KeepSavedScrollOffsetInRange { .. }
+            | Self::LetGoOfSavedScrollOffsets
             | Self::SetWritingSuggestion(_)
             | Self::SetPseudoElementScrollOffset { .. }
             | Self::SetIdentityInFocusedTextControl { .. }
@@ -341,6 +349,10 @@ impl LayoutChange {
                 }
             }
             Self::SetElementScrollOffset { element, offset } => arena.set_element_scroll_offset(element, offset),
+            Self::KeepSavedScrollOffsetInRange { element, offset } => {
+                arena.keep_saved_scroll_offset_in_range(element, offset);
+            }
+            Self::LetGoOfSavedScrollOffsets => arena.let_go_of_saved_scroll_offsets(),
             Self::SetWritingSuggestion(suggestion) => arena.set_writing_suggestion(suggestion),
             Self::SetPseudoElementScrollOffset {
                 generator,
@@ -699,6 +711,18 @@ pub(crate) fn set_element_scroll_offset(host: &DocumentHost, element: StyleNodeI
     }
     host.note_scrolled_since_layout_update();
     queue(host, LayoutChange::SetElementScrollOffset { element, offset });
+}
+
+pub(crate) fn keep_saved_scroll_offset_in_range(
+    host: &DocumentHost,
+    element: Option<StyleNodeID>,
+    offset: CssPixelPoint,
+) {
+    queue(host, LayoutChange::KeepSavedScrollOffsetInRange { element, offset });
+}
+
+pub(crate) fn let_go_of_saved_scroll_offsets(host: &DocumentHost) {
+    queue(host, LayoutChange::LetGoOfSavedScrollOffsets);
 }
 
 /// Publishes the writing suggestion showing after the caret: `remainder` is what it would add at `offset` in the text

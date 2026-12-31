@@ -152,6 +152,9 @@ pub struct DocumentHost {
     keeps_unbegun_round: Cell<bool>,
     /// Whether a box of the document other than its viewport was ever scrolled.
     may_have_scrolled_boxes: Cell<bool>,
+    /// See dom/saved_scroll_offsets.rs.
+    keeps_saved_scroll_offsets_in_range: Cell<bool>,
+    is_loading_fonts: Cell<bool>,
     /// See [`Self::has_skipped_contents_laid_out`].
     has_skipped_contents_laid_out: Cell<bool>,
     /// See [`Self::elements_relevant_for_their_contents`].
@@ -287,6 +290,8 @@ impl DocumentHost {
             frame_held_for_testing: Cell::default(),
             keeps_unbegun_round: Cell::default(),
             may_have_scrolled_boxes: Cell::default(),
+            keeps_saved_scroll_offsets_in_range: Cell::default(),
+            is_loading_fonts: Cell::default(),
             has_skipped_contents_laid_out: Cell::default(),
             elements_relevant_for_their_contents: RefCell::default(),
             style_inputs: RefCell::default(),
@@ -1833,6 +1838,14 @@ impl DocumentHost {
 
     pub(crate) fn note_scrolled_box(&self) {
         self.may_have_scrolled_boxes.set(true);
+    }
+
+    pub(crate) fn keeps_saved_scroll_offsets_in_range(&self) -> &Cell<bool> {
+        &self.keeps_saved_scroll_offsets_in_range
+    }
+
+    pub(crate) fn is_loading_fonts(&self) -> &Cell<bool> {
+        &self.is_loading_fonts
     }
 
     pub(crate) fn keep_unbegun_round(&self) {

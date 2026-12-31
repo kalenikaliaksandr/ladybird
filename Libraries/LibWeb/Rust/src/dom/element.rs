@@ -1004,8 +1004,10 @@ pub(crate) fn style_node_changed(
 
     // What the element and its pseudo-elements have scrolled to is held against its identity for the rows a build stamps
     // for them, so it arrives with the identity, as the element connects or its identity changes.
-    if !element_scroll_offset(element).is_zero() {
+    let scroll_offset = element_scroll_offset(element);
+    if !scroll_offset.is_zero() {
         publish_element_scroll_offset(main_thread, element);
+        super::saved_scroll_offsets::scrolled_element_has_style_node(element, scroll_offset);
     }
     pseudo_element::publish_scroll_offsets(main_thread, element);
     let highlight_flags = document.document_core().highlight_flags();

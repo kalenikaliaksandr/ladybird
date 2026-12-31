@@ -2406,6 +2406,9 @@ fn update_layout_sampling(
     };
 
     update_style_and_layout(main_thread);
+    if super::saved_scroll_offsets::let_go_once_loaded(document) {
+        update_style_and_layout(main_thread);
+    }
 
     // AD-HOC: A scroll-state() query against a container that has not been snapshotted yet reads no state. Like other
     //         engines, take such a container's first snapshot as soon as its layout is known, so that the style it

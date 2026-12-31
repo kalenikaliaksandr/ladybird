@@ -2419,6 +2419,10 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
     if (!document || !document->needs_scroll_container_resnap())
         return;
 
+    // NB: What a loaded page was snapped to is not where it belongs until everything is there again.
+    if (DOM::RustFFI::rust_dom_document_keeps_saved_scroll_offsets_in_range(document.ptr()))
+        return;
+
     if (!document->may_have_scroll_snap_areas()) {
         document->cancel_scheduled_scroll_container_resnap();
         return;

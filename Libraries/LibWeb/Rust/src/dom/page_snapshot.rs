@@ -43,6 +43,7 @@ use super::prefix::CharacterDataPrefix;
 use super::prefix::prefix_of;
 use super::qualified_name;
 use super::range::{RangeCell, RangeCore};
+use super::saved_scroll_offsets::keep_in_range_while_loading;
 use super::shadow_root::{AttachShadowRootOptions, attach_a_shadow_root, core_of};
 use super::slots::{
     SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS, SHADOW_ROOT_CLONABLE, SHADOW_ROOT_DECLARATIVE,
@@ -50,7 +51,7 @@ use super::slots::{
     SLOT_ASSIGNMENT_MANUAL, SLOT_ASSIGNMENT_NAMED, ShadowRootFlags,
 };
 use super::strings::StringField;
-use crate::css::css_pixels::CssPixels;
+use crate::css::css_pixels::{CssPixelPoint, CssPixels};
 use crate::css::declaration_block::DeclarationRef;
 use crate::css::property_metadata::{expanded_longhands_for_shorthand, property_name};
 use crate::css::serialize::{
@@ -1072,6 +1073,7 @@ pub fn restore_document(cx: impl OnMainThread, document: &NodeCell, mode: &str, 
     };
     // SAFETY: The document is live.
     unsafe { web_page_snapshot_restore_document_state(document, mode as u8, offset.0, offset.1) };
+    keep_in_range_while_loading(document, document, css_pixel_point_of_raw_values(offset));
     true
 }
 
@@ -1082,6 +1084,13 @@ pub fn restore_focus(cx: impl OnMainThread, document: &NodeCell, focused_area: N
     focus::restore_last_focus_trigger(&mut main_thread, document, trigger)
 }
 
+fn css_pixel_point_of_raw_values((x, y): (i32, i32)) -> CssPixelPoint {
+    CssPixelPoint {
+        x: CssPixels::from_raw(x),
+        y: CssPixels::from_raw(y),
+    }
+}
+
 /// The raw value of what an element has scrolled to.
 pub fn element_scroll_offset(cx: impl OnMainThread, element: &NodeCell) -> (i32, i32) {
     let offset = cssom_view::element_scroll_offset(node(cx, element));
@@ -1090,7 +1099,9 @@ pub fn element_scroll_offset(cx: impl OnMainThread, element: &NodeCell) -> (i32,
 
 pub fn restore_element_scroll_offset(cx: impl OnMainThread, element: &NodeCell, offset: (i32, i32)) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let offset = css_pixel_point_of_raw_values(offset);
     cssom_view::restore_element_scroll_offset(&mut main_thread, element, offset);
+    keep_in_range_while_loading(element.document(), element, offset);
 }
 
 /// https://drafts.csswg.org/css-sizing-4/#last-remembered
