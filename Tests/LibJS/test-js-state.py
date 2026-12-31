@@ -105,7 +105,7 @@ class StateTests(unittest.TestCase):
 
     def invoke(self, *args):
         return subprocess.run(
-            [self.js, "-i", "-l", *args], cwd=self.directory, env=self.env, text=True, capture_output=True, timeout=10
+            [self.js, "-i", "-l", *args], cwd=self.directory, env=self.env, text=True, capture_output=True, timeout=60
         )
 
     def save(self, source):
@@ -419,6 +419,25 @@ var f = outer(5); var d = new Date(7); var e = [f, k, m];
         page = self.save("var a = [1,,2];")
         page.records["Array"][-2] = 0
         self.refuse(page, "holes")
+
+    def test_holes_among_many_elements(self):
+        make_array = """
+var array = [];
+for (let i = 0; i <= 1 << 16; ++i) array.push(0);
+while (array.length <= 1 << 26) array = array.concat(array);
+var length = array.length;
+array[length - 1] = 42;
+"""
+        for name, make_holes in (
+            ("few", "delete array[length - 2];"),
+            ("most", "for (let i = 0; i < length - 1; ++i) delete array[i];"),
+        ):
+            with self.subTest(holes=name):
+                self.check_restored(
+                    make_array + make_holes,
+                    "[array.length === length, length - 2 in array, array[length - 1]].join()",
+                    '"true,false,42"',
+                )
 
     def test_view_bounds(self):
         page = self.save("var a = new Uint8Array(1);")

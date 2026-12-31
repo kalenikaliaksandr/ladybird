@@ -194,6 +194,17 @@ fn write_object(writer: &mut Writer<'_>, object: &Object) {
     writer.property(None);
 }
 
+/// A loader takes more holes than this for damage, as each needs memory if the elements are dense.
+const MOST_HOLES_AMONG_DENSE_ELEMENTS: usize = 1 << 26;
+
+fn has_too_many_holes_for_dense_elements(object: &Object, size: u32) -> bool {
+    size as usize > MOST_HOLES_AMONG_DENSE_ELEMENTS && {
+        let indices = object.indexed_indices();
+        let end = indices.last().map_or(0, |last| *last as usize + 1);
+        end - indices.len() > MOST_HOLES_AMONG_DENSE_ELEMENTS
+    }
+}
+
 /// The properties whose keys are array indices, as they are stored: that decides nothing but how long the record is.
 fn write_elements(writer: &mut Writer<'_>, object: &Object) {
     let size = if object.has_magical_length_property() {
@@ -202,8 +213,14 @@ fn write_elements(writer: &mut Writer<'_>, object: &Object) {
         // NB: What an object keeps room for beyond its last element is no property of it.
         object.indexed_indices().last().map_or(0, |last| last + 1)
     };
-    match object.indexed_storage_kind() {
-        _ if size == 0 => writer.write_byte(0),
+    let kind = match object.indexed_storage_kind() {
+        _ if size == 0 => IndexedStorageKind::None,
+        IndexedStorageKind::Holey if has_too_many_holes_for_dense_elements(object, size) => {
+            IndexedStorageKind::Dictionary
+        }
+        kind => kind,
+    };
+    match kind {
         IndexedStorageKind::None => writer.write_byte(0),
         IndexedStorageKind::Packed | IndexedStorageKind::Holey => {
             writer.write_byte(1);
@@ -487,7 +504,7 @@ fn read_elements(loader: &mut Loader<'_>, object: Gc<Object>) -> Result<(), Refu
         0 => {}
         1 => {
             let size = loader.read_index()? as usize;
-            let mut index = 0;
+            let (mut index, mut hole_count) = (0, 0);
             let mut elements = core::mem::take(&mut loader.js_mut().dense_elements);
             while index < size {
                 let mut ahead = loader.input;
@@ -501,7 +518,8 @@ fn read_elements(loader: &mut Loader<'_>, object: Gc<Object>) -> Result<(), Refu
                     if index == size {
                         break;
                     }
-                    if index > (1 << 26) {
+                    hole_count += holes;
+                    if hole_count > MOST_HOLES_AMONG_DENSE_ELEMENTS {
                         return Err(Refusal::damaged("a dense array has too many holes"));
                     }
                     elements.resize(index, Value::EMPTY);
