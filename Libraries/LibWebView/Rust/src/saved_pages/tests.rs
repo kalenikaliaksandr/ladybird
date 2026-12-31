@@ -362,6 +362,8 @@ fn damaged_and_foreign_records_are_not_used() {
     for length in 0..whole.len() {
         assert_eq!(find_after(&whole[..length]), 0, "length {length}");
     }
+    let start_of_container = whole.windows(6).position(|bytes| bytes == b"LBPAGE").unwrap();
+    assert_eq!(find_after(&whole[start_of_container..]), 0, "no salt");
 
     // The record of one page is not that of another.
     std::fs::write(directory.file(&name(2), "record"), &whole).unwrap();
@@ -374,6 +376,27 @@ fn damaged_and_foreign_records_are_not_used() {
     assert_eq!(find_after(&whole), 1);
     std::fs::remove_file(directory.0.join("secret")).unwrap();
     assert_eq!(directory.open().1.len(), 0);
+}
+
+#[test]
+fn a_record_that_is_written_again_is_sealed_with_another_key() {
+    let directory = Directory::new();
+    let (mut store, _) = directory.open();
+    let page = keep(&directory, &mut store, 1, 10);
+    let worker = keep_worker(&directory, &mut store, 2, &[1]);
+
+    // What is sealed is the same each time, so it only looks different if the key stream is another one.
+    let end_of_only_chunk = |number: u8, extension: &str| {
+        let file = std::fs::read(directory.file(&name(number), extension)).unwrap();
+        let (chunk, _tag) = file.split_last_chunk::<16>().unwrap();
+        *chunk.last_chunk::<64>().unwrap()
+    };
+    let page_before = end_of_only_chunk(1, "record");
+    let worker_before = end_of_only_chunk(2, "worker");
+    write_record(&mut store, 1, &page);
+    write_record(&mut store, 2, &worker);
+    assert_ne!(end_of_only_chunk(1, "record"), page_before);
+    assert_ne!(end_of_only_chunk(2, "worker"), worker_before);
 }
 
 #[test]

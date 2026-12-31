@@ -14,7 +14,8 @@
 //! | `NAME.worker` | the record of a shared worker, whose own file is a `NAME.page` as well |
 //! | `NAME.outdated` | a record of any page that is about to go, under a name of its own |
 //!
-//! There is no index: a start reads every record. A name is never used twice.
+//! There is no index: a start reads every record. A name is never used twice, but a record is written again when its page
+//! missed something. So each record starts with a salt, which its key depends on.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -31,6 +32,8 @@ use super::record::{PageRecord, Record, WorkerRecord};
 /// Older pages come from tabs that nobody missed, and the sites that they belong to have moved on.
 const MAXIMUM_AGE_IN_SECONDS: u64 = 60 * 24 * 60 * 60;
 const SECRET_SIZE: usize = 32;
+const START_OF_RECORD: &[u8; 6] = b"LBREC\x01";
+const SALT_SIZE: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Build {
@@ -160,6 +163,7 @@ fn is_name(name: &str) -> bool {
 /// A record that is yet to be written, for which any thread will do.
 pub struct UnwrittenRecord {
     path: PathBuf,
+    salt: [u8; SALT_SIZE],
     key: [u8; 32],
     header: Header,
     body: Vec<u8>,
@@ -167,8 +171,10 @@ pub struct UnwrittenRecord {
 
 impl UnwrittenRecord {
     /// A record that a power failure cuts off can't be read, so its page is not used.
-    pub fn write(&self, waits_for_disk: bool) -> io::Result<()> {
+    pub fn write(self, waits_for_disk: bool) -> io::Result<()> {
         write_whole(&self.path, waits_for_disk, |file| {
+            file.write_all(START_OF_RECORD)?;
+            file.write_all(&self.salt)?;
             container::write(file, &self.key, &self.header, |output| output.push(&self.body))
                 .map_err(|error| failed(&error))
         })
@@ -327,23 +333,24 @@ impl Store {
         Ok(names)
     }
 
-    /// A key of its own for each record, since two files must not be sealed with one.
-    fn key_of_record(&self, name: &str) -> io::Result<[u8; 32]> {
-        hkdf_derive_key(
-            ShaHashKind::Sha256,
-            &self.secret,
-            name.as_bytes(),
-            b"ladybird record of a saved page v1",
-            32,
-        )
-        .ok()
-        .and_then(|key| <[u8; 32]>::try_from(&key[..]).ok())
-        .ok_or_else(|| io::Error::other("no key for the record"))
+    /// A key of its own for each time that a record is written, since two files must not be sealed with one.
+    fn key_of_record(&self, name: &str, salt: &[u8; SALT_SIZE]) -> io::Result<[u8; 32]> {
+        let purpose = [b"ladybird record of a saved page v2", name.as_bytes()].concat();
+        hkdf_derive_key(ShaHashKind::Sha256, &self.secret, salt, &purpose, 32)
+            .ok()
+            .and_then(|key| <[u8; 32]>::try_from(&key[..]).ok())
+            .ok_or_else(|| io::Error::other("no key for the record"))
     }
 
     fn read_record<T: RecordOfFile>(&self, name: &str) -> Result<Stored<T>, String> {
         let mut file = File::open(self.path(name, T::EXTENSION)).map_err(|error| error.to_string())?;
-        let key = self.key_of_record(name).map_err(|error| error.to_string())?;
+        let mut start = [0; START_OF_RECORD.len() + SALT_SIZE];
+        file.read_exact(&mut start).map_err(|error| error.to_string())?;
+        let salt = start
+            .strip_prefix(START_OF_RECORD)
+            .and_then(|salt| salt.try_into().ok())
+            .ok_or("its record does not start as one")?;
+        let key = self.key_of_record(name, salt).map_err(|error| error.to_string())?;
         let mut body = Vec::new();
         let header = container::read(&mut file, &key, |chunk| {
             body.extend_from_slice(chunk);
@@ -379,9 +386,11 @@ impl Store {
             saved_at: now(),
             unpacked_size: body.len() as u64,
         };
+        let salt = random();
         Ok(UnwrittenRecord {
             path: self.path(name, T::EXTENSION),
-            key: self.key_of_record(name)?,
+            salt,
+            key: self.key_of_record(name, &salt)?,
             header,
             body,
         })
