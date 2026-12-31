@@ -1503,6 +1503,9 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
     if has_random_values {
         lacks.push("a style with random() in it, which would get other values");
     }
+    if node.is_document() && crate::css::style::scope_sheets::has_injected_sheets(node) {
+        lacks.push("a style sheet that a browser extension put into the page");
+    }
     let class = node.class_id();
     if !node.is_element() || class_with_state_is_known(class) {
         return lacks;

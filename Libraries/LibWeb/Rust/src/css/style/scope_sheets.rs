@@ -921,6 +921,12 @@ pub fn add_injected_sheet(
     sheet.identity()
 }
 
+pub(crate) fn has_injected_sheets(document: NodeRef) -> bool {
+    field_of(document)
+        .get()
+        .is_some_and(|data| !data.injected.borrow().is_empty())
+}
+
 /// Removes the injected sheet of `document` with `handle`, and returns whether there was one.
 pub fn remove_injected_sheet(cx: impl OnMainThread, document: &NodeCell, handle: u64) -> bool {
     remove_first_injected_sheet(crate::dom::bindings::node(cx, document), |injected| {
