@@ -187,6 +187,76 @@ sum === 4_200_000 && read(Object.create(null)) === undefined && read(proxy) === 
             "true",
         )
 
+    def test_root_shapes(self):
+        # Shapes are what caches and compiled code know objects by, so a loaded one has to start with that of a new one.
+        self.env["LIBJS_CHECK_STATE"] = "1"
+        (self.directory / "module.mjs").write_text("export const exported = 1;")
+        self.check_restored(
+            """
+const kept = {};
+import("./module.mjs").then(namespace => { kept.namespace = namespace; });
+const pending = new Promise((...functions) => { kept.resolvingFunctions = functions; });
+const elementFunctions = [];
+const thenable = { then(...functions) { elementFunctions.push(functions); } };
+Promise.all([thenable]);
+Promise.allSettled([thenable]);
+Promise.any([thenable]);
+kept.elementFunctions = elementFunctions;
+kept.promise = pending;
+kept.ofFunctions = [function () {}, () => 1, async () => 1, function* () {}, async function* () {}, { m() {} }.m,
+    class {}, class extends Array {}, Math.max.bind(null, 1), new Proxy(function () {}, {})];
+kept.ofArguments = [(function (a) { return arguments; })(1, 2), (function () { "use strict"; return arguments; })(1)];
+kept.primitives = [1, true, "text", Symbol("s"), 1n].map(Object);
+kept.collections = [new Map([[1, 2]]), new Set([1]), new WeakMap(), new WeakSet(), new WeakRef(kept)];
+kept.registry = new FinalizationRegistry(() => {});
+function* numbers() { yield 1; yield 2; }
+const generator = numbers();
+generator.next();
+const asyncGenerator = (async function* () { yield 1; await pending; })();
+asyncGenerator.next();
+asyncGenerator.next();
+(async () => { for await (const value of [pending]) kept.never = value; })();
+const flat = [1].values().flatMap(() => [1, 2]);
+flat.next();
+kept.iterators = [generator, asyncGenerator, flat, [1].values(), "ab"[Symbol.iterator](), "ab".matchAll(/a/g),
+    new Map([[1, 2]]).entries(), new Set([1]).values(), [1, 2].values().map(x => x),
+    Iterator.from({ next() { return { done: true }; } }), new (class extends Iterator {})()];
+for (const make of [() => Iterator.concat([1], [2]), () => Iterator.zip([[1], [2]]), () => [1, 2, 3].values().windows(2)]) {
+    try {
+        const iterator = make();
+        iterator.next();
+        kept.iterators.push(iterator);
+    } catch {}
+}
+kept.errors = [new Error("e"), new EvalError(), new RangeError(), new ReferenceError(), new SyntaxError(),
+    new TypeError(), new URIError(), new AggregateError([]), new SuppressedError()];
+const buffer = new ArrayBuffer(16);
+kept.views = [Uint8Array, Uint8ClampedArray, Uint16Array, Uint32Array, BigUint64Array, Int8Array, Int16Array,
+    Int32Array, BigInt64Array, Float16Array, Float32Array, Float64Array, DataView].map(View => new View(buffer));
+const collator = new Intl.Collator("en"), number = new Intl.NumberFormat("en"), date = new Intl.DateTimeFormat("en");
+const segments = new Intl.Segmenter("en").segment("ab");
+kept.intl = [new Intl.Locale("en"), collator, collator.compare, number, number.format, date, date.format,
+    new Intl.ListFormat("en"), new Intl.DisplayNames("en", { type: "region" }), new Intl.Segmenter("en"), segments,
+    segments[Symbol.iterator](), new Intl.PluralRules("en"), new Intl.DurationFormat("en"),
+    new Intl.RelativeTimeFormat("en")];
+const zoned = Temporal.ZonedDateTime.from("2026-12-31T10:00[UTC]");
+kept.temporal = [zoned, zoned.toInstant(), zoned.toPlainDate(), zoned.toPlainTime(), zoned.toPlainDateTime(),
+    zoned.toPlainDate().toPlainMonthDay(), zoned.toPlainDate().toPlainYearMonth(), new Temporal.Duration(1)];
+kept.others = [{}, { a: 1 }, Object.create(null), Object.create({}), [1], [1, , 2], /a/g, /a(?<b>b)/.exec("ab"),
+    new Date(0), JSON.rawJSON("1"), new DisposableStack(), new AsyncDisposableStack(), new Proxy({}, {}),
+    new Proxy([], {}), (() => { try { null.x; } catch (error) { return error; } })()];
+kept.ofSubclasses = [Object, Array, Map, Set, Promise, Date, RegExp, Error, Uint8Array, ArrayBuffer, Number, WeakMap,
+    Intl.DateTimeFormat, Function].map(Base => Reflect.construct(class extends Base {}, Base === Promise ? [() => {}] : []));
+kept.withOtherPrototypes = [null, Object.prototype, {}, Array.prototype].flatMap(prototype =>
+    [{}, [], new Map(), new Date(0), /a/, () => 1, new Uint8Array(1), new Error()].map(
+        object => Object.setPrototypeOf(object, prototype)));
+kept.withProperties = [new Map(), /a/, () => 1, new Uint8Array(1), pending, new Date(0)].map(
+    object => Object.assign(object, { extra: 1 }));
+""",
+            "Object.keys(kept).length",
+            "18",
+        )
+
     def test_array_prototype_length(self):
         self.check_restored("Array.prototype.length = 5;", "Array.prototype.length", "5")
         self.check_restored(

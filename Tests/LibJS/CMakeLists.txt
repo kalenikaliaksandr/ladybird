@@ -33,6 +33,10 @@ add_test(
     COMMAND "${Python3_EXECUTABLE}" "${ladybird_SOURCE_DIR}/Tests/LibJS/test-js-module-hosts.py" ${module_host_test_arguments}
 )
 
+if (NOT WIN32)
+    ladybird_python_test(test-js-state.py ARGS $<TARGET_FILE:js>)
+endif()
+
 # The JIT's tests: the runtime tests (each run three times, so that the functions they call get compiled with
 # feedback) and the programs in Tests/LibJS/JIT/programs, under the fast tier of JIT stress modes and compared with the
 # interpreter; and the checks of the IR the JIT's passes produce. Tests/LibJS/JIT/matrix.py runs more modes and suites.

@@ -59,6 +59,10 @@ target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCrypto LibFileSystem 
 
 set_property(SOURCE TestFontPluginWithoutInstalledFonts.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_SOURCE_DIR="${LADYBIRD_SOURCE_DIR}")
 
+if (BUILD_TESTING AND NOT WIN32)
+    ladybird_python_test(test-waiting-steps.py ARGS ${RUST_RUSTC} $<TARGET_FILE:libweb_bindings_rust>)
+endif()
+
 # The check reads the symbols of the build's objects with nm, which can't see into an LTO build's bitcode objects and
 # isn't the toolchain's symbol reader on Windows.
 if (BUILD_TESTING AND NOT WIN32 AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION)

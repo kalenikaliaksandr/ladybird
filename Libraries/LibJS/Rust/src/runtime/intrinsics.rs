@@ -216,6 +216,17 @@ macro_rules! define_intrinsics {
                     $($slot: Default::default(),)*
                 }
             }
+
+            /// The name of the first slot with a shape that `is_sought` accepts.
+            fn name_of_slot_with_shape(&self, is_sought: impl Fn(Gc<Shape>) -> bool) -> Option<&'static str> {
+                $(
+                    let slot = (&self.$slot as &dyn core::any::Any).downcast_ref::<NullableMember<Shape>>();
+                    if slot.and_then(NullableMember::get).is_some_and(&is_sought) {
+                        return Some(stringify!($slot));
+                    }
+                )*
+                None
+            }
         }
     };
 }
@@ -1786,6 +1797,19 @@ impl Intrinsics {
         let shape = Shape::create(vm, self.realm);
         self.proxy_object_shape.set(Some(shape));
         shape
+    }
+
+    /// The name of the root shape without properties that the objects of `shape` started from, as long as they share it.
+    pub(crate) fn name_of_root_shape(&self, shape: Gc<Shape>) -> Option<&'static str> {
+        // NB: Every shape with a prototype can come from the empty object shape, which is the first slot.
+        let is_root = |kept: Gc<Shape>| kept.property_count() == 0 && shape.comes_from_root(kept);
+        self.name_of_slot_with_shape(is_root).or_else(|| {
+            let root_shapes = self.host_class_root_shapes.borrow();
+            let mut roots = root_shapes.iter().map(|root_shape| root_shape.root);
+            roots
+                .any(|root| shape.comes_from_root(root))
+                .then_some("host_class_root_shapes")
+        })
     }
 
     pub fn realm(&self) -> Gc<Realm> {

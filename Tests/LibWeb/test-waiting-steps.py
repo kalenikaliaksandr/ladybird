@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Exercise native_steps! with the LibJS metadata from cargo check."""
+"""Exercise native_steps! with the LibJS that the bindings are built with."""
 
 import argparse
 import subprocess
@@ -15,8 +15,12 @@ from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("libjs", type=Path, help="liblibjs_rust-*.rmeta from the bindings build")
-    libjs = parser.parse_args().libjs.resolve()
+    parser.add_argument("rustc", type=Path, help="the compiler that built the bindings")
+    parser.add_argument("bindings", type=Path, help="the library of the bindings, with its dependencies next to it")
+    args = parser.parse_args()
+    deps = args.bindings.resolve().parent / "deps"
+    # Earlier builds may have left others there.
+    libjs = max(deps.glob("liblibjs_rust-*.rlib"), key=lambda path: path.stat().st_mtime)
     example = """
 use libjs_rust::api::{ThrowCompletionOr, Trace, Value, Visitor, Vm};
 use libjs_rust::api::native_steps::{NativeClosure, OnceSteps, function};
@@ -89,14 +93,13 @@ impl SnapshotField for Function {
         ),
         ("wrong_holder", has_a_form, valid + '"test/second" = Second: written function;', "Second: NativeClosure"),
     ]
-    deps = libjs.parent
     with tempfile.TemporaryDirectory() as directory:
         for name, more, entries, diagnostic in cases:
             source = Path(directory) / f"{name}.rs"
             source.write_text(example + more + "libjs_rust::api::native_steps! {" + entries + "}\n")
             result = subprocess.run(
                 [
-                    "rustc",
+                    args.rustc,
                     "--edition=2024",
                     "--crate-type=lib",
                     "--emit=metadata",
@@ -110,6 +113,8 @@ impl SnapshotField for Function {
                     f"dependency={deps.parents[2] / deps.parent.name / 'deps'}",
                     source,
                 ],
+                # The toolchain that the source asks for.
+                cwd=Path(__file__).parent,
                 capture_output=True,
                 text=True,
             )

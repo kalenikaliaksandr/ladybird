@@ -932,6 +932,15 @@ impl Shape {
             .filter(|shape| shape.prototype() == prototype)
     }
 
+    /// Whether transitions lead from `root` to this shape, of which only the first may be one to another prototype.
+    pub(crate) fn comes_from_root(&self, root: Gc<Shape>) -> bool {
+        let mut start = self.as_gc();
+        while let Some(previous) = start.previous.get() {
+            start = previous;
+        }
+        start == root || root.cached_prototype_transition(start.prototype()) == Some(start)
+    }
+
     pub fn create_put_transition(
         &self,
         vm: &Vm,

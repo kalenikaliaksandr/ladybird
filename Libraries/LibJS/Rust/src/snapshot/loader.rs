@@ -20,7 +20,10 @@ use super::code::CodeLoader;
 use super::kinds::{self, Kind, KindsInHostDefined, all_kinds, embedder, header};
 use super::object::PropertyListLoader;
 use super::stream::ByteReader;
-use super::writer::{FLAGS_TO_CHECK, NAMES, STORED_MODULES, WEAK_ENTRIES, flags_to_come_to, value_tag};
+use super::writer::{
+    FLAGS_TO_CHECK, NAMES, OTHER_ROOT_SHAPE, ROOT_SHAPE_OF_ONE_OBJECT, STORED_MODULES, WEAK_ENTRIES, flags_to_come_to,
+    root_shape_to_come_to, value_tag,
+};
 use super::{MAGIC, Refusal, ValueType};
 use crate::gc::class::{Extends, GcCell, class_of};
 use crate::gc::defer_gc::DeferGc;
@@ -350,10 +353,21 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         );
         let object = loader.cell(loader.kind_of_number(kind)?, index)?.downcast::<Object>();
         let object = object.ok_or_else(|| Refusal::damaged("flags are about something that is no object"))?;
+        let root_shape_before = flags.name()?;
         let (now, class_bits) = (flags_to_come_to(&object), object.class_bits.get());
         if (now, class_bits) != (before, class_bits_before) {
             return Err(Refusal::new(format!(
                 "TEST: {} {index} had flags {before:#x} and {class_bits_before:#x}, and has {now:#x} and {class_bits:#x}",
+                class_of(object).name
+            )));
+        }
+        let root_shape = root_shape_to_come_to(object);
+        if root_shape != root_shape_before
+            && root_shape != ROOT_SHAPE_OF_ONE_OBJECT
+            && ![ROOT_SHAPE_OF_ONE_OBJECT, OTHER_ROOT_SHAPE].contains(&root_shape_before)
+        {
+            return Err(Refusal::new(format!(
+                "TEST: {} {index} had {root_shape_before} as its root shape, and has {root_shape}",
                 class_of(object).name
             )));
         }

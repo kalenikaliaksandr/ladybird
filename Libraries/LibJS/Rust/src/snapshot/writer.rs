@@ -96,8 +96,10 @@ pub const TABLES: &[OwnTable] = &[
         ])
     }),
     (FLAGS_TO_CHECK, || {
-        let fields = ["kind", "index", "flags of an object", "class bits"];
-        Wire::Record(fields.map(|name| Field::new(name, Wire::Unsigned)).to_vec())
+        let numbers = ["kind", "index", "flags of an object", "class bits"];
+        let mut fields = numbers.map(|name| Field::new(name, Wire::Unsigned)).to_vec();
+        fields.push(Field::new("root shape", Wire::Bytes));
+        Wire::Record(fields)
     }),
 ];
 
@@ -587,8 +589,9 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
         }
     }
 
-    /// For tests with one build, which LIBJS_CHECK_STATE asks for: the flags and class bits that the engine keeps for each
-    /// object, which the loader has to come to by itself. They are no part of the format, and other files have none.
+    /// For tests with one build, which LIBJS_CHECK_STATE asks for: the flags, class bits and root shape that the engine
+    /// has for each object, which the loader has to come to by itself. They are no part of the format, and other files
+    /// have none.
     fn flags_to_check(&self) -> (usize, ByteWriter) {
         let (mut count, mut output) = (0, ByteWriter::default());
         if std::env::var_os("LIBJS_CHECK_STATE").is_none() {
@@ -606,6 +609,7 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
                     output.unsigned(index as u64);
                     output.unsigned(flags_to_come_to(&object).into());
                     output.unsigned(object.class_bits.get().into());
+                    output.name(root_shape_to_come_to(object));
                     count += 1;
                 }
             }
@@ -669,6 +673,27 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
 /// nothing can drop it any more, which the loader may do earlier than the page did.
 pub(super) fn flags_to_come_to(object: &Object) -> u16 {
     object.flags.get() & !object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY
+}
+
+pub(super) const ROOT_SHAPE_OF_ONE_OBJECT: &str = "one of its own";
+pub(super) const OTHER_ROOT_SHAPE: &str = "another one";
+
+/// The root shape that a loaded object has to have as well: property lookup caches and compiled code take objects with
+/// one shape for alike.
+pub(super) fn root_shape_to_come_to(object: Gc<Object>) -> &'static str {
+    let shape = object.shape();
+    if shape.is_dictionary() || shape.is_prototype_shape() {
+        return ROOT_SHAPE_OF_ONE_OBJECT;
+    }
+    let intrinsics = shape.realm().intrinsics();
+    match intrinsics.name_of_root_shape(shape) {
+        // NB: Some ordinary objects with %Object.prototype% start like those with other prototypes, and some like `{}`.
+        Some("empty_object_shape" | "new_object_shape") if class_of(object).id == ClassId::Object => {
+            "that of ordinary objects"
+        }
+        Some(name) => name,
+        None => OTHER_ROOT_SHAPE,
+    }
 }
 
 /// Goes past a value of a type that only this crate knows. `count_of` says how many properties a list of them has.
