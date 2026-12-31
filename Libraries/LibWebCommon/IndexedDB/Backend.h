@@ -92,6 +92,9 @@ public:
     void take_events(Function<void(u64 client_id, ReadonlyBytes events)> const&);
 
     Vector<String> storage_keys_written_since(UnixDateTime) const;
+    // Another one after each change of a database of the storage key. It knows only the databases that were used in this
+    // run, which are all if nothing persists them.
+    String state_of_writes(StringView storage_key) const;
 
     u64 usage(StringView storage_key);
 

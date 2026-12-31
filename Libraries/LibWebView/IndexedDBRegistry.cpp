@@ -133,6 +133,13 @@ u64 IndexedDBRegistry::usage(BrowsingSession& session, String const& storage_key
     return backend_for_session(session).usage(storage_key);
 }
 
+String IndexedDBRegistry::state_of_writes(BrowsingSession& session, String const& storage_key)
+{
+    if (session.indexed_db_store)
+        return session.indexed_db_store->state_of_writes(storage_key);
+    return backend_for_session(session).state_of_writes(storage_key);
+}
+
 bool IndexedDBRegistry::clear_site_data_since(BrowsingSession& session, UnixDateTime since, Function<bool(String const&)> const& matches)
 {
     Vector<String> storage_keys;

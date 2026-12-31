@@ -60,6 +60,8 @@ public:
     void clear_site_data_of(BrowsingSession&, String const& storage_key);
 
     u64 usage(BrowsingSession&, String const& storage_key);
+    // Another one after each change of a database of the storage key.
+    String state_of_writes(BrowsingSession&, String const& storage_key);
 
 private:
     IndexedDBRegistry() = default;

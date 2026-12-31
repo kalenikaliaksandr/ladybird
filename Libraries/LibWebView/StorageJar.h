@@ -82,6 +82,8 @@ public:
     Optional<Utf16String> get_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& bottle_key);
     // NB: An error is never taken for an empty bottle, as a mirror that took it for one would lose what is kept.
     ErrorOr<Vector<StorageItem>> get_all_items(StorageEndpointType storage_endpoint, String const& storage_key);
+    // The same for the same items, and for no others.
+    ErrorOr<String> digest_of_items(StorageEndpointType storage_endpoint, String const& storage_key);
     StorageSetResult set_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& bottle_key, Utf16String const& bottle_value);
     // Returns false if the item could not be removed from the database, which then keeps it.
     bool remove_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& key);

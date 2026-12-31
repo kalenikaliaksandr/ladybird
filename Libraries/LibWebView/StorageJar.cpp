@@ -5,8 +5,11 @@
  */
 
 #include <AK/Array.h>
+#include <AK/Hex.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/QuickSort.h>
 #include <AK/StdLibExtras.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
@@ -117,6 +120,28 @@ ErrorOr<Vector<StorageItem>> StorageJar::get_all_items(StorageEndpointType stora
     if (items.is_error())
         m_persisted_storage->warn_of_failure("read"sv, items.error());
     return items;
+}
+
+ErrorOr<String> StorageJar::digest_of_items(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    auto items = TRY(get_all_items(storage_endpoint, storage_key));
+    quick_sort(items, [](auto const& a, auto const& b) { return a.key.utf16_view() < b.key.utf16_view(); });
+    Crypto::Hash::Hasher hasher { Crypto::Hash::HashKind::SHA256 };
+    auto add = [&](Utf16String const& string) {
+        // NB: Two strings with other ends between them would give the same bytes without their lengths.
+        u64 length = string.length_in_code_units();
+        hasher.update(ReadonlyBytes { reinterpret_cast<u8 const*>(&length), sizeof(length) });
+        for (size_t i = 0; i < length; ++i) {
+            u16 code_unit = string.code_unit_at(i);
+            hasher.update(ReadonlyBytes { reinterpret_cast<u8 const*>(&code_unit), sizeof(code_unit) });
+        }
+    };
+    for (auto const& item : items) {
+        add(item.key);
+        add(item.value);
+    }
+    auto digest = hasher.finish();
+    return String::formatted("{}", encode_hex(digest.bytes()));
 }
 
 StorageSetResult StorageJar::set_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& bottle_key, Utf16String const& bottle_value)

@@ -5,6 +5,8 @@
  */
 
 #include <AK/Array.h>
+#include <AK/Hex.h>
+#include <AK/StringBuilder.h>
 #include <LibWebView/IndexedDBStore.h>
 
 namespace WebView {
@@ -59,6 +61,7 @@ ErrorOr<NonnullOwnPtr<IndexedDBStore>> IndexedDBStore::create(Database::Database
     statements.delete_database = TRY(database.prepare_statement("DELETE FROM IndexedDBDatabases WHERE storage_key = ? AND name = ?;"sv));
     statements.delete_database_records = TRY(database.prepare_statement("DELETE FROM IndexedDBRecords WHERE storage_key = ? AND database_name = ?;"sv));
     statements.set_last_write = TRY(database.prepare_statement("UPDATE IndexedDBDatabases SET last_write = MAX(last_write, ?) WHERE storage_key = ? AND name = ?;"sv));
+    statements.select_last_writes = TRY(database.prepare_statement("SELECT name, last_write FROM IndexedDBDatabases WHERE storage_key = ? ORDER BY name;"sv));
     statements.select_storage_keys_written_since = TRY(database.prepare_statement("SELECT DISTINCT storage_key FROM IndexedDBDatabases WHERE last_write >= ?;"sv));
     // NB: The databases table has a row per database, not per record, and a database is deleted with its records.
     statements.select_storage_keys_in_range = TRY(database.prepare_statement("SELECT DISTINCT storage_key FROM IndexedDBDatabases WHERE storage_key >= ? AND storage_key < ?;"sv));
@@ -246,6 +249,24 @@ bool IndexedDBStore::end_write(u64 last_write, bool durable)
         return false;
     }
     return true;
+}
+
+// NB: No two changes have the same time.
+String IndexedDBStore::state_of_writes(String const& storage_key) const
+{
+    StringBuilder state;
+    auto result = m_database->try_execute_statement(
+        m_statements.select_last_writes,
+        [&](auto statement_id) -> ErrorOr<void> {
+            auto name = m_database->result_column<ByteBuffer>(statement_id, 0);
+            state.appendff("{}={};", encode_hex(name.bytes()), m_database->result_column<i64>(statement_id, 1));
+            return {};
+        },
+        storage_key);
+    // NB: What can't be read is never the same as before.
+    if (result.is_error())
+        return MUST(String::formatted("unknown at {}", MonotonicTime::now().nanoseconds()));
+    return state.to_string_without_validation();
 }
 
 ErrorOr<Vector<String>> IndexedDBStore::storage_keys_written_since(UnixDateTime since) const

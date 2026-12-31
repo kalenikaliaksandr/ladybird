@@ -663,6 +663,16 @@ impl Backend {
             .collect()
     }
 
+    /// The databases of the storage key and when each was last written, as a text to compare.
+    pub fn state_of_writes(&self, storage_key: &str) -> String {
+        let databases = self.databases.get(storage_key).into_iter().flatten();
+        let mut writes: Vec<_> = databases
+            .map(|database| format!("{:?}={}", database.name, database.last_write))
+            .collect();
+        writes.sort();
+        writes.join(";")
+    }
+
     /// Aborts transactions and closes connections. Returns false, keeping affected databases, if row deletion fails.
     pub fn clear_storage_key(&mut self, storage_key: &str) -> bool {
         // NB: The connection queues wait until the clear is done: A request that one of the steps below let go on

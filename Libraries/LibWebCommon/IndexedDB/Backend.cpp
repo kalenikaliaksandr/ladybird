@@ -160,6 +160,15 @@ Vector<String> Backend::storage_keys_written_since(UnixDateTime since) const
     return storage_keys;
 }
 
+String Backend::state_of_writes(StringView storage_key) const
+{
+    String state;
+    FFI::rust_indexed_db_backend_state_of_writes(m_backend, reinterpret_cast<u8 const*>(storage_key.characters_without_null_termination()), storage_key.length(), &state, [](void* context, u8 const* bytes, size_t length) {
+        *static_cast<String*>(context) = MUST(String::from_utf8(StringView { bytes, length }));
+    });
+    return state;
+}
+
 u64 Backend::usage(StringView storage_key)
 {
     return FFI::rust_indexed_db_backend_usage(m_backend, reinterpret_cast<u8 const*>(storage_key.characters_without_null_termination()), storage_key.length());

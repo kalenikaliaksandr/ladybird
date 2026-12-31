@@ -453,6 +453,33 @@ pub unsafe extern "C" fn rust_indexed_db_backend_storage_keys_written_since(
     });
 }
 
+/// Calls `callback` with a text that is another one after each change of a database of the storage key.
+///
+/// # Safety
+///
+/// `backend` must be live, the storage key `length` bytes of UTF-8, and `callback` must not reenter the backend.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_indexed_db_backend_state_of_writes(
+    backend: *const IndexedDbBackend,
+    storage_key: *const u8,
+    length: usize,
+    context: *mut c_void,
+    callback: unsafe extern "C" fn(context: *mut c_void, state: *const u8, length: usize),
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends a live backend and `length` bytes of UTF-8.
+        let (backend, storage_key) = unsafe {
+            (
+                &*backend,
+                core::str::from_utf8_unchecked(ak::slice_from_raw_parts(storage_key, length)),
+            )
+        };
+        let state = backend.0.state_of_writes(storage_key);
+        // SAFETY: The callback borrows the bytes for the call.
+        unsafe { callback(context, state.as_ptr(), state.len()) };
+    });
+}
+
 /// Returns false if any database's rows couldn't be deleted.
 ///
 /// # Safety

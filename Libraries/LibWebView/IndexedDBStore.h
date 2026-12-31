@@ -46,6 +46,8 @@ public:
     virtual bool delete_storage_key(StringView storage_key) override;
 
     ErrorOr<Vector<String>> storage_keys_written_since(UnixDateTime) const;
+    // Another one after each change of a database of the storage key, in this run or a later one.
+    String state_of_writes(String const& storage_key) const;
     Vector<String> storage_keys_in_range(String const& first, String const& end) const;
 
     // The bytes that the rows take, of every storage key, and of those whose databases changed at or after the time.
@@ -63,6 +65,7 @@ private:
         Database::StatementID delete_database { 0 };
         Database::StatementID delete_database_records { 0 };
         Database::StatementID set_last_write { 0 };
+        Database::StatementID select_last_writes { 0 };
         Database::StatementID select_storage_keys_written_since { 0 };
         Database::StatementID select_storage_keys_in_range { 0 };
         Database::StatementID delete_storage_key_databases { 0 };
