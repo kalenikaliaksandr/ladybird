@@ -37,6 +37,7 @@ use super::anchor_name_map::AnchorNameMapField;
 use super::attributes::SharedElementDataField;
 use super::direct_getters::Field;
 use super::document_highlights::DocumentHighlightsField;
+use super::document_response::DocumentResponseField;
 use super::document_shadow_roots::ShadowRootLists;
 use super::element_tree_positions::ElementTreePositionsField;
 use super::event_target::{EventTargetMember, EventTargetRef};
@@ -1494,7 +1495,12 @@ pub struct DocumentCore {
     #[snapshot(made_again = "of the navigation to the loaded page")]
     pub(crate) latest_entry: SessionHistoryEntryField,
     #[gc(untraced)]
+    #[snapshot(made_again = "a cache")]
     pub(super) shared_element_data: SharedElementDataField,
+    /// The response that the document was loaded from, or null where it is not known.
+    #[gc(untraced = "a status and headers hold no cells")]
+    #[snapshot(made_again = "the browser loads the page with the response that it had")]
+    pub(crate) response: DocumentResponseField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -1508,7 +1514,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 856);
+const _: () = assert!(size_of::<DocumentCore>() == 872);
 
 /// The flags of a document, for a page snapshot.
 #[derive(libsnapshot_rust::Snapshot)]
@@ -1691,6 +1697,7 @@ impl DocumentCore {
             full_activity_epoch: Cell::new(0),
             latest_entry: SessionHistoryEntryField::null(),
             shared_element_data: SharedElementDataField::default(),
+            response: DocumentResponseField::default(),
         }
     }
 

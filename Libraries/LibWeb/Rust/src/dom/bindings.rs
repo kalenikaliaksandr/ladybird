@@ -79,6 +79,7 @@ pub use super::dispatch::{EventHooks, ListenerSteps, MouseEventFacts};
 use super::document as document_steps;
 pub use super::document::CreateElementError;
 pub use super::document::ImportNodeError;
+use super::document_response::DocumentResponse;
 use super::element;
 pub use super::element::CustomElementState;
 pub use super::element::{
@@ -2723,6 +2724,15 @@ pub fn document_latest_entry(cx: impl OnMainThread, this: &NodeCell) -> Option<R
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
 pub fn set_document_latest_entry(cx: impl OnMainThread, this: &NodeCell, entry: Rc<SessionHistoryEntry>) {
     node(cx, this).document_core().latest_entry.set(Some(entry));
+}
+
+/// The response that the document was loaded from, if it is known.
+pub fn document_response(cx: impl OnMainThread, this: &NodeCell) -> Option<Rc<DocumentResponse>> {
+    node(cx, this).document_core().response.get()
+}
+
+pub fn set_document_response(cx: impl OnMainThread, this: &NodeCell, response: DocumentResponse) {
+    node(cx, this).document_core().response.set(Some(Rc::new(response)));
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set

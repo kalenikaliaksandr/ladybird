@@ -1236,11 +1236,6 @@ unsafe extern "C" {
     pub(crate) safe fn web_page_snapshot_has_tasks() -> bool;
 }
 
-thread_local! {
-    /// The status and headers of the responses of documents, by the documents.
-    static RESPONSES: RefCell<HashMap<usize, String>> = RefCell::default();
-}
-
 /// The headers that say something about how the response came, or that did their work when the page was loaded. A header
 /// that is not here goes into the file, such as the policies.
 const HEADERS_THAT_ARE_DONE: &[&str] = &[
@@ -1266,17 +1261,6 @@ pub(crate) fn is_done_header(name: &[u8]) -> bool {
     HEADERS_THAT_ARE_DONE.contains(&String::from_utf8_lossy(name).to_ascii_lowercase().as_str())
 }
 
-pub(crate) fn remember_response(document: &CppDocument, status: u16, headers: &[libhttp_rust::header::Header]) {
-    let mut lines = format!("{status}\n");
-    for header in headers {
-        let name = String::from_utf8_lossy(&header.name);
-        if !is_done_header(&header.name) {
-            lines += &format!("{name}:{}\n", String::from_utf8_lossy(&header.value));
-        }
-    }
-    RESPONSES.with_borrow_mut(|responses| responses.insert(document.as_ptr() as usize, lines));
-}
-
 /// The response of a document as the browser process gives it to the page that is loaded.
 fn response_to_load_with(document: &CppDocument) -> String {
     let controlled = if service_workers::has_controller(document) {
@@ -1287,8 +1271,17 @@ fn response_to_load_with(document: &CppDocument) -> String {
     response_of(document).unwrap_or_default() + controlled
 }
 
+/// The status and the headers of the response that the document was loaded from, one to a line, if they are known.
 fn response_of(document: &CppDocument) -> Option<String> {
-    RESPONSES.with_borrow(|responses| responses.get(&(document.as_ptr() as usize)).cloned())
+    let response = dom_bindings::document_response(on_main_thread(Vm::of_this_thread()), document.cell())?;
+    let mut lines = format!("{}\n", response.status);
+    for header in response.header_list.borrow().headers() {
+        let name = String::from_utf8_lossy(&header.name);
+        if !is_done_header(&header.name) {
+            lines += &format!("{name}:{}\n", String::from_utf8_lossy(&header.value));
+        }
+    }
+    Some(lines)
 }
 
 /// What a refusal says that another try a little later may not. A page with any other refusal is refused at once.

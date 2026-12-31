@@ -756,6 +756,7 @@ pub fn generate_ffi_headers(
         ("SubtreeInsertionScopeField", "void const*"),
         ("OptionalUrlField", "void const*"),
         ("OptionalOriginListField", "void const*"),
+        ("DocumentResponseField", "void const*"),
         ("UrlField", "void const*"),
         ("OriginField", "void const*"),
         ("PolicyContainerField", "RefPtr<Web::HTML::PolicyContainer>"),

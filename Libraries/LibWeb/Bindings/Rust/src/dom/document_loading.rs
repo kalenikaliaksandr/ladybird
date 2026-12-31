@@ -28,6 +28,7 @@ use libweb_rust::dom::document_loading::{
     populate_media_document, replace_with_xml_error_document, set_document_encoding, sniff_document_encoding,
     wrap_lines_of_text_document,
 };
+use libweb_rust::dom::document_response::DocumentResponse;
 use libweb_rust::dom::node_core::{DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED, DocumentLoadingFlag};
 use libweb_rust::html::html_image_element::set_resource_from_navigation_response;
 use libweb_rust::incremental_document_parser::start_incremental_document_parser;
@@ -46,9 +47,11 @@ use crate::dom::document::CppDocument;
 use crate::dom::event::AnyEvent;
 use crate::dom::event_target::dispatch;
 use crate::fetch::body::{ProcessBody, fully_read};
+use crate::fetch::headers::Guard;
 use crate::fetch::infrastructure::http::response_view::{
     CppResponseView, InfrastructureResponse, mime_type_if_not_null,
 };
+use crate::fetch::response::Response;
 use crate::html::html_link_element::{LinkHeaderPhase, process_link_headers};
 use crate::html::navigation_params::CppNavigationParams;
 use crate::html::shared_resource_request::create_from_image_response_body;
@@ -146,9 +149,12 @@ impl ResponseLinkHeaders {
     }
 }
 
-fn remember_response_for_snapshots(document: &CppDocument, response: &CppResponseView) {
-    let description = response.describe();
-    crate::snapshot::remember_response(document, description.status, description.header_list.borrow().headers());
+fn remember_response_for_snapshots(vm: &Vm, document: &CppDocument, response: InfrastructureResponse) {
+    let response = DocumentResponse {
+        status: response.status,
+        header_list: response.header_list,
+    };
+    dom_bindings::set_document_response(on_main_thread(vm), document.cell(), response);
 }
 
 /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
@@ -161,10 +167,11 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     let navigable = navigation_params.navigable();
     let url = document.url();
     let url = url.serialize(ExcludeFragment::No);
-    let mime_type = extract_mime_type(&*response.describe().header_list.borrow());
+    let description = response.describe();
+    let mime_type = extract_mime_type(&*description.header_list.borrow());
     let transport_layer_charset = mime_type.as_ref().and_then(charset);
 
-    remember_response_for_snapshots(document, &response);
+    remember_response_for_snapshots(vm, document, description);
 
     // 2. If document's URL is about:blank, then populate with html/head/body given document.
     // FIXME: The additional check for a non-empty body fixes issues with loading javascript urls in iframes, which
@@ -634,7 +641,8 @@ pub extern "C" fn web_dom_load_document_of_saved_page(
 ) {
     let vm = document.vm();
     let document = CppDocument::from_lent(document);
-    remember_response_for_snapshots(&document, &CppNavigationParams::from_lent(navigation_params).response());
+    let response = CppNavigationParams::from_lent(navigation_params).response();
+    remember_response_for_snapshots(vm, &document, response.describe());
     dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
 }
 
