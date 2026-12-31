@@ -215,7 +215,7 @@ private:
     virtual void page_did_dispatch_dom_content_loaded(Web::HTML::CrossProcessId navigable_id, Web::DOM::Document const&) override;
     virtual void page_did_report_order_of_child_navigables(Web::HTML::CrossProcessId navigable_id, ReadonlySpan<Web::HTML::CrossProcessId> child_navigable_ids) override;
     virtual void page_did_change_navigable_container_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState const&) override;
-    virtual void page_did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::DOM::Document const& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState const&, Web::HTML::HostedNavigableState const&, Web::HTML::PendingSessionHistoryEntryDescriptor const& initial_history_entry, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id) override;
+    virtual void page_did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::DOM::Document const& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState const&, Web::HTML::HostedNavigableState const&, Web::HTML::PendingSessionHistoryEntryDescriptor const& initial_history_entry, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id, Optional<u32> window_number_in_saved_page) override;
     virtual void page_did_update_child_frame_viewport(Web::HTML::CrossProcessId frame_id, Web::DevicePixelRect viewport_rect, Web::DevicePixelRect viewport_intersection) override;
     virtual void page_did_update_frame_stats_displayed(Web::HTML::CrossProcessId, bool) override;
     virtual void forward_hover_to_remote_navigable(Web::HTML::CrossProcessId frame_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers) override;
@@ -315,7 +315,7 @@ private:
     virtual void page_did_update_session_history_entry_scroll_restoration_mode(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity const& entry_identity, Web::HTML::ScrollRestorationMode scroll_restoration_mode) override;
     virtual void page_did_set_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, Utf16String const& navigable_target_name) override;
     virtual void page_did_change_focused_navigable(Web::HTML::CrossProcessId) override;
-    virtual void page_did_take_snapshot() override;
+    virtual void page_did_take_snapshot(Vector<Web::RestrictedFrame>) override;
     virtual void page_did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, String report) override;
     virtual void page_did_request_key_event_for_testing(Web::KeyEvent) override;
     virtual void page_did_request_webdriver_mouse_event(Web::HTML::CrossProcessId local_root_id, Web::MouseEvent, GC::Ref<GC::Function<void()>> on_handled) override;

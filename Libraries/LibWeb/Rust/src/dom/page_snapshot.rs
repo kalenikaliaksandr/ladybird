@@ -92,6 +92,7 @@ use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBl
 use libsnapshot_rust::SnapshotInParts;
 use libsnapshot_rust::bits::FlagsOf;
 use libsnapshot_rust::field::Answers;
+use liburl_rust::origin::Origin;
 use liburl_rust::{RustUrl, Url};
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
@@ -2052,12 +2053,15 @@ pub fn history_entry_of_frame(
 }
 
 /// Makes an iframe element with a window, and returns both. A frame that is gone only has a document with a window. The
-/// attributes restrict the document from the start, here and in the browser process.
+/// attributes restrict the document from the start, here and in the browser process. `change_first_document` can restrict
+/// it otherwise before anybody hears of it.
 pub fn make_frame(
     cx: impl OnMainThread,
     parent: &NodeCell,
     attributes: Vec<SavedAttribute>,
     frame: FrameOfSavedPage,
+    determined_origin: Option<&Origin>,
+    change_first_document: impl FnOnce(NodeRef),
 ) -> (NodeRef, NodeRef) {
     let (mut main_thread, parent) = main_thread_and_node(cx, parent);
     let main_thread = &mut main_thread;
@@ -2079,7 +2083,13 @@ pub fn make_frame(
         },
     );
     set_attributes(main_thread, element, attributes);
-    let document = crate::html::navigable_container::make_window_of_loaded_frame(main_thread, element, frame);
+    let document = crate::html::navigable_container::make_window_of_loaded_frame(
+        main_thread,
+        element,
+        frame,
+        determined_origin,
+        change_first_document,
+    );
     (element, document)
 }
 

@@ -30,6 +30,7 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
@@ -472,7 +473,7 @@ void web_html_append_the_steps_for_creating_a_child_navigable(Node* node, HTML::
             container.document().schedule_html_parser_end_check();
         }),
     });
-    page.client().page_did_create_child_frame(navigable.parent()->id(), container_document, navigable.id(), HTML::replicated_container_state(container), navigable.hosted_state(), HTML::create_pending_session_history_entry_descriptor(*history_entry), document.id(), operation_id);
+    page.client().page_did_create_child_frame(navigable.parent()->id(), container_document, navigable.id(), HTML::replicated_container_state(container), navigable.hosted_state(), HTML::create_pending_session_history_entry_descriptor(*history_entry), document.id(), operation_id, window_number_in_saved_page(document));
     run_preload_scripts();
 }
 

@@ -79,7 +79,7 @@ unsafe fn to_name(text: *const u8, length: usize) -> String {
 ///
 /// # Safety
 ///
-/// `append` must be a function that takes `context`.
+/// `append` must be a function that takes `context`, and `add_restricted_frame` one that takes `frames`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_page_snapshot_write(
     document: &LentCppCell<cpp_class::Document>,
@@ -87,6 +87,13 @@ pub unsafe extern "C" fn web_page_snapshot_write(
     body: &mut *mut Vec<u8>,
     context: *mut c_void,
     append: AppendToReport,
+    frames: *mut c_void,
+    add_restricted_frame: unsafe extern "C" fn(
+        frames: *mut c_void,
+        window_number: u32,
+        navigable: &CrossProcessId,
+        document: &CrossProcessId,
+    ),
 ) -> WriteOutcome {
     let vm = document.vm();
     let document = CppDocument::from_lent(document);
@@ -113,7 +120,14 @@ pub unsafe extern "C" fn web_page_snapshot_write(
             WriteOutcome::Refused,
             "refused\nthe response of the document is not known\n".to_string(),
         ),
-        Ok(bytes) => {
+        Ok(WrittenPage {
+            bytes,
+            restricted_frames,
+        }) => {
+            for frame in restricted_frames {
+                // SAFETY: Guaranteed by the caller.
+                unsafe { add_restricted_frame(frames, frame.window_number, &frame.navigable, &frame.document) };
+            }
             let losses = LOSSES.take().into_iter();
             let losses: String = losses.map(|(what, count)| format!("lost: {what} ×{count}\n")).collect();
             let report = format!("saved {} bytes in {elapsed:.1} ms\n{losses}", bytes.len());

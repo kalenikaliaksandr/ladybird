@@ -9,6 +9,7 @@ struct Web::HTML::NavigableOfPage {
     bool is_navigating;
     bool active_document_was_requested_by_post;
     Utf16String navigation_api_id;
+    Optional<Web::HTML::DocumentRestrictions> restrictions_of_active_document;
 }
 
 [ExistingCpp]

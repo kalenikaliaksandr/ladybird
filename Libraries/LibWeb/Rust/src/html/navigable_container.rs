@@ -301,11 +301,17 @@ pub(crate) fn is_top_level_document(document: NodeRef) -> bool {
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
 pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    create_new_child_navigable_for(main_thread, element, None);
+    create_new_child_navigable_for(main_thread, element, None, None, |_| {});
 }
 
 /// Creates the child navigable of an iframe element, which is one of a loaded page if `frame` is given.
-fn create_new_child_navigable_for(main_thread: &mut MainThread<'_>, element: NodeRef, frame: Option<FrameOfSavedPage>) {
+fn create_new_child_navigable_for(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    frame: Option<FrameOfSavedPage>,
+    determined_origin: Option<&Origin>,
+    change_first_document: impl FnOnce(NodeRef),
+) {
     // 1. Let parentNavigable be element's node navigable.
     let parent_navigable = node_navigable(element).expect("the element has a node navigable");
 
@@ -315,7 +321,10 @@ fn create_new_child_navigable_for(main_thread: &mut MainThread<'_>, element: Nod
 
     // 3. Let browsingContext and document be the result of creating a new browsing context and document given element's
     //    node document, element, and group.
-    let document = (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
+    let document = (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(
+        element.cell(),
+        determined_origin,
+    );
     // SAFETY: The bindings give a live document.
     let document = unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
     if matches!(frame, Some(FrameOfSavedPage::OfAnotherProcess)) {
@@ -325,6 +334,7 @@ fn create_new_child_navigable_for(main_thread: &mut MainThread<'_>, element: Nod
             Rc::new(Origin::new_opaque(OpaqueOriginKind::Standard)),
         );
     }
+    change_first_document(document);
 
     // 4. Let targetName be null.
     let mut target_name = None;
@@ -394,17 +404,25 @@ pub(crate) fn make_window_of_loaded_frame(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     frame: FrameOfSavedPage,
+    determined_origin: Option<&Origin>,
+    change_first_document: impl FnOnce(NodeRef),
 ) -> NodeRef {
     if matches!(frame, FrameOfSavedPage::Removed) {
         let document =
-            (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
+            (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell(), None);
         // SAFETY: The bindings give a live document.
         let document = unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
         document.document_core().clear_browsing_context();
         return document;
     }
     super::iframe::parse_the_sandbox_attribute(main_thread, element);
-    create_new_child_navigable_for(main_thread, element, Some(frame));
+    create_new_child_navigable_for(
+        main_thread,
+        element,
+        Some(frame),
+        determined_origin,
+        change_first_document,
+    );
     let navigable = content_navigable(element).and_then(NavigableRef::as_local);
     navigable
         .and_then(LocalNavigableRef::active_document)

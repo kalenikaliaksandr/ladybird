@@ -124,6 +124,7 @@ compile_ipc(HTML/BroadcastChannelMessage.ipc HTML/BroadcastChannelMessageCodecs.
 compile_ipc(WebLocks/Messages.ipc WebLocks/MessagesCodecs.h)
 compile_ipc(HTML/CORSSettingAttribute.ipc HTML/CORSSettingAttributeCodecs.h)
 compile_ipc(HTML/CrossProcessId.ipc HTML/CrossProcessIdCodecs.h)
+compile_ipc(HTML/DocumentRestrictions.ipc HTML/DocumentRestrictionsCodecs.h)
 compile_ipc(HTML/FileFilter.ipc HTML/FileFilterCodecs.h)
 compile_ipc(HTML/HistoryOperation.ipc HTML/HistoryOperationCodecs.h)
 compile_ipc(HTML/NavigationParamsDescriptor.ipc HTML/NavigationParamsDescriptorCodecs.h)

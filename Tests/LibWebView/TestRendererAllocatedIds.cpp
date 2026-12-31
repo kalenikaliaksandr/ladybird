@@ -66,7 +66,7 @@ bool report_child_frame(View& view, ChildFrameIds const& ids, Web::HTML::Replica
     initial_history_entry.url = URL::about_blank();
     initial_history_entry.document_state.id = ids.document_state_id;
     initial_history_entry.directive_state_id = ids.directive_state_id;
-    stub_of(view).did_create_child_frame(view.page().id(), traversable.id(), traversable.active_document().id(), ids.frame_id, move(container), {}, move(initial_history_entry), ids.document_id, ids.operation_id);
+    stub_of(view).did_create_child_frame(view.page().id(), traversable.id(), traversable.active_document().id(), ids.frame_id, move(container), {}, move(initial_history_entry), ids.document_id, ids.operation_id, {});
     return client->is_open() && traversable.find(ids.frame_id).has_value();
 }
 

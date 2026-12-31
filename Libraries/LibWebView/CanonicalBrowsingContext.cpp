@@ -133,6 +133,8 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     if (creator) {
         document->set_embedder_policy(creator->embedder_policy());
         document->set_csp_derived_sandboxing_flags(creator->csp_derived_sandboxing_flags());
+        if (embedder.has_value())
+            document->set_policy_container_at_creation(embedder->node_document_policy_container());
 
         auto top_level_document = creator->browsing_context().top_level_browsing_context().active_document();
         if (creator->origin().is_same_origin(top_level_document->origin()))

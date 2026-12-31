@@ -105,6 +105,7 @@
 #include <LibWebCommon/Page/PendingDialog.h>
 #include <LibWebCommon/Page/PointerLockResponse.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
+#include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebCommon/Page/SpellingError.h>
 #include <LibWebCommon/Page/TextEditingCommand.h>
@@ -789,7 +790,7 @@ public:
     virtual void request_set_opener_of_remote_navigable(HTML::RemoteNavigable&, HTML::Navigable const&) { VERIFY_NOT_REACHED(); }
     virtual void navigation_population_failed(HTML::CrossProcessId, Utf16String const&, HTML::ResponseBodyAdopted) { }
     virtual void navigation_stopped([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Utf16String const& navigation_id) { }
-    virtual void page_did_create_child_frame(HTML::CrossProcessId, DOM::Document const&, HTML::CrossProcessId, HTML::ReplicatedContainerState const&, HTML::HostedNavigableState const&, HTML::PendingSessionHistoryEntryDescriptor const&, HTML::CrossProcessId, HTML::CrossProcessId) { }
+    virtual void page_did_create_child_frame(HTML::CrossProcessId, DOM::Document const&, HTML::CrossProcessId, HTML::ReplicatedContainerState const&, HTML::HostedNavigableState const&, HTML::PendingSessionHistoryEntryDescriptor const&, HTML::CrossProcessId, HTML::CrossProcessId, [[maybe_unused]] Optional<u32> window_number_in_saved_page) { }
     virtual void page_did_change_hosted_navigable_state([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::HostedNavigableState const& state) { }
     virtual void page_did_set_opener_browsing_context([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Optional<HTML::CrossProcessId> opener_navigable_id) { }
     virtual void page_did_completely_finish_loading([[maybe_unused]] HTML::CrossProcessId navigable_id, DOM::Document const&) { }
@@ -932,7 +933,7 @@ public:
     virtual void page_did_update_session_history_entry_scroll_restoration_mode([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::SessionHistoryEntryIdentity const& entry_identity, [[maybe_unused]] HTML::ScrollRestorationMode scroll_restoration_mode) { }
     virtual void page_did_set_navigable_target_name([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] Utf16String const& navigable_target_name) { }
     virtual void page_did_change_focused_navigable([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
-    virtual void page_did_take_snapshot() { }
+    virtual void page_did_take_snapshot([[maybe_unused]] Vector<RestrictedFrame> restricted_frames) { }
     virtual void page_did_load_saved_page([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] bool is_loaded, [[maybe_unused]] String report) { }
     virtual void page_did_request_key_event_for_testing([[maybe_unused]] Web::KeyEvent event) { }
     virtual void page_did_request_spelling_menu_action_for_testing([[maybe_unused]] SpellingMenuActionForTesting action, [[maybe_unused]] u32 guess_index) { }

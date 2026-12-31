@@ -1278,12 +1278,15 @@ Messages::WebContentClient::DidRequestNavigationsOfPageResponse WebContentClient
     traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
         auto const& entry = navigable.active_session_history_entry();
         if (entry) {
+            auto const& document = entry->document_state->document;
+            auto is_frame_of_the_process = navigable.parent() && document && document->host() == page;
             navigations.navigables.append({
                 .id = navigable.id(),
                 .active_document_url = entry->url,
                 .is_navigating = navigable.is_navigating(),
                 .active_document_was_requested_by_post = entry->document_state->resource.has<Web::HTML::POSTResource>(),
                 .navigation_api_id = navigable.active_document().host() == page ? entry->navigation_api_id : Utf16String {},
+                .restrictions_of_active_document = is_frame_of_the_process ? Optional<Web::HTML::DocumentRestrictions> { document->restrictions() } : Optional<Web::HTML::DocumentRestrictions> {},
             });
         }
         return IterationDecision::Continue;

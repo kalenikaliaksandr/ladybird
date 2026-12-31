@@ -7,6 +7,7 @@
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
@@ -59,6 +60,33 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
 }
 
 CanonicalDocument::~CanonicalDocument() = default;
+
+Web::HTML::DocumentRestrictions CanonicalDocument::restrictions() const
+{
+    return {
+        .document_id = m_id,
+        .creation_url = m_creation_url,
+        .origin = m_origin,
+        .sandboxing_flags = m_active_sandboxing_flag_set,
+        .permissions_policy = m_permissions_policy,
+        .policy_container = m_policy_container_at_creation,
+    };
+}
+
+bool CanonicalDocument::restrict_as_when_saved(Web::HTML::DocumentRestrictions const& restrictions)
+{
+    // NB: An opaque origin does not come back. The document has a new one.
+    auto has_origin_of_its_kind = m_origin.is_opaque() ? restrictions.origin.is_opaque() : m_origin.is_same_origin(restrictions.origin);
+    if (!has_origin_of_its_kind)
+        return false;
+    m_creation_url = restrictions.creation_url;
+    m_active_sandboxing_flag_set = restrictions.sandboxing_flags;
+    m_permissions_policy = restrictions.permissions_policy;
+    m_policy_container_at_creation = restrictions.policy_container;
+    m_embedder_policy = restrictions.policy_container.embedder_policy;
+    m_csp_derived_sandboxing_flags = Web::HTML::create_a_policy_container_from_serialized_policy_container(restrictions.policy_container)->csp_list.csp_derived_sandboxing_flags();
+    return true;
+}
 
 bool CanonicalDocument::is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature feature) const
 {

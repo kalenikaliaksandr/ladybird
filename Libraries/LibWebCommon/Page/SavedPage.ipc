@@ -18,9 +18,23 @@ struct Web::PageSavingResult {
 }
 
 [ExistingCpp]
+struct Web::RestrictedFrame {
+    u32 window_number;
+    Web::HTML::CrossProcessId navigable_id;
+    Web::HTML::CrossProcessId document_id;
+}
+
+[ExistingCpp]
+struct Web::RestrictedFrameToLoad {
+    u32 window_number;
+    Web::HTML::DocumentRestrictions restrictions;
+}
+
+[ExistingCpp]
 struct Web::SavedPageToLoad {
     IPC::File file;
     Web::SavedPageKey key;
     bool was_visible;
     bool had_system_focus;
+    Vector<Web::RestrictedFrameToLoad> restricted_frames;
 }

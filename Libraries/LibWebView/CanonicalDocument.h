@@ -20,6 +20,7 @@
 #include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/DocumentRestrictions.h>
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
@@ -96,6 +97,13 @@ public:
     Web::PermissionsPolicy::PermissionsPolicy const& permissions_policy() const { return m_permissions_policy; }
     void set_permissions_policy(Web::PermissionsPolicy::PermissionsPolicy permissions_policy) { m_permissions_policy = move(permissions_policy); }
     bool is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
+
+    // The policy container that the document was created with. Its process may have added policies of meta elements since.
+    void set_policy_container_at_creation(Web::HTML::SerializedPolicyContainer policy_container) { m_policy_container_at_creation = move(policy_container); }
+
+    // What a frame of a saved page needs to come back with the rights that it had.
+    Web::HTML::DocumentRestrictions restrictions() const;
+    [[nodiscard]] bool restrict_as_when_saved(Web::HTML::DocumentRestrictions const&);
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     Vector<URL::Origin> const& internal_ancestor_origin_objects_list() const { return m_internal_ancestor_origin_objects_list; }
@@ -232,6 +240,7 @@ private:
     Web::HTML::OpenerPolicy m_opener_policy;
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
+    Web::HTML::SerializedPolicyContainer m_policy_container_at_creation;
     Vector<URL::Origin> m_internal_ancestor_origin_objects_list;
     Optional<Utf16String> m_navigation_id;
     bool m_completely_loaded { false };

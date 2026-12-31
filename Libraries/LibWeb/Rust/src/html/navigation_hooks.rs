@@ -9,6 +9,7 @@
 use core::ptr::NonNull;
 
 use liburl_rust::Url;
+use liburl_rust::origin::Origin;
 
 use super::navigable::LocalNavigableRef;
 use crate::bindings_hooks::bindings_hooks;
@@ -17,8 +18,10 @@ use crate::stage::MainThread;
 
 pub struct NavigationHooks {
     /// Creates a new browsing context and document given the node document of the embedder, the embedder and the group
-    /// of its top-level browsing context. Returns the document, which keeps the browsing context.
-    pub create_a_new_browsing_context_and_document: fn(embedder: &NodeCell) -> NonNull<NodeCell>,
+    /// of its top-level browsing context. The origin is determined here unless the browser process has it already. Returns
+    /// the document, which keeps the browsing context.
+    pub create_a_new_browsing_context_and_document:
+        fn(embedder: &NodeCell, determined_origin: Option<&Origin>) -> NonNull<NodeCell>,
     /// Can run script.
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
     pub inform_the_navigation_api_about_aborting_navigation: fn(LocalNavigableRef),

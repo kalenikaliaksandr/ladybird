@@ -3617,7 +3617,7 @@ void ConnectionFromClient::save_page(Web::PageId page_id, IPC::File file, Web::S
         reply({ .report = "refused\nthe page is gone\n"_string });
         return;
     }
-    Web::save_page(*document, move(file), key, move(build), after_saving, limit, [reply = move(reply)](Web::PageSavingResult result) mutable {
+    Web::save_page(*document, move(file), key, move(build), after_saving, limit, [reply = move(reply)](Web::PageSavingResult result, auto) mutable {
         reply(move(result));
     });
 }
@@ -3643,7 +3643,7 @@ void ConnectionFromClient::try_to_save_frame(Web::PageId page_id, Web::HTML::Cro
         reply({ .report = "refused\nthe frame is gone\n"_string });
         return;
     }
-    Web::save_page(*document, move(file), key, {}, Web::AfterSavingPage::GoOn, limit, [reply = move(reply)](Web::PageSavingResult result) mutable {
+    Web::save_page(*document, move(file), key, {}, Web::AfterSavingPage::GoOn, limit, [reply = move(reply)](Web::PageSavingResult result, auto) mutable {
         reply(move(result));
     });
 }

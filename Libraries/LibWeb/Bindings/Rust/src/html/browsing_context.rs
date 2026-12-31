@@ -528,24 +528,33 @@ unsafe extern "C" fn web_html_create_a_new_browsing_context_and_document(
 
 /// Creates a new browsing context and document given the node document of `embedder`, `embedder` and the group of its
 /// top-level browsing context.
-pub(crate) fn create_the_browsing_context_and_document_of_a_container(embedder: &NodeCell) -> NonNull<NodeCell> {
+pub(crate) fn create_the_browsing_context_and_document_of_a_container(
+    embedder: &NodeCell,
+    determined_origin: Option<&Origin>,
+) -> NonNull<NodeCell> {
     let vm = Vm::of_this_thread();
     let creator = document_of(vm, embedder);
-    // SAFETY: The initialization has no pointers.
-    let document = unsafe {
-        create_a_new_browsing_context_and_document(
-            vm,
-            &creator.page(),
-            Some(&creator),
-            Some(embedder),
-            None,
-            NewBrowsingContextInitializationAbi {
-                origin: None,
-                document_id: None,
-                environment_id: core::ptr::null(),
-                popup_sandboxing_flags: SandboxingFlagSet::default(),
-            },
-        )
+    let create = |origin: Option<&FfiOrigin>| {
+        // SAFETY: The origin is lent for the call, and the initialization has no other pointers.
+        let document = unsafe {
+            create_a_new_browsing_context_and_document(
+                vm,
+                &creator.page(),
+                Some(&creator),
+                Some(embedder),
+                None,
+                NewBrowsingContextInitializationAbi {
+                    origin,
+                    document_id: None,
+                    environment_id: core::ptr::null(),
+                    popup_sandboxing_flags: SandboxingFlagSet::default(),
+                },
+            )
+        };
+        NonNull::from(document.cell())
     };
-    NonNull::from(document.cell())
+    match determined_origin {
+        Some(origin) => FfiOrigin::with_origin(origin, |origin| create(Some(origin))),
+        None => create(None),
+    }
 }

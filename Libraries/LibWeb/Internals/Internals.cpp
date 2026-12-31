@@ -30,6 +30,8 @@
 #include <LibGfx/Cursor.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
+#include <LibIPC/Encoder.h>
+#include <LibIPC/Message.h>
 #include <LibMediaCodecs/Limits.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
@@ -1298,7 +1300,7 @@ enum class PlaceOfRemoteWindow : u8 {
 };
 PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow const&);
 HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document&, u8 const* origin, size_t origin_length);
-bool web_page_snapshot_ask_for_navigations(DOM::Document&, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id));
+bool web_page_snapshot_ask_for_navigations(DOM::Document&, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id), void (*on_restrictions)(void* context, HTML::CrossProcessId const& navigable, HTML::DocumentRestrictions const&));
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
 void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* context, GC::Cell const&), void (*callback)(void* context, GC::Cell const&, u8 const* way, size_t length));
 void web_page_snapshot_update_layout(DOM::Document&);
@@ -2121,8 +2123,27 @@ void web_internals_gc_async(bool move_cells, WebIDL::Promise& promise)
     collect_garbage_from_the_outermost_event_loop_turn(move_cells ? MoveCells::Yes : MoveCells::No, GC::make_root(promise));
 }
 
-// Writes the page to `path`, with its key and the response of its document beside it, and what became of it in a file that
-// is there at once.
+// What the browser process keeps of the frames with a page that it saves.
+static ErrorOr<ByteBuffer> encode_restrictions_of_frames(DOM::Document& document, ReadonlySpan<RestrictedFrame> frames)
+{
+    auto answer = document.page().client().page_did_request_navigations_of_page(AK::Duration::from_seconds(2));
+    if (!answer.has_value())
+        return Error::from_string_literal("the browser process does not say what the frames are allowed to do");
+    Vector<RestrictedFrameToLoad> frames_to_load;
+    for (auto const& frame : frames) {
+        auto navigable = answer->navigations.navigables.first_matching([&](auto const& navigable) { return navigable.id == frame.navigable_id; });
+        if (!navigable.has_value() || !navigable->restrictions_of_active_document.has_value() || navigable->restrictions_of_active_document->document_id != frame.document_id)
+            return Error::from_string_literal("a frame has another document by now");
+        frames_to_load.append({ .window_number = frame.window_number, .restrictions = navigable->restrictions_of_active_document.release_value() });
+    }
+    IPC::MessageBuffer buffer;
+    IPC::Encoder encoder { buffer };
+    TRY(encoder.encode(frames_to_load));
+    return ByteBuffer::copy(buffer.data().span());
+}
+
+// Writes the page to `path`, with its key, the response of its document and the restrictions of its frames beside it, and
+// what became of it in a file that is there at once.
 void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, double limit)
 {
     auto& document = window.associated_document();
@@ -2132,11 +2153,18 @@ void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, doubl
         return file->write_until_depleted(contents);
     };
     auto key = get_random<SavedPageKey>();
-    auto write_what_belongs_to_it = [path_of_page, write_file, key](DOM::Document& document) -> ErrorOr<void> {
+    auto write_what_belongs_to_it = [path_of_page, write_file, key](DOM::Document& document, ReadonlySpan<RestrictedFrame> restricted_frames) -> ErrorOr<void> {
         auto response = response_of_document_for_snapshots(document);
         TRY(write_file(ByteString::formatted("{}.key", path_of_page), key.span()));
         TRY(write_file(ByteString::formatted("{}.address", path_of_page), document.url().serialize().bytes()));
         TRY(write_file(ByteString::formatted("{}.response", path_of_page), response.bytes()));
+        auto path_of_restricted_frames = ByteString::formatted("{}.frames", path_of_page);
+        if (restricted_frames.is_empty()) {
+            (void)Core::System::unlink(path_of_restricted_frames);
+        } else {
+            auto restrictions = TRY(encode_restrictions_of_frames(document, restricted_frames));
+            TRY(write_file(path_of_restricted_frames, restrictions));
+        }
         if (Core::Environment::has("LADYBIRD_LIST_KINDS"sv)) {
             auto file = IPC::File::adopt_file(TRY(Core::File::open(path_of_page, Core::File::OpenMode::Read)));
             auto kinds = kinds_of_saved_page(move(file), key);
@@ -2144,10 +2172,10 @@ void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, doubl
         }
         return {};
     };
-    auto finish = [path_of_page, write_file, write_what_belongs_to_it, document = GC::make_root(document)](PageSavingResult result) {
+    auto finish = [path_of_page, write_file, write_what_belongs_to_it, document = GC::make_root(document)](PageSavingResult result, ReadonlySpan<RestrictedFrame> restricted_frames) {
         if (!result.is_saved)
             (void)Core::System::unlink(path_of_page);
-        else if (auto written = write_what_belongs_to_it(*document); written.is_error())
+        else if (auto written = write_what_belongs_to_it(*document, restricted_frames); written.is_error())
             result.report = MUST(String::formatted("not written: {}\n", written.error()));
         auto partial_path = ByteString::formatted("{}.partial", path_of_page);
         if (write_file(partial_path, result.report.bytes()).is_error() || Core::System::rename(partial_path, ByteString::formatted("{}.result", path_of_page)).is_error())
@@ -2155,7 +2183,7 @@ void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, doubl
     };
     auto file = Core::File::open(path_of_page, Core::File::OpenMode::ReadWrite | Core::File::OpenMode::Truncate);
     if (file.is_error())
-        return finish({ .report = MUST(String::formatted("not written: {}\n", file.error())) });
+        return finish({ .report = MUST(String::formatted("not written: {}\n", file.error())) }, {});
     SavedPageBuild build { .release = "test"_string, .commit = "test"_string };
     save_page(document, IPC::File::adopt_file(file.release_value()), key, move(build), AfterSavingPage::GoOn, AK::Duration::from_milliseconds(static_cast<i64>(limit)), move(finish));
 }
@@ -2236,7 +2264,7 @@ PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow 
 }
 
 // Asks the browser process, which hears of the navigations of all frames. Returns false if it does not answer in time.
-bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id))
+bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id), void (*on_restrictions)(void* context, HTML::CrossProcessId const& navigable, HTML::DocumentRestrictions const&))
 {
     // NB: Both processes would wait for ever if the browser process ever asked this one synchronously at the same time.
     constexpr auto limit = AK::Duration::from_seconds(2);
@@ -2250,6 +2278,12 @@ bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_a
         auto remote_navigable = HTML::remote_navigable_with_id(document.page(), navigable.id);
         auto is_new_here = remote_navigable && remote_navigable->active_document_url() != navigable.active_document_url;
         callback(context, navigable.id, navigable.is_navigating || is_new_here, navigable.active_document_was_requested_by_post, navigable.navigation_api_id);
+
+        auto const& restrictions = navigable.restrictions_of_active_document;
+        auto local_navigable = restrictions.has_value() ? HTML::local_navigable_with_id(navigable.id) : nullptr;
+        auto active_document = local_navigable ? local_navigable->active_document() : nullptr;
+        if (active_document && active_document->id() == restrictions->document_id)
+            on_restrictions(context, navigable.id, *restrictions);
     }
     return true;
 }

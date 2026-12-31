@@ -775,6 +775,13 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
     document->set_embedder_policy(navigation_params.policy_container->embedder_policy);
     document->set_csp_derived_sandboxing_flags(navigation_params.policy_container->csp_list.csp_derived_sandboxing_flags());
     document->set_permissions_policy(initialization.permissions_policy);
+    auto policy_container = navigation_params.policy_container->clone();
+    if (m_container.has_value()) {
+        // NB: The document's process has it inherit this as well.
+        auto policy_container_around_it = m_container->node_document_policy_container();
+        policy_container->inherit_insecure_requests_policy(policy_container_around_it.insecure_requests_policy, policy_container_around_it.upgrade_insecure_navigations_set);
+    }
+    document->set_policy_container_at_creation(policy_container->serialize());
     if (navigation_params.request || navigation_params.saved_page)
         document->set_response(navigation_params.response->status(), header_list);
     if (navigation_params.saved_page)

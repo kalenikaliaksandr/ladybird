@@ -4,11 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashTable.h>
+#include <AK/MemoryStream.h>
+#include <AK/Queue.h>
 #include <AK/QuickSort.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
 #include <LibCore/Timer.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibIPC/Attachment.h>
+#include <LibIPC/Decoder.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebView/Application.h>
@@ -352,7 +357,7 @@ static Vector<SavedPage::EntryOfFrame> entries_of_frames_in(WebContentPage const
 }
 
 // NB: The page stands still at this moment, and all that it did before has arrived.
-void PageKeeper::did_take_snapshot(WebContentPage const& page)
+void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web::RestrictedFrame> restricted_frames)
 {
     if (!m_saving.has_value() || &page != &m_view.page())
         return;
@@ -360,6 +365,12 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page)
     // NB: The page ran on since it was asked for its file. A copy of it goes on again, so the end is too late to ask.
     m_saving->refusals_at_snapshot = refusals();
     auto& saved_page = *m_saving->page;
+    if (auto frames = with_restrictions(page, restricted_frames); frames.has_value())
+        saved_page.restricted_frames = frames.release_value();
+    else
+        m_saving->is_outdated = true;
+    if (!saved_page.restricted_frames.is_empty())
+        saved_page.may_outlive_the_run = false;
     saved_page.shared_data = shared_data_of(saved_page.storage_key);
     m_view.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
         saved_page.had_session_cookies |= m_view.session().cookie_jar->has_session_cookies_of_site(navigable.active_document().creation_url());
@@ -367,6 +378,26 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page)
     });
     auto session_storage = m_view.traversable().session_storage().get_all_items(Web::StorageAPI::StorageEndpointType::SessionStorage, saved_page.storage_key);
     saved_page.session_storage = session_storage.is_error() ? Vector<StorageItem> {} : session_storage.release_value();
+}
+
+// None if the renderer has another document in one of the frames than the Hub, or names a window or a frame twice.
+Optional<Vector<Web::RestrictedFrameToLoad>> PageKeeper::with_restrictions(WebContentPage const& page, ReadonlySpan<Web::RestrictedFrame> frames) const
+{
+    HashTable<u32> window_numbers;
+    HashTable<Web::HTML::CrossProcessId> navigables;
+    Vector<Web::RestrictedFrameToLoad> frames_to_load;
+    for (auto const& frame : frames) {
+        if (window_numbers.set(frame.window_number) != HashSetResult::InsertedNewEntry || navigables.set(frame.navigable_id) != HashSetResult::InsertedNewEntry)
+            return {};
+        auto navigable = m_view.traversable().find(frame.navigable_id);
+        if (!navigable.has_value() || !navigable->parent())
+            return {};
+        auto const& document = navigable->active_document();
+        if (document.id() != frame.document_id || document.host() != &page)
+            return {};
+        frames_to_load.append({ .window_number = frame.window_number, .restrictions = document.restrictions() });
+    }
+    return frames_to_load;
 }
 
 void PageKeeper::did_receive_file(ErrorOr<u64> size)
@@ -611,11 +642,24 @@ static ErrorOr<PageKeeper::PageToReturnTo> open_page_for_testing(ByteString cons
             return Error::from_string_literal("The response of the page is damaged");
         page->response_headers.append({ line.substring_view(0, *colon), line.substring_view(*colon + 1) });
     }
+    if (auto restricted_frames = read_file("frames"sv); !restricted_frames.is_error()) {
+        FixedMemoryStream stream { restricted_frames.value().bytes() };
+        Queue<IPC::Attachment> attachments;
+        IPC::Decoder decoder { stream, attachments };
+        page->restricted_frames = TRY(decoder.decode<Vector<Web::RestrictedFrameToLoad>>());
+    }
     auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
     auto page_key = page->key;
+    auto restricted_frames = page->restricted_frames;
     return PageKeeper::PageToReturnTo {
         .page = move(page),
-        .to_load = { .file = IPC::File::adopt_file(move(file)), .key = page_key, .was_visible = true, .had_system_focus = true },
+        .to_load = {
+            .file = IPC::File::adopt_file(move(file)),
+            .key = page_key,
+            .was_visible = true,
+            .had_system_focus = true,
+            .restricted_frames = move(restricted_frames),
+        },
     };
 }
 
@@ -628,6 +672,7 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
         if (!page.is_error()) {
             m_is_returning = true;
             m_return_is_outdated = false;
+            m_restricted_frames_to_return = page.value().page->restricted_frames;
             return page.release_value();
         }
         warnln("Unable to load the page {}: {}", *path, page.error());
@@ -655,6 +700,7 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
                 .key = m_saved_page->key,
                 .was_visible = m_saved_page->was_visible,
                 .had_system_focus = m_saved_page->had_system_focus,
+                .restricted_frames = m_saved_page->restricted_frames,
             },
         };
     }();
@@ -664,11 +710,22 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
     }
     m_is_returning = true;
     m_return_is_outdated = false;
+    m_restricted_frames_to_return = m_saved_page->restricted_frames;
     store().did_start_to_return(*m_saved_page);
     // NB: The tab has what the page kept in it already, unless it is one of an earlier run.
     for (auto const& item : m_saved_page->session_storage)
         (void)m_view.traversable().session_storage().set_item(Web::StorageAPI::StorageEndpointType::SessionStorage, m_saved_page->storage_key, item.key, item.value);
     return page.release_value();
+}
+
+Optional<Web::HTML::DocumentRestrictions> PageKeeper::take_restrictions_of_frame(u32 window_number)
+{
+    if (!shows_returning_page())
+        return {};
+    auto index = m_restricted_frames_to_return.find_first_index_if([&](auto const& frame) { return frame.window_number == window_number; });
+    if (!index.has_value())
+        return {};
+    return m_restricted_frames_to_return.take(*index).restrictions;
 }
 
 bool PageKeeper::shows_returning_page() const
@@ -738,6 +795,7 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
 void PageKeeper::stop_returning()
 {
     m_is_returning = false;
+    m_restricted_frames_to_return.clear();
     m_return_timer = nullptr;
 }
 

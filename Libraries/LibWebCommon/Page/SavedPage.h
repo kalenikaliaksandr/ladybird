@@ -9,8 +9,11 @@
 #include <AK/Array.h>
 #include <AK/String.h>
 #include <AK/Types.h>
+#include <AK/Vector.h>
 #include <LibIPC/File.h>
 #include <LibIPC/Forward.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/DocumentRestrictions.h>
 
 namespace Web {
 
@@ -41,6 +44,18 @@ struct PageSavingResult {
     double pause_in_milliseconds { 0 };
 };
 
+// A frame that would come back with other rights if only its attributes gave it any, by the number of its window in the file.
+struct RestrictedFrame {
+    u32 window_number { 0 };
+    HTML::CrossProcessId navigable_id;
+    HTML::CrossProcessId document_id;
+};
+
+struct RestrictedFrameToLoad {
+    u32 window_number { 0 };
+    HTML::DocumentRestrictions restrictions;
+};
+
 // The file that a navigation takes its document from.
 struct SavedPageToLoad {
     IPC::File file;
@@ -48,6 +63,7 @@ struct SavedPageToLoad {
     // What the documents of the page had last heard about the tab.
     bool was_visible { false };
     bool had_system_focus { false };
+    Vector<RestrictedFrameToLoad> restricted_frames {};
 };
 
 }

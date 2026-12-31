@@ -1,0 +1,13 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+#include <LibWebCommon/HTML/DocumentRestrictions.h>
+
+[ExistingCpp]
+struct Web::HTML::DocumentRestrictions {
+    Web::HTML::CrossProcessId document_id;
+    URL::URL creation_url;
+    URL::Origin origin;
+    Web::HTML::SandboxingFlagSet sandboxing_flags;
+    Web::PermissionsPolicy::PermissionsPolicy permissions_policy;
+    Web::HTML::SerializedPolicyContainer policy_container;
+}

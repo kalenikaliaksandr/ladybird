@@ -511,9 +511,9 @@ void PageClient::page_did_report_order_of_child_navigables(Web::HTML::CrossProce
     client().async_did_report_order_of_child_navigables(m_id, navigable_id, Vector<Web::HTML::CrossProcessId> { child_navigable_ids });
 }
 
-void PageClient::page_did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::DOM::Document const& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState const& container, Web::HTML::HostedNavigableState const& hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor const& initial_history_entry, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id)
+void PageClient::page_did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::DOM::Document const& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState const& container, Web::HTML::HostedNavigableState const& hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor const& initial_history_entry, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id, Optional<u32> window_number_in_saved_page)
 {
-    client().async_did_create_child_frame(m_id, parent_frame_id, container_document.id(), frame_id, container, hosted_state, initial_history_entry, document_id, operation_id);
+    client().async_did_create_child_frame(m_id, parent_frame_id, container_document.id(), frame_id, container, hosted_state, initial_history_entry, document_id, operation_id, window_number_in_saved_page);
 }
 
 void PageClient::page_did_update_frame_stats_displayed(Web::HTML::CrossProcessId frame_id, bool displayed)
@@ -2280,9 +2280,9 @@ void PageClient::page_did_set_navigable_target_name(Web::HTML::CrossProcessId na
     client().async_did_set_navigable_target_name(m_id, navigable_id, document_id, navigable_target_name);
 }
 
-void PageClient::page_did_take_snapshot()
+void PageClient::page_did_take_snapshot(Vector<Web::RestrictedFrame> restricted_frames)
 {
-    client().async_did_take_page_snapshot(m_id);
+    client().async_did_take_page_snapshot(m_id, move(restricted_frames));
 }
 
 void PageClient::page_did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, String report)

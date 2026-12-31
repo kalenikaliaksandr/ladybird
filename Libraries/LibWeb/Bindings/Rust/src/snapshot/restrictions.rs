@@ -8,16 +8,27 @@
 //!
 //! A loaded page has to be as restricted as it was. The file says how that is, and after loading every document is
 //! compared with it, whichever way it got its restrictions.
+//!
+//! The file never gives a frame any right. A frame that had just those that loading gives it by its attributes gets them that
+//! way. Any other frame gets them from the browser process, which kept what it created the document of the frame with.
+//! Whatever the document got since then has no such record, so a frame that has any of that is refused.
 
 use core::ffi::c_void;
 
 use ak::{Span, Utf16String};
+use libjs_rust::api::Vm;
+use liburl_rust::FfiOrigin;
+use liburl_rust::origin::Origin;
+use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node_ref::NodeRef;
+use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::groups::{Group, NOTHING};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
 use super::{response_of, to_utf8};
+use crate::bindings::environment_settings_object::on_origin;
+use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 
 pub(super) const GROUP: Group = Group {
@@ -43,8 +54,11 @@ pub(super) const GROUP: Group = Group {
     ..NOTHING
 };
 
+/// The name of the first of all restrictions.
+pub(super) const SANDBOXING_FLAGS: &str = "sandboxing flags";
+
 #[derive(Snapshot)]
-struct Restriction {
+pub(super) struct Restriction {
     #[snapshot("name")]
     name: Utf16String,
     #[snapshot("values")]
@@ -98,6 +112,35 @@ pub(super) fn what_a_new_frame_has_otherwise(
     first_difference(&of_new_frame, &restrictions_of(document))
 }
 
+/// What a document has otherwise than the browser process created it with.
+pub(super) fn what_is_not_as_created(document: &CppDocument, in_the_browser_process: &[Restriction]) -> Option<String> {
+    first_difference(in_the_browser_process, &restrictions_of(document))
+}
+
+/// The origin that the browser process has for the window with that number in the file. None if that is an opaque one.
+pub(super) fn origin_of_restricted_frame(window_number: u32) -> Option<Origin> {
+    let mut origin: Option<Origin> = None;
+    // SAFETY: on_origin takes the origin, which is lent for the call.
+    unsafe {
+        web_page_snapshot_origin_of_restricted_frame(window_number, (&raw mut origin).cast(), on_origin);
+    }
+    origin
+}
+
+/// Gives the first document of a frame what the browser process has for the window with that number in the file. False if it
+/// has nothing for it, or if the document has another origin.
+pub(super) fn restrict_document_of_frame(vm: &Vm, document: &CppDocument, window_number: u32) -> bool {
+    let mut sandboxing_flags = SandboxingFlagSet::default();
+    // SAFETY: The document is live.
+    let is_restricted = unsafe {
+        web_page_snapshot_restrict_document_of_frame(document.as_ptr(), window_number, &mut sandboxing_flags)
+    };
+    if is_restricted {
+        dom_bindings::set_document_active_sandboxing_flag_set(on_main_thread(vm), document.cell(), sandboxing_flags);
+    }
+    is_restricted
+}
+
 #[repr(C)]
 struct LentHeader<'a> {
     name: Span<'a, u8>,
@@ -112,7 +155,28 @@ struct LentRestriction<'a> {
 
 type OnRestriction = unsafe extern "C" fn(*mut c_void, LentRestriction<'_>);
 
+/// HTML::DocumentRestrictions.
+#[repr(C)]
+pub(super) struct OpaqueRestrictions {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
+    fn web_page_snapshot_origin_of_restricted_frame(
+        window_number: u32,
+        origin: *mut c_void,
+        on_origin: unsafe extern "C" fn(*mut c_void, *const FfiOrigin),
+    );
+    fn web_page_snapshot_restrict_document_of_frame(
+        document: *mut c_void,
+        window_number: u32,
+        sandboxing_flags: &mut SandboxingFlagSet,
+    ) -> bool;
+    fn web_page_snapshot_restrictions_in_the_browser_process(
+        restrictions: &OpaqueRestrictions,
+        context: *mut c_void,
+        on_restriction: OnRestriction,
+    );
     fn web_page_snapshot_restrictions(document: *mut c_void, context: *mut c_void, on_restriction: OnRestriction);
     fn web_page_snapshot_restrictions_of_new_frame(
         document_of_frame: *mut c_void,
@@ -134,6 +198,15 @@ unsafe extern "C" fn append(restrictions: *mut c_void, restriction: LentRestrict
         name: to_string(restriction.name),
         values: restriction.values.as_slice().iter().copied().map(to_string).collect(),
     });
+}
+
+pub(super) fn restrictions_in_the_browser_process(of_document: &OpaqueRestrictions) -> Vec<Restriction> {
+    let mut restrictions = Vec::new();
+    // SAFETY: The list is lent for the call.
+    unsafe {
+        web_page_snapshot_restrictions_in_the_browser_process(of_document, (&raw mut restrictions).cast(), append);
+    };
+    restrictions
 }
 
 fn restrictions_of(document: &CppDocument) -> Vec<Restriction> {

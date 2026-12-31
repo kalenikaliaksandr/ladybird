@@ -74,6 +74,7 @@ use libsnapshot_rust::container;
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, FrameOfSavedPage, SavedHistoryEntry};
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::CppEventTarget;
@@ -119,6 +120,8 @@ struct PageWindow {
     new_realm: Gc<Realm>,
     /// None for the realm of a worker, which is a file of its own.
     document: Option<CppDocument>,
+    /// Whether loading asks the browser process what the frame was allowed to do.
+    is_restricted_by_the_browser_process: bool,
 }
 
 /// What this module keeps while a page is written.
@@ -345,20 +348,25 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
         return None;
     };
     let document = window.associated_document();
+    let mut is_restricted_by_the_browser_process = false;
     if let Some(frame) = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell()) {
         // NB: The window that a frame is in is made before that of the frame.
         writer.number_of_realm(realm_of_document(frame.document()))?;
-        if let Some(why) = what_keeps_frame_from_a_snapshot(writer, &document, frame) {
-            writer.refuse(why);
-            return None;
+        match has_to_be_restricted_by_the_browser_process(writer, &document, frame) {
+            Ok(has_to_be) => is_restricted_by_the_browser_process = has_to_be,
+            Err(why) => {
+                writer.refuse(why);
+                return None;
+            }
         }
     } else if document.browsing_context().is_some() {
         writer.refuse("a window that no frame of the page has, and that is not closed");
         return None;
     } else if let Some(document_of_page) = page_writer(writer).windows[0].document.clone()
-        && let Some(why) = what_a_new_frame_has_otherwise(writer, &document, None, &document_of_page)
+        && let Some(name) = what_a_new_frame_has_otherwise(writer, &document, None, &document_of_page)
     {
-        writer.refuse(why);
+        // NB: The browser process has nothing of a frame that is gone.
+        writer.refuse(would_not_be_given_back(&name));
         return None;
     }
     let new_realm = make_realm_to_compare_with(writer.vm(), realm);
@@ -366,18 +374,52 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
         realm,
         new_realm,
         document: Some(document),
+        is_restricted_by_the_browser_process,
     });
     Some(new_realm)
 }
 
-fn what_keeps_frame_from_a_snapshot(writer: &mut Writer<'_>, document: &CppDocument, frame: NodeRef) -> Option<String> {
+/// Whether loading has to ask the browser process what the frame is allowed to do, as its attributes do not say all of it.
+/// An error is why not even that gives the frame back as it was.
+fn has_to_be_restricted_by_the_browser_process(
+    writer: &mut Writer<'_>,
+    document: &CppDocument,
+    frame: NodeRef,
+) -> Result<bool, String> {
     let document_around_it = as_document(frame.document());
     if !document.origin().is_same_origin(&document_around_it.origin())
         && !is_first_document_of_sandboxed_frame(writer.vm(), document)
     {
-        return Some("a frame of another origin".to_string());
+        return Err("a frame of another origin".to_string());
     }
-    what_a_new_frame_has_otherwise(writer, document, Some(frame), &document_around_it)
+    let difference = what_a_new_frame_has_otherwise(writer, document, Some(frame), &document_around_it);
+    let page = page_writer(writer);
+    let frame_takes_after_one_that_is_restricted = page.windows.iter().any(|window| {
+        window.is_restricted_by_the_browser_process
+            && window
+                .document
+                .as_ref()
+                .is_some_and(|document| core::ptr::eq(document.cell(), document_around_it.cell()))
+    });
+    if difference.is_none() && !frame_takes_after_one_that_is_restricted {
+        return Ok(false);
+    }
+    // NB: Only the sandbox gives a document an opaque origin.
+    if document.origin().is_opaque()
+        && let Some(name) = difference.filter(|name| name == restrictions::SANDBOXING_FLAGS)
+    {
+        return Err(would_not_be_given_back(&name));
+    }
+    let navigable = document.navigable().map(|navigable| navigable.id());
+    let Some(in_the_browser_process) = navigable.and_then(|id| page.navigations.restrictions_of(id)) else {
+        return Err("a frame of which the browser process has another document".to_string());
+    };
+    restrictions::what_is_not_as_created(document, in_the_browser_process)
+        .map_or(Ok(true), |name| Err(would_not_be_given_back(&name)))
+}
+
+fn would_not_be_given_back(name: &str) -> String {
+    format!("a frame whose {name} loading would not give back")
 }
 
 /// Nothing can have changed this document: it runs no script of its own, and no other document reaches into it.
@@ -395,8 +437,7 @@ fn what_a_new_frame_has_otherwise(
     document_around_it: &CppDocument,
 ) -> Option<String> {
     let document_of_page = page_writer(writer).windows[0].document.as_ref()?;
-    let name = restrictions::what_a_new_frame_has_otherwise(document, frame, document_around_it, document_of_page)?;
-    Some(format!("a frame whose {name} loading would not give back"))
+    restrictions::what_a_new_frame_has_otherwise(document, frame, document_around_it, document_of_page)
 }
 
 /// Refers to what is alive in a window although no script leads to it.
@@ -434,6 +475,9 @@ struct WindowOfFrame {
     parent: u32,
     #[snapshot("the frame is gone")]
     is_gone: bool,
+    /// The browser process has the rest under the number of the realm, and nothing here says what it is.
+    #[snapshot("restricted by the browser process")]
+    is_restricted_by_the_browser_process: bool,
     /// Of the element that shows it: they restrict the document from the start.
     #[snapshot("attributes")]
     attributes: Vec<nodes::AttributeHead>,
@@ -475,9 +519,14 @@ fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
     let frame = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell());
     let parent = frame.and_then(|frame| writer.number_of_realm(realm_of_document(frame.document())));
     let attributes = frame.map(|frame| dom_snapshot::attributes_of_frame(on_main_thread(writer.vm()), frame.cell()));
+    let is_restricted_by_the_browser_process = page_writer(writer)
+        .windows
+        .iter()
+        .any(|window| window.realm == realm && window.is_restricted_by_the_browser_process);
     let window = WindowOfFrame {
         parent: parent.unwrap_or(0),
         is_gone: frame.is_none(),
+        is_restricted_by_the_browser_process,
         attributes: attributes
             .into_iter()
             .flatten()
@@ -492,6 +541,7 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
     let WindowOfFrame {
         parent,
         is_gone,
+        is_restricted_by_the_browser_process,
         attributes,
         history_entry,
     } = WindowOfFrame::read(loader, wire)?;
@@ -510,8 +560,30 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
         false => FrameOfSavedPage::OfThisProcess(history_entry),
     };
     let attributes = attributes.into_iter().map(dom_snapshot::SavedAttribute::from).collect();
-    let (frame, document) =
-        dom_snapshot::make_frame(on_main_thread(loader.vm()), parent.cell(), attributes, kind_of_frame);
+    let window_number = page_loader(loader).windows.len() as u32;
+    let determined_origin = is_restricted_by_the_browser_process
+        .then(|| restrictions::origin_of_restricted_frame(window_number))
+        .flatten();
+    let mut has_its_restrictions = !is_restricted_by_the_browser_process;
+    let restrict = |document| {
+        if is_restricted_by_the_browser_process {
+            has_its_restrictions =
+                restrictions::restrict_document_of_frame(loader.vm(), &as_document(document), window_number);
+        }
+    };
+    let (frame, document) = dom_snapshot::make_frame(
+        on_main_thread(loader.vm()),
+        parent.cell(),
+        attributes,
+        kind_of_frame,
+        determined_origin.as_ref(),
+        restrict,
+    );
+    if !has_its_restrictions {
+        return Err(Refusal::damaged(
+            "the browser process does not know what a frame was allowed to do",
+        ));
+    }
     let realm = realm_of_document(document);
     page_loader(loader).windows.push(LoadedWindow {
         realm,
@@ -749,7 +821,7 @@ fn name_of_cell(cell: Gc<CellHeader>) -> String {
 }
 
 /// Writes the page of a window's document. No script may be running.
-pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> {
+pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<WrittenPage, Vec<Refusal>> {
     snapshot::set_embedder(&EMBEDDER);
     let settings_object = document.relevant_settings_object();
     let realm = settings_object.realm();
@@ -764,6 +836,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
     if let Some(what) = snapshot::what_keeps_agent_from_a_snapshot(vm) {
         return Err(vec![what]);
     }
+    let frames = RefCell::new(Vec::new());
     let write = |new_realm: Gc<Realm>, navigations: Navigations| {
         snapshot::write_realm_with(
             vm,
@@ -775,6 +848,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
                     realm,
                     new_realm,
                     document: Some(document.clone()),
+                    is_restricted_by_the_browser_process: false,
                 };
                 let state = PageWriter::new(defer_gc, window, navigations);
                 writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);
@@ -787,17 +861,51 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
             |writer| {
                 workers::check_page(writer);
                 leftovers::refuse_what_nobody_decided_about(writer);
+                frames.replace(restricted_frames(writer));
                 forget_realms_to_compare_with(writer);
             },
         )
     };
-    workers::while_workers_rest(vm, realm, || {
+    let bytes = workers::while_workers_rest(vm, realm, || {
         // NB: The question leaves an event in the queue, so it waits until nobody looks for events of workers any more.
         let navigations = Navigations::of_page(document).map_err(|reason| vec![Refusal::new(reason)])?;
         let new_realm = make_realm_to_compare_with(vm, realm);
         // NB: Getters of the new realm say what is found by which way.
         with_temporary_execution_context(new_realm, || write(new_realm, navigations))
+    })?;
+    Ok(WrittenPage {
+        bytes,
+        restricted_frames: frames.take(),
     })
+}
+
+/// A page that was written, and what the browser process has to keep with it.
+pub(crate) struct WrittenPage {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) restricted_frames: Vec<RestrictedFrame>,
+}
+
+/// A frame that is restricted by the browser process, as that knows it.
+pub(crate) struct RestrictedFrame {
+    pub(crate) window_number: u32,
+    pub(crate) navigable: CrossProcessId,
+    pub(crate) document: CrossProcessId,
+}
+
+fn restricted_frames(writer: &mut Writer<'_>) -> Vec<RestrictedFrame> {
+    let cx = on_main_thread(writer.vm());
+    let windows = page_writer(writer).windows.iter().zip(0..);
+    windows
+        .filter(|(window, _)| window.is_restricted_by_the_browser_process)
+        .filter_map(|(window, window_number)| {
+            let document = window.document.as_ref()?;
+            Some(RestrictedFrame {
+                window_number,
+                navigable: document.navigable()?.id(),
+                document: dom_bindings::document_cross_process_id(cx, document.cell()),
+            })
+        })
+        .collect()
 }
 
 /// Another save must not compare the page with realms that this one had a look at.

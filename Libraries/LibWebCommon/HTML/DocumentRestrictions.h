@@ -1,0 +1,31 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/SandboxingFlagSet.h>
+#include <LibWebCommon/HTML/SerializedPolicyContainer.h>
+#include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
+
+namespace Web::HTML {
+
+// The URL and the rights that a document was created with, as the browser process has them.
+struct DocumentRestrictions {
+    CrossProcessId document_id;
+    URL::URL creation_url;
+    URL::Origin origin;
+    SandboxingFlagSet sandboxing_flags {};
+    PermissionsPolicy::PermissionsPolicy permissions_policy;
+    // NB: This has no integrity policies.
+    SerializedPolicyContainer policy_container;
+};
+
+}
+
+#include <LibWebCommon/HTML/DocumentRestrictionsCodecs.h>

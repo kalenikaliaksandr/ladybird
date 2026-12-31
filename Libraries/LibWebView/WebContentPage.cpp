@@ -1025,7 +1025,7 @@ static bool holds_directive_state_of(CanonicalTraversable const& traversable, Ca
     return any_of(traversable.queued_same_document_session_history_entries(navigable), has_directive_state);
 }
 
-void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId container_document_id, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState container_state, Web::HTML::HostedNavigableState hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id)
+void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId container_document_id, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState container_state, Web::HTML::HostedNavigableState hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id, Optional<u32> window_number_in_saved_page)
 {
     auto& traversable = this->traversable();
 
@@ -1053,6 +1053,16 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
     }
 
     VERIFY(!traversable.find(frame_id).has_value());
+
+    Optional<Web::HTML::DocumentRestrictions> restrictions_when_saved;
+    if (window_number_in_saved_page.has_value()) {
+        if (displays_tab())
+            restrictions_when_saved = view().page_keeper().take_restrictions_of_frame(*window_number_in_saved_page);
+        if (!restrictions_when_saved.has_value()) {
+            client().did_misbehave("did_create_child_frame"sv, "frame of a saved page that has no such frame"sv);
+            return;
+        }
+    }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#initialize-the-navigable
     // 2. Let entry be a new session history entry, with
@@ -1085,7 +1095,12 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
 
     // 3. Let browsingContext and document be the result of creating a new browsing context and document given element's node document, element, and group.
     auto const& renderer_seed = *client().renderer_seed();
-    auto document = CanonicalBrowsingContext::create_a_new_browsing_context_and_document(container_document.ptr(), container, *group, document_id, Web::HTML::derive_environment_id(renderer_seed, document_id), {}, Web::HTML::derive_sandboxed_origin_nonce(renderer_seed, document_id)).document;
+    auto determined_origin = restrictions_when_saved.has_value() && !restrictions_when_saved->origin.is_opaque() ? Optional<URL::Origin> { restrictions_when_saved->origin } : Optional<URL::Origin> {};
+    auto document = CanonicalBrowsingContext::create_a_new_browsing_context_and_document(container_document.ptr(), container, *group, document_id, Web::HTML::derive_environment_id(renderer_seed, document_id), move(determined_origin), Web::HTML::derive_sandboxed_origin_nonce(renderer_seed, document_id)).document;
+    if (restrictions_when_saved.has_value() && !document->restrict_as_when_saved(*restrictions_when_saved)) {
+        client().did_misbehave("did_create_child_frame"sv, "frame of a saved page with another origin than before"sv);
+        return;
+    }
 
     // 6. Let documentState be a new document state, with
     //    document: document
@@ -1438,10 +1453,10 @@ void WebContentPage::did_change_had_user_edits(bool had_user_edits)
     m_had_user_edits = had_user_edits;
 }
 
-void WebContentPage::did_take_page_snapshot()
+void WebContentPage::did_take_page_snapshot(Vector<Web::RestrictedFrame> restricted_frames)
 {
     if (has_traversable() && displays_tab())
-        view().page_keeper().did_take_snapshot(*this);
+        view().page_keeper().did_take_snapshot(*this, restricted_frames);
 }
 
 bool WebContentPage::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report)

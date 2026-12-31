@@ -20,6 +20,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
+#include <LibWebCommon/HTML/DocumentRestrictions.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
@@ -153,6 +154,12 @@ public:
             { opener_policy_value(policy.value), endpoint(policy.reporting_endpoint), opener_policy_value(policy.report_only_value), endpoint(policy.report_only_reporting_endpoint) });
     }
 
+    void add_origin(URL::Origin const& origin)
+    {
+        auto domain = origin.is_opaque() ? Optional<URL::Host> {} : origin.domain();
+        add("origin"sv, { origin.serialize(), domain.has_value() ? domain->serialize() : String {} });
+    }
+
     static String yes_or_no(bool value) { return value ? "yes"_string : "no"_string; }
 
 private:
@@ -213,6 +220,7 @@ struct LentHeader {
 
 extern "C" {
 void web_page_snapshot_restrictions(Document&, void* context, Restrictions::Callback);
+void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestrictions const&, void* context, Restrictions::Callback);
 void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Element const* container, Document& container_document, Document& document_of_page, u16 status, ReadonlySpan<LentHeader>, void* context, Restrictions::Callback);
 }
 
@@ -231,15 +239,22 @@ void web_page_snapshot_restrictions(Document& document, void* context, Restricti
     auto const& settings = document.relevant_settings_object();
     auto browsing_context = document.browsing_context();
     restrictions.add_sandboxing_flags("sandboxing flags of popups"sv, browsing_context ? browsing_context->popup_sandboxing_flag_set() : HTML::SandboxingFlagSet {});
-    auto const& origin = document.origin();
-    auto domain = origin.is_opaque() ? Optional<URL::Host> {} : origin.domain();
-    restrictions.add("origin"sv, { origin.serialize(), domain.has_value() ? domain->serialize() : String {} });
+    restrictions.add_origin(document.origin());
     auto top_level_origin = settings.top_level_origin();
     restrictions.add("top-level origin"sv, { top_level_origin.has_value() ? top_level_origin->serialize() : String {} });
     restrictions.add("secure context"sv, { Restrictions::yes_or_no(HTML::is_secure_context(settings)) });
     restrictions.add("cross-origin isolation"sv,
         { Restrictions::yes_or_no(settings.agent_cluster_cross_origin_isolation_mode() != HTML::CrossOriginIsolationMode::None),
             Restrictions::yes_or_no(settings.cross_origin_isolated_capability() == HTML::CanUseCrossOriginIsolatedAPIs::Yes) });
+}
+
+void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestrictions const& of_document, void* context, Restrictions::Callback callback)
+{
+    Restrictions restrictions { context, callback };
+    restrictions.add_sandboxing_flags("sandboxing flags"sv, of_document.sandboxing_flags);
+    restrictions.add_policy_container(HTML::create_a_policy_container_from_serialized_policy_container(of_document.policy_container));
+    restrictions.add_permissions_policy(of_document.permissions_policy);
+    restrictions.add_origin(of_document.origin);
 }
 
 // What the document of a frame would have in the place of document_of_frame if it was made for a loaded page, whose own document has the headers.

@@ -620,6 +620,7 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
                     realm,
                     new_realm,
                     document: None,
+                    is_restricted_by_the_browser_process: false,
                 };
                 let state = PageWriter::new(defer_gc, window, Navigations::default());
                 writer.js_mut().embedder_state = Kept::new::<PageWriter<'static>>(defer_gc, state);

@@ -14,6 +14,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
+use super::restrictions::{self, OpaqueRestrictions, Restriction};
 use crate::dom::document::CppDocument;
 
 unsafe extern "C" {
@@ -23,6 +24,7 @@ unsafe extern "C" {
         has_pending_history_steps: &mut bool,
         context: *mut c_void,
         callback: unsafe extern "C" fn(*mut c_void, &CrossProcessId, bool, bool, &Utf16String),
+        on_restrictions: unsafe extern "C" fn(*mut c_void, &CrossProcessId, &OpaqueRestrictions),
     ) -> bool;
 }
 
@@ -36,6 +38,8 @@ pub(super) struct Navigations {
     navigating: HashSet<(u64, u64)>,
     with_documents_requested_by_post: HashSet<(u64, u64)>,
     navigation_api_ids_of_active_entries: HashMap<(u64, u64), Utf16String>,
+    /// Of the documents of frames that this process has.
+    restrictions: HashMap<(u64, u64), Vec<Restriction>>,
 }
 
 impl Navigations {
@@ -61,6 +65,17 @@ impl Navigations {
                 .insert(key(*id), navigation_api_id.clone());
         }
 
+        unsafe extern "C" fn add_restrictions(
+            context: *mut c_void,
+            id: &CrossProcessId,
+            restrictions: &OpaqueRestrictions,
+        ) {
+            // SAFETY: The context is the state below.
+            let navigations = unsafe { &mut *context.cast::<Navigations>() };
+            let restrictions = restrictions::restrictions_in_the_browser_process(restrictions);
+            navigations.restrictions.insert(key(*id), restrictions);
+        }
+
         let mut navigations = Self::default();
         let mut came_after_unhandled_messages = false;
         let mut has_pending_history_steps = false;
@@ -73,6 +88,7 @@ impl Navigations {
                 &mut has_pending_history_steps,
                 context,
                 add,
+                add_restrictions,
             )
         };
         if !is_answered {
@@ -98,6 +114,11 @@ impl Navigations {
     /// Whether the browser process will find what it keeps of the session history entry of a frame by the ID in the file.
     pub(super) fn has_active_entry(&self, navigable: CrossProcessId, navigation_api_id: &Utf16String) -> bool {
         self.navigation_api_ids_of_active_entries.get(&key(navigable)) == Some(navigation_api_id)
+    }
+
+    /// What the document that the navigable shows in this process was created with. None for the page itself.
+    pub(super) fn restrictions_of(&self, navigable: CrossProcessId) -> Option<&[Restriction]> {
+        self.restrictions.get(&key(navigable)).map(Vec::as_slice)
     }
 }
 

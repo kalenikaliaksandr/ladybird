@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/Timer.h>
 #include <LibGC/Root.h>
+#include <LibURL/RustIntegration.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -19,6 +22,7 @@
 #include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Platform/ThreadPoolWork.h>
 #include <LibWeb/Selection/Selection.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web {
 
@@ -47,22 +51,31 @@ enum class LoadOutcome : u8 {
 };
 
 using AppendToReport = void (*)(void* context, u8 const* text, size_t length);
+using AddRestrictedFrame = void (*)(void* frames, u32 window_number, HTML::CrossProcessId const& navigable_id, HTML::CrossProcessId const& document_id);
 
 extern "C" {
 // Implemented in Bindings/Rust/src/snapshot/mod.rs. Nothing further up the stack may hold a cell that is not rooted.
 void web_page_snapshot_collect_garbage();
 // Implemented in Bindings/Rust/src/snapshot/page_file.rs.
-WriteOutcome web_page_snapshot_write(DOM::Document&, bool is_last_try, void** body, void* context, AppendToReport);
+WriteOutcome web_page_snapshot_write(DOM::Document&, bool is_last_try, void** body, void* context, AppendToReport, void* frames, AddRestrictedFrame);
 bool web_page_snapshot_write_file(void* body, PageFileABI const&, void* context, AppendToReport);
 void web_page_snapshot_free_body(void* body);
 void web_page_snapshot_response(DOM::Document&, void* context, AppendToReport);
 void web_page_snapshot_list_kinds(FlatPtr file, u8 const* key, void* context, AppendToReport);
 LoadOutcome web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, void* context, AppendToReport);
+// For Bindings/Rust/src/snapshot/restrictions.rs.
+void web_page_snapshot_origin_of_restricted_frame(u32 window_number, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
+bool web_page_snapshot_restrict_document_of_frame(DOM::Document&, u32 window_number, HTML::SandboxingFlagSet& sandboxing_flags);
 }
 
 static void append_to_report(void* context, u8 const* text, size_t length)
 {
     static_cast<StringBuilder*>(context)->append(StringView { text, length });
+}
+
+static void add_restricted_frame(void* frames, u32 window_number, HTML::CrossProcessId const& navigable_id, HTML::CrossProcessId const& document_id)
+{
+    static_cast<Vector<RestrictedFrame>*>(frames)->append({ .window_number = window_number, .navigable_id = navigable_id, .document_id = document_id });
 }
 
 static FlatPtr take_native_handle(IPC::File& file)
@@ -88,7 +101,7 @@ public:
         return *saver;
     }
 
-    PageSaver(DOM::Document& document, IPC::File file, SavedPageKey const& key, SavedPageBuild build, AfterSavingPage after_saving, AK::Duration limit, Function<void(PageSavingResult)> on_done)
+    PageSaver(DOM::Document& document, IPC::File file, SavedPageKey const& key, SavedPageBuild build, AfterSavingPage after_saving, AK::Duration limit, Function<void(PageSavingResult, ReadonlySpan<RestrictedFrame>)> on_done)
         : m_document(GC::make_root(document))
         , m_file(move(file))
         , m_key(key)
@@ -183,10 +196,11 @@ private:
 
         StringBuilder report;
         void* body = nullptr;
-        auto outcome = web_page_snapshot_write(*m_document, is_last_try(), &body, &report, append_to_report);
+        m_restricted_frames.clear();
+        auto outcome = web_page_snapshot_write(*m_document, is_last_try(), &body, &report, append_to_report, &m_restricted_frames, add_restricted_frame);
         if (outcome == WriteOutcome::Written) {
             page().did_enter_or_leave_file();
-            page().client().page_did_take_snapshot();
+            page().client().page_did_take_snapshot(m_restricted_frames);
         }
         if (outcome != WriteOutcome::Written || m_after_saving == AfterSavingPage::GoOn)
             thaw();
@@ -247,7 +261,7 @@ private:
             // NB: Script can't run where this is called from.
             Core::deferred_invoke([document = m_document] { document->page().tell_documents_to_resume(); });
         }
-        m_on_done(move(result));
+        m_on_done(move(result), m_restricted_frames);
     }
 
     GC::Root<DOM::Document> m_document;
@@ -257,17 +271,18 @@ private:
     AfterSavingPage m_after_saving;
     MonotonicTime m_deadline;
     AK::Duration m_pause_after_writing { shortest_pause };
-    Function<void(PageSavingResult)> m_on_done;
+    Function<void(PageSavingResult, ReadonlySpan<RestrictedFrame>)> m_on_done;
+    Vector<RestrictedFrame> m_restricted_frames;
     RefPtr<Core::Timer> m_timer;
     bool m_is_frozen { false };
     bool m_is_writing_file { false };
     bool m_is_cancelled { false };
 };
 
-void save_page(DOM::Document& document, IPC::File file, SavedPageKey const& key, SavedPageBuild build, AfterSavingPage after_saving, AK::Duration limit, Function<void(PageSavingResult)> on_done)
+void save_page(DOM::Document& document, IPC::File file, SavedPageKey const& key, SavedPageBuild build, AfterSavingPage after_saving, AK::Duration limit, Function<void(PageSavingResult, ReadonlySpan<RestrictedFrame>)> on_done)
 {
     if (PageSaver::current())
-        return on_done({ .may_be_saved_later = true, .report = "refused\nanother page is being saved\n"_string });
+        return on_done({ .may_be_saved_later = true, .report = "refused\nanother page is being saved\n"_string }, {});
     auto saver = adopt_ref(*new PageSaver(document, move(file), key, move(build), after_saving, limit, move(on_done)));
     PageSaver::current() = saver;
     saver->start();
@@ -317,6 +332,50 @@ String kinds_of_saved_page(IPC::File file, SavedPageKey const& key)
     StringBuilder kinds;
     web_page_snapshot_list_kinds(take_native_handle(file), key.data(), &kinds, append_to_report);
     return kinds.to_string_without_validation();
+}
+
+// The frames that a page has while it is loaded, and the documents that were made for them so far.
+struct RestrictedFramesOfLoadingPage {
+    Vector<RestrictedFrameToLoad> to_make;
+    HashMap<HTML::CrossProcessId, u32> window_numbers_of_documents;
+};
+
+static RestrictedFramesOfLoadingPage* s_restricted_frames { nullptr };
+
+Optional<u32> window_number_in_saved_page(DOM::Document const& document)
+{
+    if (!s_restricted_frames)
+        return {};
+    return s_restricted_frames->window_numbers_of_documents.get(document.id()).copy();
+}
+
+// NB: A document with an opaque origin gets a new one, as every such document does.
+void web_page_snapshot_origin_of_restricted_frame(u32 window_number, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*))
+{
+    if (!s_restricted_frames)
+        return;
+    auto frame = s_restricted_frames->to_make.first_matching([&](auto const& frame) { return frame.window_number == window_number; });
+    if (frame.has_value() && !frame->restrictions.origin.is_opaque())
+        URL::RustIntegration::lend_origin_to_ffi(frame->restrictions.origin, [&](auto const& ffi_origin) { on_origin(origin, &ffi_origin); });
+}
+
+// NB: The browser process gives its own document the same rights, by the same number.
+bool web_page_snapshot_restrict_document_of_frame(DOM::Document& document, u32 window_number, HTML::SandboxingFlagSet& sandboxing_flags)
+{
+    if (!s_restricted_frames)
+        return false;
+    auto index = s_restricted_frames->to_make.find_first_index_if([&](auto const& frame) { return frame.window_number == window_number; });
+    if (!index.has_value())
+        return false;
+    auto restrictions = s_restricted_frames->to_make.take(*index).restrictions;
+    auto origin = document.origin();
+    if (origin.is_opaque() ? !restrictions.origin.is_opaque() : !origin.is_same_origin(restrictions.origin))
+        return false;
+    document.set_permissions_policy(move(restrictions.permissions_policy));
+    document.set_policy_container(HTML::create_a_policy_container_from_serialized_policy_container(restrictions.policy_container));
+    sandboxing_flags = restrictions.sandboxing_flags;
+    s_restricted_frames->window_numbers_of_documents.set(document.id(), window_number);
+    return true;
 }
 
 // NB: A process loads one saved page, as its first one.
@@ -370,6 +429,9 @@ private:
         m_document->set_initial_visibility_state(m_saved_page.was_visible ? HTML::VisibilityState::Visible : HTML::VisibilityState::Hidden);
 
         StringBuilder report;
+        RestrictedFramesOfLoadingPage restricted_frames { .to_make = move(m_saved_page.restricted_frames), .window_numbers_of_documents = {} };
+        s_restricted_frames = &restricted_frames;
+        ScopeGuard forget_restricted_frames = [] { s_restricted_frames = nullptr; };
         auto outcome = web_page_snapshot_load(*m_document, take_native_handle(m_saved_page.file), m_saved_page.key.data(), &report, append_to_report);
         VERIFY(outcome != LoadOutcome::TooEarly);
         auto is_loaded = outcome == LoadOutcome::Loaded;

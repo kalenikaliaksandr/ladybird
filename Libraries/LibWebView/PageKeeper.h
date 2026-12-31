@@ -10,6 +10,7 @@
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
+#include <AK/Span.h>
 #include <AK/StringView.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
@@ -54,7 +55,7 @@ public:
     //     something in the page: from then on the older page could undo what they did.
     void save(Web::AfterSavingPage, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void let_page_go_on();
-    void did_take_snapshot(WebContentPage const&);
+    void did_take_snapshot(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>);
 
     // The page to load in place of the entry's document, if the tab has one. The page is on its way back from then on.
     struct PageToReturnTo {
@@ -62,6 +63,8 @@ public:
         Web::SavedPageToLoad to_load;
     };
     Optional<PageToReturnTo> take_page_of(Web::HTML::PendingSessionHistoryEntryDescriptor const&);
+    // What a frame of the page that is on its way back was allowed to do. Each frame gets that once.
+    Optional<Web::HTML::DocumentRestrictions> take_restrictions_of_frame(u32 window_number);
     void did_change_active_document();
     // Nothing of the page has run until this returns, and nothing does if it returns false.
     bool did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report);
@@ -117,6 +120,7 @@ private:
         Optional<String> what_keeps_frames {};
     };
 
+    Optional<Vector<Web::RestrictedFrameToLoad>> with_restrictions(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>) const;
     void start_saving(Web::AfterSavingPage, size_t round, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void did_receive_file(ErrorOr<u64> size);
     struct Obstacle {
@@ -149,6 +153,7 @@ private:
     bool m_return_is_outdated { false };
     bool m_page_came_from_file_that_may_outlive_the_run { false };
     bool m_is_left_to_next_run { false };
+    Vector<Web::RestrictedFrameToLoad> m_restricted_frames_to_return;
     bool m_loads_page_once_process_is_gone { false };
     Optional<MonotonicTime> m_time_of_last_save;
     // How long the next try to save the hidden page waits, if the last one was only refused for then.

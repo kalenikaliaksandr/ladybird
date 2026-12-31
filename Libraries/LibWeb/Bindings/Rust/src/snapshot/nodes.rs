@@ -545,7 +545,8 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         NodeToMake::Element { attributes, .. } if url_to_load_again.is_some() => {
             let attributes = attributes.into_iter().map(SavedAttribute::from).collect();
             let kind_of_frame = FrameOfSavedPage::OfAnotherProcess;
-            let (element, _) = dom_snapshot::make_frame(cx, node_document.cell(), attributes, kind_of_frame);
+            let (element, _) =
+                dom_snapshot::make_frame(cx, node_document.cell(), attributes, kind_of_frame, None, |_| {});
             dom_snapshot::load_frame_again_later(element, url_to_load_again.expect("the guard looked for it"));
             element
         }

@@ -91,6 +91,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
 
     // What the tab keeps for the page in this run.
     Vector<StorageItem> session_storage;
+    // The frames that the renderer named, with what the Hub had of them. A page that has any comes back in this run only.
+    Vector<Web::RestrictedFrameToLoad> restricted_frames;
 
     bool was_visible { false };
     bool had_system_focus { false };

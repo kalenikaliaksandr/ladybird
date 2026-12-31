@@ -7,7 +7,9 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/Optional.h>
 #include <AK/RefCounted.h>
+#include <AK/Span.h>
 #include <AK/Time.h>
 #include <LibGC/HoldsNoCellEdges.h>
 #include <LibGC/Ptr.h>
@@ -21,7 +23,7 @@ namespace Web {
 // Writes the page of the document to the file, once it has nothing to do, for another process to go on with. The page
 // hears freeze before and, unless it stays frozen, resume afterwards. Once the time is up, the page is written or
 // refused as it is. A process saves one page at a time.
-WEB_API void save_page(DOM::Document&, IPC::File, SavedPageKey const&, SavedPageBuild, AfterSavingPage, AK::Duration limit, Function<void(PageSavingResult)> on_done);
+WEB_API void save_page(DOM::Document&, IPC::File, SavedPageKey const&, SavedPageBuild, AfterSavingPage, AK::Duration limit, Function<void(PageSavingResult, ReadonlySpan<RestrictedFrame>)> on_done);
 
 // Ends the freeze of a page that was saved to be closed, or gives up on saving it.
 WEB_API void let_saved_page_go_on(Page&);
@@ -42,6 +44,10 @@ WEB_API String kinds_of_saved_page(IPC::File, SavedPageKey const&);
 // that can't be loaded ends the process.
 void load_saved_page(DOM::Document&, SavedPageToLoad);
 bool is_waiting_for_saved_page(DOM::Document const&);
+
+// The number that the window of the document has in the file, while a frame is made that gets its rights from the browser
+// process again.
+Optional<u32> window_number_in_saved_page(DOM::Document const&);
 
 // What a navigation holds until it has the document to load the page into.
 struct SavedPageHolder final : public RefCounted<SavedPageHolder> {

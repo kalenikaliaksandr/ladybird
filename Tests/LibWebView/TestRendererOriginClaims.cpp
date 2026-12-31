@@ -333,7 +333,7 @@ TEST_CASE(renderer_iframe_referrer_policy_claims)
     auto frame_id = new_renderer_id(*view);
     auto frame_document_id = new_renderer_id(*view);
     auto operation_id = new_renderer_id(*view);
-    static_cast<WebContentClientStub&>(embedder_page.client()).did_create_child_frame(embedder_page.id(), traversable.id(), traversable.active_document().id(), frame_id, move(container_state), {}, move(initial_history_entry), frame_document_id, operation_id);
+    static_cast<WebContentClientStub&>(embedder_page.client()).did_create_child_frame(embedder_page.id(), traversable.id(), traversable.active_document().id(), frame_id, move(container_state), {}, move(initial_history_entry), frame_document_id, operation_id, {});
     auto frame = traversable.find(frame_id);
     VERIFY(frame.has_value());
 

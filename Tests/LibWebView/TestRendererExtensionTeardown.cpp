@@ -47,7 +47,7 @@ ChildFrame report_child_frame(WebView::HeadlessWebView& view)
     initial_history_entry.document_state.id = fresh_id(page);
     initial_history_entry.directive_state_id = fresh_id(page);
     ChildFrame frame { fresh_id(page), fresh_id(page) };
-    stub_of(page).did_create_child_frame(page.id(), traversable.id(), traversable.active_document().id(), frame.frame_id, {}, {}, move(initial_history_entry), frame.document_id, fresh_id(page));
+    stub_of(page).did_create_child_frame(page.id(), traversable.id(), traversable.active_document().id(), frame.frame_id, {}, {}, move(initial_history_entry), frame.document_id, fresh_id(page), {});
     VERIFY(page.client().is_open() && traversable.find(frame.frame_id).has_value());
     return frame;
 }
