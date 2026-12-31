@@ -570,6 +570,10 @@ pub(crate) fn ensure_namespace_object(vm: &Vm, realm: Gc<Realm>, interface_name:
     object
 }
 
+pub(crate) fn existing_iterator_prototype_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) -> Option<Gc<Object>> {
+    intrinsic(vm, realm, IntrinsicKind::IteratorPrototype, interface_name)
+}
+
 /// The iterator prototype object of the interface in the realm, which the first call for it creates.
 pub(crate) fn ensure_iterator_prototype_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) -> Gc<Object> {
     if let Some(prototype) = intrinsic(vm, realm, IntrinsicKind::IteratorPrototype, interface_name) {

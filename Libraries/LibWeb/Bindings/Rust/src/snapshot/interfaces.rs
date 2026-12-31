@@ -45,6 +45,30 @@ pub(crate) const fn internal<T: EmbedderValue + SnapshotField>(name: &'static st
     }
 }
 
+/// A cell that is the host data of an object of script, although it is of no interface, such as an iterator.
+pub(crate) trait HostDataOfObject: EmbedderValue + SnapshotField {
+    /// A new object for the cell. The cell does not know its object, so there must not be one yet.
+    fn make_object(vm: &Vm, realm: Gc<Realm>, cell: Gc<EmbedderCell<Self>>) -> Gc<Object>;
+
+    /// Checks what the operations on the cell rely on, once everything in the file has its state.
+    fn after_load(&self) -> Result<(), Refusal>;
+}
+
+pub(crate) const fn host_data<T: HostDataOfObject>(name: &'static str) -> InterfaceKind {
+    InterfaceKind {
+        kind: kind_of_embedder_cell::<T>(name, |cell, _| {
+            // SAFETY: The kind has cells of the class only.
+            unsafe { header(cell).cast_unchecked::<EmbedderCell<T>>() }.after_load()
+        }),
+        wrap: Some(|vm, realm, cell| {
+            // SAFETY: As above.
+            let object = T::make_object(vm, realm, unsafe { cell.cast_unchecked() });
+            Value::from_object(object).into()
+        }),
+        ..internal::<T>(name)
+    }
+}
+
 /// An interface whose objects are in snapshots, by the state that its standard gives them.
 pub(crate) trait SavedInterface: Interface {
     type Saved: SnapshotField;

@@ -12,16 +12,19 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use libjs_rust::api::snapshot::GcCell;
+use libjs_rust::api::snapshot::{GcCell, HiddenObject};
 use libjs_rust::api::{DeferGc, EmbedderCell};
 
 use super::groups::{Group, KeptByStandard, NOTHING, object};
-use super::interfaces::{interface, internal};
+use super::interfaces::{host_data, interface, internal};
 use super::name_of_cell;
 use super::prelude::*;
 use super::window::WindowPart;
+#[cfg(web_idl_bindings)]
+use crate::bindings::async_iterable::DefaultAsyncIterator;
 use crate::bindings::global_object::window_from_global_object;
-use crate::bindings::interface::{Ref, Wrapped};
+use crate::bindings::interface::{Interface, Ref, Wrapped};
+use crate::bindings::intrinsics::{ensure_iterator_prototype_object, existing_iterator_prototype_object};
 use crate::bindings::promise::{PendingSteps, StepsAreOf};
 use crate::bindings::world::StoredPromise;
 use crate::fetch::body::IncrementalRead;
@@ -31,6 +34,7 @@ use crate::fetch::fetch_method::{
 use crate::fetch::headers::SavedHeaderList;
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::file_api::blob_url_store::{SavedBlobUrlEntry, bring_back_blob_url_entries, saved_blob_url_entries};
+use crate::file_system::file_system_directory_handle::FileSystemDirectoryHandle;
 use crate::html::event_source::EventSource;
 use crate::streams::read_request::ChunkIsFor;
 use crate::streams::readable_stream::{ReadableStream, streams_that_the_network_keeps};
@@ -88,6 +92,24 @@ impl<'a> FetchWriter<'a> {
 /// What a promise waits for that an operation in the background settles, such as a digest or a decoded image.
 pub(super) const STEPS_ARE_WAITING: &str = "PendingSteps: steps of a standard that wait";
 
+/// The prototypes of the asynchronous iterators of interfaces, which only the iterators lead to.
+/// https://webidl.spec.whatwg.org/#es-asynchronous-iterator-prototype-object
+pub(super) fn hidden_prototypes() -> Vec<HiddenObject> {
+    fn prototype_of_iterators_of<T: Interface>() -> HiddenObject {
+        HiddenObject {
+            name: format!("{} AsyncIterator prototype", T::NAME),
+            find: Box::new(|vm, realm, may_make| match may_make {
+                true => Some(ensure_iterator_prototype_object(vm, realm, T::INTERFACE_NAME)),
+                false => existing_iterator_prototype_object(vm, realm, T::INTERFACE_NAME),
+            }),
+        }
+    }
+    vec![
+        prototype_of_iterators_of::<FileSystemDirectoryHandle>(),
+        prototype_of_iterators_of::<ReadableStream>(),
+    ]
+}
+
 pub(super) const GROUP: Group = Group {
     kinds: &[
         interface::<crate::dom::abort_controller::AbortController>("AbortController"),
@@ -117,6 +139,10 @@ pub(super) const GROUP: Group = Group {
             "ReadableByteStreamController",
         ),
         internal::<crate::streams::readable_stream_tee::ByteTeeState>("ReadableByteStreamTee"),
+        #[cfg(web_idl_bindings)]
+        host_data::<DefaultAsyncIterator<crate::streams::readable_stream::ReadableStream>>(
+            "ReadableStream async iterator",
+        ),
         interface::<crate::streams::readable_stream::ReadableStream>("ReadableStream"),
         interface::<crate::streams::readable_stream_byob_reader::ReadableStreamBYOBReader>("ReadableStreamBYOBReader"),
         interface::<crate::streams::readable_stream_byob_request::ReadableStreamBYOBRequest>(

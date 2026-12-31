@@ -455,6 +455,7 @@ fn make_realm_to_compare_with(vm: &Vm, realm: Gc<Realm>) -> Gc<Realm> {
 /// The objects with built-in functions that no property of the global object leads to, or not under a name of theirs.
 fn hidden_objects() -> Vec<HiddenObject> {
     let mut objects = canvas::hidden_prototypes();
+    objects.extend(fetch::hidden_prototypes());
     // NB: Each Location has the functions of its interface as its own properties, which pages copy to other objects. Script
     //     can put another object in the place of the one of a worker.
     objects.push(HiddenObject {

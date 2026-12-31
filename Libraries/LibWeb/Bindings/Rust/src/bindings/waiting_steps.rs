@@ -156,11 +156,11 @@ libjs_rust::api::native_steps! {
     "webextensions/user script/trap" = crate::web_extensions::user_scripts::TrapOfHandles: refused "ExtensionWorld";
     "webextensions/views" = crate::web_extensions::extension_api::ExtensionViews: refused "ExtensionWorld";
     "webextensions/wrappedJSObject/get" = crate::web_extensions::page_access::WrappedObjectGetter: refused "ExtensionWorld";
-    "webidl/asynchronous iterator prototype object/next/ongoing promise" = [T: crate::bindings::async_iterable::DefaultAsyncIteratorClasses] crate::bindings::async_iterable::NextAfterOngoing<T>: refused "AsyncIterator";
-    "webidl/asynchronous iterator prototype object/return/ongoing promise" = [T: crate::bindings::async_iterable::DefaultAsyncIteratorClasses] crate::bindings::async_iterable::ReturnAfterOngoing<T>: refused "AsyncIterator";
+    "webidl/asynchronous iterator prototype object/next/ongoing promise" = crate::bindings::async_iterable::NextAfterOngoing: written function;
+    "webidl/asynchronous iterator prototype object/return/ongoing promise" = crate::bindings::async_iterable::ReturnAfterOngoing: written function;
     "webidl/asynchronous iterator prototype object/return/ongoing promise/fulfilled" = crate::bindings::async_iterable::ReturnIterationResult: written function;
-    "webidl/get the next iteration result/nextPromise" = [T: crate::bindings::async_iterable::DefaultAsyncIteratorClasses] crate::bindings::async_iterable::NextIterationResult<T>: refused "AsyncIterator";
-    "webidl/get the next iteration result/nextPromise/rejected" = [T: crate::bindings::async_iterable::DefaultAsyncIteratorClasses] crate::bindings::async_iterable::RejectIterationResult<T>: refused "AsyncIterator";
+    "webidl/get the next iteration result/nextPromise" = crate::bindings::async_iterable::NextIterationResult: written function;
+    "webidl/get the next iteration result/nextPromise/rejected" = crate::bindings::async_iterable::RejectIterationResult: written function;
     "webidl/native callback/Document" = crate::webidl::callback_type::DocumentCallback: made_again "Document";
     "webidl/native callback/HTMLInputElement" = crate::webidl::callback_type::InputCallback: made_again "HTMLInputElement";
     "webidl/native callback/HTMLMediaElement" = crate::webidl::callback_type::MediaCallback: made_again "HTMLMediaElement";

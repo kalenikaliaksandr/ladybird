@@ -462,10 +462,12 @@ impl ReadableStream {
 }
 
 /// The state of an asynchronous iterator of a ReadableStream, https://streams.spec.whatwg.org/#rs-asynciterator
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct ReadableStreamAsyncIteratorState {
+    #[snapshot("reader")]
     reader: Ref<ReadableStreamDefaultReader>,
     #[gc(untraced)]
+    #[snapshot("prevent cancel")]
     prevent_cancel: bool,
 }
 
@@ -533,6 +535,11 @@ impl AsyncIterable for ReadableStream {
 
         // 6. Return a promise resolved with undefined.
         StoredPromise::create_resolved(cx.vm(), cx.realm(), world::Value::UNDEFINED)
+    }
+
+    fn can_go_on(iterator: &ReadableStreamAsyncIteratorState, waits_for_result: bool) -> bool {
+        let reader = iterator.reader;
+        reader.generic().stream().is_some() && (waits_for_result || reader.read_requests_is_empty())
     }
 }
 

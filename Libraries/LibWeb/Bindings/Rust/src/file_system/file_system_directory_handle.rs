@@ -25,6 +25,7 @@ use crate::file_system::entry::{
 use crate::file_system::file_system_file_handle::FileSystemFileHandle;
 use crate::file_system::file_system_handle::{AnyFileSystemHandle, FileSystemHandle, QueuedLocator};
 use crate::file_system::file_system_queue::{enqueue_steps, exception_for};
+use crate::snapshot::prelude::*;
 
 /// The dictionary FileSystemGetFileOptions of FileSystem/FileSystemDirectoryHandle.idl, whose members the bindings
 /// convert.
@@ -377,6 +378,23 @@ pub(crate) struct FileSystemDirectoryHandleIteratorState {
     last_result: Rc<RefCell<Option<String>>>,
 }
 
+/// NB: Snapshots have no file system handles.
+impl SnapshotField for FileSystemDirectoryHandleIteratorState {
+    fn wire() -> Wire {
+        Wire::Record(Vec::new())
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.refuse("an asynchronous iterator of a FileSystemDirectoryHandle");
+    }
+
+    fn read(_: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Err(Refusal::damaged(
+            "an asynchronous iterator of a FileSystemDirectoryHandle",
+        ))
+    }
+}
+
 impl AsyncIterable for FileSystemDirectoryHandle {
     type IteratorState = FileSystemDirectoryHandleIteratorState;
 
@@ -449,6 +467,10 @@ impl AsyncIterable for FileSystemDirectoryHandle {
         _: Value,
     ) -> StoredPromise {
         unreachable!("FileSystemDirectoryHandle defines no asynchronous iterator return algorithm")
+    }
+
+    fn can_go_on(_: &FileSystemDirectoryHandleIteratorState, _: bool) -> bool {
+        true
     }
 }
 

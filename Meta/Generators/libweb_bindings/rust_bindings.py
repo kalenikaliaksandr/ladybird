@@ -1135,6 +1135,10 @@ def write_rust_async_iterator(out: TextIO, context: GenerationContext, interface
         fn async_iterator_class() -> &'static JSHostClass {{
             &super::wrapper_classes::{rust_wrapper_class_names(interface)[2]}
         }}
+
+        fn any_async_iterator(iterator: IteratorCell<Self>) -> AnyAsyncIterator {{
+            AnyAsyncIterator::{interface.name}(iterator)
+        }}
     }}
 
     /// Defines the properties of the asynchronous iterator prototype object.
@@ -1305,9 +1309,9 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         to_interface,
     };
     use crate::bindings::async_iterable::{
-        AsyncIterable, AsyncIterationKind, DefaultAsyncIterator, DefaultAsyncIteratorClasses, async_iterator_next,
-        async_iterator_return, create_default_async_iterator, define_async_iterator_properties,
-        define_pair_async_iterator_properties,
+        AnyAsyncIterator, AsyncIterable, AsyncIterationKind, DefaultAsyncIterator, DefaultAsyncIteratorClasses,
+        IteratorCell, async_iterator_next, async_iterator_return, create_default_async_iterator,
+        define_async_iterator_properties, define_pair_async_iterator_properties,
     };
     use crate::bindings::iterable::{
         DefaultIterator, DefaultIteratorClasses, define_pair_iterator_properties, entries, for_each, iterator_next, keys,
