@@ -488,7 +488,8 @@ impl NodePart for ImageOfElement {
                     saved.loads_again = true;
                 }
             }
-            let is_density = self.current_pixel_density.is_finite() && self.current_pixel_density > 0.0;
+            // NB: It is infinite with sizes="0", and 0 with a descriptor of 0x.
+            let is_density = self.current_pixel_density >= 0.0;
             if !is_density || !dom_snapshot::restore_image_request(on_main_thread(loader.vm()), node.cell(), saved) {
                 return Err(Refusal::damaged("an image for an element that shows none"));
             }

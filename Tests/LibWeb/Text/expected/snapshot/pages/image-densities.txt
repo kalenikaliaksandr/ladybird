@@ -1,0 +1,1 @@
+afterLoad: [[true,24,"dot.png?zero"],[true,0,"dot.png?infinity"]]
