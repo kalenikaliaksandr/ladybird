@@ -58,7 +58,7 @@ pub(super) const GROUP: Group = Group {
         "MediaList",
         "StyleComputer",
         "StylePropertyMap",
-        "StylePropertyMapReadOnly_value_pairs",
+        "StylePropertyMapReadOnly value pairs",
         "StyleSheetList",
         "StyleSheetState",
     ],

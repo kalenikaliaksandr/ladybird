@@ -89,6 +89,7 @@ pub(super) const GROUP: Group = Group {
         "WebDriverScriptArguments",
         "WebDriverScriptExecution",
         "WebLocksAgentObjects",
+        // The parts of a window have what these keep.
         "Window",
         "WindowEnvironmentSettingsObject",
         "WindowIdleCallbacks",

@@ -51,20 +51,21 @@ pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
         webassembly_error_prototypes: _,
         webassembly_error_constructors: _,
         webassembly_js_tag: _,
-        // FIXME: The loaded page has the entries of its own load.
+        // NB: performance.rs has the entries.
         performance_timeline: _,
         performance_observer_supported_entry_types: _,
         event_timing_state: _,
         idle_callbacks,
         animation_frame_callbacks: _,
         timers: _,
-        // NB: The objects are found again by the attributes of the window.
+        // NB: The objects are found again by the attributes of the window, and `status` is a part of the window.
         global_scope_objects: _,
         paint_timing_state: _,
         navigator_gamepad: _,
         pdf_viewer_plugin_objects: _,
         pdf_viewer_mime_type_objects: _,
         about_to_be_notified_rejected_promises,
+        // NB: Written as parts of the window.
         outstanding_rejected_promises_weak_set: _,
         has_no_decoded_svg_documents: _,
         world_value_clones: _,

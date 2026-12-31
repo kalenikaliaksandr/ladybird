@@ -693,7 +693,8 @@ impl NodePart for CustomElement {
     }
 }
 
-/// https://dom.spec.whatwg.org/#document, without what the navigation to its URL gives it.
+/// https://dom.spec.whatwg.org/#document, without what DocumentMetadata, the groups `interaction` and `restrictions`, and
+/// the parts of its window have.
 #[derive(Snapshot)]
 struct DocumentState {
     #[snapshot("mode")]
