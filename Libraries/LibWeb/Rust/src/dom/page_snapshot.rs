@@ -591,13 +591,26 @@ pub fn restore_event_target(cx: impl OnMainThread, target: &EventTargetCell, sav
 }
 
 /// The types that LibGC tells the cells of nodes made in Rust from others by, see gc_allocator_create().
-static TYPES_OF_NODES: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+static TYPES_OF_NODES_SO_FAR: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// All of them in order, which whoever has a cell reads without a lock: they are registered before any node exists.
+static TYPES_OF_NODES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 
 pub(super) fn remember_type_of_nodes(foreign_type: *const core::ffi::c_void) {
-    let mut types = TYPES_OF_NODES.write().expect("nothing panics with the lock");
-    if let Err(index) = types.binary_search(&foreign_type.addr()) {
-        types.insert(index, foreign_type.addr());
-    }
+    assert!(
+        TYPES_OF_NODES.get().is_none(),
+        "the types of nodes are registered before any node exists"
+    );
+    let mut types = TYPES_OF_NODES_SO_FAR.lock().expect("nothing panics with the lock");
+    types.push(foreign_type.addr());
+}
+
+fn types_of_nodes() -> &'static [usize] {
+    TYPES_OF_NODES.get_or_init(|| {
+        let mut types = TYPES_OF_NODES_SO_FAR.lock().expect("nothing panics with the lock");
+        types.sort_unstable();
+        core::mem::take(&mut *types)
+    })
 }
 
 /// The node whose cell starts at `cell`, if it is one. `foreign_type` is the one LibGC has for the block of the cell, or
@@ -610,11 +623,7 @@ pub unsafe fn node_of_cell(
     cell: NonNull<core::ffi::c_void>,
     foreign_type: *const core::ffi::c_void,
 ) -> Option<NodeRef> {
-    let is_made_in_rust = TYPES_OF_NODES
-        .read()
-        .expect("nothing panics with the lock")
-        .binary_search(&foreign_type.addr())
-        .is_ok();
+    let is_made_in_rust = types_of_nodes().binary_search(&foreign_type.addr()).is_ok();
     // SAFETY: The caller has a live cell, and the header of every cell of a C++ class has the class of a node or NotANode.
     unsafe {
         if !is_made_in_rust && !(foreign_type.is_null() && NodeClassId::of_cell(cell.as_ptr()).is_a(NodeClassId::Node))
