@@ -49,9 +49,9 @@ public:
     static NonnullOwnPtr<ParkedPorts> create(Vector<StoredPort> const&);
     // Empty if a later run could not go on with them, since one leads to somebody who is not away or has a message with
     // something that no file can have.
-    Optional<Vector<StoredPort>> to_store() const;
+    Optional<Vector<StoredPort>> to_store() const { return to_store(WhatNoLaterRunHas::KeepsAllFromIt); }
     // Has those closed that lead to somebody who is not away, and leaves such messages out.
-    Vector<StoredPort> to_store_without_what_no_later_run_has() const;
+    Vector<StoredPort> to_store_without_what_no_later_run_has() const { return to_store(WhatNoLaterRunHas::IsLeftOut).release_value(); }
 
     void set_on_too_much(Function<void()> on_too_much) { m_on_too_much = move(on_too_much); }
     bool have_too_much() const { return m_has_too_much; }
@@ -82,6 +82,12 @@ private:
         // Whether the other end is parked and everything that it sent is here, so that no transport is needed.
         bool has_everything { false };
     };
+
+    enum class WhatNoLaterRunHas : u8 {
+        KeepsAllFromIt,
+        IsLeftOut,
+    };
+    Optional<Vector<StoredPort>> to_store(WhatNoLaterRunHas) const;
 
     explicit ParkedPorts(Function<void()> on_too_much);
     static Vector<ParkedPorts*>& all();

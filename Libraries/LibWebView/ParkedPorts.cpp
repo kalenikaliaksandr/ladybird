@@ -98,17 +98,19 @@ NonnullOwnPtr<ParkedPorts> ParkedPorts::create(Vector<StoredPort> const& stored_
     return parked_ports;
 }
 
-Optional<Vector<StoredPort>> ParkedPorts::to_store() const
+Optional<Vector<StoredPort>> ParkedPorts::to_store(WhatNoLaterRunHas what_no_later_run_has) const
 {
     Vector<StoredPort> stored_ports;
     for (auto const& port : m_ports) {
-        if (!port->other_end_is_gone && !port->has_everything)
+        auto leads_to_somebody_awake = !port->other_end_is_gone && !port->has_everything;
+        if (leads_to_somebody_awake && what_no_later_run_has == WhatNoLaterRunHas::KeepsAllFromIt)
             return {};
-        StoredPort stored_port { .number = port->number, .link = port->other_end_is_gone ? 0 : port->link, .messages = {} };
+        StoredPort stored_port { .number = port->number, .link = port->other_end_is_gone || leads_to_somebody_awake ? 0 : port->link, .messages = {} };
         for (auto const& message : port->messages) {
-            if (!message.buffer().attachments().is_empty())
+            if (message.buffer().attachments().is_empty())
+                stored_port.messages.append(MUST(ByteBuffer::copy(message.buffer().data().span())));
+            else if (what_no_later_run_has == WhatNoLaterRunHas::KeepsAllFromIt)
                 return {};
-            stored_port.messages.append(MUST(ByteBuffer::copy(message.buffer().data().span())));
         }
         stored_ports.append(move(stored_port));
     }
@@ -124,20 +126,6 @@ ParkedPorts::ParkedPorts(Function<void()> on_too_much)
 ParkedPorts::~ParkedPorts()
 {
     all().remove_first_matching([&](auto* other) { return other == this; });
-}
-
-Vector<StoredPort> ParkedPorts::to_store_without_what_no_later_run_has() const
-{
-    Vector<StoredPort> stored_ports;
-    for (auto const& port : m_ports) {
-        StoredPort stored_port { .number = port->number, .link = port->other_end_is_gone || !port->has_everything ? 0 : port->link, .messages = {} };
-        for (auto const& message : port->messages) {
-            if (message.buffer().attachments().is_empty())
-                stored_port.messages.append(MUST(ByteBuffer::copy(message.buffer().data().span())));
-        }
-        stored_ports.append(move(stored_port));
-    }
-    return stored_ports;
 }
 
 ErrorOr<void> ParkedPorts::connect(Port& port, IPC::TransportHandle const& handle)
