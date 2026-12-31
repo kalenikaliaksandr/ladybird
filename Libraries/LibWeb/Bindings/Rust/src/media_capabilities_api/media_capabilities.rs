@@ -643,6 +643,10 @@ impl MediaCapabilities {
         Ok(())
     }
 
+    pub(crate) fn has_unanswered_questions(&self) -> bool {
+        !self.pending_decoding_info_promises.borrow().is_empty()
+    }
+
     fn decoding_capabilities_answered(&self, vm: &Vm, request: u64, capabilities: Option<DecoderCapabilities>) {
         let pending = {
             let mut pending_promises = self.pending_decoding_info_promises.borrow_mut(vm);

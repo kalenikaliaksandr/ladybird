@@ -9,6 +9,7 @@
 use super::groups::{Group, NOTHING, object};
 use super::window;
 use crate::html::navigation::Navigation;
+use crate::media_capabilities_api::media_capabilities::MediaCapabilities;
 use crate::page::state::PageStateRef;
 
 pub(super) const GROUP: Group = Group {
@@ -100,6 +101,11 @@ pub(super) const GROUP: Group = Group {
         "WrapperWorld",
     ],
     what_would_be_lost: &[
+        ("MediaCapabilities", |cell| {
+            object::<MediaCapabilities>(cell)
+                .has_unanswered_questions()
+                .then(|| "media-capabilities/decodingInfo(): is under way".to_string())
+        }),
         ("Navigation", |cell| {
             object::<Navigation>(cell)
                 .has_navigation_to_finish()
