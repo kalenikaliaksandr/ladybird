@@ -102,7 +102,6 @@ pub(super) const GROUP: Group = Group {
     made_again: &[
         "DecodedImageData",
         "LazyLoadResumptionSteps",
-        "PreparedImage",
         "SharedResourceRequest",
         // Objects that only their context, or an object of it, still has. They are lost with it, and no question leads
         // to them.

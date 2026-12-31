@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Every flag in a LibWeb file with state_bits! must say what a saved page does with it. What flags and the fields of types
-with SnapshotInParts say must be there."""
+with SnapshotInParts say must be there, and so must the classes that the tables of page snapshots name."""
 
 import pathlib
 import re
@@ -50,6 +50,18 @@ RECORD_BY_HAND = re.compile(
 FIELD_BY_HAND = re.compile(r'\bField::new\(\s*"([^"]*)"')
 NAMED_FIELD = re.compile(r'#\[snapshot\("([^"]*)"')
 FIELD = re.compile(r"(?:^\s*|\{ |, )(?:pub(?:\([^)]*\))? )?(?:r#)?(\w+)(?=:| \{|\(|,$)", re.MULTILINE)
+
+# How each kind of file gives a class its name.
+CLASSES = {
+    ".rs": re.compile(r'\bEmbedderClass::new\w*\(\s*"([^"]*)"|"(WebAssembly [a-z ]+)"'),
+    ".h": re.compile(r"\bGC_CELL\((\w+)"),
+    ".cpp": re.compile(r"\bGC_CELL\((\w+)"),
+    ".idl": re.compile(r"^interface (\w+)", re.MULTILINE),
+}
+TABLES_OF_CLASSES = "Libraries/LibWeb/Bindings/Rust/src/snapshot/"
+NAMES_ONLY = re.compile(r"\bmade_again: &\[(.*?)\],$", re.DOTALL | re.MULTILINE)
+# The first text of an entry of a table with more than the name.
+NAME_WITH_MORE = re.compile(r'\(\s*"([A-Z]\w*)",\s*(?:&\[|\||crate::|super::)')
 
 LOOSE_BIT = re.compile(r"\bconst\s+(\w+)\s*:\s*u\d+\s*=\s*\(?\s*1(?:_?u\d+)?\s*<<\s*\w+\s*\)?\s*;")
 
@@ -104,12 +116,41 @@ def check_answers(sources):
             yield f"{place}: nothing asks {name} what is not at rest"
 
 
+def check_class_names(sources):
+    """Finds each class that a table names and that is not there, as after a new name for it."""
+    names = ["EmbedderClass::new", '"WebAssembly ', "GC_CELL(", "^interface "]
+    files = subprocess.run(
+        ["git", "grep", "-l", *(word for name in names for word in ("-e", name)), "--", "Libraries", "Services"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    classes = set()
+    for file in map(pathlib.Path, files):
+        if file.suffix not in CLASSES or str(file).startswith(TABLES_OF_CLASSES):
+            continue
+        for match in CLASSES[file.suffix].finditer(file.read_text()):
+            classes.update(filter(None, match.groups()))
+    for file, source in sources.items():
+        if not file.startswith(TABLES_OF_CLASSES):
+            continue
+        names = [
+            (table.start(1) + name.start(), name[1])
+            for table in NAMES_ONLY.finditer(source)
+            for name in re.finditer(r'"([^"]*)"', table[1])
+        ]
+        names.extend((name.start(), name[1]) for name in NAME_WITH_MORE.finditer(source))
+        for at, name in names:
+            if name not in classes:
+                yield f'{file}:{source.count(chr(10), 0, at) + 1}: no class has the name "{name}"'
+
+
 def main():
     files = subprocess.run(
         ["git", "ls-files", "--", *LIBRARIES_WITH_FLAGS], capture_output=True, text=True, check=True
     ).stdout.splitlines()
     sources = {file: pathlib.Path(file).read_text() for file in files}
-    failures = list(check_answers(sources))
+    failures = [*check_answers(sources), *check_class_names(sources)]
     for file, source in sources.items():
         if not file.startswith("Libraries/LibWeb/"):
             continue

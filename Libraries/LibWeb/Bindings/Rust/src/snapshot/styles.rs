@@ -60,7 +60,6 @@ pub(super) const GROUP: Group = Group {
         "StylePropertyMap",
         "StylePropertyMapReadOnly value pairs",
         "StyleSheetList",
-        "StyleSheetState",
     ],
     kept_by_standards: &[KeptByStandard {
         class: || <EmbedderCell<Wrapped<FontFace>> as GcCell>::CLASS,
