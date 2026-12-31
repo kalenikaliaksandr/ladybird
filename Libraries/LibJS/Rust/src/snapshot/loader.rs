@@ -290,9 +290,9 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     unsafe {
         for kind in [
             kinds::STRING,
-            kinds::SYMBOL,
             kinds::BIG_INT,
             kinds::REALM,
+            kinds::SYMBOL,
             kinds::BUILTIN,
             kinds::GLOBAL_ENVIRONMENT,
         ] {

@@ -32,6 +32,7 @@ use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::accessor::Accessor;
 use crate::runtime::global_environment::GlobalEnvironment;
+use crate::runtime::intl::intl::Intl;
 use crate::runtime::module::Module;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::native_steps::kind_of_steps;
@@ -342,6 +343,9 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
             let mut realms = self.js().realms.iter().copied();
             return realms.find(|realm| cell == realm.global_environment().upcast());
         }
+        if let Some(symbol) = cell.downcast::<Symbol>() {
+            return super::primitives::realm_of_fallback_symbol(self, symbol);
+        }
         cell.downcast::<Realm>()
     }
 
@@ -359,6 +363,9 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
         // NB: Before it, the embedder adds the realms that it needs, and what they keep can lead to this one.
         if let Some(number) = self.js().realms.iter().position(|other| *other == realm) {
             return Some(number as u32);
+        }
+        if Intl::fallback_symbol_if_made(realm).is_some_and(|symbol| self.met(symbol.upcast()).is_some()) {
+            self.refuse("the [[FallbackSymbol]] of an %Intl% that the page's file gets to only later");
         }
         let vm = self.vm();
         let number = self.js().realms.len() as u32;

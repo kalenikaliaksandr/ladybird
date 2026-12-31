@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Formats that a constructor hid behind a symbol of its realm</title>
+    </head>
+    <body>
+        <iframe id="frame"></iframe>
+        <script>
+            const inner = frame.contentWindow;
+            const realms = { page: window, frame: inner };
+            const kinds = ["DateTimeFormat", "NumberFormat"];
+            const makeFormat = ({ Intl, Object }, kind) => Intl[kind].call(Object.create(Intl[kind].prototype), "en");
+            const symbolOf = object => Object.getOwnPropertySymbols(object)[0];
+            const formats = Object.entries(realms).map(([name, realm]) => [
+                name,
+                kinds.map(kind => makeFormat(realm, kind)),
+            ]);
+            const symbolOfFrame = symbolOf(formats[1][1][0]);
+            const otherSymbol = Symbol(symbolOfFrame.description);
+            const localeOf = (realm, kind, format) => {
+                try {
+                    return realm.Intl[kind].prototype.resolvedOptions.call(format).locale;
+                } catch (error) {
+                    return error.name;
+                }
+            };
+            window.afterLoad = () => {
+                const shown = Object.fromEntries(
+                    formats.map(([name, ofRealm]) => {
+                        const realm = realms[name];
+                        return [
+                            name,
+                            kinds.flatMap((kind, index) => [
+                                localeOf(realm, kind, ofRealm[index]),
+                                symbolOf(ofRealm[index]) === symbolOf(makeFormat(realm, kind)),
+                            ]),
+                        ];
+                    })
+                );
+                const symbols = [symbolOf(formats[0][1][0]), symbolOfFrame, otherSymbol];
+                return {
+                    ...shown,
+                    symbolIsKept: symbolOfFrame === symbolOf(formats[1][1][0]),
+                    differentSymbols: new Set(symbols).size,
+                };
+            };
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

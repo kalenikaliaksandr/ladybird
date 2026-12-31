@@ -16,6 +16,7 @@ use super::{Loader, Refusal, Writer, class_of};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
+use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::big_int::BigInt;
 use crate::runtime::declarative_environment::BindingDescription;
@@ -86,8 +87,7 @@ macro_rules! define_well_known_symbol_names {
                     return Some(stringify!($symbol_name));
                 }
             )*
-            (Intl::fallback_symbol(writer.vm(), writer.realm()).as_symbol() == symbol)
-                .then_some("%Intl%.[[FallbackSymbol]]")
+            realm_of_fallback_symbol(writer, symbol).map(|_| "%Intl%.[[FallbackSymbol]]")
         }
 
         fn intrinsic_symbol(loader: &Loader<'_>, name: &str) -> Option<Gc<Symbol>> {
@@ -102,6 +102,12 @@ macro_rules! define_well_known_symbol_names {
 }
 
 enumerate_well_known_symbols!(define_well_known_symbol_names);
+
+/// The realm of the file whose %Intl%.[[FallbackSymbol]] the symbol is.
+pub fn realm_of_fallback_symbol(writer: &Writer<'_>, symbol: Gc<Symbol>) -> Option<Gc<Realm>> {
+    let mut realms = writer.js().realms.iter().copied();
+    realms.find(|realm| Intl::fallback_symbol_if_made(*realm) == Some(symbol))
+}
 
 /// Whether a registry or the realm itself keeps the symbol alive.
 pub fn is_known_to_all(writer: &Writer<'_>, symbol: Gc<Symbol>) -> bool {

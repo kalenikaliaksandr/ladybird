@@ -1698,6 +1698,11 @@ impl Intrinsics {
         self.new_array_shape.get()
     }
 
+    /// %Intl%, once something has asked for it.
+    pub fn intl_object_if_made(&self) -> Option<Gc<Object>> {
+        self.intl_object.get()
+    }
+
     /// %Boolean.prototype%, once something has asked for it (see `boolean_prototype()`).
     pub fn boolean_prototype_if_created(&self) -> Option<Gc<Object>> {
         self.boolean_prototype.get()

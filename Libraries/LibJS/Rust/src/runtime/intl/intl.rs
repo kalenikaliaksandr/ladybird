@@ -74,6 +74,12 @@ impl Intl {
         PropertyKey::from(intl.fallback_symbol)
     }
 
+    /// %Intl%.[[FallbackSymbol]] of the given realm, if the realm has made its %Intl% already.
+    pub fn fallback_symbol_if_made(realm: Gc<Realm>) -> Option<Gc<Symbol>> {
+        let intl = realm.intrinsics().intl_object_if_made()?.downcast::<Intl>();
+        intl.map(|intl| intl.fallback_symbol)
+    }
+
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 

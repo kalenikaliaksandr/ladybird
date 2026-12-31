@@ -1,0 +1,4 @@
+afterLoad, page: ["en",true,"en",true]
+afterLoad, frame: ["en",true,"en",true]
+afterLoad, symbolIsKept: true
+afterLoad, differentSymbols: 3
