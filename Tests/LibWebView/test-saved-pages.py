@@ -436,6 +436,10 @@ class Browser:
     def files(self, extension="page"):
         return sorted(self.saved_pages.glob(f"*.{extension}"))
 
+    def wait_for_record(self):
+        # The browser saves a hidden page after some seconds, and tells nobody.
+        wait_until(lambda: self.files("record"), "the page is saved")
+
     def wait_for_session(self, url, column):
         # The browser writes its tabs every few seconds. A tab that is pinned, or selected, has a 1 in the column.
         def is_written():
@@ -955,6 +959,124 @@ def test_page_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
         browser.start()
         assert server.report("/page", "loaded")["turn"] == 1
         assert browser.files() == []
+
+
+def test_hidden_page_goes_on_after_a_kill(binary):
+    pages = {"/page": {}, "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+        browser.wait_for_record()
+        # The page went on all the time.
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "shown")["heard"] == ["hidden", "freeze", "resume", "visible"]
+        browser.wait_for_session("/page#pushed", "tab_ordinal = active_tab_index")
+        server.requests_for_pages()
+        browser.kill()
+        browser.start()
+        check_that_page_went_on(before, server.report("/page", "shown"))
+        assert "/page" not in server.requests_for_pages()
+
+
+def test_user_input_ends_the_file_of_a_page(binary):
+    # The second one is an edit that no input event of the browser comes before, as with an undo from its menu.
+    for steps in ('internals.sendTextThroughUIProcess("!")', 'internals.sendText(field, "!")'):
+        types_when_shown = f"""
+            document.addEventListener("visibilitychange", () => {{
+                if (document.visibilityState === "visible")
+                    {steps};
+            }});
+            field.oninput = () => tell("typed");
+        """
+        pages = {"/page": {"more": types_when_shown}, "/other": {"types_text": False}}
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.report("/other", "loaded")
+            browser.wait_for_record()
+            (page,) = browser.files("record")
+            server.run("show", "/page#pushed")
+            # The input can arrive before the page has drawn its first frames.
+            reports = [server.reports.get(timeout=TIMEOUT) for _ in range(2)]
+            assert sorted(report["why"] for report in reports) == ["shown", "typed"], reports
+            assert {report["path"] for report in reports} == {"/page"}, reports
+            typed = next(report["text"] for report in reports if report["why"] == "typed")
+            assert typed == "typed by the user!", reports
+            # An older page could undo what the user does from here on.
+            is_gone = functools.partial(lambda page: page not in browser.files("record"), page)
+            wait_until(is_gone, "the file of the page is gone")
+
+
+def test_file_of_a_page_goes_once_the_page_cannot_be_saved_any_more(binary):
+    def quit(browser, server, page):
+        # An extension knows of a pinned tab from the start of the next run on.
+        server.run("pin", "/page#pushed")
+        browser.wait_for_session("/page#pushed", "pinned")
+        browser.stop()
+        assert page not in browser.files()
+        browser.start()
+
+    def unload(browser, server, page):
+        assert server.run("unload", "/page#pushed") is True
+        assert page not in browser.files()
+
+    for steps, leave in ((HOLDS_WHAT_NO_FILE_HAS, quit), ("for (;;);", quit), (HOLDS_WHAT_NO_FILE_HAS, unload)):
+        changes_when_saved_again = f"""
+            let times = 0;
+            document.addEventListener("freeze", () => {{
+                if (++times === 2) {{
+                    {steps}
+                }}
+            }});
+        """
+        pages = {"/page": {"more": changes_when_saved_again, "types_text": False}, "/other": {"types_text": False}}
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.report("/other", "loaded")
+            browser.wait_for_record()
+            (page,) = browser.files()
+            leave(browser, server, page)
+            server.run("show", "/page#pushed")
+            while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/page":
+                pass
+            assert (report["why"], report["turn"]) == ("loaded", 1), (steps, leave.__name__, report)
+
+
+def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(binary):
+    for write in (
+        'caches.open("box")',
+        'navigator.storage.getDirectory().then(directory => directory.getFileHandle("file", { create: true }))',
+    ):
+        writes_once_it_is_saved = f"""
+            document.addEventListener("resume", () => {write}.then(() => tell("wrote")));
+        """
+        pages = {"/page": {"more": writes_once_it_is_saved}, "/other": {"types_text": False}}
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.report("/other", "loaded")
+            assert server.report("/page", "wrote")["heard"] == ["hidden", "freeze", "resume"]
+            assert browser.files() == [], write
+
+
+def test_hidden_page_that_no_later_run_may_have_is_left_alone(binary):
+    pages = {
+        "/page": {"headers": [("Cache-Control", "no-store")]},
+        "/other": {"types_text": False},
+        "/last": {"types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        for path in ("/other", "/last"):
+            server.run("open", path)
+            server.report(path, "loaded")
+        # Both were hidden for as long by then, and the browser looks at all tabs at once.
+        browser.wait_for_record()
+        assert len(browser.files()) == 1
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "shown")["heard"] == ["hidden", "visible"]
 
 
 def test_tab_in_which_the_user_typed_is_not_unloaded_by_itself(binary):

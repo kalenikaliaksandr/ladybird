@@ -7,6 +7,7 @@
 #include <LibCore/Platform/MemoryPressure.h>
 #include <LibCore/Timer.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/TabDiscarder.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -65,6 +66,10 @@ void TabDiscarder::check_tabs()
     }
 
     auto now = MonotonicTime::now();
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        view.page_keeper().save_if_hidden_for_a_while(now);
+        return IterationDecision::Continue;
+    });
 
     // NB: The memory of a discarded tab comes back as its processes exit, so one tab is discarded at a time, and the
     //     next check sees whether the system still needs more. The tab the user saw least recently goes first, but a

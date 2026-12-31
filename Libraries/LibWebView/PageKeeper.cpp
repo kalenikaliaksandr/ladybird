@@ -44,6 +44,8 @@ static constexpr auto time_to_save_page = AK::Duration::from_seconds(10);
 static constexpr auto time_to_load_page = AK::Duration::from_seconds(10);
 // A page can change what it shares with others when it hears that it is to be saved, but not each time.
 static constexpr size_t maximum_rounds = 3;
+// The user looks at other tabs for a moment all the time.
+static constexpr auto time_hidden_before_saving = AK::Duration::from_seconds(10);
 static constexpr auto time_after_return_to_blame_the_page = AK::Duration::from_seconds(60);
 
 PageKeeper::PageKeeper(ViewImplementation& view)
@@ -154,8 +156,18 @@ Optional<SharedDataState> PageKeeper::shared_data_of(String const& storage_key) 
 
 void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(bool)> on_done)
 {
-    if (m_saving.has_value() || m_is_returning || m_is_left_to_next_run)
+    if (m_is_returning || m_is_left_to_next_run)
         return on_done(false);
+    if (m_saving.has_value()) {
+        // NB: The copy of a page that goes on is not what the tab can come back to, so that takes another one.
+        if (m_saving->after_saving == Web::AfterSavingPage::StayFrozen || after_saving == Web::AfterSavingPage::GoOn)
+            return on_done(false);
+        m_saving->on_done = [this, after_saving, tell_first = move(m_saving->on_done), on_done = move(on_done)](bool is_saved) mutable {
+            tell_first(is_saved);
+            save(after_saving, move(on_done));
+        };
+        return;
+    }
     if (auto refusals = this->refusals(); !refusals.is_empty()) {
         if (Application::the().saved_page_store())
             dbgln("The page {} is not saved: {}", page_for_log(), ByteString::join(", "sv, refusals));
@@ -299,9 +311,11 @@ void PageKeeper::did_save(Web::PageSavingResult result)
             m_view.page().async_let_saved_page_go_on();
         return start_saving(after_saving, round, move(on_done));
     }
-    // NB: The newer one is there before the older one goes.
+    // NB: The newer one is there before the older one goes. The copy of a page that goes on is only of use to a later run.
     if (store().keep_page(saving.page))
         Application::the().did_keep_page_of_session_tab();
+    else if (saving.after_saving == Web::AfterSavingPage::GoOn)
+        return finish_saving(false, "no later run can have it"sv);
     forget_page("a newer one takes its place"sv);
     m_saved_page = saving.page;
     m_return_time.clear();
@@ -546,6 +560,18 @@ void PageKeeper::broadcast_message_was_posted(String const& storage_key)
             keeper.forget_page("a page of its site sent a message"sv);
         return IterationDecision::Continue;
     });
+}
+
+void PageKeeper::save_if_hidden_for_a_while(MonotonicTime now)
+{
+    if (m_was_saved_since_hidden || m_saving.has_value() || m_is_returning)
+        return;
+    if (auto hidden_since = m_view.hidden_since(); !hidden_since.has_value() || now - *hidden_since < time_hidden_before_saving)
+        return;
+    if (m_view.is_discarded() || m_view.is_loading() || m_view.discard_requested() || !later_run_may_have_page())
+        return;
+    m_was_saved_since_hidden = true;
+    save(Web::AfterSavingPage::GoOn, [](bool) { });
 }
 
 void PageKeeper::find_page_of_earlier_run()

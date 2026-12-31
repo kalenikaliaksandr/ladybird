@@ -65,6 +65,9 @@ public:
     void page_went_on(StringView why);
     // A page that heard the message, or would have, is no longer the one in the file.
     static void broadcast_message_was_posted(String const& storage_key);
+    // Saves the page of a tab that the user hasn't seen for a while, once for each time that they leave it.
+    void save_if_hidden_for_a_while(MonotonicTime now);
+    void did_hide() { m_was_saved_since_hidden = false; }
 
     bool later_run_may_have_page() const;
     // The tab is one of the last run, whose page may be there.
@@ -77,7 +80,6 @@ public:
 
     // Whether the tab shows the document of a page that is on its way back.
     bool shows_returning_page() const;
-    bool has_saved_page() const { return !m_saved_page.is_null(); }
     void forget_page(StringView why);
     // NB: Nobody hears any more whether a page that is being saved was. What waits for it has to go on once it lets go of
     //     the callback.
@@ -118,6 +120,7 @@ private:
     bool m_return_is_outdated { false };
     bool m_is_left_to_next_run { false };
     bool m_loads_page_once_process_is_gone { false };
+    bool m_was_saved_since_hidden { false };
     RefPtr<Core::Timer> m_return_timer;
     Optional<MonotonicTime> m_return_time;
 };

@@ -874,6 +874,7 @@ void ViewImplementation::set_system_visibility_state(Web::HTML::VisibilityState 
 void ViewImplementation::start_being_hidden()
 {
     m_hidden_since = MonotonicTime::now();
+    m_page_keeper->did_hide();
     TabDiscarder::did_hide_a_tab();
     m_changed_title_while_hidden = false;
     m_changed_favicon_while_hidden = false;
