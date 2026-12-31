@@ -29,6 +29,15 @@ pub(crate) struct InterfaceKind {
     pub(super) wrap: Option<WrapCell>,
 }
 
+impl InterfaceKind {
+    /// Refuses the files of builds that gave the kind another number, see Kind::meaning.
+    #[expect(dead_code, reason = "no kind has a second meaning yet")]
+    pub(super) const fn with_meaning(mut self, meaning: u32) -> Self {
+        self.kind.meaning = meaning;
+        self
+    }
+}
+
 type WrapCell = fn(&Vm, Gc<Realm>, Gc<CellHeader>) -> StoredValue;
 
 enum CellClass {
