@@ -37,7 +37,9 @@ TYPE_IN_PARTS = re.compile(
 # What asks a type with SnapshotInParts: a type that has it as a field, the table of elements, or code that names it.
 ASKED = re.compile(
     r"#\[snapshot\(in_parts\)\]\s*(?:pub(?:\([^)]*\))? )?(?:\w+: )?([^\n]*)|\bRustPayload for (\w+)|\b(\w+)::ANSWERS\b"
+    r"|\brefuse_what_is_not_at_rest::<(\w+)>"
 )
+ALIAS = re.compile(r"\btype (\w+) = ([^;]*);")
 ANSWER = re.compile(r'\b(in_part|refused|quiet)\s+(?:= )?"([^"]*)"')
 WINDOW_PART = re.compile(r'\bWindowPart \{\s*(?://[^\n]*\n\s*)*name: "([^"]*)"')
 RECORD = re.compile(r"\b(?:struct|enum) (\w+)[^;{]*\{\n(.*?)^ *\}$", re.DOTALL | re.MULTILINE)
@@ -60,9 +62,11 @@ def check_answers(sources):
     refusals = []
     types_in_parts = {}
     asked = set()
+    aliases = {}
     for file, source in sources.items():
         for asking in ASKED.finditer(source):
             asked.update(re.findall(r"\w+", "".join(filter(None, asking.groups()))))
+        aliases.update(ALIAS.findall(source))
         rest = source
         for has_answers in (STATE_BITS, TYPE_IN_PARTS):
             for body in has_answers.finditer(source):
@@ -93,6 +97,8 @@ def check_answers(sources):
                 yield f'{place}: no record {record} has the field "{field}"'
         elif not any(f'"{text}' in source for source in refusals):
             yield f'{place}: nothing refuses a page with "{text}"'
+    for alias in asked & aliases.keys():
+        asked.update(re.findall(r"\w+", aliases[alias]))
     for name, place in types_in_parts.items():
         if name not in asked:
             yield f"{place}: nothing asks {name} what is not at rest"

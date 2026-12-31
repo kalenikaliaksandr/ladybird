@@ -20,6 +20,7 @@ use ak::base64;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm,
 };
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::origin::Origin;
 use libweb_rust::dom::bindings as dom_bindings;
 
@@ -104,66 +105,94 @@ pub(crate) fn trusted_types(global_object: Gc<Object>) -> Ref<TrustedTypePolicyF
 
 /// The objects that a Window or a worker global scope creates on first use, which the data of its relevant realm keeps
 /// once it created one.
-#[derive(Default, Trace)]
+#[derive(Default, SnapshotInParts, Trace)]
 pub(crate) struct GlobalScopeObjects {
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) location: RecordedCell<Option<Ref<Location>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-locationbar
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) locationbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-menubar
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) menubar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-personalbar
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) personalbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-scrollbars
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) scrollbars: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-statusbar
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) statusbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-toolbar
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) toolbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) external: RecordedCell<Option<Ref<External>>>,
     /// https://wicg.github.io/speech-api/#dom-window-speechsynthesis
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) speech_synthesis: RecordedCell<Option<Ref<SpeechSynthesis>>>,
     /// https://drafts.csswg.org/cssom-view/#dom-window-screen
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) screen: RecordedCell<Option<Ref<Screen>>>,
+    #[snapshot(made_again = "the first time that script asks for it")]
     crypto: RecordedCell<Option<Ref<Crypto>>>,
+    #[snapshot(made_again = "the first time that script asks for it")]
     caches: RecordedCell<Option<Ref<CacheStorage>>>,
+    #[snapshot(made_again = "the first time that script asks for it")]
     indexed_db: RecordedCell<Option<Ref<IDBFactory>>>,
+    #[snapshot(in_part = "window: trusted type policies")]
     trusted_types: RecordedCell<Option<Ref<TrustedTypePolicyFactory>>>,
     /// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) navigator: RecordedCell<Option<Ref<Navigator>>>,
     /// https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-location
     // NOTE: While the WorkerLocation object is created after the WorkerGlobalScope object, this is not problematic as it
     //       cannot be observed from script.
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) worker_location: RecordedCell<Option<Ref<WorkerLocation>>>,
     /// https://html.spec.whatwg.org/multipage/workers.html#dom-worker-navigator
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) worker_navigator: RecordedCell<Option<Ref<WorkerNavigator>>>,
     // https://storage.spec.whatwg.org/#api
     // Each environment settings object has an associated StorageManager object.
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) storage_manager: RecordedCell<Option<Ref<StorageManager>>>,
     // https://w3c.github.io/web-locks/#navigator-mixins
     // Each environment settings object has a LockManager object.
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) lock_manager: RecordedCell<Option<Ref<LockManager>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
     #[gc(untraced)]
+    #[snapshot(in_part = "window: status")]
     pub(crate) status: RefCell<Utf16String>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#in-error-reporting-mode
+    #[snapshot(quiet = "StepRuns ReportException")]
     pub(crate) in_error_reporting_mode: Cell<bool>,
     // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
     // The open BroadcastChannel objects with a message or messageerror listener, which this global keeps alive. They're
     // held here rather than rooted — so a channel that's never closed can't keep its global alive.
+    #[snapshot(made_again = "as the listeners of the channels come back")]
     pub(crate) strongly_referenced_broadcast_channels: GcRefCell<Vec<CppEventTarget>>,
     /// https://w3c.github.io/permissions/#garbage-collection
+    #[snapshot(made_again = "as the listeners of the objects come back")]
     pub(crate) strongly_referenced_permission_statuses: GcRefCell<Vec<Ref<PermissionStatus>>>,
     /// The objects that this global keeps alive while they have pending activity, by address.
+    #[snapshot(made_again = "each object says whether it waits for something")]
     pub(crate) objects_with_pending_activity: GcRefCell<HashMap<usize, CppEventTarget>>,
     /// The associated CookieStore of a Window or a ServiceWorkerGlobalScope, https://cookiestore.spec.whatwg.org/#globals
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) cookie_store: RecordedCell<Option<Ref<CookieStore>>>,
     /// https://w3c.github.io/ServiceWorker/#service-worker-global-scope-clients
+    #[snapshot(quiet = "the global scope of a service worker")]
     pub(crate) service_worker_clients: RecordedCell<Option<Ref<Clients>>>,
     /// The font computer of a WorkerGlobalScope, once something asks for its fonts. That of a Window is its document's.
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) worker_font_computer: RecordedCell<Option<FontComputerRef>>,
     /// The state of an AudioWorkletGlobalScope, which the AudioWorklet that created it makes with it.
+    #[snapshot(quiet = "the global scope of an AudioWorklet")]
     pub(crate) audio_worklet_global_scope: RecordedCell<Option<Gc<EmbedderCell<AudioWorkletGlobalScope>>>>,
 }
 

@@ -14,6 +14,7 @@ use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, FunctionObject, Gc, GcRefCell, GcWeak, Object, Promise, Realm,
     RecordedCell, Trace, Vm, WeakMap,
 };
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::bindings::interface::Ref;
 use crate::bindings::intrinsics::Intrinsics;
@@ -44,80 +45,109 @@ pub(crate) struct PendingRejection {
     pub(crate) location: Option<Box<(ak::Utf16String, u32, u32)>>,
 }
 
-#[derive(Default, Trace)]
+#[derive(Default, SnapshotInParts, Trace)]
 pub(crate) struct RealmData {
     /// The wrapper world of the realm, which it has once its [[HostDefined]] is set.
+    #[snapshot(made_again = "with the realm")]
     pub(crate) wrapper_world: Cell<Option<WrapperWorld>>,
     /// The realms that the Window of this realm has in wrapper worlds other than the main one, if this is its principal
     /// realm, see crate::bindings::world_realms.
+    #[snapshot(refused = "a script of a browser extension")]
     pub(crate) world_realms: GcRefCell<Vec<WorldRealm>>,
     /// The objects that the bindings created in the realm on first use.
+    #[snapshot(made_again = "with the realm, to which the file has what script changed in it")]
     pub(crate) intrinsics: Intrinsics,
     /// https://streams.spec.whatwg.org/#count-queuing-strategy-size-function
+    #[snapshot(in_part = "SavedSizeAlgorithm: count queuing strategy size function")]
     pub(crate) count_queuing_strategy_size_function: RecordedCell<Option<Gc<FunctionObject>>>,
     /// https://streams.spec.whatwg.org/#byte-length-queuing-strategy-size-function
+    #[snapshot(in_part = "SavedSizeAlgorithm: byte length queuing strategy size function")]
     pub(crate) byte_length_queuing_strategy_size_function: RecordedCell<Option<Gc<FunctionObject>>>,
     /// The NativeError prototypes and constructors of the WebAssembly error types,
     /// https://webassembly.github.io/spec/js-api/#error-objects
+    #[snapshot(made_again = "with the realm, to which the file has what script changed in it")]
     pub(crate) webassembly_error_prototypes: [RecordedCell<Option<Gc<Object>>>; 4],
+    #[snapshot(made_again = "with the realm, to which the file has what script changed in it")]
     pub(crate) webassembly_error_constructors: [RecordedCell<Option<Gc<Object>>>; 4],
     /// The Tag object of the JavaScript exception tag, https://webassembly.github.io/spec/js-api/#javascript-exception-tag
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) webassembly_js_tag: RecordedCell<Option<Ref<Tag>>>,
     /// https://w3c.github.io/performance-timeline/#performance-timeline
+    #[snapshot(in_parts)]
     pub(crate) performance_timeline: RecordedCell<Option<PerformanceTimelineRef>>,
     /// https://w3c.github.io/performance-timeline/#supportedentrytypes-attribute
+    #[snapshot(lost = "that supportedEntryTypes is still the same array")]
     pub(crate) performance_observer_supported_entry_types: RecordedCell<Option<Gc<Object>>>,
     /// https://w3c.github.io/event-timing/#sec-modifications-HTML
+    #[snapshot(in_part = "window: event timing")]
     pub(crate) event_timing_state: RecordedCell<Option<WindowEventTimingStateRef>>,
     /// What the Window of the realm keeps of requestIdleCallback(), if this is its principal realm and it was asked
     /// for an idle callback.
+    #[snapshot(in_parts)]
     pub(crate) idle_callbacks: RecordedCell<Option<WindowIdleCallbacksRef>>,
     /// The animation frame callbacks of the Window or the DedicatedWorkerGlobalScope of the realm, if this is its
     /// relevant realm and it was asked for one.
+    #[snapshot(in_part = "window: animation frame callbacks")]
     pub(crate) animation_frame_callbacks: RecordedCell<Option<AnimationFrameCallbacksRef>>,
     /// The timers of the Window, the WorkerGlobalScope or the WorkletGlobalScope of the realm, if this is its relevant
     /// realm and it armed one.
+    #[snapshot(in_part = "window: timers")]
     pub(crate) timers: RecordedCell<Option<GlobalTimersRef>>,
     /// The objects that the Window or the WorkerGlobalScope of the realm created on first use, if this is its relevant
     /// realm and it created one.
+    #[snapshot(in_parts)]
     pub(crate) global_scope_objects: RecordedCell<Option<Gc<EmbedderCell<GlobalScopeObjects>>>>,
     /// https://w3c.github.io/paint-timing/#sec-reporting-paint-timing
+    #[snapshot(in_parts)]
     pub(crate) paint_timing_state: RecordedCell<Option<DocumentPaintTimingStateRef>>,
     /// https://w3c.github.io/gamepad/#internal-slots
+    #[snapshot(refused = "a Gamepad that the page has seen")]
     pub(crate) navigator_gamepad: RecordedCell<Option<NavigatorGamepadRef>>,
     /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-plugin-objects
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) pdf_viewer_plugin_objects: GcRefCell<Vec<Ref<Plugin>>>,
     /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-mime-type-objects
+    #[snapshot(made_again = "the first time that script asks for it")]
     pub(crate) pdf_viewer_mime_type_objects: GcRefCell<Vec<Ref<MimeType>>>,
     /// The about-to-be-notified rejected promises list of the global object of the realm's settings object, if this
     /// is the realm of that settings object,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#about-to-be-notified-rejected-promises-list
+    #[snapshot(refused = "a rejected promise whose event is still to come")]
     pub(crate) about_to_be_notified_rejected_promises: GcRefCell<Vec<PendingRejection>>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#outstanding-rejected-promises-weak-set
     #[gc(untraced)]
+    #[snapshot(in_part = "window: outstanding rejected promises weak set")]
     pub(crate) outstanding_rejected_promises_weak_set: RefCell<Vec<GcWeak<Promise>>>,
     /// Whether the settings object of the realm is known to have no responsible document that is a decoded SVG
     /// document, which only the realm of a window of a decoded SVG image has.
     #[gc(untraced)]
+    #[snapshot(made_again = "a cache")]
     pub(crate) has_no_decoded_svg_documents: Cell<bool>,
     /// The clones in the realm of the values that objects store once for every wrapper world, keyed by the value, if
     /// the realm is of a world that read such a value of another world, see crate::bindings::world_value.
+    #[snapshot(made_again = "for the other worlds that read the values")]
     pub(crate) world_value_clones: RecordedCell<Option<Gc<WeakMap>>>,
     #[gc(untraced)]
+    #[snapshot(refused = "a script of a browser extension")]
     pub(crate) page_access_active: Cell<bool>,
+    #[snapshot(refused = "a script of a browser extension")]
     pub(crate) extension_request_sites: RecordedCell<Option<Gc<WeakMap>>>,
     /// The arrays of the realm that view the adoptedStyleSheets of the main world, keyed by its array, if the realm is
     /// of a world that read such an array, see crate::dom::adopted_style_sheets.
+    #[snapshot(made_again = "for the other worlds that read the values")]
     pub(crate) adopted_style_sheets_views: RecordedCell<Option<Gc<WeakMap>>>,
     /// The arrays of other worlds that view the observable arrays of adoptedStyleSheets of the realm, an internal Array
     /// keyed by the array of the realm, if script of another world read one, see crate::dom::adopted_style_sheets.
+    #[snapshot(made_again = "for the other worlds that read the values")]
     pub(crate) adopted_style_sheets_world_views: RecordedCell<Option<Gc<WeakMap>>>,
     /// The promises of the realm that mirror the promises that objects store once for every wrapper world, keyed by the
     /// stored promise, if the realm is of a world that read such a promise of another world, see
     /// crate::bindings::world_value.
+    #[snapshot(made_again = "for the other worlds that read the values")]
     pub(crate) world_promise_mirrors: RecordedCell<Option<Gc<WeakMap>>>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-global-import-map
     #[gc(untraced)]
+    #[snapshot(in_part = "window: import map")]
     pub(crate) import_map: RefCell<ImportMap>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#resolved-module-set
     // NOTE: The resolved module set ensures that module specifier resolution returns the same result when called
@@ -125,23 +155,31 @@ pub(crate) struct RealmData {
     //       impact the specifier in its referrer's scope cannot be defined after its initial resolution. For now, only
     //       Window global objects have their module set data structures modified from the initial empty one.
     #[gc(untraced)]
+    #[snapshot(in_part = "window: import map")]
     pub(crate) resolved_module_set: RefCell<Vec<SpecifierResolution>>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-module-map
     // NB: The realm that a Window has in a wrapper world other than the main one has a module map of its own.
+    #[snapshot(in_part = "window: module map")]
     pub(crate) module_map: GcRefCell<ModuleMap>,
     /// The paths that the move() and remove() calls of FileSystemHandle objects that have yet to run hold.
     #[gc(untraced)]
+    #[snapshot(quiet = "FileSystemModification")]
     pub(crate) file_system_held_paths: HeldPaths,
     /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map
+    #[snapshot(in_part = "SavedServiceWorkers: service worker object map")]
     pub(crate) service_worker_objects: GcRefCell<Vec<Ref<ServiceWorker>>>,
     /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map
+    #[snapshot(in_part = "SavedServiceWorkers: service worker registration object map")]
     pub(crate) service_worker_registration_objects: GcRefCell<Vec<Ref<ServiceWorkerRegistration>>>,
     /// The ServiceWorkerContainer whose service worker client is the realm's settings object.
+    #[snapshot(in_part = "SavedServiceWorkers: ready promise")]
     pub(crate) service_worker_container: RecordedCell<Option<Ref<ServiceWorkerContainer>>>,
     /// https://w3c.github.io/ServiceWorker/#dfn-client-message-queue
     #[gc(untraced)]
+    #[snapshot(in_part = "SavedServiceWorkers: client message queue is enabled")]
     pub(crate) service_worker_client_message_queue: ClientMessageQueue,
     /// The requests to the Hub whose promises are of this realm.
+    #[snapshot(made_again = "that of the ready promise is asked for again, and any other refuses the page")]
     pub(crate) service_worker_pending_requests: GcRefCell<Vec<PendingRequestRef>>,
 }
 

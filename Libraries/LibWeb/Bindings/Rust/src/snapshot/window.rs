@@ -9,6 +9,7 @@
 use core::ffi::c_void;
 
 use libjs_rust::api::{CellHeader, DeferGc, Gc, GcWeak, Promise, Realm, Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::dom::bindings::EventTargetCell;
 
 use super::cells::{self, KnownCells};
@@ -28,6 +29,7 @@ use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnima
 use crate::html::import_map::SavedImportMap;
 use crate::html::module_map::{SavedModule, restore_module_map, saved_module_map};
 use crate::html::timers::{GlobalTimers, SavedTimers, timers_of};
+use crate::html::window::Window;
 use crate::html::window_or_worker_global_scope::{global_scope_objects, global_scope_objects_if_any, trusted_types};
 use crate::request_idle_callback::idle_callbacks::idle_callbacks_of;
 use crate::trusted_types::trusted_type_policy_factory::SavedTrustedTypePolicyFactory;
@@ -39,71 +41,30 @@ pub(super) fn cell_of(realm: Gc<Realm>) -> Option<Gc<CellHeader>> {
     realm.embedder_data::<RealmData>().map(Gc::upcast)
 }
 
+fn refuse_what_is_not_at_rest<T: SnapshotInParts>(writer: &mut Writer<'_>, state: &T) {
+    let mut names = Vec::new();
+    state.name_what_is_not_at_rest(&mut names);
+    for name in names {
+        writer.refuse(name);
+    }
+}
+
 /// Refuses what the realm keeps that has no place in a file yet, unless it is as in a new realm.
 pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
-    let RealmData {
-        wrapper_world: _,
-        // NB: The world that page snapshots compare the realm with is one of these, any other is asked for below.
-        world_realms: _,
-        intrinsics: _,
-        count_queuing_strategy_size_function: _,
-        byte_length_queuing_strategy_size_function: _,
-        webassembly_error_prototypes: _,
-        webassembly_error_constructors: _,
-        webassembly_js_tag: _,
-        // NB: performance.rs has the entries.
-        performance_timeline: _,
-        performance_observer_supported_entry_types: _,
-        event_timing_state: _,
-        idle_callbacks,
-        animation_frame_callbacks: _,
-        timers: _,
-        // NB: The objects are found again by the attributes of the window, and `status` is a part of the window.
-        global_scope_objects: _,
-        paint_timing_state: _,
-        navigator_gamepad: _,
-        pdf_viewer_plugin_objects: _,
-        pdf_viewer_mime_type_objects: _,
-        about_to_be_notified_rejected_promises,
-        // NB: Written as parts of the window.
-        outstanding_rejected_promises_weak_set: _,
-        has_no_decoded_svg_documents: _,
-        world_value_clones: _,
-        page_access_active: _,
-        extension_request_sites: _,
-        adopted_style_sheets_views: _,
-        adopted_style_sheets_world_views: _,
-        world_promise_mirrors: _,
-        // NB: SavedImportMap has both.
-        import_map: _,
-        resolved_module_set: _,
-        module_map: _,
-        file_system_held_paths: _,
-        // NB: service_workers.rs has them.
-        service_worker_objects: _,
-        service_worker_registration_objects: _,
-        service_worker_container: _,
-        service_worker_client_message_queue: _,
-        service_worker_pending_requests: _,
-    } = data;
+    refuse_what_is_not_at_rest::<RealmData>(writer, data);
     let world_to_compare_with = extension_world(writer.vm(), &super::world_to_compare_with());
-    for (is_there, what) in [
-        (
-            has_realm_of_world_other_than(writer.vm(), writer.realm(), world_to_compare_with),
-            "a script of a browser extension, which has a world of its own in the page",
-        ),
-        (
-            idle_callbacks.get().is_some_and(|callbacks| callbacks.has_callbacks()),
-            "a callback of requestIdleCallback()",
-        ),
-        (
-            !about_to_be_notified_rejected_promises.borrow().is_empty(),
-            "a rejected promise whose event is still to come",
-        ),
-    ] {
-        if is_there {
-            writer.refuse(what);
-        }
+    if has_realm_of_world_other_than(writer.vm(), writer.realm(), world_to_compare_with) {
+        writer.refuse("a script of a browser extension, which has a world of its own in the page");
+    }
+    if data
+        .idle_callbacks
+        .get()
+        .is_some_and(|callbacks| callbacks.has_callbacks())
+    {
+        writer.refuse("a callback of requestIdleCallback()");
+    }
+    if !data.about_to_be_notified_rejected_promises.borrow().is_empty() {
+        writer.refuse("a rejected promise whose event is still to come");
     }
 }
 
@@ -156,6 +117,7 @@ impl KindByHand for WindowKind {
     fn write(writer: &mut Writer<'_>, _: Gc<CellHeader>) {
         let data = realm_data(writer.vm(), writer.realm());
         check(writer, &data);
+        refuse_what_is_not_at_rest::<Window>(writer, &*window_of(writer.realm()).state());
         for part in all_parts() {
             writer.enter_field(part.name);
             (part.write)(writer, &data);

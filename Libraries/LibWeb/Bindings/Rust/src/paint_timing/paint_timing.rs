@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use ak::Utf16String;
 use libcompositing_rust::css_pixels::CssPixelRect;
 use libjs_rust::api::{DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::decoded_image::DecodedImageDataRef;
 use libweb_rust::paint_timing::{
@@ -67,24 +68,30 @@ pub(crate) struct PaintedTextNode {
 }
 
 /// The paint timing state of a document.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 pub(crate) struct DocumentPaintTimingState {
     /// NB: The state lives with the realm of the document's Window, which a new document can take over.
+    #[snapshot(made_again = "with the realm")]
     document: WeakCppDocument,
     /// https://w3c.github.io/paint-timing/#set-of-previously-reported-paints
     /// Each Document has a set of previously reported paints, which is an ordered set of strings, initially empty.
     /// NB: Only "first-paint" and "first-contentful-paint" are ever appended to it.
+    #[snapshot(in_part = "SavedPaintTiming: first-paint is reported")]
     reported_first_paint: Cell<bool>,
+    #[snapshot(in_part = "SavedPaintTiming: first-contentful-paint is reported")]
     reported_first_contentful_paint: Cell<bool>,
     /// https://w3c.github.io/paint-timing/#images-pending-rendering
     /// Each Document has an images pending rendering, which is a list of pending image records, initially empty.
+    #[snapshot(in_part = "SavedPaintTiming: images that finished loading")]
     images_pending_rendering: GcRefCell<Vec<PendingImageRecord>>,
     /// https://w3c.github.io/largest-contentful-paint/#current-largest-contentful-paint-candidate
     /// A current largest contentful paint candidate, a largest contentful paint candidate or null, initially null.
     #[gc(untraced = "the reference to the element is weak")]
+    #[snapshot(in_part = "SavedPaintTiming: current largest contentful paint candidate")]
     pub(crate) current_largest_contentful_paint_candidate: RefCell<Option<LargestContentfulPaintCandidate>>,
     /// The images that had finished loading when the page was saved.
     #[gc(untraced = "the references to the elements are weak")]
+    #[snapshot(in_part = "SavedPaintTiming: images that finished loading")]
     images_of_saved_page: RefCell<Vec<ImageOfSavedPage>>,
 }
 

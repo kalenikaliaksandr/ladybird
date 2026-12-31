@@ -10,6 +10,7 @@ use core::cell::Cell;
 
 use ak::time::MonotonicTime;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
@@ -38,13 +39,16 @@ struct IdleCallback {
 }
 
 /// What a Window keeps of requestIdleCallback().
-#[derive(Default, Trace)]
+#[derive(Default, SnapshotInParts, Trace)]
 pub(crate) struct WindowIdleCallbacks {
     /// https://w3c.github.io/requestidlecallback/#dfn-list-of-idle-request-callbacks
+    #[snapshot(refused = "a callback of requestIdleCallback()")]
     idle_request_callbacks: GcRefCell<CallbackMap<IdleCallback>>,
     /// https://w3c.github.io/requestidlecallback/#dfn-list-of-runnable-idle-callbacks
+    #[snapshot(refused = "a callback of requestIdleCallback()")]
     runnable_idle_callbacks: GcRefCell<CallbackMap<IdleCallback>>,
     /// https://w3c.github.io/requestidlecallback/#dfn-idle-callback-identifier
+    #[snapshot(in_part = "GivenHandles: idle callback identifier")]
     idle_callback_identifier: Cell<u32>,
 }
 

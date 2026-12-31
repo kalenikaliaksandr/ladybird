@@ -7,11 +7,14 @@
 //! How each type of field of a cell is written and read.
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::AtRest;
 
-use super::SnapshotField;
 use super::Wire;
+use super::{Answers, SnapshotField};
 use super::{Loader, Refusal, Writer};
 use crate::gc::class::{Extends, GcCell};
+use crate::gc::embedder_cell::{EmbedderCell, EmbedderValue};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::weak::GcWeak;
 use crate::layout::cell::{CellHeader, Gc};
@@ -253,6 +256,28 @@ impl SnapshotField for ViewWindow {
         let wires = wire.fields()?;
         let length = ByteLength::read(loader, &wires[0].wire)?;
         Ok(ViewWindow::new(length, usize::read(loader, &wires[1].wire)?))
+    }
+}
+
+impl<T: AtRest + Copy> AtRest for RecordedCell<T> {
+    fn is_at_rest(&self) -> bool {
+        self.get().is_at_rest()
+    }
+}
+
+impl<T: AtRest> AtRest for GcRefCell<T> {
+    fn is_at_rest(&self) -> bool {
+        self.borrow().is_at_rest()
+    }
+}
+
+impl<T: EmbedderValue + SnapshotInParts> SnapshotInParts for RecordedCell<Option<Gc<EmbedderCell<T>>>> {
+    const ANSWERS: Answers = T::ANSWERS;
+
+    fn name_what_is_not_at_rest(&self, names: &mut Vec<&'static str>) {
+        if let Some(cell) = self.get() {
+            cell.name_what_is_not_at_rest(names);
+        }
     }
 }
 
