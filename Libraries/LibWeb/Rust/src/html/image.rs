@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 use ak::Utf16StringUnits;
 use libgc_api::{Trace, Visitor};
-use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::{Obstacle, SnapshotInParts};
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
 
@@ -2505,7 +2505,7 @@ pub(crate) fn can_load_again(img: NodeRef) -> bool {
 
 /// Whether an img element has had the event for its image, and whether something is under way that a page snapshot cannot
 /// say.
-pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<&'static str>) {
+pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<Obstacle>) {
     let core = image_core(&img);
     let is_done = core.current_request.borrow().as_ref().is_some_and(|request| {
         matches!(
@@ -2514,9 +2514,9 @@ pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<&'static str>) {
         )
     });
     let busy = if !core.decodes_waiting_for_lazy_load.borrow().is_empty() {
-        Some("a decode() call that waits for an image")
+        Some("a decode() call that waits for an image".into())
     } else if core.pending_request.borrow().is_some() || core.update_that_owes_error_event.get() != 0 && !is_done {
-        Some("an image that changes")
+        Some(Obstacle::that_passes("an image that changes"))
     } else {
         None
     };

@@ -68,7 +68,7 @@ pub(super) const GROUP: Group = Group {
     }],
     what_would_be_lost: &[("FontFace", |cell| {
         let is_of_script = !object::<FontFace>(cell).is_css_connected();
-        is_of_script.then(|| "FontFace: one that script made".to_string())
+        is_of_script.then(|| "FontFace: one that script made".into())
     })],
     ..NOTHING
 };

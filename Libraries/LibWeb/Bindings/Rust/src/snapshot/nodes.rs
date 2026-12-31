@@ -248,13 +248,13 @@ pub(super) fn meet_tree_of(writer: &mut Writer<'_>, node: NodeRef) -> EmbedderDe
             if matches!(kind, Some(NodeToMake::DocumentWithoutWindow { .. }))
                 && !dom_snapshot::is_html_document_without_window(on_main_thread(writer.vm()), root.cell())
             {
-                return EmbedderDecision::Refused("another document: one of XML or with a window".to_string());
+                return EmbedderDecision::Refused("another document: one of XML or with a window".into());
             }
         }
-        SavedNode::Attribute => return EmbedderDecision::Refused("Attr: a node of its own".to_string()),
+        SavedNode::Attribute => return EmbedderDecision::Refused("Attr: a node of its own".into()),
         SavedNode::ShadowRoot => {
             if dom_snapshot::is_user_agent_shadow_root(root) {
-                return EmbedderDecision::Refused("a node of a shadow tree of the user agent".to_string());
+                return EmbedderDecision::Refused("a node of a shadow tree of the user agent".into());
             }
             let host = root.host().expect("a shadow root has a host");
             // NB: The loader makes the host before its shadow root.
@@ -342,7 +342,7 @@ impl FrameHead {
             let navigations = &page_writer(writer).navigations;
             // NB: A frame of a loaded page that is still on its way to the same document takes the same way again.
             if navigations.is_navigating(navigable) && dom_snapshot::url_of_frame_that_loads_again(node).is_none() {
-                writer.refuse(navigations::IS_UNDER_WAY);
+                writer.refuse_for_now(navigations::IS_UNDER_WAY);
                 return None;
             }
             if navigations.has_document_requested_by_post(navigable) {
@@ -351,11 +351,11 @@ impl FrameHead {
             }
             // NB: The page hears nothing of a frame that loads again, so it must have had the load event of this document.
             if dom_snapshot::is_load_event_of_frame_of_another_process_to_come(node) {
-                writer.refuse("a frame of another process whose document is still arriving");
+                writer.refuse_for_now("a frame of another process whose document is still arriving");
                 return None;
             }
             if window::has_messages_for_frame_that_loads_again(node) {
-                writer.refuse("a message to a frame of another process that is still to arrive: is under way");
+                writer.refuse_for_now("a message to a frame of another process that is still to arrive: is under way");
                 return None;
             }
             super::note_loss("the state of a frame of another process, which loads again");
@@ -666,19 +666,19 @@ pub(super) fn check_document(writer: &mut Writer<'_>, document: &CppDocument) {
     // NB: A document that document.open() emptied counts as loaded, though its parser waits for more.
     let is_parsed = dom_bindings::document_ready_state(cx, document.cell()) == DocumentReadyState::Complete;
     if !is_parsed || !dom_bindings::document_is_completely_loaded(cx, document.cell()) {
-        writer.refuse("DocumentLoads");
+        writer.refuse_for_now("DocumentLoads");
     }
     // NB: A frame that was made after the load event shows an empty document until the one that it asked for is there.
     if document.navigable().is_some_and(|navigable| {
         navigable.has_ongoing_navigation() || page_writer(writer).navigations.is_navigating(navigable.id())
     }) {
-        writer.refuse(navigations::IS_UNDER_WAY);
+        writer.refuse_for_now(navigations::IS_UNDER_WAY);
     }
     if let Some(reason) = dom_snapshot::what_keeps_document_from_a_snapshot(cx, document.cell()) {
         writer.refuse(reason);
     }
     if animation_snapshot::has_animation_events_to_dispatch(cx, document.cell()) {
-        writer.refuse("events of animations that are still to be delivered");
+        writer.refuse_for_now("events of animations that are still to be delivered");
     }
 }
 

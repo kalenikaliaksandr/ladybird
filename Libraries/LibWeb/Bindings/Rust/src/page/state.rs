@@ -27,6 +27,7 @@ use crate::bindings::promise::OnceSteps;
 use crate::dom::document::CppDocument;
 use crate::media_session::active_media_session::ActiveMediaSession;
 use crate::picture_in_picture::picture_in_picture_controller::PictureInPictureController;
+use crate::snapshot::Obstacle;
 use crate::webdriver::input_commands::WebDriverInput;
 
 unsafe extern "C" {
@@ -81,11 +82,13 @@ impl PageState {
     }
 
     /// What the page or the user is waiting for, which neither would get from the page once it is loaded.
-    pub(crate) fn what_would_be_lost(&self) -> Option<&'static str> {
+    pub(crate) fn what_would_be_lost(&self) -> Option<Obstacle> {
         if self.fullscreen.is_changing() {
-            return Some("a change of fullscreen that is still under way");
+            return Some(Obstacle::that_passes("a change of fullscreen that is still under way"));
         }
-        self.pickers.shows_any().then_some("a picker that the user has open")
+        self.pickers
+            .shows_any()
+            .then(|| Obstacle::that_passes("a picker that the user has open"))
     }
 
     pub(crate) fn page(&self) -> *mut c_void {

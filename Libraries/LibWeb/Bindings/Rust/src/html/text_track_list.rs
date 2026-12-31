@@ -699,7 +699,7 @@ impl TextTrackList {
             automatic_track_selection_task_queued,
         } = self;
         if blocked_on_parser.get() || automatic_track_selection_task_queued.get() {
-            writer.refuse("a list of text tracks that is about to load");
+            writer.refuse_for_now("a list of text tracks that is about to load");
         }
         SavedTextTrackList {
             text_tracks: text_tracks.borrow().clone(),

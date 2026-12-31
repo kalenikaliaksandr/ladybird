@@ -566,7 +566,7 @@ impl SavedInterface for IDBDatabase {
             || !pending_transaction_waits.borrow().is_empty()
             || (is_open && close_pending.get())
         {
-            writer.refuse("a transaction of IndexedDB that is under way");
+            writer.refuse_for_now("a transaction of IndexedDB that is under way");
         }
         SavedIDBDatabase {
             name: name.clone(),

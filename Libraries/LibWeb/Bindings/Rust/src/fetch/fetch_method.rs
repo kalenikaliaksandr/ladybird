@@ -685,7 +685,7 @@ pub(crate) fn promises_of_lost_fetches(writer: &mut Writer<'_>) -> Vec<StoredPro
             return;
         }
         if call.start.elapsed() < AGE_OF_REQUEST_THAT_IS_LOST {
-            writer.refuse("a fetch() that is still under way");
+            writer.refuse_for_now("a fetch() that is still under way");
         }
         if call.has_request_stream_to_cancel() {
             writer.refuse("a fetch() that sends a stream");

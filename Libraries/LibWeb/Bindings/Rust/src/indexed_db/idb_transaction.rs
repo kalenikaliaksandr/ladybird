@@ -593,7 +593,7 @@ impl SavedInterface for IDBTransaction {
             remote_id: made_again!("only a transaction that is not finished has it"),
         } = self;
         if state.get() != TransactionState::Finished || associated_request.get().is_some() {
-            writer.refuse("a transaction of IndexedDB that is under way");
+            writer.refuse_for_now("a transaction of IndexedDB that is under way");
         }
         SavedIDBTransaction {
             connection: *connection,

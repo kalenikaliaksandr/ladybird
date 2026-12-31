@@ -64,7 +64,7 @@ impl SavedServiceWorkers {
     fn of(writer: &mut Writer<'_>, data: &RealmData) -> Self {
         let queue = &data.service_worker_client_message_queue;
         if queue.has_messages() {
-            writer.refuse("a message of a service worker on its way");
+            writer.refuse_for_now("a message of a service worker on its way");
         }
         let controller = active_service_worker_of(writer.realm());
         let hears_of_service_workers = data

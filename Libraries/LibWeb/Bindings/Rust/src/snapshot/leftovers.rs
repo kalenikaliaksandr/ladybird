@@ -16,6 +16,7 @@ use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 use libjs_rust::api::snapshot::{ClassId, class_of};
 
+use super::Obstacle;
 use super::groups::{GROUPS, object};
 use super::interfaces::interface_of;
 use super::prelude::*;
@@ -58,6 +59,12 @@ pub(super) const HELD: &str = "held: ";
 pub(super) fn forget_the_refused_cells() {
     REFUSED.take();
     HELD_IN_WORKERS.take();
+}
+
+/// Adds what describe_what_holds_the_refused_cells() gave in a worker to what it gives here.
+pub(super) fn note_holders_in_worker(holders: &str) {
+    let ways = holders.lines().filter_map(|line| line.strip_prefix(HELD));
+    HELD_IN_WORKERS.with_borrow_mut(|held| ways.for_each(|way| *held += &format!("{HELD}in a worker: {way}\n")));
 }
 
 /// Says for each class of cells that refuse_what_nobody_decided_about() refused the page for what keeps one of them alive.
@@ -236,7 +243,7 @@ fn refuse_promises_to_settle(writer: &mut Writer<'_>) {
         holders.insert("something that the engine keeps".to_string());
     }
     for holder in holders {
-        writer.refuse(format!("a promise that is still to be settled: {holder}"));
+        writer.refuse_for_now(format!("a promise that is still to be settled: {holder}"));
     }
 }
 
@@ -250,7 +257,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     let mut alive: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     let mut examples: BTreeMap<&str, usize> = BTreeMap::new();
     let mut nodes_of_user_agent: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut lost: Vec<String> = Vec::new();
+    let mut lost: Vec<Obstacle> = Vec::new();
     let lists_unmet_cells = std::env::var_os("LADYBIRD_LIST_UNMET_CELLS").is_some();
     let mut stray = Vec::new();
     let emulated_coordinates = emulated_coordinates_of_page(writer);
@@ -270,7 +277,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
         let is_unmet = writer.met(cell).is_none();
         if is_unmet && let Some(node) = nodes::as_node(cell) {
             if let Some(what) = nodes::what_an_unmet_node_is(writer, node) {
-                lost.push(what);
+                lost.push(what.into());
             }
             let root = node.root();
             if lists_unmet_cells && !dom_snapshot::is_user_agent_shadow_root(root) {
@@ -295,12 +302,12 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     for &cell in writer.js().alive_for_unknown_reasons.iter() {
         REFUSED.with_borrow_mut(|refused| refused.push((name_of_cell(cell), cell.as_ptr() as usize)));
     }
-    lost.sort();
+    lost.sort_by(|one, other| one.what.cmp(&other.what));
     lost.into_iter().for_each(|what| writer.refuse(what));
     for (&name, &(_, unmet)) in &alive {
         // NB: Nodes that nothing refers to are of the user agent, which check_nodes() looks at.
         if unmet != 0 && !is_made_again(name) && !nodes_of_user_agent.contains_key(name) {
-            writer.refuse(format!("{name}: {unmet} {ARE_ONLY_ALIVE}"));
+            writer.refuse_for_now(format!("{name}: {unmet} {ARE_ONLY_ALIVE}"));
             REFUSED.with_borrow_mut(|refused| refused.push((name, examples[name])));
         }
     }
@@ -327,7 +334,7 @@ fn is_unmet_object_of_script(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> b
 }
 
 /// What a cell of a class of MADE_AGAIN has that is not made again after all.
-fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<String> {
+fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Obstacle> {
     if name == "RustEventTarget" {
         // SAFETY: The cell is a live event target.
         let target = unsafe { cell.as_non_null().cast::<EventTargetCell>().as_ref() };
@@ -352,10 +359,10 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
                 return None;
             }
             let owner = owner.map(name_of_cell);
-            return Some(format!(
-                "listeners of a {} that nothing else refers to",
-                owner.unwrap_or("something")
-            ));
+            let owner = owner.unwrap_or("something");
+            return Some(Obstacle::that_passes(format!(
+                "listeners of a {owner} that nothing else refers to"
+            )));
         }
     }
     if name == "CachedAttrAssociatedElementsObjects" {
@@ -372,7 +379,7 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
             has_iterator |= writer.met(set.upcast()).is_some();
         });
         if has_iterator {
-            return Some("FontFaceSet: one that script has an iterator of".to_string());
+            return Some("FontFaceSet: one that script has an iterator of".into());
         }
     }
     let mut checks = GROUPS.iter().flat_map(|group| group.what_would_be_lost);

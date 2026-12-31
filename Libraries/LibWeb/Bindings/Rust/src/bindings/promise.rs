@@ -37,8 +37,8 @@ use crate::bindings::world::{BrandedCallContext, StoredValue, value_for_world_of
 use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
 use crate::bindings::{CallContext, Exception};
 use crate::html::microtask_queue::queue_a_microtask_to_call;
-use crate::snapshot::Kind;
 use crate::snapshot::prelude::*;
+use crate::snapshot::{Kind, Obstacle};
 
 /// A Promise<T> value, https://webidl.spec.whatwg.org/#idl-promise
 pub(crate) type WebIdlPromise = Gc<PromiseCapability>;
@@ -974,7 +974,7 @@ static STEPS_THAT_RAN: Kind = kind_of_embedder_cell_with::<StepsThatRan>("steps 
 pub(crate) static KINDS_OF_WAITING_CELLS: [&Kind; 2] = [&PROMISE_FOR_WAIT_FOR_ALL, &STEPS_THAT_RAN];
 
 /// The kind of a cell that holds steps, or why no file has them. None if the cell is another one.
-pub(crate) fn kind_of_waiting_cell(cell: Gc<CellHeader>) -> Option<Result<&'static Kind, String>> {
+pub(crate) fn kind_of_waiting_cell(cell: Gc<CellHeader>) -> Option<Result<&'static Kind, Obstacle>> {
     if let Some(cell) = cell.downcast::<EmbedderCell<WaitingSteps>>() {
         return Some(match &*cell.0.borrow() {
             Some(steps) => native_steps::kind_of_steps(steps.as_ref()),
@@ -989,7 +989,7 @@ pub(crate) fn kind_of_waiting_cell(cell: Gc<CellHeader>) -> Option<Result<&'stat
 }
 
 /// What a page loses with a cell of steps that nothing in its file refers to: whoever holds it has no place for it there.
-pub(crate) fn what_is_lost_with_waiting_steps(cell: Gc<CellHeader>) -> Option<String> {
+pub(crate) fn what_is_lost_with_waiting_steps(cell: Gc<CellHeader>) -> Option<Obstacle> {
     let cell = cell.downcast::<EmbedderCell<WaitingSteps>>()?;
     let steps = cell.0.borrow();
     let steps = steps.as_ref()?;
@@ -997,7 +997,7 @@ pub(crate) fn what_is_lost_with_waiting_steps(cell: Gc<CellHeader>) -> Option<St
     match steps.answer() {
         native_steps::Answer::MadeAgain(_) => None,
         native_steps::Answer::Written(_) | native_steps::Answer::PartOf(_) => {
-            Some(format!("{name}: waits, and nothing in the page's file would tell"))
+            Some(format!("{name}: waits, and nothing in the page's file would tell").into())
         }
         _ => native_steps::kind_of_steps(steps.as_ref()).err(),
     }

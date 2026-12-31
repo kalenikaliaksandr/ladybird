@@ -16,6 +16,7 @@ use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedMedia, SavedSourceSelection, media_state_of_name};
 
+use super::Obstacle;
 use super::groups::{Group, NOTHING, object};
 use super::interfaces::{self, interface, interface_by_hand, wrappers_in_every_world};
 use super::parts::{EventTargetState, NodePart, page_listens_for, part};
@@ -164,20 +165,20 @@ pub(super) const GROUP: Group = Group {
     ],
     what_would_be_lost: &[
         ("AudioContext", |cell| {
-            object::<AudioContext>(cell).what_would_be_lost().map(str::to_string)
+            object::<AudioContext>(cell).what_would_be_lost().map(Obstacle::from)
         }),
         ("GeolocationPositionRequest", |cell| {
             // SAFETY: The name is that of the class.
             let request = unsafe { cell.cast_unchecked() };
-            geolocation::what_would_be_lost_of_request(request).map(str::to_string)
+            geolocation::what_would_be_lost_of_request(request).map(Obstacle::from)
         }),
         ("NavigatorGamepad", |cell| {
             // SAFETY: The name is that of the class.
             let gamepads: NavigatorGamepadRef = unsafe { cell.cast_unchecked() };
-            gamepads.what_would_be_lost().map(str::to_string)
+            gamepads.what_would_be_lost().map(Obstacle::from)
         }),
         ("GeolocationVisibilityWait", |cell| {
-            geolocation::what_would_be_lost_of_visibility_wait(cell).map(str::to_string)
+            geolocation::what_would_be_lost_of_visibility_wait(cell).map(Obstacle::from)
         }),
     ],
     ..NOTHING
@@ -430,7 +431,7 @@ impl LostWithDevice {
             }
         }
         let document_of_pointer_lock = pointer_lock::document_of_pointer_lock().unwrap_or_else(|what| {
-            writer.refuse(what);
+            writer.refuse_for_now(what);
             None
         });
         let document_of_pointer_lock = document_of_pointer_lock.and_then(|document| {

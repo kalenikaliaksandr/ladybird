@@ -18,7 +18,7 @@ use super::groups::{Group, NOTHING, RealmOfObjects, all_of, object};
 use super::interfaces::{interface, wrappers_in_every_world};
 use super::parts::{NodePart, part};
 use super::prelude::*;
-use super::restore_css_animations_later;
+use super::{Obstacle, restore_css_animations_later};
 use crate::animations::animation::Animation;
 use crate::animations::animation_timeline::AnimationTimeline;
 use crate::animations::document_timeline::DocumentTimeline;
@@ -77,17 +77,17 @@ pub(super) const GROUP: Group = Group {
         ("CSSAnimation", |cell| {
             let animation = object::<CSSAnimation>(cell);
             let lost = animation.what_would_be_lost_with_css_animation();
-            lost.or_else(|| properties_of_script(animation)).map(str::to_string)
+            lost.or_else(|| properties_of_script(animation)).map(Obstacle::from)
         }),
         ("CSSTransition", |cell| {
             let transition = object::<CSSTransition>(cell);
             let lost = transition.what_would_be_lost_with_css_animation();
-            lost.or_else(|| properties_of_script(transition)).map(str::to_string)
+            lost.or_else(|| properties_of_script(transition)).map(Obstacle::from)
         }),
         ("KeyframeEffect", |cell| {
             let effect = object::<KeyframeEffect>(cell);
             let lost = (!effect.is_of_css()).then_some("a KeyframeEffect that nothing refers to");
-            lost.or_else(|| properties_of_script(effect)).map(str::to_string)
+            lost.or_else(|| properties_of_script(effect)).map(Obstacle::from)
         }),
     ],
     ..NOTHING

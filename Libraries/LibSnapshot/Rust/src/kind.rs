@@ -7,6 +7,7 @@
 use core::ffi::c_void;
 use core::fmt::{self, Display, Formatter};
 use core::ptr::NonNull;
+use std::borrow::Cow;
 
 use crate::field::Answers;
 use crate::loader::Loader;
@@ -15,6 +16,41 @@ use crate::writer::Writer;
 
 /// A cell of the heap, of any type.
 pub type AnyCell = NonNull<c_void>;
+
+/// What keeps a page from being saved, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Obstacle {
+    pub what: Cow<'static, str>,
+    pub passes: bool,
+}
+
+impl Obstacle {
+    /// One that is gone a little later as a rule, so that another try is worth it.
+    pub fn that_passes(what: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            what: what.into(),
+            passes: true,
+        }
+    }
+}
+
+impl From<&'static str> for Obstacle {
+    fn from(what: &'static str) -> Self {
+        Self {
+            what: what.into(),
+            passes: false,
+        }
+    }
+}
+
+impl From<String> for Obstacle {
+    fn from(what: String) -> Self {
+        Self {
+            what: what.into(),
+            passes: false,
+        }
+    }
+}
 
 /// Why there is no snapshot of a page, or why this build does not load one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,18 +61,22 @@ pub struct Refusal {
     pub path: String,
     /// How often it is in the way.
     pub times: u32,
+    /// Whether it is gone a little later as a rule.
+    pub passes: bool,
 }
 
 impl Refusal {
-    pub fn new(what: impl Into<String>) -> Self {
+    pub fn new(what: impl Into<Obstacle>) -> Self {
         Self::at(what, "")
     }
 
-    pub fn at(what: impl Into<String>, path: &str) -> Self {
+    pub fn at(what: impl Into<Obstacle>, path: &str) -> Self {
+        let Obstacle { what, passes } = what.into();
         Self {
-            what: what.into(),
+            what: what.into_owned(),
             path: path.into(),
             times: 1,
+            passes,
         }
     }
 

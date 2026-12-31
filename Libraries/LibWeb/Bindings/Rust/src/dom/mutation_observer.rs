@@ -556,7 +556,7 @@ impl SavedInterface for MutationObserver {
             record_queue,
         } = self;
         if !record_queue.borrow().is_empty() {
-            writer.refuse("records of a MutationObserver that are still to be delivered");
+            writer.refuse_for_now("records of a MutationObserver that are still to be delivered");
         }
         if transient_node_set.borrow().iter().any(|node| node.get().is_some()) {
             writer.refuse("a transient registered observer");

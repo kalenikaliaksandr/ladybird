@@ -14,8 +14,8 @@ use crate::bindings::world::world_reaction;
 
 libjs_rust::api::native_steps! {
     "bridge for C++" = crate::webidl::promise::CppPromiseSettled: refused "WebDriverSession", owner cpp_owner;
-    "clipboard/Clipboard.write()/representationDataPromise" = crate::clipboard::clipboard::AddRepresentationToItemList: refused "ClipboardWrite";
-    "clipboard/Clipboard.write()/representationDataPromise/all" = crate::clipboard::clipboard::WriteItem: refused "ClipboardWrite";
+    "clipboard/Clipboard.write()/representationDataPromise" = crate::clipboard::clipboard::AddRepresentationToItemList: waited_for;
+    "clipboard/Clipboard.write()/representationDataPromise/all" = crate::clipboard::clipboard::WriteItem: waited_for;
     "clipboard/ClipboardItem.getType()/representationDataPromise" = crate::clipboard::clipboard_item::GetRepresentation: written world_reaction;
     "css-font-loading/FontFaceSet.load()/all" = crate::css::font_face_set::FontFacesLoaded: written world_reaction;
     "css-fonts/font display period" = crate::css::font_face::EndFontDisplayPeriod: made_again "FontFace";

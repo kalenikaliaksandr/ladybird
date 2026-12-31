@@ -320,7 +320,7 @@ impl SavedInterface for ServiceWorker {
             messages_until_worker_is_known,
         } = self;
         if messages_until_worker_is_known.borrow().is_some() {
-            writer.refuse(crate::snapshot::service_workers::REQUEST_IS_UNDER_WAY);
+            writer.refuse_for_now(crate::snapshot::service_workers::REQUEST_IS_UNDER_WAY);
         }
         SavedServiceWorker {
             event_target: event_target.clone(),

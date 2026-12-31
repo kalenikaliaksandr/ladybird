@@ -10,6 +10,7 @@
 //! that are paused, with their times.
 
 use core::ptr::NonNull;
+use libsnapshot_rust::Obstacle;
 
 use ak::Utf16String;
 
@@ -178,10 +179,7 @@ fn phase_by_events(animation: &AnimationHandle) -> AnimationEffectPhase {
 }
 
 /// The CSS animations and transitions of `element`, if it has any, or what of them a file has no place for.
-pub fn saved_css_animations(
-    cx: impl OnMainThread,
-    element: &NodeCell,
-) -> Result<Option<SavedCssAnimations>, &'static str> {
+pub fn saved_css_animations(cx: impl OnMainThread, element: &NodeCell) -> Result<Option<SavedCssAnimations>, Obstacle> {
     let (_main_thread, element) = main_thread_and_node(cx, element);
     let animations = css_animations(element);
     let transitions = element
@@ -211,21 +209,23 @@ pub fn saved_css_animations(
             .effect()
             .is_some_and(|effect| effect.borrow().is_as_css_declares_it());
         if flags != 0 || playback_rate != 1.0 || !effect_is_as_declared {
-            return Err("a CSS animation that script changed");
+            return Err("a CSS animation that script changed".into());
         }
         if !has_timeline(animation) {
             if animation.borrow().playback().is_idle_at_any_timeline_time() {
                 continue;
             }
-            return Err("a CSS animation with a time, but without a timeline");
+            return Err("a CSS animation with a time, but without a timeline".into());
         }
         let phase = phase_by_events(animation);
         if !follows_document_timeline(element, animation) {
             if is_ready_on_inactive_timeline(animation) {
-                return Err("a CSS animation whose timeline is no longer active");
+                return Err("a CSS animation whose timeline is no longer active".into());
             }
             if phase != phase_and_iteration_of_now(animation).0 {
-                return Err("events of a CSS animation that are still to be delivered");
+                return Err(Obstacle::that_passes(
+                    "events of a CSS animation that are still to be delivered",
+                ));
             }
         }
         if is_paused && let Some(current_time) = current_time {
@@ -242,7 +242,7 @@ pub fn saved_css_animations(
             // NB: The scroll position says where one is that is not paused, unless script gave it another time.
             let is_aligned = animation.borrow().auto_align_start_time;
             if !is_paused && !is_aligned && !animation.borrow().playback().is_idle_at_any_timeline_time() {
-                return Err("a CSS animation that script changed");
+                return Err("a CSS animation that script changed".into());
             }
             continue;
         }
@@ -258,7 +258,7 @@ pub fn saved_css_animations(
     }
     for transition in &transitions {
         if script_changed_transition(element, transition) {
-            return Err("a CSS transition that script changed");
+            return Err("a CSS transition that script changed".into());
         }
         let events_to_come = events_to_come_of_transition(transition);
         if !events_to_come.is_empty() {

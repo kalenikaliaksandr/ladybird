@@ -47,7 +47,7 @@ fn refuse_what_is_not_at_rest<T: SnapshotInParts>(writer: &mut Writer<'_>, state
     let mut names = Vec::new();
     state.name_what_is_not_at_rest(&mut names);
     for name in names {
-        writer.refuse(name);
+        writer.refuse_for_now(name);
     }
 }
 
@@ -60,7 +60,7 @@ pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
         writer.refuse(SCRIPT_OF_AN_EXTENSION);
     }
     if !data.about_to_be_notified_rejected_promises.borrow().is_empty() {
-        writer.refuse("a rejected promise whose event is still to come");
+        writer.refuse_for_now("a rejected promise whose event is still to come");
     }
 }
 
@@ -133,7 +133,7 @@ impl KindByHand for WindowKind {
         }
         writer.enter_field("");
         if super::web_page_snapshot_has_tasks() {
-            writer.refuse("a task that is still to run");
+            writer.refuse_for_now("a task that is still to run");
         }
     }
 

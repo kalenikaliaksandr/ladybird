@@ -46,7 +46,7 @@ use crate::html::structured_serialize::{
 };
 use crate::snapshot::messages::SavedMessage;
 use crate::snapshot::prelude::*;
-use crate::snapshot::workers;
+use crate::snapshot::{Obstacle, workers};
 
 /// The dictionary StructuredSerializeOptions of HTML/MessagePort.idl, whose members the bindings convert.
 pub(crate) struct StructuredSerializeOptions<'vm> {
@@ -1225,7 +1225,7 @@ impl MessagePort {
             return None;
         }
         let address = core::ptr::from_ref(self).addr();
-        let mut number_of_outside_port = |messages: &mut Vec<_>, why| {
+        let mut number_of_outside_port = |messages: &mut Vec<_>, why: Obstacle| {
             // NB: A message can have something that no file has, such as another port.
             messages.clear();
             let number = workers::number_of_outside_port(address);
@@ -1236,7 +1236,7 @@ impl MessagePort {
         };
         let connection = transport.connection.borrow();
         let Connection::Channel(end) = &*connection else {
-            return number_of_outside_port(messages, "MessagePort: its other end is in another process");
+            return number_of_outside_port(messages, "MessagePort: its other end is in another process".into());
         };
         end.look(|waiting, peer| match peer {
             PeerLooksLike::Connected => {
@@ -1246,10 +1246,10 @@ impl MessagePort {
             }
             PeerLooksLike::Gone => number_of_outside_port(
                 messages,
-                "MessagePort: that its other end went away is still to be delivered",
+                Obstacle::that_passes("MessagePort: that its other end went away is still to be delivered"),
             ),
             PeerLooksLike::InOtherProcess => {
-                number_of_outside_port(messages, "MessagePort: its other end is in another process")
+                number_of_outside_port(messages, "MessagePort: its other end is in another process".into())
             }
         })
     }
@@ -1277,7 +1277,7 @@ impl SavedInterface for MessagePort {
             detached,
         } = self;
         if !pending_outgoing_messages.borrow().is_empty() {
-            writer.refuse("MessagePort: a message for a port that is still to be entangled");
+            writer.refuse_for_now("MessagePort: a message for a port that is still to be entangled");
         }
         let mut messages: Vec<_> = port_message_queue
             .borrow()
@@ -1285,7 +1285,7 @@ impl SavedInterface for MessagePort {
             .map(|record| record.only_bytes())
             .collect();
         if enabled.get() && !messages.is_empty() {
-            writer.refuse("a task that is still to run");
+            writer.refuse_for_now("a task that is still to run");
         }
         let channel = self.saved_channel(writer, &mut messages);
         SavedMessagePort {

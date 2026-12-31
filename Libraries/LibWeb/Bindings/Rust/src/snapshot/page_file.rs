@@ -147,9 +147,9 @@ pub unsafe extern "C" fn web_page_snapshot_write(
     let result = write_page(vm, &document, stays_frozen);
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
     let (outcome, report) = match result {
-        Err(refusals) if !is_last_try && refusals.iter().all(is_busy) => return WriteOutcome::Busy,
+        Err(refusals) if !is_last_try && refusals.iter().all(|refusal| refusal.passes) => return WriteOutcome::Busy,
         Err(refusals) => (
-            if refusals.iter().all(is_busy) {
+            if refusals.iter().all(|refusal| refusal.passes) {
                 WriteOutcome::RefusedForNow
             } else {
                 WriteOutcome::Refused
@@ -265,8 +265,8 @@ pub unsafe extern "C" fn web_page_snapshot_write_shared_worker(
             *body = Box::into_raw(Box::new(worker.body));
             true
         }
-        Err(refusals) => {
-            report_to(context, append, &refusals);
+        Err(workers::WhyNotWritten { refusals, holders }) => {
+            report_to(context, append, &(list_of(&refusals) + &holders));
             false
         }
     }

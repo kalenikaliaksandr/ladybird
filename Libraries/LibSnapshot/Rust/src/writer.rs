@@ -11,13 +11,14 @@
 //! gives the same file.
 
 use core::ffi::c_void;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ak::Utf16StringUnits;
 use libgc_api::DefersCollections;
 
 use crate::context::Kept;
-use crate::kind::{AnyCell, Kind, Refusal, Rule};
+use crate::kind::{AnyCell, Kind, Obstacle, Refusal, Rule};
 use crate::numbers::{Numbers, Reference};
 use crate::stream::{ByteReader, ByteWriter};
 use crate::wire::{Skip, Wire, skip, write_fields};
@@ -30,8 +31,12 @@ pub trait Cells {
     fn prepare(&self, writer: &mut Writer<'_>, cell: AnyCell) -> Option<&'static Kind> {
         match self.rule_of(cell) {
             Rule::Written(kind) => Some(kind),
-            Rule::Refused(name) | Rule::WaitedFor(name) => {
+            Rule::Refused(name) => {
                 writer.refuse(name);
+                None
+            }
+            Rule::WaitedFor(name) => {
+                writer.refuse_for_now(name);
                 None
             }
             Rule::PartOf(owner) => {
@@ -247,7 +252,7 @@ impl<'a> Writer<'a> {
     }
 
     /// refuse() because of something that the record of `by` holds weakly.
-    pub fn refuse_weakly_held(&mut self, by: Option<Reference>, held_as: &'static str, what: impl Into<String>) {
+    pub fn refuse_weakly_held(&mut self, by: Option<Reference>, held_as: &'static str, what: impl Into<Obstacle>) {
         let (writing, field) = (core::mem::replace(&mut self.writing, by), self.current_field);
         self.current_field = held_as;
         self.refuse(what);
@@ -305,21 +310,27 @@ impl<'a> Writer<'a> {
     }
 
     /// Notes what keeps the page from being written. The walk goes on, to find everything else that does.
-    pub fn refuse(&mut self, what: impl Into<String>) {
+    pub fn refuse(&mut self, what: impl Into<Obstacle>) {
         self.refuse_because_of(None, what.into());
     }
 
+    /// refuse() because of something that is over a little later as a rule.
+    pub fn refuse_for_now(&mut self, what: impl Into<Cow<'static, str>>) {
+        self.refuse(Obstacle::that_passes(what));
+    }
+
     /// refuse() because of a cell that the current record refers to.
-    pub fn refuse_cell(&mut self, cell: AnyCell, what: impl Into<String>) {
+    pub fn refuse_cell(&mut self, cell: AnyCell, what: impl Into<Obstacle>) {
         self.refuse_because_of(Some(cell), what.into());
     }
 
-    fn refuse_because_of(&mut self, cell: Option<AnyCell>, what: String) {
+    fn refuse_because_of(&mut self, cell: Option<AnyCell>, obstacle: Obstacle) {
         if self.search.is_some() {
             return;
         }
-        if let Some(known) = self.refusals.iter_mut().find(|refusal| refusal.what == what) {
+        if let Some(known) = self.refusals.iter_mut().find(|refusal| refusal.what == obstacle.what) {
             known.times += 1;
+            known.passes &= obstacle.passes;
             return;
         }
         if self.refusals.len() == MOST_REFUSALS {
@@ -342,7 +353,7 @@ impl<'a> Writer<'a> {
         }
         path.retain(|step| !step.is_empty());
         path.reverse();
-        self.refusals.push(Refusal::at(what, &path.join(" → ")));
+        self.refusals.push(Refusal::at(obstacle, &path.join(" → ")));
     }
 
     /// Writes the record of `from` once more, to nowhere, to see which of its fields leads to the cell.

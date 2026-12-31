@@ -21,6 +21,7 @@ use super::{
     SnapSelectionStrategyType, StableId, UserScrollGesture, UserScrollGestureHold, UserScrollInput, on_main_thread,
     subtract,
 };
+use crate::snapshot::Obstacle;
 
 impl NavigableScrolling {
     pub(super) fn scroll_sequence_index(&self, id: StableId) -> Option<usize> {
@@ -266,7 +267,7 @@ impl NavigableScrolling {
     }
 
     /// Where the smooth scroll of a hidden page takes its box, if one runs.
-    fn end_of_unseen_scroll(&self, document: &Document) -> Result<Option<EndOfUnseenScroll>, &'static str> {
+    fn end_of_unseen_scroll(&self, document: &Document) -> Result<Option<EndOfUnseenScroll>, Obstacle> {
         let operations = self.pending_async_scroll_operations.borrow();
         let main_thread_scrolls = self.main_thread_smooth_scrolls.borrow();
         let of_compositor = operations.iter().map(|operation| {
@@ -298,10 +299,10 @@ impl NavigableScrolling {
             return Err(A_SCROLL_IS_UNDER_WAY);
         }
         if !is_of_one_box {
-            return Err("smooth scrolls of several boxes of a hidden page");
+            return Err("smooth scrolls of several boxes of a hidden page".into());
         }
         if !matches!(id.kind, NodeKind::Viewport | NodeKind::Element) {
-            return Err("a smooth scroll of the visual viewport or of a pseudo-element of a hidden page");
+            return Err("a smooth scroll of the visual viewport or of a pseudo-element of a hidden page".into());
         }
         // NB: A hidden page can have let go of its layout. The scroll was given a snap position when it was asked for.
         let mut offset = destination;
@@ -309,7 +310,7 @@ impl NavigableScrolling {
             offset = scroll_box.clamp_scroll_offset(destination);
             let strategy = SnapSelectionStrategy::default();
             if scroll_box.select_snap_destination(offset, &strategy).position != offset {
-                return Err("a smooth scroll of a hidden page that ends at no snap position");
+                return Err("a smooth scroll of a hidden page that ends at no snap position".into());
             }
         }
         let target = document
@@ -323,7 +324,7 @@ impl NavigableScrolling {
         }))
     }
 
-    pub(super) fn owed_by_scrolls<'vm>(&self, vm: &'vm Vm) -> Result<OwedByScrolls<'vm>, &'static str> {
+    pub(super) fn owed_by_scrolls<'vm>(&self, vm: &'vm Vm) -> Result<OwedByScrolls<'vm>, Obstacle> {
         let mut owed = OwedByScrolls::nothing(vm);
         owed.promises
             .extend_from_slice(&self.promises_of_scrolls_ended_before_load.borrow());

@@ -54,7 +54,7 @@ impl SavedLocks {
         let held = agent::locks_of_client(writer.defer_gc(), &environment);
         let requests = agent::requests_of_client(writer.defer_gc(), &environment);
         if agent::has_query_of_client(&environment) {
-            writer.refuse("web-locks/LockManager.query(): is under way");
+            writer.refuse_for_now("web-locks/LockManager.query(): is under way");
         }
         for lock in &held {
             let waiting_promise = lock.waiting_promise.raw_for_snapshot().promise();
@@ -62,12 +62,12 @@ impl SavedLocks {
                 .downcast::<Promise>()
                 .is_some_and(|promise| promise.state() == PromiseState::Pending);
             if !is_waiting {
-                writer.refuse("web-locks/release the lock: is under way");
+                writer.refuse_for_now("web-locks/release the lock: is under way");
             }
         }
         for (_, request) in &requests {
             if request.is_answered_at_once {
-                writer.refuse("web-locks/request a lock: is under way");
+                writer.refuse_for_now("web-locks/request a lock: is under way");
             }
             if agent::is_waited_for_by_another_agent(&request.name) {
                 writer.refuse("a lock that a page and its worker, or another page, both wait for");

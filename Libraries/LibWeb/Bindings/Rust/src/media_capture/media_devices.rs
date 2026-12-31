@@ -2843,7 +2843,7 @@ impl MediaDevices {
             || !awaiting_fresh_audio_device_list.borrow().is_empty()
             || !awaiting_camera_list.borrow().is_empty()
         {
-            writer.refuse("a question about cameras or microphones that is under way");
+            writer.refuse_for_now("a question about cameras or microphones that is under way");
         }
         let was_asked = !stored_device_list.borrow().is_empty()
             || !devices_accessible_map.borrow().is_empty()

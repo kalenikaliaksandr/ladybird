@@ -66,7 +66,7 @@ use libjs_rust::api::snapshot::{
     empty_registers_that_a_paused_function_never_reads_again, kind_by_hand,
 };
 pub(crate) use libjs_rust::api::snapshot::{
-    Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor,
+    Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Obstacle, Refusal, Snapshot, SnapshotField, StandsFor,
     WeakToWhatOthersReferTo, Wire, Writer,
 };
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, GcWeak, Object, Realm, Vm, wrappable_of};
@@ -114,7 +114,7 @@ pub(crate) mod prelude {
         SavedInterface, for_each_embedder_cell, for_each_object, is_same_object, refer_to_wrappers, saved_by_its_fields,
     };
     pub(crate) use super::{
-        Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor,
+        Field, JsLoader, JsWriter, KindByHand, Loader, Obstacle, Refusal, Snapshot, SnapshotField, Stage, StandsFor,
         WeakToWhatOthersReferTo, Wire, Writer, after_insertion, document_of_page, note_loss, once_loaded, page_loader,
         page_writer,
     };
@@ -999,7 +999,7 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
                 .or_else(|| interfaces::interface_of(cell).map(|interface| &interface.kind))
             {
                 Some(kind) => EmbedderDecision::Kind(kind),
-                None => EmbedderDecision::Refused(format!("{name}: a cell of C++ that is not in snapshots yet")),
+                None => EmbedderDecision::Refused(format!("{name}: a cell of C++ that is not in snapshots yet").into()),
             },
         };
     }
@@ -1026,10 +1026,9 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
     }
     match interfaces::interface_of(cell) {
         Some(interface) => EmbedderDecision::Kind(&interface.kind),
-        None => EmbedderDecision::Refused(format!(
-            "{}: this kind of cell is not in snapshots yet",
-            name_of_cell(cell)
-        )),
+        None => EmbedderDecision::Refused(
+            format!("{}: this kind of cell is not in snapshots yet", name_of_cell(cell)).into(),
+        ),
     }
 }
 
@@ -1292,41 +1291,6 @@ fn response_of(document: &CppDocument) -> Option<String> {
         }
     }
     Some(lines)
-}
-
-/// What a refusal says that another try a little later may not. A page with any other refusal is refused at once.
-const IS_BUSY: &[&str] = &[
-    fetch::STEPS_ARE_WAITING,
-    leftovers::ARE_ONLY_ALIVE,
-    messages::MESSAGE_IS_MORE_THAN_BYTES,
-    workers::SOMETHING_IS_ON_ITS_WAY,
-    workers::WORKER_IS_BUSY,
-    " under way",
-    " on its way",
-    " still to be delivered",
-    " still to be entangled",
-    " still to be settled",
-    " still to come",
-    " still to run",
-    " still arriving",
-    " that nothing else refers to",
-    " that the engine is reading",
-    " that wait for the next frame",
-    " whose task is queued",
-    "DocumentLoads",
-    "ElementResourceLoads",
-    "EventIsQueued",
-    "FetchController",
-    "StepRuns",
-    "a body that is read into a Blob or FormData",
-    "a module script that did not run yet",
-    "ViewTransitionRuns",
-    "an image that changes",
-    "is about to load",
-];
-
-fn is_busy(refusal: &Refusal) -> bool {
-    IS_BUSY.iter().any(|busy| refusal.what.contains(busy))
 }
 
 /// The refusals, one to a line.

@@ -40,6 +40,7 @@ use libwasm_engine::runtime::{
 };
 use libwasm_engine::types::{GlobalType, HeapType, Limits, MemoryType, RefType, TableType, ValType};
 
+use super::Obstacle;
 use super::groups::{Group, KeptByStandard, NOTHING, RealmOfObjects, object};
 use super::interfaces::{interface, internal};
 use super::prelude::*;
@@ -90,7 +91,7 @@ pub(super) const GROUP: Group = Group {
     ],
     what_would_be_lost: &[
         ("PromisingCall", |_| {
-            Some("SuspendedWebAssemblyCall: a call of a promising function that waits".to_string())
+            Some("SuspendedWebAssemblyCall: a call of a promising function that waits".into())
         }),
         ("WebAssembly function", |cell| {
             // NB: The instance of the module that defines the function makes it again. Its record leads to those that have an
@@ -99,17 +100,21 @@ pub(super) const GROUP: Group = Group {
             // SAFETY: The cell is a live function.
             let is_defined = matches!(unsafe { function.get() }.kind, FunctionKind::Wasm { .. });
             let is_lost = !is_defined || host_object::<c_void>(cell.as_ptr().cast()).is_some();
-            is_lost.then(|| "a WebAssembly function that nothing in the page's file would tell".to_string())
+            is_lost.then(|| "a WebAssembly function that nothing in the page's file would tell".into())
         }),
         ("WebAssembly tag", |cell| {
             let is_lost = !is_js_tag(entity_of_cell(cell));
-            is_lost.then(|| "a WebAssembly tag that nothing in the page's file would tell".to_string())
+            is_lost.then(|| "a WebAssembly tag that nothing in the page's file would tell".into())
         }),
         ("WebAssemblyCompileJob", |_| {
-            Some("the compilation of a WebAssembly module: is under way".to_string())
+            Some(Obstacle::that_passes(
+                "the compilation of a WebAssembly module: is under way",
+            ))
         }),
         ("WebAssemblyImports", |_| {
-            Some("the instantiation of a WebAssembly module: is under way".to_string())
+            Some(Obstacle::that_passes(
+                "the instantiation of a WebAssembly module: is under way",
+            ))
         }),
     ],
     ..NOTHING

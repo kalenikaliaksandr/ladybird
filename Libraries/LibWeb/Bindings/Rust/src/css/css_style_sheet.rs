@@ -567,7 +567,7 @@ impl KindByHand for StyleSheetKind {
             writer.refuse("CSSStyleSheet: one that its element has no more, or that a rule imports");
         }
         if native.flag(NativeStyleSheetFlag::DisallowModification) {
-            writer.refuse("CSSStyleSheet: replace() is still under way");
+            writer.refuse_for_now("CSSStyleSheet: replace() is still under way");
         }
         refer_to_wrappers(sheet, writer);
         let constructor_document = is_constructed.then(|| {

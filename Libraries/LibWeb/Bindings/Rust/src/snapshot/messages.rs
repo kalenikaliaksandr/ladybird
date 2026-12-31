@@ -38,7 +38,7 @@ impl SavedMessage {
     /// The message with the bytes, or None if it is more than bytes, which refuses the page.
     pub(crate) fn of(writer: &mut Writer<'_>, only_bytes: Option<Vec<u8>>) -> Option<Self> {
         let Some(bytes) = only_bytes else {
-            writer.refuse(MESSAGE_IS_MORE_THAN_BYTES);
+            writer.refuse_for_now(MESSAGE_IS_MORE_THAN_BYTES);
             return None;
         };
         // NB: The page's realm gets nothing from this.

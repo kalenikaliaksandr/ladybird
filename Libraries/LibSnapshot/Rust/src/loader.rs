@@ -353,7 +353,7 @@ impl<'a> Loader<'a> {
                     if let Some(known) = refusals.iter_mut().find(|known| known.what == why) {
                         known.times += 1;
                     } else if refusals.len() < MOST_REFUSALS {
-                        refusals.push(Refusal::at(why, name));
+                        refusals.push(Refusal::at(why.to_string(), name));
                     }
                 },
             };

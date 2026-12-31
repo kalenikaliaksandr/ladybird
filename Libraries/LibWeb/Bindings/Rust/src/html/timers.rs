@@ -1287,7 +1287,7 @@ impl GlobalTimers {
                 }
             };
             if timer.has_queued_firing.get() {
-                writer.refuse("a timer whose task is queued");
+                writer.refuse_for_now("a timer whose task is queued");
             }
             let TimerTask {
                 handler,

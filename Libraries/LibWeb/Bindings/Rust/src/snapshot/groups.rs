@@ -9,6 +9,7 @@
 use libjs_rust::api::snapshot::{Class, GcCell};
 use libjs_rust::api::{CellHeader, EmbedderCell, Gc};
 
+use super::Obstacle;
 use super::interfaces::{InterfaceKind, RealmOf};
 use super::parts::Part;
 use super::window::WindowPart;
@@ -39,7 +40,7 @@ pub(super) struct Group {
     pub(super) what_would_be_lost: &'static [(&'static str, WhatWouldBeLost)],
 }
 
-type WhatWouldBeLost = fn(Gc<CellHeader>) -> Option<String>;
+type WhatWouldBeLost = fn(Gc<CellHeader>) -> Option<Obstacle>;
 
 pub(super) const NOTHING: Group = Group {
     kinds: &[],

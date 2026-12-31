@@ -95,9 +95,9 @@ use crate::selection::core::{SelectionCore, SelectionDirection, selection_object
 use crate::stage::MainThread;
 use crate::svg::{svg_image_element, use_element};
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
-use libsnapshot_rust::SnapshotInParts;
 use libsnapshot_rust::bits::FlagsOf;
 use libsnapshot_rust::field::Answers;
+use libsnapshot_rust::{Obstacle, SnapshotInParts};
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
 use libweb_html_tokenizer::parser::QuirksMode;
@@ -262,7 +262,7 @@ pub fn load_file_of_use_element_again(cx: impl OnMainThread, element: &NodeCell)
 }
 
 /// The state of a video or audio element, or what of it a file has no place for. None for other elements.
-pub fn saved_media(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<SavedMedia, &'static str>> {
+pub fn saved_media(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<SavedMedia, Obstacle>> {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
     is_media_element(element).then(|| crate::html::media_snapshot::saved_media(&mut main_thread, element))
 }
@@ -1832,10 +1832,10 @@ pub fn types_in_parts() -> Vec<(&'static str, Answers)> {
 }
 
 /// Names the state of a node that a page snapshot has no place for.
-pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'static str> {
+pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<Obstacle> {
     use NodeClassId as Class;
     let node = node(cx, this);
-    let mut lacks = what_is_under_way(node);
+    let mut lacks: Vec<_> = what_is_under_way(node).into_iter().map(Obstacle::that_passes).collect();
     super::rare_extras::what_a_snapshot_lacks_of_extras(node, &mut lacks);
     let has_random_values = node.is_document()
         && node
@@ -1843,18 +1843,18 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
             .style_engine_host()
             .is_some_and(|host| host.random_base_values_may_exist());
     if has_random_values {
-        lacks.push("a style with random() in it, which would get other values");
+        lacks.push("a style with random() in it, which would get other values".into());
     }
     match node.class_id() {
-        Class::HTMLDialogElement if crate::html::dialog::is_modal(node) => lacks.push("a dialog that is modal"),
+        Class::HTMLDialogElement if crate::html::dialog::is_modal(node) => lacks.push("a dialog that is modal".into()),
         Class::HTMLOutputElement if crate::html::output::has_default_value_override(node) => {
-            lacks.push("an output element whose value script set");
+            lacks.push("an output element whose value script set".into());
         }
         Class::HTMLObjectElement | Class::HTMLEmbedElement | Class::HTMLMarqueeElement => {
-            lacks.push("an object, embed, frame or marquee element");
+            lacks.push("an object, embed, frame or marquee element".into());
         }
         Class::SVGSVGElement if crate::svg::svg_svg_element::has_current_scale_or_translate(node) => {
-            lacks.push("the current scale or translate of an svg element");
+            lacks.push("the current scale or translate of an svg element".into());
         }
         _ => {}
     }
@@ -1901,7 +1901,7 @@ pub fn template_contents(cx: impl OnMainThread, template: &NodeCell) -> NodeRef 
 }
 
 /// The state of the image of an img element: whether the page has had its load or error event. None for other elements.
-pub fn saved_image(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<bool, &'static str>> {
+pub fn saved_image(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<bool, Obstacle>> {
     let element = node(cx, element);
     match element.class_id() {
         NodeClassId::HTMLImageElement => {

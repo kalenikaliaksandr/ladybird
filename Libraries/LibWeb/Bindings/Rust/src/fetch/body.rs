@@ -306,7 +306,7 @@ impl FullyReadSteps {
         let steps = self.steps.0.as_consume_body_steps()?;
         // NB: These need the MIME type, whose header list belongs to an object that script may not reach any more.
         if matches!(steps.r#type, ConsumeBodyType::Blob | ConsumeBodyType::FormData) {
-            writer.refuse("a body that is read into a Blob or FormData");
+            writer.refuse_for_now("a body that is read into a Blob or FormData");
         }
         Some(SavedConsumeBodySteps {
             promise: steps.promise,

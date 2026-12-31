@@ -24,6 +24,7 @@ pub(crate) mod window_scroll;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use ak::time::{Duration, MonotonicTime};
@@ -52,6 +53,7 @@ use crate::bindings::world::StoredPromise;
 use crate::css::visual_viewport::VisualViewport;
 use crate::dom::document::CppDocument;
 use crate::platform::timer::CppTimer;
+use crate::snapshot::Obstacle;
 use libjs_rust::api::{Realm, Value};
 use smallvec::SmallVec;
 
@@ -232,7 +234,10 @@ fn scrolling_of_document(document: &NodeCell) -> Option<ScrollingRef> {
 }
 
 /// Why a page can't be saved for now.
-const A_SCROLL_IS_UNDER_WAY: &str = "a scroll that is still under way";
+const A_SCROLL_IS_UNDER_WAY: Obstacle = Obstacle {
+    what: Cow::Borrowed("a scroll that is still under way"),
+    passes: true,
+};
 
 /// Where a smooth scroll that script asked for takes its box, while the page is hidden and nobody sees it on its way.
 pub(crate) struct EndOfUnseenScroll {
@@ -262,7 +267,7 @@ impl<'vm> OwedByScrolls<'vm> {
 }
 
 /// What the scrolls of the navigable of `document` still owe, or what about them keeps the page from being saved.
-pub(crate) fn owed_by_scrolls<'vm>(vm: &'vm Vm, document: &CppDocument) -> Result<OwedByScrolls<'vm>, &'static str> {
+pub(crate) fn owed_by_scrolls<'vm>(vm: &'vm Vm, document: &CppDocument) -> Result<OwedByScrolls<'vm>, Obstacle> {
     let Some(scrolling) = scrolling_of_document(document.cell()) else {
         return Ok(OwedByScrolls::nothing(vm));
     };

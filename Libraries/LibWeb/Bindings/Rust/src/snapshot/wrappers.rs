@@ -121,7 +121,7 @@ pub(super) fn follow(vm: &Vm, mut object: Gc<Object>, way: &[impl AsRef<str>]) -
 }
 
 fn subject_of(writer: &mut Writer<'_>, object: Gc<Object>) -> Result<Subject, EmbedderDecision> {
-    let refused = |what: String| Err(EmbedderDecision::Refused(what));
+    let refused = |what: String| Err(EmbedderDecision::Refused(what.into()));
     if let Some(node) = wrappable_of(&object).and_then(|wrappable| {
         // SAFETY: The object keeps what it wraps alive.
         nodes::as_node(unsafe { Gc::from_non_null(wrappable.cast()) })
@@ -294,10 +294,10 @@ pub(super) fn decide(writer: &mut Writer<'_>, object: Gc<Object>) -> EmbedderDec
             Some(PlaceOfRemoteWindow::Closed) => EmbedderDecision::Kind(&WINDOW_PROXY_KIND),
             _ if frame_of_window_proxy(writer, object).is_some() => EmbedderDecision::Kind(&WINDOW_PROXY_KIND),
             Some(PlaceOfRemoteWindow::InsideOfFrameOfAnotherProcess) => EmbedderDecision::Refused(
-                "WindowProxy: the window of a frame inside of a frame of another process".to_string(),
+                "WindowProxy: the window of a frame inside of a frame of another process".into(),
             ),
             _ => EmbedderDecision::Refused(
-                "WindowProxy: a window of another process that no frame of the page has".to_string(),
+                "WindowProxy: a window of another process that no frame of the page has".into(),
             ),
         };
     }

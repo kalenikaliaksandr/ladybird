@@ -89,7 +89,7 @@ pub(super) const GROUP: Group = Group {
     }],
     what_would_be_lost: &[("IntersectionObserver", |cell| {
         let is_of_script = object::<IntersectionObserver>(cell).is_of_script();
-        is_of_script.then(|| "an IntersectionObserver of script that was not met".to_string())
+        is_of_script.then(|| "an IntersectionObserver of script that was not met".into())
     })],
     ..NOTHING
 };

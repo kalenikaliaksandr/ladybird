@@ -17,9 +17,9 @@ use libjs_rust::api::{DeferGc, EmbedderCell};
 
 use super::groups::{Group, KeptByStandard, NOTHING, object};
 use super::interfaces::{host_data, interface, internal, internal_and_set_up};
-use super::name_of_cell;
 use super::prelude::*;
 use super::window::WindowPart;
+use super::{Obstacle, name_of_cell};
 #[cfg(web_idl_bindings)]
 use crate::bindings::async_iterable::DefaultAsyncIterator;
 use crate::bindings::global_object::window_from_global_object;
@@ -264,40 +264,42 @@ pub(super) const GROUP: Group = Group {
     ],
     what_would_be_lost: &[
         ("XMLHttpRequest", |cell| {
-            object::<XMLHttpRequest>(cell)
-                .has_young_request()
-                .then(|| "an XMLHttpRequest that is still under way, and that script does not listen to".to_string())
+            object::<XMLHttpRequest>(cell).has_young_request().then(|| {
+                Obstacle::that_passes("an XMLHttpRequest that is still under way, and that script does not listen to")
+            })
         }),
         ("FetchController", |cell| {
             // SAFETY: The class is that of fetch controllers.
             let controller = unsafe { CppFetchController::from_raw(cell.as_ptr().cast()) };
             let is_known = FETCHES_THAT_ARE_KNOWN.with_borrow(|known| known.contains(&controller.as_ptr().addr()));
-            (controller.is_under_way() && !is_known).then(|| "FetchController: a fetch that is under way".to_string())
+            (controller.is_under_way() && !is_known)
+                .then(|| Obstacle::that_passes("FetchController: a fetch that is under way"))
         }),
         ("FetchIncrementalRead", |cell| {
             // SAFETY: The name is that of the class of the cell.
             let read: Gc<EmbedderCell<IncrementalRead>> = unsafe { cell.cast_unchecked() };
             (!read.belongs_to_object_of_script())
-                .then(|| "FetchIncrementalRead: a body that the engine is reading".to_string())
+                .then(|| Obstacle::that_passes("FetchIncrementalRead: a body that the engine is reading"))
         }),
         ("PendingCeremony", |cell| {
             // SAFETY: The name is that of the class of the cell.
             let ceremony: Gc<EmbedderCell<PendingCeremony>> = unsafe { cell.cast_unchecked() };
             ceremony
                 .would_be_lost()
-                .then(|| "a request for a public key credential that is still under way".to_string())
+                .then(|| Obstacle::that_passes("a request for a public key credential that is still under way"))
         }),
         ("PendingSteps", |cell| {
             // SAFETY: The name is that of the class of the cell.
             let steps: Gc<EmbedderCell<PendingSteps>> = unsafe { cell.cast_unchecked() };
             // NB: The timers of the window have the timeouts of signals.
-            (steps.are_of() == StepsAreOf::SomethingElse && !steps.have_run()).then(|| STEPS_ARE_WAITING.to_string())
+            (steps.are_of() == StepsAreOf::SomethingElse && !steps.have_run())
+                .then(|| Obstacle::that_passes(STEPS_ARE_WAITING))
         }),
         ("ReadableStream", |cell| {
             match object::<ReadableStream>(cell).next_chunk_is_for() {
                 None | Some(ChunkIsFor::Object | ChunkIsFor::ForwardedStream) => None,
                 Some(ChunkIsFor::Script | ChunkIsFor::Engine) => {
-                    Some("ReadableStream: one that the engine is reading".to_string())
+                    Some(Obstacle::that_passes("ReadableStream: one that the engine is reading"))
                 }
             }
         }),

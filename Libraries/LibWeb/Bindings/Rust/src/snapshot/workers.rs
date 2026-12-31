@@ -41,6 +41,7 @@ use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 use libweb_rust::html::environments::EnvironmentSettingsObjectAlgorithms;
 
+use super::Obstacle;
 use super::groups::{GROUPS, object};
 use super::navigations::Navigations;
 use super::parts::EventTargetState;
@@ -329,7 +330,7 @@ enum Progress {
     IsBusy,
     Rests,
     IsToBeWritten,
-    Written(Result<SavedAgent, String>),
+    Written(Result<SavedAgent, WhyNotWritten>),
     IsToHandPortsOver,
     HasHandedPortsOver,
     /// The worker is loaded, or says why not, and waits.
@@ -460,7 +461,7 @@ impl RestingWorkers {
 
     /// Calls the workers of the realm, or of all windows of its page, and waits until they rest, and theirs. Returns why
     /// they do not if one of them has something to do, or a shared worker goes on although it is to be in the file.
-    fn call(vm: &Vm, realm: Gc<Realm>, channels: &Arc<WrittenChannels>) -> Result<Self, &'static str> {
+    fn call(vm: &Vm, realm: Gc<Realm>, channels: &Arc<WrittenChannels>) -> Result<Self, Obstacle> {
         let page_of =
             |realm: Gc<Realm>| window_from_global_object(realm.global_object()).map(|window| window.page_id());
         let agents = MarkedVec::new(vm);
@@ -502,17 +503,19 @@ impl RestingWorkers {
             let progress = meeting.wait_while(Some(limit), |progress| matches!(progress, Progress::Called));
             matches!(progress.as_deref(), Some(Progress::Rests))
         });
-        all_rest.then_some(resting).ok_or(WORKER_IS_BUSY)
+        all_rest
+            .then_some(resting)
+            .ok_or_else(|| Obstacle::that_passes(WORKER_IS_BUSY))
     }
 
-    fn call_shared_worker(&mut self, agent: &CppCell, channels: &Arc<WrittenChannels>) -> Result<(), &'static str> {
+    fn call_shared_worker(&mut self, agent: &CppCell, channels: &Arc<WrittenChannels>) -> Result<(), Obstacle> {
         let Some(id) = id_of_shared_worker(agent) else {
             return Ok(());
         };
         // SAFETY: The agent is live, and the share is given away once.
         unsafe {
             if web_page_snapshot_is_shared_worker_still_to_be_connected(agent.as_ptr()) {
-                return Err(WORKER_IS_BUSY);
+                return Err(Obstacle::that_passes(WORKER_IS_BUSY));
             }
             if channels.may_lead_out {
                 return Ok(());
@@ -521,11 +524,11 @@ impl RestingWorkers {
                 return Ok(());
             }
             if !web_page_snapshot_ends_shared_worker_with_page(agent.as_ptr()) {
-                return Err(SHARED_WORKER_GOES_ON);
+                return Err(SHARED_WORKER_GOES_ON.into());
             }
             let meeting = Meeting::new(Purpose::ToSave(channels.clone()));
             if !web_page_snapshot_call_shared_worker(agent.as_ptr(), Arc::into_raw(meeting.clone()).cast()) {
-                return Err(SHARED_WORKER_IS_ELSEWHERE);
+                return Err(SHARED_WORKER_IS_ELSEWHERE.into());
             }
             self.workers.push((WorkerId::Shared(id), meeting));
         }
@@ -543,14 +546,31 @@ impl RestingWorkers {
             if let Some(mut progress) = progress
                 && let Progress::Written(result) = &mut *progress
             {
-                written.push((*id, core::mem::replace(result, Err(String::new()))));
+                written.push((*id, core::mem::replace(result, Err(WhyNotWritten::default()))));
             }
         }
         written
     }
 }
 
-type WrittenWorkers = Vec<(WorkerId, Result<SavedAgent, String>)>;
+type WrittenWorkers = Vec<(WorkerId, Result<SavedAgent, WhyNotWritten>)>;
+
+/// Why an agent was not written.
+#[derive(Default)]
+pub(super) struct WhyNotWritten {
+    pub(super) refusals: Vec<Refusal>,
+    /// The lines of describe_what_holds_the_refused_cells().
+    pub(super) holders: String,
+}
+
+impl<T: Into<Obstacle>> From<T> for WhyNotWritten {
+    fn from(obstacle: T) -> Self {
+        Self {
+            refusals: vec![Refusal::new(obstacle)],
+            holders: String::new(),
+        }
+    }
+}
 
 /// What the agent of this thread keeps while it is written.
 struct Saving {
@@ -559,7 +579,7 @@ struct Saving {
     /// worker reports, or a message of a BroadcastChannel, which goes by way of the browser process.
     is_something_on_its_way: bool,
     /// Why they do not rest, if they do not. A record takes the one that it is about.
-    workers: Result<WrittenWorkers, &'static str>,
+    workers: Result<WrittenWorkers, Obstacle>,
     /// The ids of the shared workers that are in the file, by their numbers.
     shared_workers: Vec<u64>,
     ports: Vec<WrittenPort>,
@@ -569,7 +589,7 @@ impl Saving {
     fn new(
         channels: Arc<WrittenChannels>,
         is_something_on_its_way: bool,
-        workers: Result<WrittenWorkers, &'static str>,
+        workers: Result<WrittenWorkers, Obstacle>,
     ) -> Self {
         Self {
             channels,
@@ -696,7 +716,7 @@ pub(super) fn while_workers_rest<T, A, E>(
     // NB: This is before the question to the browser process, which can leave an event of its own.
     let is_something_on_its_way = has_resting_workers && is_event_waiting();
     let answer = ask_browser_process()?;
-    let workers = resting.as_ref().map(RestingWorkers::write).map_err(|why| *why);
+    let workers = resting.as_ref().map(RestingWorkers::write).map_err(Clone::clone);
     SAVING.set(Some(Saving::new(channels.clone(), is_something_on_its_way, workers)));
     let result = write(answer);
     let ports = SAVING.take().map_or_else(Vec::new, |saving| saving.ports);
@@ -766,14 +786,14 @@ fn has_unhandled_messages_of_browser_process(realm: Gc<Realm>) -> bool {
 fn check_workers(writer: &mut Writer<'_>) {
     let (is_something_on_its_way, why_they_do_not_rest) = SAVING.with_borrow(|saving| {
         saving.as_ref().map_or((false, None), |saving| {
-            (saving.is_something_on_its_way, saving.workers.as_ref().err().copied())
+            (saving.is_something_on_its_way, saving.workers.as_ref().err().cloned())
         })
     });
     if let Some(why) = why_they_do_not_rest {
         writer.refuse(why);
     }
     if is_something_on_its_way {
-        writer.refuse(SOMETHING_IS_ON_ITS_WAY);
+        writer.refuse_for_now(SOMETHING_IS_ON_ITS_WAY);
     }
 }
 
@@ -912,14 +932,14 @@ fn take_written_worker(writer: &mut Writer<'_>, id: WorkerId, agent: &CppCell) -
             writer.refuse("a worker that did not rest");
             return None;
         }
-        Some(Some(Err(refusals))) => {
-            for line in refusals.lines() {
-                match line.strip_prefix(leftovers::HELD) {
-                    Some(way) => leftovers::HELD_IN_WORKERS
-                        .with_borrow_mut(|held| *held += &format!("{}in a worker: {way}\n", leftovers::HELD)),
-                    None => writer.refuse(format!("in a worker: {line}")),
-                }
+        Some(Some(Err(WhyNotWritten { refusals, holders }))) => {
+            for refusal in refusals {
+                writer.refuse(Obstacle {
+                    what: format!("in a worker: {refusal}").into(),
+                    passes: refusal.passes,
+                });
             }
+            leftovers::note_holders_in_worker(&holders);
             return None;
         }
         Some(Some(Ok(state))) => state,
@@ -1267,16 +1287,19 @@ pub(super) fn load_page_with_workers<T>(
 
 // What a worker does, on its own thread.
 
-fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgent, String> {
+fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgent, WhyNotWritten> {
     snapshot::set_embedder(&EMBEDDER);
     leftovers::forget_the_refused_cells();
     let settings_object = global_scope.relevant_settings_object();
     let realm = settings_object.realm();
     let Some((status, headers)) = global_scope.response_for_snapshot() else {
-        return Err("the response of the script is not known".to_string());
+        return Err("the response of the script is not known".into());
     };
     if let Some(what) = snapshot::what_keeps_agent_from_a_snapshot(vm) {
-        return Err(what.to_string());
+        return Err(WhyNotWritten {
+            refusals: vec![what],
+            ..Default::default()
+        });
     }
     let world = super::world_to_compare_with(vm, None);
     let new_realm = super::while_making_realm_to_compare_with(|| realm_of_world_for_worker(vm, world, realm));
@@ -1330,27 +1353,31 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
         has_own_controller: matches!(global_scope.url().scheme(), "http" | "https")
             && active_service_worker_of(realm).is_some(),
         time_origin: algorithms.unsafe_worker_creation_time - estimated_monotonic_time_of_the_unix_epoch(),
-        file: SavedBytes(
-            file.map_err(|refusals| super::list_of(&refusals) + &leftovers::describe_what_holds_the_refused_cells())?,
-        ),
+        file: SavedBytes(file.map_err(|refusals| WhyNotWritten {
+            refusals,
+            holders: leftovers::describe_what_holds_the_refused_cells(),
+        })?),
     })
 }
 
 /// Writes a shared worker whose owners are all away, on its own thread, and has it stand still if that succeeds, as
 /// while_workers_rest() does with a page.
-pub(super) fn write_shared_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SharedWorkerFile, String> {
+pub(super) fn write_shared_worker(
+    vm: &Vm,
+    global_scope: WorkerGlobalScopeRef,
+) -> Result<SharedWorkerFile, WhyNotWritten> {
     if global_scope.is_closing() {
-        return Err(WORKER_IS_BUSY.to_string());
+        return Err(Obstacle::that_passes(WORKER_IS_BUSY).into());
     }
     let realm = global_scope.relevant_settings_object().realm();
     let ask_browser_process = || match has_unhandled_messages_of_browser_process(realm) {
-        true => Err(SOMETHING_IS_ON_ITS_WAY.to_string()),
+        true => Err(Obstacle::that_passes(SOMETHING_IS_ON_ITS_WAY).into()),
         false => Ok(()),
     };
     let agent = while_workers_rest(vm, realm, true, ask_browser_process, |()| {
         match active_service_worker_of(realm) {
             // NB: It could have a message for the worker.
-            Some(_) => Err("a shared worker that a service worker controls".to_string()),
+            Some(_) => Err("a shared worker that a service worker controls".into()),
             None => write_worker(vm, global_scope),
         }
     })?;
@@ -1438,7 +1465,7 @@ pub unsafe extern "C" fn web_page_snapshot_rest(meeting: *const c_void, global_s
     let vm = Vm::of_this_thread();
     let realm = global_scope.relevant_settings_object().realm();
     let resting = match global_scope.is_closing() {
-        true => Err(WORKER_IS_BUSY),
+        true => Err(Obstacle::that_passes(WORKER_IS_BUSY)),
         false => RestingWorkers::call(vm, realm, channels),
     };
     let Ok(resting) = resting else {

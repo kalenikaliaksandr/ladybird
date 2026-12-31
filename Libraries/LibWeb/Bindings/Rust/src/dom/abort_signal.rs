@@ -642,7 +642,7 @@ impl SavedInterface for AbortSignal {
             .iter()
             .any(|(_, algorithm)| is_of_request_under_way(algorithm))
         {
-            writer.refuse("web-locks/request a lock: is under way");
+            writer.refuse_for_now("web-locks/request a lock: is under way");
         }
         SavedAbortSignal {
             event_target: event_target.clone(),

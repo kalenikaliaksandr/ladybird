@@ -633,10 +633,10 @@ struct DroppedEntries {
 impl PerformanceTimeline {
     pub(crate) fn saved_entries(&self, writer: &mut Writer<'_>) -> SavedPerformanceEntries {
         if self.performance_observer_task_queued.get() {
-            writer.refuse("entries of a PerformanceObserver that are still to be delivered");
+            writer.refuse_for_now("entries of a PerformanceObserver that are still to be delivered");
         }
         if self.resource_timing_buffer_full_event_pending.get() {
-            writer.refuse("a resourcetimingbufferfull event that is still to come");
+            writer.refuse_for_now("a resourcetimingbufferfull event that is still to come");
         }
         let window = window_from_global_object(self.realm.global_object());
         let mut resources_that_are_fetched_again = window.map_or_else(Vec::new, |window| {

@@ -973,7 +973,7 @@ impl SavedInterface for IDBCursor {
             found_value: refused!("a request of IndexedDB that is under way"),
         } = self;
         if found.borrow().is_some() {
-            writer.refuse("a request of IndexedDB that is under way");
+            writer.refuse_for_now("a request of IndexedDB that is under way");
         }
         let still_valid = |cached: &CachedKeyValue, key: Option<Rc<Key>>| {
             let is_of_key = cached

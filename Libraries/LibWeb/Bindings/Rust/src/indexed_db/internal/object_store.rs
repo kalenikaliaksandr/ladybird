@@ -209,7 +209,7 @@ impl SnapshotField for ObjectStore {
             mutation_log,
         } = self;
         if mutation_log.get().is_some() {
-            writer.refuse("a transaction of IndexedDB that is under way");
+            writer.refuse_for_now("a transaction of IndexedDB that is under way");
         }
         let saved = SavedObjectStore {
             database: *database,

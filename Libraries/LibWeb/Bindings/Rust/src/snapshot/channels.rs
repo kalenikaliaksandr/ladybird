@@ -9,6 +9,7 @@
 use libjs_rust::api::EmbedderCell;
 use libjs_rust::api::snapshot::GcCell;
 
+use super::Obstacle;
 use super::groups::{Group, KeptByStandard, NOTHING, object};
 use super::interfaces::interface;
 use crate::bindings::interface::Wrapped;
@@ -71,7 +72,7 @@ pub(super) const GROUP: Group = Group {
         // SAFETY: The name is that of the class of the cell.
         let request: PendingRequestRef = unsafe { cell.cast_unchecked() };
         let is_lost = request.kind() != ServiceWorkerRequestKind::Ready && is_under_way(request);
-        is_lost.then(|| super::service_workers::REQUEST_IS_UNDER_WAY.to_string())
+        is_lost.then(|| Obstacle::that_passes(super::service_workers::REQUEST_IS_UNDER_WAY))
     })],
     ..NOTHING
 };

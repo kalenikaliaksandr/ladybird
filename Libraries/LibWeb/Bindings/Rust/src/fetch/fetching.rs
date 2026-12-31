@@ -424,7 +424,7 @@ impl CppBodyStreamPullSource {
                     // NB: A body that nobody reads only arrives as far as there is room for it.
                     // SAFETY: As above.
                     unsafe { web_fetch_body_stream_pull_source_let_arrive(self.0.as_ptr(), MOST_BYTES_TO_WAIT_FOR) };
-                    writer.refuse("a response body that is still arriving");
+                    writer.refuse_for_now("a response body that is still arriving");
                 }
                 (None, EndOfTransmission::Lost)
             }

@@ -74,18 +74,18 @@ pub(super) const GROUP: Group = Group {
     what_would_be_lost: &[
         ("CustomElementRegistry", |cell| {
             let has_definitions = object::<CustomElementRegistry>(cell).has_definitions();
-            has_definitions.then(|| "definitions of a custom element registry that nothing refers to".to_string())
+            has_definitions.then(|| "definitions of a custom element registry that nothing refers to".into())
         }),
         ("Range", |cell| {
             let cx = on_main_thread(Vm::of_this_thread());
             let range = object::<Range>(cell);
             let is_made_again = dom_snapshot::is_range_of_selection_in_control(cx, cell_of_range(&range));
-            (!is_made_again).then(|| "a Range that nothing else in the file refers to".to_string())
+            (!is_made_again).then(|| "a Range that nothing else in the file refers to".into())
         }),
         ("Selection", |cell| {
             object::<Selection>(cell)
                 .has_range()
-                .then(|| "the selection of another document".to_string())
+                .then(|| "the selection of another document".into())
         }),
     ],
     ..NOTHING

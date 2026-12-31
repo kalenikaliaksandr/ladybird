@@ -469,7 +469,7 @@ impl SnapshotField for ReadLoop {
             ReadAllBytesSteps::Cpp { .. } | ReadAllBytesSteps::IntoPromise(_) => None,
         };
         if steps.is_none() {
-            writer.refuse("ReadLoop: a stream that the engine is reading");
+            writer.refuse_for_now("ReadLoop: a stream that the engine is reading");
         }
         let saved = SavedReadLoop {
             realm: self.realm,

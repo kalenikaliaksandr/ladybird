@@ -7,7 +7,7 @@
 //! What the engine and the browser keep for themselves, and what every window makes for itself again.
 
 use super::groups::{Group, NOTHING, object};
-use super::window;
+use super::{Obstacle, window};
 use crate::html::navigation::Navigation;
 use crate::media_capabilities_api::media_capabilities::MediaCapabilities;
 use crate::page::state::PageStateRef;
@@ -105,17 +105,17 @@ pub(super) const GROUP: Group = Group {
         ("MediaCapabilities", |cell| {
             object::<MediaCapabilities>(cell)
                 .has_unanswered_questions()
-                .then(|| "media-capabilities/decodingInfo(): is under way".to_string())
+                .then(|| Obstacle::that_passes("media-capabilities/decodingInfo(): is under way"))
         }),
         ("Navigation", |cell| {
             object::<Navigation>(cell)
                 .has_navigation_to_finish()
-                .then(|| "a navigation whose handlers are under way".to_string())
+                .then(|| Obstacle::that_passes("a navigation whose handlers are under way"))
         }),
         ("PageState", |cell| {
             // SAFETY: The name is that of the class.
             let page: PageStateRef = unsafe { cell.cast_unchecked() };
-            page.what_would_be_lost().map(str::to_string)
+            page.what_would_be_lost()
         }),
         (
             "ModuleScript",

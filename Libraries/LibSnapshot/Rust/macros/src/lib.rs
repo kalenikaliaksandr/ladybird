@@ -522,7 +522,7 @@ fn writes(infos: &[FieldInfo]) -> Vec<TokenStream2> {
             }
             Answer::Quiet(name) => Some(quote! {
                 if !::libsnapshot_rust::field::AtRest::is_at_rest(&self.#member) {
-                    writer.refuse(#name);
+                    writer.refuse_for_now(#name);
                 }
             }),
             Answer::MadeAgain(_) | Answer::Lost(_) => None,

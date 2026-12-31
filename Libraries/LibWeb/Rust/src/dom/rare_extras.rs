@@ -37,7 +37,7 @@ use core::cell::OnceCell;
 use core::ffi::c_void;
 
 use libgc_api::Trace;
-use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::{Obstacle, SnapshotInParts};
 
 use super::character_data::SegmentersField;
 use super::collection::CachedCollections;
@@ -521,13 +521,16 @@ pub unsafe extern "C" fn rust_dom_rare_extras_destroy(field: &RareExtrasField) {
 impl RareExtras {
     /// Names what `node` keeps in its extras that a page snapshot has no place for. Both structs are taken apart without
     /// `..`, so that a new field does not compile until somebody says what becomes of it.
-    fn what_a_snapshot_lacks(&self, node: NodeRef, lacks: &mut Vec<&'static str>) {
+    fn what_a_snapshot_lacks(&self, node: NodeRef, lacks: &mut Vec<Obstacle>) {
         let Some(rarer) = self.rarer.get() else {
             return;
         };
-        let mut lack = |is_there: bool, what| {
+        if rarer.pending_fullscreen_events.has_events() {
+            lacks.push(Obstacle::that_passes("an event about fullscreen that is still to come"));
+        }
+        let mut lack = |is_there: bool, what: &'static str| {
             if is_there {
-                lacks.push(what);
+                lacks.push(what.into());
             }
         };
         lack(
@@ -543,10 +546,6 @@ impl RareExtras {
         // NB: A page that is loaded has no element in fullscreen, and is told so.
         let is_in_fullscreen =
             |index| crate::dom::fullscreen::fullscreen_flag(crate::dom::top_layer::top_layer_element(node, index));
-        lack(
-            rarer.pending_fullscreen_events.has_events(),
-            "an event about fullscreen that is still to come",
-        );
         let mut top_layer = 0..if node.is_document() {
             crate::dom::top_layer::top_layer_len(node)
         } else {
@@ -582,7 +581,7 @@ impl RareExtras {
 }
 
 /// Names what `node` has besides what a page snapshot writes of it.
-pub(super) fn what_a_snapshot_lacks_of_extras(node: NodeRef, lacks: &mut Vec<&'static str>) {
+pub(super) fn what_a_snapshot_lacks_of_extras(node: NodeRef, lacks: &mut Vec<Obstacle>) {
     if let Some(extras) = rare_extras(node) {
         extras.what_a_snapshot_lacks(node, lacks);
     }

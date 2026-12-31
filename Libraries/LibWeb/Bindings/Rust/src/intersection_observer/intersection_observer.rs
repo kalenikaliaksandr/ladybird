@@ -580,7 +580,7 @@ impl SavedInterface for IntersectionObserver {
             document: made_again!("that of the page"),
         } = self;
         if !queued_entries.borrow().is_empty() {
-            writer.refuse("entries of an IntersectionObserver that are still to be delivered");
+            writer.refuse_for_now("entries of an IntersectionObserver that are still to be delivered");
         }
         SavedIntersectionObserver {
             callback: callback.clone(),

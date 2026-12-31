@@ -385,14 +385,14 @@ impl AnimationFrameCallbacks {
             executing_after_callbacks,
         } = self;
         if !after_callbacks.borrow().is_empty() || !executing_after_callbacks.borrow().is_empty() {
-            writer.refuse("steps of the engine that wait for the next frame");
+            writer.refuse_for_now("steps of the engine that wait for the next frame");
         }
         let callbacks = callbacks.borrow();
         let mut saved = Vec::new();
         for handle in callbacks.keys() {
             match callbacks.get(handle) {
                 Some(AnimationFrameCallback::Script(callback)) => saved.push((handle, callback.clone())),
-                _ => writer.refuse("steps of the engine that wait for the next frame"),
+                _ => writer.refuse_for_now("steps of the engine that wait for the next frame"),
             }
         }
         SavedAnimationFrameCallbacks {

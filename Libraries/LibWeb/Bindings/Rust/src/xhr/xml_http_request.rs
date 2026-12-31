@@ -2509,7 +2509,7 @@ impl SavedInterface for XMLHttpRequest {
             timeout_timer: lost!("with the request that is under way"),
         } = self;
         if self.has_young_request() {
-            writer.refuse("an XMLHttpRequest that is still under way");
+            writer.refuse_for_now("an XMLHttpRequest that is still under way");
         }
         let response = match &*response.borrow() {
             Response::NetworkError { message: _, aborted } => SavedXhrResponse::NetworkError { aborted: *aborted },

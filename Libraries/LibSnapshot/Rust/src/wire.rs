@@ -192,7 +192,7 @@ impl Wire {
     pub fn fields(&self) -> Result<&[Field], Refusal> {
         match self {
             Self::Record(fields) | Self::Choice(fields) | Self::Bits(fields) => Ok(fields),
-            Self::Unreadable(why, _) => Err(Refusal::new(why)),
+            Self::Unreadable(why, _) => Err(Refusal::new(why.clone())),
             // NB: Its reader has to be given what plan_for() made of what the file says.
             Self::RecordByName(_) | Self::OtherRecord(_) => {
                 Err(Refusal::new("this build does not read a record with other fields here"))

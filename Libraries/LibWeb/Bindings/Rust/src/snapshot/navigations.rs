@@ -14,6 +14,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
+use super::Obstacle;
 use super::restrictions::{self, OpaqueRestrictions, Restriction};
 use crate::dom::document::CppDocument;
 
@@ -44,7 +45,7 @@ pub(super) struct Navigations {
 
 impl Navigations {
     /// Asks once for all frames, while the page stands still. What has to be over before the page can be saved is an error.
-    pub(super) fn of_page(document: &CppDocument) -> Result<Self, &'static str> {
+    pub(super) fn of_page(document: &CppDocument) -> Result<Self, Obstacle> {
         unsafe extern "C" fn add(
             context: *mut c_void,
             id: &CrossProcessId,
@@ -95,11 +96,13 @@ impl Navigations {
             )
         };
         if !is_answered {
-            Err("the browser process does not say in time whether the page navigates")
+            Err(Obstacle::that_passes(
+                "the browser process does not say in time whether the page navigates",
+            ))
         } else if came_after_unhandled_messages {
-            Err(MESSAGES_ARE_STILL_TO_COME)
+            Err(Obstacle::that_passes(MESSAGES_ARE_STILL_TO_COME))
         } else if has_pending_history_steps {
-            Err(TRAVERSAL_IS_UNDER_WAY)
+            Err(Obstacle::that_passes(TRAVERSAL_IS_UNDER_WAY))
         } else {
             Ok(navigations)
         }

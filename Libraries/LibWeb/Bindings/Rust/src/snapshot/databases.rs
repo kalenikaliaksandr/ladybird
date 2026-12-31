@@ -17,7 +17,9 @@ use libwebcommon_rust::indexed_db::key::{Key, KeyType};
 use super::groups::{Group, NOTHING, all_of};
 use super::interfaces::{interface, internal};
 use super::window::WindowPart;
-use super::{JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion};
+use super::{
+    JsLoader, JsWriter, Loader, Obstacle, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion,
+};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::html::storage::{SavedStorage, restore_storage, saved_storages};
@@ -68,7 +70,7 @@ pub(super) const GROUP: Group = Group {
     what_would_be_lost: &[("IndexedDBStorage", |cell| {
         // SAFETY: The name is that of the class of the cell.
         let storage: StorageRef = unsafe { cell.cast_unchecked() };
-        storage.remote().what_is_under_way().map(str::to_string)
+        storage.remote().what_is_under_way().map(Obstacle::that_passes)
     })],
     ..NOTHING
 };

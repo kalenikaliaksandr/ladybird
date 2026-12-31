@@ -230,7 +230,7 @@ impl SavedInterface for NodeIterator {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self { core, filter } = self;
         for what in traversal::what_is_under_way(core.traverser()) {
-            writer.refuse(what);
+            writer.refuse_for_now(what);
         }
         SavedNodeIterator {
             root: SavedNodeRef::of_node(traversal::traverser_root(core.traverser())),

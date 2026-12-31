@@ -51,8 +51,8 @@ pub use kinds::{
 pub use libsnapshot_rust::field::{Answers, FieldAnswer};
 pub use libsnapshot_rust::writer::MAGIC;
 pub use libsnapshot_rust::{
-    AnyCell, Context, Field, Kept, Kind, Loader, Part, Refusal, Snapshot as SnapshotState, Snapshot, SnapshotField,
-    StandsFor, Wire, Writer,
+    AnyCell, Context, Field, Kept, Kind, Loader, Obstacle, Part, Refusal, Snapshot as SnapshotState, Snapshot,
+    SnapshotField, StandsFor, Wire, Writer,
 };
 pub use loader::{JsLoader, load_realm, load_realm_with};
 pub use writer::{JsWriter, what_keeps_agent_from_a_snapshot, write_realm, write_realm_with};

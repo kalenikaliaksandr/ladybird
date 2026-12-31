@@ -43,7 +43,7 @@ use libsnapshot_rust::numbers::Reference;
 use libsnapshot_rust::stream::ByteReader;
 use libsnapshot_rust::wire::{Field, Wire, write_table};
 use libsnapshot_rust::writer::Cells;
-use libsnapshot_rust::{AnyCell, Context, Kept, Rule, Writer};
+use libsnapshot_rust::{AnyCell, Context, Kept, Obstacle, Rule, Writer};
 
 macro_rules! value_tags {
     ($($(#[$attribute:meta])* $tag:ident = $number:literal $meaning:literal;)*) => {
@@ -187,20 +187,20 @@ impl Cells for Runtime<'_> {
         }
         writer.meet_prototypes_of(cell);
         let class = class_of(cell);
-        let refusal = match decision_for(class.id) {
+        let obstacle = match decision_for(class.id) {
             Decision::Embedder => return self.prepare_cell_of_embedder(writer, cell),
             Decision::Kind(kind) => return Some(kind),
             Decision::BuiltIn if writer.find_displaced(cell) => return Some(kinds::BUILTIN),
-            Decision::BuiltIn => format!("{}: a built-in object without a name", class.name),
+            Decision::BuiltIn => format!("{}: a built-in object without a name", class.name).into(),
             Decision::Steps => match kind_of_function(cell) {
                 Ok(kind) => return Some(kind),
                 Err(_) if writer.find_displaced(cell) => return Some(kinds::BUILTIN),
                 Err(reason) => reason,
             },
-            Decision::Internal => format!("{}: internal to the engine, and still reachable", class.name),
-            Decision::Refused(reason) => format!("{}: {reason}", class.name),
+            Decision::Internal => format!("{}: internal to the engine, and still reachable", class.name).into(),
+            Decision::Refused(reason) => format!("{}: {reason}", class.name).into(),
         };
-        writer.refuse_cell(address, refusal);
+        writer.refuse_cell(address, obstacle);
         None
     }
 
@@ -235,17 +235,17 @@ impl Cells for Runtime<'_> {
 impl Runtime<'_> {
     #[cold]
     fn prepare_cell_of_embedder(&self, writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> Option<&'static Kind> {
-        let refusal = match embedder() {
-            None => format!("{}: only an embedder has these", class_of(cell).name),
+        let obstacle = match embedder() {
+            None => format!("{}: only an embedder has these", class_of(cell).name).into(),
             Some(embedder) => match (embedder.decide)(writer, cell) {
                 EmbedderDecision::Kind(kind) => return Some(kind),
                 EmbedderDecision::Met => return None,
                 EmbedderDecision::BuiltIn if writer.find_displaced(cell) => return Some(kinds::BUILTIN),
-                EmbedderDecision::BuiltIn => "a built-in object of the embedder without a name".to_string(),
+                EmbedderDecision::BuiltIn => "a built-in object of the embedder without a name".into(),
                 EmbedderDecision::Refused(what) => what,
             },
         };
-        writer.refuse_cell(cell.as_non_null().cast(), refusal);
+        writer.refuse_cell(cell.as_non_null().cast(), obstacle);
         None
     }
 }
@@ -255,7 +255,7 @@ fn is_cell_of_embedder(cell: Gc<CellHeader>) -> bool {
     embedder().is_some_and(|embedder| (embedder.has_no_class)(cell)) || class_of(cell).id == ClassId::EmbedderCell
 }
 
-fn kind_of_function(cell: Gc<CellHeader>) -> Result<&'static Kind, String> {
+fn kind_of_function(cell: Gc<CellHeader>) -> Result<&'static Kind, Obstacle> {
     let function = cell.downcast::<NativeFunction>();
     let steps = function.as_ref().and_then(|function| function.steps());
     kind_of_steps(steps.expect("a function of this class has steps"))

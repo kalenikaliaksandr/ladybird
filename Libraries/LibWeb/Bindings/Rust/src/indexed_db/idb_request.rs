@@ -328,7 +328,7 @@ impl SavedInterface for IDBRequest {
             iterated_cursor,
         } = self;
         if !done.get() || iterated_cursor.get().is_some() {
-            writer.refuse("a request of IndexedDB that is under way");
+            writer.refuse_for_now("a request of IndexedDB that is under way");
         }
         SavedIDBRequest {
             processed: processed.get(),

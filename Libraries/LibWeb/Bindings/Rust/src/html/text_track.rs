@@ -1063,7 +1063,7 @@ impl SavedInterface for TextTrack {
             awaiting_stable_state,
         } = self;
         if loading.get() || awaiting_readiness.get() || awaiting_stable_state.get() {
-            writer.refuse("a text track that is about to load");
+            writer.refuse_for_now("a text track that is about to load");
         }
         SavedTextTrack {
             event_target: event_target.clone(),

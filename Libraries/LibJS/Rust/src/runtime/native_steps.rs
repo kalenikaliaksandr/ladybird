@@ -18,6 +18,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::FunctionObject;
 use libgc_api::Trace;
 pub use libsnapshot_rust::Kind;
+use libsnapshot_rust::Obstacle;
 
 /// What becomes of the steps when the page is saved.
 pub enum Answer<'a> {
@@ -61,17 +62,19 @@ pub trait Listed: Kept {
 }
 
 /// The kind of the cells that hold the steps, or why no file has them.
-pub fn kind_of_steps(steps: &dyn Kept) -> Result<&'static Kind, String> {
+pub fn kind_of_steps(steps: &dyn Kept) -> Result<&'static Kind, Obstacle> {
     let name = steps.name();
     Err(match steps.answer() {
         Answer::Written(kind) => return Ok(kind),
-        Answer::PartOf(owner) => format!("{name}: a part of {owner} that something else refers to"),
-        Answer::Lost(_) => format!("{name}: nothing tells the page yet that this is lost"),
-        Answer::MadeAgain(owner) => format!("{name}: made again with its {owner}, and something else refers to it"),
-        Answer::WaitedFor => format!("{name}: is under way"),
+        Answer::PartOf(owner) => format!("{name}: a part of {owner} that something else refers to").into(),
+        Answer::Lost(_) => format!("{name}: nothing tells the page yet that this is lost").into(),
+        Answer::MadeAgain(owner) => {
+            format!("{name}: made again with its {owner}, and something else refers to it").into()
+        }
+        Answer::WaitedFor => Obstacle::that_passes(format!("{name}: is under way")),
         Answer::Refused(reason) => match steps.owner() {
-            Some(owner) => format!("{name} of {owner}: {reason}"),
-            None => format!("{name}: {reason}"),
+            Some(owner) => format!("{name} of {owner}: {reason}").into(),
+            None => format!("{name}: {reason}").into(),
         },
     })
 }

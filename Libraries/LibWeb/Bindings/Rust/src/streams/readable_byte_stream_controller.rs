@@ -2213,7 +2213,7 @@ impl ReadableByteStreamController {
                             }
                             None => {
                                 if !controller.close_requested.get() {
-                                    writer.refuse("a response body that is still arriving, from this process");
+                                    writer.refuse_for_now("a response body that is still arriving, from this process");
                                 }
                                 EndOfTransmission::DoneNormally
                             }
@@ -2283,7 +2283,7 @@ impl SavedInterface for ReadableByteStreamController {
         //     has them, so the source has no place in the file.
         if let Some((rest, end)) = self.rest_of_response_body(writer) {
             if saved.pulling && !matches!(end, EndOfTransmission::Lost) {
-                writer.refuse("a response body that is still arriving, in a pull");
+                writer.refuse_for_now("a response body that is still arriving, in a pull");
             }
             for entry in rest {
                 saved.queue_total_size += match &entry {

@@ -9,6 +9,7 @@
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
+use libsnapshot_rust::Obstacle;
 use std::sync::OnceLock;
 
 use super::{Answers, Field, FieldAnswer, JsLoader, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
@@ -311,7 +312,7 @@ pub enum EmbedderDecision {
     /// The embedder gave the cell a number itself.
     Met,
     BuiltIn,
-    Refused(String),
+    Refused(Obstacle),
 }
 
 static EMBEDDER: OnceLock<&'static Embedder> = OnceLock::new();

@@ -405,7 +405,7 @@ impl SavedInterface for PerformanceObserver {
             options_list,
         } = self;
         if !observer_buffer.borrow().is_empty() {
-            writer.refuse("entries of a PerformanceObserver that are still to be delivered");
+            writer.refuse_for_now("entries of a PerformanceObserver that are still to be delivered");
         }
         let options = options_list.borrow();
         let options = options.iter().map(|options| {

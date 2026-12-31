@@ -809,7 +809,7 @@ impl NodePart for CustomElement {
             return None;
         }
         if dom_snapshot::has_reactions(cx, node.cell()) {
-            writer.refuse("a reaction of a custom element that is still to come");
+            writer.refuse_for_now("a reaction of a custom element that is still to come");
         }
         let (_, name) = CUSTOM_ELEMENT_STATES.iter().find(|(value, _)| *value == state)?;
         let definition = dom_snapshot::custom_element_definition_of(cx, node.cell());

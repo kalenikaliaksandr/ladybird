@@ -192,7 +192,7 @@ macro_rules! flags_at_rest {
 }
 
 pub fn write_bits<F: Flags>(word: F::Word, writer: &mut Writer<'_>) {
-    names_of_flags_not_at_rest::<F>(word).for_each(|name| writer.refuse(name));
+    names_of_flags_not_at_rest::<F>(word).for_each(|name| writer.refuse_for_now(name));
     let (bits, word) = (F::BITS, word.into());
     let packed = saved_bits(bits).enumerate().fold(0, |packed, (place, bit)| {
         packed | u64::from(word & bit.mask != 0) << place
@@ -544,7 +544,8 @@ mod tests {
 
     #[test]
     fn checks_the_kind_of_the_word() {
-        assert_eq!(sent::<First, First>(SHARED | BUSY).unwrap_err().what, "Busy");
+        let refusal = sent::<First, First>(SHARED | BUSY).unwrap_err();
+        assert_eq!((refusal.what.as_str(), refusal.passes), ("Busy", true));
         assert_eq!(sent::<Second, Second>(SHARED | EXTRA), Ok(u64::from(SHARED | EXTRA)));
         assert_eq!(sent::<First, First>(SHARED | DERIVED), Ok(u64::from(SHARED)));
         let refusal = sent::<Second, First>(SHARED | EXTRA).unwrap_err();

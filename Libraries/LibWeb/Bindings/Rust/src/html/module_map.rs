@@ -21,6 +21,7 @@ use crate::html::module_loading::module_type_from_module_request;
 use crate::html::scripts::{
     ReferenceToModuleScript, has_module_that_is_yet_to_be_evaluated, javascript_state_of, realm_of_script,
 };
+use crate::snapshot::Obstacle;
 use crate::snapshot::prelude::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, Trace)]
@@ -139,7 +140,7 @@ pub(crate) fn urls_of_modules_that_were_only_preloaded(vm: &Vm, realm: Gc<Realm>
 }
 
 /// Whether script would miss a module script that nothing in the page refers to: it may be about to run.
-pub(crate) fn what_would_be_lost_with_module_script(cell: Gc<CellHeader>) -> Option<String> {
+pub(crate) fn what_would_be_lost_with_module_script(cell: Gc<CellHeader>) -> Option<Obstacle> {
     let script = cell.as_non_null().cast();
     if !has_module_that_is_yet_to_be_evaluated(script) {
         return None;
@@ -149,7 +150,7 @@ pub(crate) fn what_would_be_lost_with_module_script(cell: Gc<CellHeader>) -> Opt
         .borrow()
         .values()
         .any(|entry| matches!(entry, ModuleMapEntry::ModuleScript(other) if other.non_null() == script));
-    (!is_preloaded).then(|| "a module script that did not run yet".to_string())
+    (!is_preloaded).then(|| Obstacle::that_passes("a module script that did not run yet"))
 }
 
 pub(crate) fn restore_module_map(_: &DeferGc<'_>, module_map: &mut ModuleMap, saved: Vec<SavedModule>) {

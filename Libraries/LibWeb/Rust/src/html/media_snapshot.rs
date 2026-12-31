@@ -11,6 +11,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libsnapshot_rust::Obstacle;
 use std::rc::Rc;
 
 use ak::Utf16String;
@@ -279,48 +280,50 @@ pub fn media_state_of_name(name: &str) -> Option<&'static str> {
     states.find(|(_, other)| *other == name).map(|(_, name)| *name)
 }
 
-pub(crate) fn saved_media(main_thread: &mut MainThread<'_>, element: NodeRef) -> Result<SavedMedia, &'static str> {
+pub(crate) fn saved_media(main_thread: &mut MainThread<'_>, element: NodeRef) -> Result<SavedMedia, Obstacle> {
     let core = media_core(&element);
     let (network_state, ready_state) = (network_state_for_page(&element), ready_state_for_page(&element));
     if core.has(MEDIA_PLAYS_MEDIA_STREAM) || core.has_media_stream_provider() {
-        return Err("a video or audio element that plays a MediaStream");
+        return Err("a video or audio element that plays a MediaStream".into());
     }
     if core.assigned_media_provider_object_kind.get() == MediaProviderKind::Blob {
-        return Err("a video or audio element that plays a Blob");
+        return Err("a video or audio element that plays a Blob".into());
     }
     if core.assigned_media_provider_object.get().is_some() || core.attached_media_source.get().is_some() {
-        return Err("a video or audio element that plays a MediaSource");
+        return Err("a video or audio element that plays a MediaSource".into());
     }
     let current_src = core.current_src.to_utf16_string();
     let is_of_page = current_src
         .to_utf16()
         .starts_with(&"blob:".encode_utf16().collect::<Vec<_>>());
     if is_of_page && network_state != NETWORK_EMPTY && network_state != NETWORK_NO_SOURCE {
-        return Err("a video or audio element that plays a Blob");
+        return Err("a video or audio element that plays a Blob".into());
     }
     let is_still_to_arrive =
         resource_that_is_not_back(&element).is_some_and(|resource| !stands_where_it_had_ended(&element, &resource));
     if is_still_to_arrive || network_state == NETWORK_LOADING && ready_state == HAVE_NOTHING {
-        return Err("a video or audio element that is about to load");
+        return Err(Obstacle::that_passes("a video or audio element that is about to load"));
     }
     if core.has(MEDIA_SEEKING) {
-        return Err("a video or audio element that is about to load the media at a position that it seeks to");
+        return Err(Obstacle::that_passes(
+            "a video or audio element that is about to load the media at a position that it seeks to",
+        ));
     }
     let has_error = core.error_code.get() != MEDIA_ERROR_NONE;
     if has_error && network_state != NETWORK_NO_SOURCE {
-        return Err("a video or audio element whose media broke off");
+        return Err("a video or audio element whose media broke off".into());
     }
     let has_source_selection = core.has(MEDIA_HAS_SOURCE_SELECTION);
     let waits_for_source_element = has_source_selection && core.has(MEDIA_SOURCE_SELECTION_IS_WAITING);
     if network_state == NETWORK_NO_SOURCE && !has_error && !waits_for_source_element {
-        return Err("a video or audio element that is about to load");
+        return Err(Obstacle::that_passes("a video or audio element that is about to load"));
     }
     let duration = core.duration.get();
     if duration.is_infinite() {
-        return Err("a video or audio element that plays a live stream");
+        return Err("a video or audio element that plays a live stream".into());
     }
     if element.class_id() == NodeClassId::HTMLVideoElement {
-        html_video_element::what_a_snapshot_lacks(element).map_or(Ok(()), Err)?;
+        html_video_element::what_a_snapshot_lacks(element).map_or(Ok(()), |what| Err(Obstacle::from(what)))?;
     }
     // NB: Once the element has the metadata of a resource, a failure ends the algorithm.
     let may_choose_another_source_element = has_source_selection && ready_state == HAVE_NOTHING;
