@@ -1115,7 +1115,7 @@ void HubConnection::fetch_platform_features_description(Function<void(ByteString
 
 void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
 {
-    if (auto& application = Application::the(); application.on_new_tab)
+    if (auto& application = Application::the(); application.on_new_tab && !application.is_finishing_quit())
         application.on_new_tab(urls);
 }
 

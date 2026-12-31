@@ -557,6 +557,7 @@ private:
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
     bool m_hub_saves_pages { false };
+    Function<void()> m_on_pages_left_to_next_run;
     Vector<QPointer<QWidget>> m_windows_awaiting_quit_preflight;
     Function<void()> m_stop_downloads_for_quit;
 

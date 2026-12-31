@@ -80,6 +80,9 @@ public:
     //     at which the user was asked about a browser, so one that started after it is not the one they agreed to end.
     ErrorOr<ProcessDisposition> connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before);
 
+    // A launch that comes from now on waits until this process is gone, and becomes a browser of its own.
+    void stop_taking_launches() { m_takes_launches = false; }
+
     Function<void(Vector<URL::URL> const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&, IsPrivate)> on_new_window;
 
@@ -105,6 +108,7 @@ private:
     ByteString m_ui_pid_path;
     ByteString m_socket_path;
     int m_next_client_id { 0 };
+    bool m_takes_launches { true };
 };
 
 }

@@ -852,6 +852,8 @@ void ViewImplementation::set_window_size(Gfx::IntSize size)
 
 void ViewImplementation::set_system_visibility_state(Web::HTML::VisibilityState visibility_state)
 {
+    if (m_is_being_left_to_next_run)
+        return;
     if (traversable().system_visibility_state() == visibility_state)
         return;
 
@@ -1317,6 +1319,8 @@ void ViewImplementation::set_presents_from_cpu_memory(bool presents_from_cpu_mem
 
 void ViewImplementation::set_has_system_focus(bool has_system_focus)
 {
+    if (m_is_being_left_to_next_run)
+        return;
     traversable().set_has_system_focus(has_system_focus, {});
 }
 
@@ -2048,7 +2052,7 @@ static CanonicalDocument* extension_command_document(ViewImplementation& source)
 
 void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 {
-    if (!m_accepts_input)
+    if (!m_accepts_input || m_is_being_left_to_next_run)
         return;
 
     // NB: A pinch event's scale delta must be finite to be sent over IPC. Drop a pinch event the platform gave us
@@ -6145,6 +6149,7 @@ void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
     end_discard_request();
     if (m_page_keeper->take_back_returning_page() || !m_page_keeper->later_run_may_have_page())
         return on_done();
+    m_is_being_left_to_next_run = true;
     // NB: The page would hear that it is closed otherwise, and change what it shares with others.
     m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](bool is_saved) {
         if (is_saved)

@@ -2015,6 +2015,38 @@ def test_page_that_hangs_does_not_keep_the_browser_from_quitting(binary):
         assert server.report("/page", "loaded")["turn"] == 1
 
 
+def test_hub_that_hangs_does_not_keep_the_browser_from_quitting(binary):
+    with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
+        server.report("/page", "loaded")
+        hub = int(browser.pid_file.read_text())
+        os.kill(hub, signal.SIGSTOP)
+        try:
+            assert browser.process
+            browser.process.terminate()
+            browser.process.wait(timeout=10)
+        finally:
+            os.kill(hub, signal.SIGCONT)
+        browser.stop()
+
+
+def test_browser_that_starts_while_another_quits_waits_for_it(binary):
+    hangs = 'document.addEventListener("freeze", () => { for (;;); });'
+    with running_browser(binary, "/page", pages={"/page": {"more": hangs}, "/other": {}}) as (browser, server):
+        server.report("/page", "loaded")
+        quitting = browser.process
+        assert quitting
+        quitting.terminate()
+        # The browser waits three seconds for the page that hangs.
+        time.sleep(1)
+        assert quitting.poll() is None
+        browser.start("/other")
+        assert quitting.wait(timeout=TIMEOUT) == 0
+        while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/other":
+            pass
+        assert report["why"] == "loaded", report
+        assert browser.process and browser.process.poll() is None
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}

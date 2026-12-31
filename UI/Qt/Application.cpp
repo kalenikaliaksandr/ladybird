@@ -429,7 +429,7 @@ public:
             Theme::refresh_extension_colors();
             break;
         case QEvent::FileOpen: {
-            if (!application.on_open_file)
+            if (!application.on_open_file || application.is_finishing_quit())
                 break;
 
             auto const& open_event = *static_cast<QFileOpenEvent const*>(event);
@@ -467,7 +467,7 @@ public:
         auto handled = QApplication::event(event);
 
 #if defined(AK_OS_MACOS)
-        if (event_type == QEvent::ApplicationActivate) {
+        if (event_type == QEvent::ApplicationActivate && !application.is_finishing_quit()) {
             auto windows = visible_browser_windows_active_first(application.active_window_if_any());
             if (windows.is_empty())
                 application.open_new_window(WebView::IsPrivate::No);
@@ -1517,7 +1517,8 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
     window.set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
     if (restored)
         window.restore_tabs(restored->tabs, restored->active_tab_index);
-    if (show_window == ShowWindow::Yes) {
+    // NB: The windows of a browser that quits are hidden while its pages are saved.
+    if (show_window == ShowWindow::Yes && !m_quit_is_finishing) {
         show_in_front(window, configuration);
 
         if (m_openssl_mismatch_awaiting_window.has_value())
@@ -2256,11 +2257,19 @@ void Application::finish_quit()
     m_quit_is_finishing = true;
     session_store(WebView::IsPrivate::No).application_quitting();
 
-    leave_pages_to_next_run([this] {
+    Vector<QPointer<QWidget>> hidden_widgets;
+    for (auto* window : windows_to_quit(m_active_window))
+        hidden_widgets.append(&window->widget());
+    leave_pages_to_next_run([hidden_widgets = AK::move(hidden_widgets)] {
         // Each window's pages agreed, so it closes at once; the active window goes last, so no close activates another.
-        auto windows = windows_to_quit(m_active_window);
-        for (auto* window : windows.in_reverse())
-            window->close_after_checks();
+        for (auto* window : windows_to_quit(nullptr)) {
+            if (!hidden_widgets.contains_slow(&window->widget()))
+                window->close_after_checks();
+        }
+        for (auto const& widget : hidden_widgets.in_reverse()) {
+            if (widget)
+                as<HubWindow>(*widget).close_after_checks();
+        }
 
         QApplication::quit();
     });
@@ -2277,9 +2286,20 @@ void Application::leave_pages_to_next_run(Function<void()> on_done)
     auto next_run_is_another_build = first_is_one_of(m_restart, Restart::ByUpdater, Restart::ByInstaller) || m_installation_replaced;
     auto policy = m_restart == Restart::None ? launch_restore_policy() : SessionLaunchPolicy::Everything;
     auto tabs = next_run_is_another_build ? Vector<i64> {} : session_store(WebView::IsPrivate::No).tabs_of_next_run(policy);
-    hub->async_leave_pages_to_next_run(tabs, [on_done = AK::move(on_done)](auto) {
-        on_done();
-    });
+    // NB: A Hub that hangs does not answer, and gives up on a page that hangs after three seconds.
+    static constexpr int longest_wait_for_hub_in_milliseconds = 5000;
+    m_on_pages_left_to_next_run = AK::move(on_done);
+    auto finish = [this] {
+        if (auto on_done = exchange(m_on_pages_left_to_next_run, {}))
+            on_done();
+    };
+    QTimer::singleShot(longest_wait_for_hub_in_milliseconds, m_application.ptr(), finish);
+    hub->async_leave_pages_to_next_run(tabs, [finish](auto) { finish(); });
+
+    // The browser is gone for the user from here on. The Hub hears of it after it began to save the pages, which are to
+    // come back as they were seen.
+    for (auto* window : windows_to_quit(m_active_window))
+        window->widget().hide();
 }
 
 void Application::cancel_quit()

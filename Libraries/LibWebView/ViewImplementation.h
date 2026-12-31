@@ -1666,6 +1666,8 @@ protected:
     bool m_is_extension_popup { false };
     Optional<u64> m_extension_sidebar_window;
     bool m_accepts_input { true };
+    // The page comes back in the next run as the user saw it last, whatever happens to its window meanwhile.
+    bool m_is_being_left_to_next_run { false };
     // NB: Counted so that whether this view owns another is known without looking at every view.
     size_t m_owned_view_count { 0 };
     bool m_counts_as_owned_view { false };

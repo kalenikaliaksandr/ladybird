@@ -75,6 +75,9 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
 
 bool RemoteView::open_view(Hub::View::InitialState initial_state)
 {
+    // NB: A Hub that hangs would never answer, and the quit would wait with this process.
+    if (Application::the().is_finishing_quit())
+        return false;
     auto view = HubConnection::the().create_view({
         .is_private = initial_state.is_private,
         .device_pixel_ratio = initial_state.device_pixel_ratio,

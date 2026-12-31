@@ -5175,6 +5175,77 @@ TEST_CASE(tabs_restored_after_a_crash_bring_their_pages_back)
     environment.insert("LADYBIRD_TEST_QUIT", "second");
     EXPECT_EQ(run_test_in_new_process("tabs_restored_after_a_crash_bring_their_pages_back", environment), QProcess::NormalExit);
 }
+
+TEST_CASE(windows_are_gone_at_once_when_the_user_quits)
+{
+    if (auto run = qEnvironmentVariable("LADYBIRD_TEST_QUIT"); run == "first") {
+        Test::PageServer server { [&](StringView path) {
+            return Test::PageResponse {
+                .cache_control = "max-age=0"sv,
+                .body = path == "/hangs"sv
+                    ? "<title>Hangs</title><script>document.onfreeze = () => { for (;;); };</script>"sv
+                    : R"~~~(
+                        <title>Loaded</title>
+                        <script>
+                            const heard = [];
+                            for (const name of ["visibilitychange", "blur", "focus", "freeze", "pointerout"])
+                                addEventListener(name, () => heard.push(name), true);
+                            document.onresume = () => document.title = `Back ${document.visibilityState} after ${heard}`;
+                        </script>
+                    )~~~"sv,
+            };
+        } };
+        auto& window = new_window_with_blank_tabs(1);
+        auto& other_window = new_window_with_blank_tabs(1);
+        auto pin_and_load = [&](BrowserWindow& window, StringView path) {
+            WebView::WindowRequest pin;
+            pin.kind = WebView::WindowRequest::Kind::SetTabPinned;
+            pin.view_id = window.view().view_id();
+            pin.pinned = true;
+            VERIFY(!do_window_request(pin).has_value());
+            window.view().load(server.url("127.0.0.1"sv, path));
+        };
+        pin_and_load(window, "/"sv);
+        pin_and_load(other_window, "/hangs"sv);
+        VERIFY(QTest::qWaitFor([&] { return window.windowTitle().startsWith("Loaded") && other_window.windowTitle().startsWith("Hangs"); }));
+        VERIFY(QTest::qWaitFor([&] { return !window.view().is_loading() && !other_window.view().is_loading(); }));
+
+        QPointer<BrowserWindow> window_that_goes = &window;
+        QPointer<BrowserWindow> other_window_that_goes = &other_window;
+        auto is_gone = [](auto const& window) { return !window || !window->isVisible(); };
+        Application::the().quit();
+        EXPECT(QTest::qWaitFor([&] { return is_gone(window_that_goes) && is_gone(other_window_that_goes); }, 1'000));
+        QEvent activation { QEvent::ApplicationActivate };
+        QCoreApplication::sendEvent(qApp, &activation);
+        EXPECT(!any_of(QApplication::topLevelWidgets(), [](auto* widget) { return is<BrowserWindow>(widget) && widget->isVisible(); }));
+        auto& late_window = Application::the().open_new_window(WebView::IsPrivate::No);
+        EXPECT(!late_window.isVisible());
+        EXPECT(!late_window.session_window_id().has_value());
+        EXPECT_EQ(late_window.view().view_id(), 0u);
+        // The page that hangs gets three seconds. Nobody waits for it to close.
+        EXPECT(QTest::qWaitFor([&] { return !window_that_goes && !other_window_that_goes; }, 6'000));
+        return;
+    } else if (run == "second") {
+        // The server is gone, so the page can only come from its file.
+        VERIFY(Application::the().restore_previous_session({}));
+        EXPECT(QTest::qWaitFor([&] {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                if (auto* window = as_if<BrowserWindow>(widget); window && window->windowTitle().startsWith("Back visible after freeze"))
+                    return true;
+            }
+            return false;
+        }));
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    for (auto const* run : { "first", "second" }) {
+        environment.insert("LADYBIRD_TEST_QUIT", run);
+        EXPECT_EQ(run_test_in_new_process("windows_are_gone_at_once_when_the_user_quits", environment), QProcess::NormalExit);
+    }
+}
 #endif
 
 TEST_CASE(a_reloading_tab_does_not_cancel_a_private_session_restart)

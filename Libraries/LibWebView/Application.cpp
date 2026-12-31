@@ -4638,6 +4638,8 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
 {
     if (!m_saved_page_store)
         return on_done();
+    // NB: The user sees no windows any more, and may start the browser anew while this one still writes its pages.
+    m_browser_process->stop_taking_launches();
 
     // NB: Each tab holds this until its page is saved, or until the tab is gone.
     struct Leaving : public RefCounted<Leaving> {

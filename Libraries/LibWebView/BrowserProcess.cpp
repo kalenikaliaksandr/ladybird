@@ -512,13 +512,17 @@ ErrorOr<void> BrowserProcess::connect_as_server(ByteString const& socket_path)
 void BrowserProcess::accept_transport(NonnullOwnPtr<IPC::Transport> transport)
 {
     auto client = UIProcessConnectionFromClient::construct(move(transport), ++m_next_client_id);
-    client->on_new_tab = [this](auto raw_urls) {
-        if (this->on_new_tab)
+    client->on_new_tab = [this, &client = *client](auto raw_urls) {
+        if (!m_takes_launches)
+            client.shutdown();
+        else if (this->on_new_tab)
             this->on_new_tab(raw_urls);
     };
 
-    client->on_new_window = [this](auto raw_urls, IsPrivate is_private) {
-        if (this->on_new_window)
+    client->on_new_window = [this, &client = *client](auto raw_urls, IsPrivate is_private) {
+        if (!m_takes_launches)
+            client.shutdown();
+        else if (this->on_new_window)
             this->on_new_window(raw_urls, is_private);
     };
 }
