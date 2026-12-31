@@ -16,8 +16,8 @@ use crate::bindings::interface::Ref;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::compression::buffer_source_of_chunk;
 use crate::compression::compression_stream::CompressionFormat;
+use crate::compression::{buffer_source_of_chunk, saved_by_its_format};
 use crate::snapshot::prelude::*;
 use crate::streams::generic_transform_stream::{TransformSteps, create_and_set_up};
 use crate::streams::readable_stream::ReadableStream;
@@ -174,22 +174,10 @@ impl TransformSteps for DecompressionContext {
     }
 }
 
-impl SnapshotField for DecompressionContext {
-    fn wire() -> Wire {
-        CompressionFormat::wire()
-    }
-
-    fn write(&self, writer: &mut Writer<'_>) {
-        if self.is_in_use.get() {
-            writer.refuse("DecompressionStream: one in the middle of its data");
-        }
-        self.format.write(writer);
-    }
-
-    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
-        CompressionFormat::read(loader, wire).map(Self::new)
-    }
-}
+saved_by_its_format!(
+    DecompressionContext,
+    "DecompressionStream: one in the middle of its data"
+);
 
 saved_by_its_fields!(DecompressionStream as SavedDecompressionStream {
     transform: Ref<TransformStream> = "transform",

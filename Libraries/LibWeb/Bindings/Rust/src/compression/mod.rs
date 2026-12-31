@@ -34,3 +34,29 @@ fn buffer_source_of_chunk(cx: &BrandedCallContext<'_>, chunk: Value) -> WebIdlRe
     };
     buffer_source.ok_or_else(|| Exception::type_error("Chunk is not a BufferSource type"))
 }
+
+/// Saves the context of a stream that was given no chunk yet, and is refused for `reason` once it was.
+macro_rules! saved_by_its_format {
+    ($context:ty, $reason:literal) => {
+        impl $crate::snapshot::SnapshotField for $context {
+            fn wire() -> $crate::snapshot::Wire {
+                <$crate::compression::compression_stream::CompressionFormat as $crate::snapshot::SnapshotField>::wire()
+            }
+
+            fn write(&self, writer: &mut $crate::snapshot::Writer<'_>) {
+                if self.is_in_use.get() {
+                    writer.refuse($reason);
+                }
+                $crate::snapshot::SnapshotField::write(&self.format, writer);
+            }
+
+            fn read(
+                loader: &mut $crate::snapshot::Loader<'_>,
+                wire: &$crate::snapshot::Wire,
+            ) -> Result<Self, $crate::snapshot::Refusal> {
+                $crate::snapshot::SnapshotField::read(loader, wire).map(Self::new)
+            }
+        }
+    };
+}
+pub(crate) use saved_by_its_format;
