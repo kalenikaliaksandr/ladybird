@@ -677,12 +677,29 @@ fn name_of_way(root: &str, steps: &[Step]) -> String {
 fn keys_of(_: &DeferGc<'_>, object: Gc<Object>) -> Vec<PropertyKey> {
     let mut keys: Vec<PropertyKey> = object.indexed_indices().into_iter().map(PropertyKey::from).collect();
     object.shape().for_each_property_in_insertion_order(|key, _| {
-        if !key.is_symbol() || key.as_symbol().kind() != symbol::Kind::CachedValue {
+        if !only_saves_a_call(key) {
             keys.push(key.clone());
         }
         ControlFlow::Continue(())
     });
     keys
+}
+
+/// Whether keys_of() finds any.
+fn has_keys(object: Gc<Object>) -> bool {
+    let mut has_key = !object.indexed_indices().is_empty();
+    object.shape().for_each_property_in_insertion_order(|key, _| {
+        has_key |= !only_saves_a_call(key);
+        match has_key {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        }
+    });
+    has_key
+}
+
+fn only_saves_a_call(key: &PropertyKey) -> bool {
+    key.is_symbol() && key.as_symbol().kind() == symbol::Kind::CachedValue
 }
 
 /// Whether two objects could be the same built-in object of two realms: of the same class, and the same function if they
@@ -1153,9 +1170,7 @@ pub fn has_changes(writer: &Writer<'_>, page: Gc<Object>, new: Gc<Object>) -> bo
 /// Whether script may have changed an object of the embedder. has_changes() is sure, but needs a counterpart.
 pub fn may_have_changes(writer: &Writer<'_>, object: Gc<Object>) -> bool {
     let is_builtin = |prototype: Gc<Object>| writer.js().builtins.knows(prototype.upcast());
-    !keys_of(writer.defer_gc(), object).is_empty()
-        || !object.extensible()
-        || !object.prototype().is_some_and(is_builtin)
+    has_keys(object) || !object.extensible() || !object.prototype().is_some_and(is_builtin)
 }
 
 pub fn write_changes(writer: &mut Writer<'_>, page: Gc<Object>, new: Gc<Object>) {
