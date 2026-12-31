@@ -1,0 +1,37 @@
+text: before INPUT, Caret, isCollapsed=true
+empty: before INPUT, Caret, isCollapsed=true
+number: before INPUT, Caret, isCollapsed=true
+password: before INPUT, Caret, isCollapsed=true
+range: before INPUT, Caret, isCollapsed=true
+date: before INPUT, Caret, isCollapsed=true
+button: nothing is selected
+textarea: before TEXTAREA, Caret, isCollapsed=true
+progress: nothing is selected
+meter: nothing is selected
+details: before DETAILS, Caret, isCollapsed=true
+alternative text: nothing is selected
+used text: before use, Caret, isCollapsed=true
+author shadow tree: before INPUT, Caret, isCollapsed=true
+beside: "beside" 4, "beside" 6, Range, isCollapsed=false
+the same range each time: true
+nodes inserted at the start of the parent: before #text, Caret, isCollapsed=true
+one of them removed: before #text, Caret, isCollapsed=true
+deleteFromDocument() leaves the value: one two three
+extend(): before INPUT, "beside" 3, Range, isCollapsed=false
+setStart: P 0, before INPUT, Range, isCollapsed=false
+    the selection is where the range is: true, the same range: true, value: one two three
+setEnd: before INPUT, "beside" 2, Range, isCollapsed=false
+    the selection is where the range is: true, the same range: true, value: one two three
+collapse: before INPUT, Caret, isCollapsed=true
+    the selection is where the range is: true, the same range: true, value: one two three
+selectNode: before INPUT, DIV 2, Range, isCollapsed=false
+    the selection is where the range is: true, the same range: true, value: one two three
+selectNodeContents: INPUT 0, Caret, isCollapsed=true
+    the selection is where the range is: true, the same range: true, value: one two three
+insertNode: before #text, before INPUT, Range, isCollapsed=false
+    the selection is where the range is: true, the same range: true, value: one two three
+deleteContents: before INPUT, Caret, isCollapsed=true
+    the selection is where the range is: false, the same range: true, value: one two three
+removed control: DIV 2, Caret, isCollapsed=true
+the range is still that of the selection: true
+rangeCount after removeRange(): 0

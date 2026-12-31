@@ -397,7 +397,7 @@ pub(super) fn move_live_ranges(main_thread: &MainThread<'_>, old_document: NodeR
             .points(main_thread)
             .is_some_and(|((start_node, _), _)| start_node.document() == document)
     {
-        selection.forget_composed_range();
+        selection.follow_range_for_script();
     }
 }
 
@@ -424,12 +424,12 @@ fn update_associated_selection(main_thread: &mut MainThread<'_>, range: &LiveRan
     }
 }
 
-/// Has the selection of `document` be what `range` holds, if that is its range.
-fn forget_composed_range_of_selection_with(document: NodeRef, range: NonNull<RangeCell>) {
+/// Has the selection of `document` be what `range` holds, if that is its range as script sees it.
+fn have_selection_follow(document: NodeRef, range: NonNull<RangeCell>) {
     if let Some(selection) = selection_object_of(document)
-        && selection.range() == Some(range)
+        && selection.range_for_script() == Some(range)
     {
-        selection.forget_composed_range();
+        selection.follow_range_for_script();
     }
 }
 
@@ -445,7 +445,7 @@ pub(crate) fn boundary_points_set(main_thread: &mut MainThread<'_>, range: NonNu
     // SAFETY: The caller keeps the range alive.
     let core = unsafe { range.as_ref() }.live_core();
     let previous_owner_document = core.owner_document();
-    forget_composed_range_of_selection_with(previous_owner_document, range);
+    have_selection_follow(previous_owner_document, range);
     update_owner_document(main_thread, core);
     update_associated_selection(main_thread, core);
     highlighted_range_changed(main_thread, previous_owner_document, range);
@@ -1356,16 +1356,8 @@ fn static_range_is_valid(main_thread: &MainThread<'_>, range: &RangeCore) -> boo
             != RelativeBoundaryPointPosition::After
 }
 
-impl RangeCell {
-    /// Says that the range is that of the selection of a loaded page.
-    pub(crate) fn note_association_with_selection(&self) {
-        self.live_core()
-            .range()
-            .set_flag(RANGE_IS_ASSOCIATED_WITH_SELECTION, true);
-    }
-}
-
-/// Returns whether the range was associated with a selection before.
+/// Has changes of the range be changes of the selection, or no longer, without telling of one now. Returns whether the
+/// range was associated with a selection before.
 pub(crate) fn set_is_associated_with_selection(range: &RangeCell, is_associated: bool) -> bool {
     let core = range.live_core().range();
     let was_associated = core.has_flag(RANGE_IS_ASSOCIATED_WITH_SELECTION);
@@ -1755,7 +1747,7 @@ pub unsafe fn range_set_boundary_points(
 pub fn range_collapse(cx: impl OnMainThread, this: &RangeCell, to_start: bool) {
     let mut main_thread = MainThread::of(cx);
     collapse(this.core(), to_start);
-    forget_composed_range_of_selection_with(this.live_core().owner_document(), NonNull::from(this));
+    have_selection_follow(this.live_core().owner_document(), NonNull::from(this));
     boundary_points_set_in_owner_document(&mut main_thread, NonNull::from(this));
 }
 

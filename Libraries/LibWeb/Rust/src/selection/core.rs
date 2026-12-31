@@ -32,6 +32,7 @@ use crate::dom::range::{
     start_and_end_after_setting,
 };
 use crate::dom::trace::{InterfaceObjectRef, WrappableMember};
+use crate::editing::document_editing::host_outside_user_agent_shadow_trees;
 use crate::html::text_control::selected_text_of_active_text_control;
 use crate::stage::MainThread;
 
@@ -54,11 +55,12 @@ pub enum SelectionDirection {
     Directionless,
 }
 
-/// Which points of a selection to tell, which differ where its anchor and focus are in different trees.
+/// Which points of a selection to tell, which differ where its anchor and focus are in different trees or in a shadow
+/// tree of the user agent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SelectionPoints {
-    /// Those of the range of the selection, which script sees.
-    OfRange,
+    /// Those of the range that script sees.
+    ForScript,
     /// Those of what the user selected.
     Composed,
 }
@@ -92,6 +94,10 @@ pub struct SelectionCore {
     // https://w3c.github.io/selection-api/#dfn-empty
     // Each selection can be associated with a single range. The DOM::Range, or none.
     range: WrappableMember,
+
+    // NB: The Range that script sees in place of the one above where that is in a shadow tree of the user agent, such as
+    //     that of a form control, or none. It is collapsed in front of the host of the tree.
+    range_for_script: WrappableMember,
 
     // NB: A Range from the anchor to the focus, or the other way around, where they are in different trees, or none.
     //     A Range that script sees can't span trees, so the range above is collapsed then, and this one says what the
@@ -219,6 +225,21 @@ fn new_range_points(
     ))
 }
 
+/// The point in front of the host of the shadow trees of the user agent that `point` is in, or none if it is in none.
+fn point_for_script(main_thread: &MainThread<'_>, point: BoundaryPoint) -> Option<BoundaryPoint> {
+    let host = host_outside_user_agent_shadow_trees(point.0);
+    if host == point.0 {
+        return None;
+    }
+    Some((host.parent()?, host.read(main_thread).index() as u32))
+}
+
+/// The range that script sees where `start` is the start of the range of a selection, or none if it sees that one.
+fn create_range_for_script(main_thread: &mut MainThread<'_>, start: BoundaryPoint) -> Option<NonNull<RangeCell>> {
+    let (node, offset) = point_for_script(main_thread, start)?;
+    Some(hooks::create_range(main_thread, node, offset, node, offset))
+}
+
 impl SelectionCore {
     /// The core of a new, empty selection of `document`.
     pub fn new(document: &NodeCell) -> Self {
@@ -226,6 +247,7 @@ impl SelectionCore {
         let (_, document) = unsafe { main_thread_and_node(document) };
         Self {
             range: WrappableMember::null(),
+            range_for_script: WrappableMember::null(),
             composed_range: WrappableMember::null(),
             document: NodeMember::new(document.pointer()),
             direction: Cell::new(SelectionDirection::Directionless),
@@ -244,6 +266,13 @@ impl SelectionCore {
     /// The range of the selection, if any.
     pub fn range(&self) -> Option<NonNull<RangeCell>> {
         self.range.get().map(NonNull::cast)
+    }
+
+    /// The range of the selection as script sees it, if any, which is never in a shadow tree of the user agent.
+    pub fn range_for_script(&self) -> Option<NonNull<RangeCell>> {
+        self.range_for_script
+            .get()
+            .map_or_else(|| self.range(), |range| Some(range.cast()))
     }
 
     pub fn direction(&self) -> SelectionDirection {
@@ -314,12 +343,59 @@ impl SelectionCore {
         range_of_member(&self.composed_range)
     }
 
-    /// Has the selection be what its range holds.
-    pub(crate) fn forget_composed_range(&self) {
+    /// Has the selection be what the range that script sees holds.
+    pub(crate) fn follow_range_for_script(&self) {
+        self.forget_composed_range();
+        if let Some(range_for_script) = self.range_for_script.get() {
+            if let Some(range) = range_of_member(&self.range) {
+                set_is_associated_with_selection(range, false);
+            }
+            self.range.set(range_for_script);
+            self.range_for_script.clear();
+        }
+    }
+
+    fn forget_composed_range(&self) {
         if let Some(range) = range_of_member(&self.composed_range) {
             set_is_composed_range_of_selection(range, false);
             self.composed_range.clear();
         }
+    }
+
+    fn set_range_for_script(&self, range: Option<NonNull<RangeCell>>) {
+        if let Some(old_range) = range_of_member(&self.range_for_script) {
+            set_is_associated_with_selection(old_range, false);
+        }
+        match range {
+            Some(range) => self.range_for_script.set(range.cast()),
+            None => self.range_for_script.clear(),
+        }
+        if let Some(range) = range_of_member(&self.range_for_script) {
+            set_is_associated_with_selection(range, true);
+        }
+    }
+
+    /// The points of range_for_script().
+    fn points_for_script(&self, main_thread: &MainThread<'_>) -> Option<(BoundaryPoint, BoundaryPoint)> {
+        range_of_member(&self.range_for_script)
+            .or_else(|| range_of_member(&self.range))
+            .map(|range| points_of_range(main_thread, range))
+    }
+
+    fn anchor_point_for_script(&self, main_thread: &MainThread<'_>) -> Option<BoundaryPoint> {
+        let (start, end) = self.points_for_script(main_thread)?;
+        Some(match self.direction.get() {
+            SelectionDirection::Forwards => start,
+            _ => end,
+        })
+    }
+
+    fn focus_point_for_script(&self, main_thread: &MainThread<'_>) -> Option<BoundaryPoint> {
+        let (start, end) = self.points_for_script(main_thread)?;
+        Some(match self.direction.get() {
+            SelectionDirection::Forwards => end,
+            _ => start,
+        })
     }
 
     fn start(&self, main_thread: &MainThread<'_>) -> Option<BoundaryPoint> {
@@ -358,8 +434,6 @@ impl SelectionCore {
         is_shadow_including_inclusive_descendant_of(node, self.document())
     }
 
-    /// Sets the range of the selection to a new range whose start and end are `start` and `end`, as the methods do once
-    /// they set the start and the end of their new range.
     /// Whether the selection spans trees.
     pub fn has_composed_range(&self) -> bool {
         self.composed_range.get().is_some()
@@ -369,9 +443,8 @@ impl SelectionCore {
     pub(crate) fn restore_range(&self, _: &mut MainThread<'_>, range: Option<NonNull<RangeCell>>) {
         if let Some(range) = range {
             self.range.set(range.cast());
-            range_of_member(&self.range)
-                .expect("the range was just set")
-                .note_association_with_selection();
+            let range = range_of_member(&self.range).expect("the range was just set");
+            set_is_associated_with_selection(range, true);
         }
     }
 
@@ -381,16 +454,21 @@ impl SelectionCore {
         (start, end): (BoundaryPoint, BoundaryPoint),
     ) {
         let range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
+        let range_for_script = create_range_for_script(main_thread, start);
         self.restore_range(main_thread, Some(range));
+        self.set_range_for_script(range_for_script);
     }
 
     pub(crate) fn restore_direction(&self, direction: SelectionDirection) {
         self.direction.set(direction);
     }
 
+    /// Sets the range of the selection to a new range whose start and end are `start` and `end`, as the methods do once
+    /// they set the start and the end of their new range.
     fn set_new_range(&self, main_thread: &mut MainThread<'_>, (start, end): (BoundaryPoint, BoundaryPoint)) {
         let range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
-        self.set_range(main_thread, Some(range), None);
+        let range_for_script = create_range_for_script(main_thread, start);
+        self.set_range(main_thread, Some(range), range_for_script, None);
     }
 
     /// As set_new_range(), for a selection of `start` to `end`, which are in the same shadow-including tree.
@@ -407,14 +485,16 @@ impl SelectionCore {
         let (range_start, range_end) = points;
         // NB: The ranges stay alive on the stack, where the conservative scan finds them.
         let range = hooks::create_range(main_thread, range_start.0, range_start.1, range_end.0, range_end.1);
+        let range_for_script = create_range_for_script(main_thread, range_start);
         let composed_range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
-        self.set_range(main_thread, Some(range), Some(composed_range));
+        self.set_range(main_thread, Some(range), range_for_script, Some(composed_range));
     }
 
     fn set_range(
         &self,
         main_thread: &mut MainThread<'_>,
         range: Option<NonNull<RangeCell>>,
+        range_for_script: Option<NonNull<RangeCell>>,
         composed_range: Option<NonNull<RangeCell>>,
     ) {
         let old_range = self.range();
@@ -429,6 +509,7 @@ impl SelectionCore {
             Some(range) => self.range.set(range.cast()),
             None => self.range.clear(),
         }
+        self.set_range_for_script(range_for_script);
         if let Some(composed_range) = composed_range {
             self.composed_range.set(composed_range.cast());
         }
@@ -478,7 +559,7 @@ impl SelectionCore {
         }
 
         // 3. Set this's range to range by a strong reference (not by making a copy).
-        self.set_range(main_thread, Some(range), None);
+        self.set_range(main_thread, Some(range), None, None);
 
         // AD-HOC: WPT selection/removeAllRanges.html and selection/addRange.htm expect this
         self.direction.set(SelectionDirection::Forwards);
@@ -486,8 +567,8 @@ impl SelectionCore {
 
     fn remove_range_steps(&self, main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) -> bool {
         // The method must make this empty by disassociating its range if this's range is range.
-        if self.range() == Some(range) {
-            self.set_range(main_thread, None, None);
+        if self.range_for_script() == Some(range) {
+            self.set_range(main_thread, None, None, None);
             return true;
         }
 
@@ -498,7 +579,7 @@ impl SelectionCore {
     /// https://w3c.github.io/selection-api/#dom-selection-removeallranges
     pub(crate) fn remove_all_ranges(&self, main_thread: &mut MainThread<'_>) {
         // The method must make this empty by disassociating its range if this has an associated range.
-        self.set_range(main_thread, None, None);
+        self.set_range(main_thread, None, None, None);
     }
 
     /// The start and the end of the static range that getComposedRanges() returns, or none where it returns an empty
@@ -614,6 +695,17 @@ impl SelectionCore {
 
     /// https://w3c.github.io/selection-api/#dom-selection-extend
     pub(crate) fn extend(&self, main_thread: &mut MainThread<'_>, node: NodeRef, offset: u32) -> SelectionResult {
+        let anchor = self.composed_anchor_point(main_thread);
+        self.extend_from(main_thread, anchor, node, offset)
+    }
+
+    fn extend_from(
+        &self,
+        main_thread: &mut MainThread<'_>,
+        old_anchor: Option<BoundaryPoint>,
+        node: NodeRef,
+        offset: u32,
+    ) -> SelectionResult {
         // 1. If the document associated with this is not a shadow-including inclusive ancestor of node, abort these
         //    steps.
         if !self.is_shadow_including_inclusive_ancestor_of_document(node) {
@@ -621,7 +713,7 @@ impl SelectionCore {
         }
 
         // 2. If this is empty, throw an InvalidStateError exception and abort these steps.
-        let Some(old_anchor) = self.composed_anchor_point(main_thread) else {
+        let Some(old_anchor) = old_anchor else {
             return Err(SelectionError::Selection(SelectionException::ExtendEmpty));
         };
 
@@ -830,7 +922,7 @@ fn node_of(main_thread: &MainThread<'_>, node: &NodeCell) -> NodeRef {
 pub unsafe fn anchor(cx: impl OnMainThread, core: &SelectionCore, points: SelectionPoints) -> Option<(&NodeCell, u32)> {
     let main_thread = MainThread::of(cx);
     let anchor = match points {
-        SelectionPoints::OfRange => core.anchor_point(&main_thread),
+        SelectionPoints::ForScript => core.anchor_point_for_script(&main_thread),
         SelectionPoints::Composed => core.composed_anchor_point(&main_thread),
     };
     anchor.map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
@@ -844,7 +936,7 @@ pub unsafe fn anchor(cx: impl OnMainThread, core: &SelectionCore, points: Select
 pub unsafe fn focus(cx: impl OnMainThread, core: &SelectionCore, points: SelectionPoints) -> Option<(&NodeCell, u32)> {
     let main_thread = MainThread::of(cx);
     let focus = match points {
-        SelectionPoints::OfRange => core.focus_point(&main_thread),
+        SelectionPoints::ForScript => core.focus_point_for_script(&main_thread),
         SelectionPoints::Composed => core.composed_focus_point(&main_thread),
     };
     focus.map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
@@ -901,7 +993,9 @@ pub fn document_cell(core: &SelectionCore) -> NonNull<c_void> {
 pub fn is_collapsed(cx: impl OnMainThread, core: &SelectionCore, points: SelectionPoints) -> bool {
     let main_thread = MainThread::of(cx);
     match points {
-        SelectionPoints::OfRange => core.is_collapsed_steps(&main_thread),
+        SelectionPoints::ForScript => core
+            .points_for_script(&main_thread)
+            .is_none_or(|(start, end)| start == end),
         SelectionPoints::Composed => core.is_composed_collapsed(&main_thread),
     }
 }
@@ -937,7 +1031,10 @@ pub fn collapse_to(cx: impl OnMainThread, core: &SelectionCore, to_start: bool) 
 pub fn extend(cx: impl OnMainThread, core: &SelectionCore, node: &NodeCell, offset: u32) -> SelectionResult {
     let mut main_thread = MainThread::of(cx);
     let node = node_of(&main_thread, node);
-    core.extend(&mut main_thread, node, offset)
+    let anchor = core
+        .composed_anchor_point(&main_thread)
+        .map(|anchor| point_for_script(&main_thread, anchor).unwrap_or(anchor));
+    core.extend_from(&mut main_thread, anchor, node, offset)
 }
 
 pub fn set_base_and_extent(
@@ -975,7 +1072,8 @@ pub fn anchor_and_focus_are_in_document_tree(cx: impl OnMainThread, core: &Selec
     let main_thread = MainThread::of(cx);
     let document = core.document();
     let is_in_document_tree = |point: Option<BoundaryPoint>| point.is_some_and(|(node, _)| node.document() == document);
-    is_in_document_tree(core.focus_point(&main_thread)) && is_in_document_tree(core.anchor_point(&main_thread))
+    is_in_document_tree(core.focus_point_for_script(&main_thread))
+        && is_in_document_tree(core.anchor_point_for_script(&main_thread))
 }
 
 // What the editing algorithms do to the selection of a document. They call these with a selection that has a range,

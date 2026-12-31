@@ -110,7 +110,7 @@ impl Selection {
 
     fn range_cell(&self) -> Option<&RangeCell> {
         // SAFETY: The selection keeps its range alive.
-        self.core.range().map(|range| unsafe { range.as_ref() })
+        self.core.range_for_script().map(|range| unsafe { range.as_ref() })
     }
 
     fn is_collapsed_steps(&self, points: SelectionPoints) -> bool {
@@ -121,30 +121,30 @@ impl Selection {
     // https://w3c.github.io/selection-api/#dom-selection-anchornode
     pub(crate) fn anchor_node(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self
-            .anchor(SelectionPoints::OfRange)
+            .anchor(SelectionPoints::ForScript)
             .map(|(node, _)| node_to_js(cx, node)))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-anchoroffset
     pub(crate) fn anchor_offset(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
-        Ok(self.anchor(SelectionPoints::OfRange).map_or(0, |(_, offset)| offset))
+        Ok(self.anchor(SelectionPoints::ForScript).map_or(0, |(_, offset)| offset))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-focusnode
     pub(crate) fn focus_node(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self
-            .focus(SelectionPoints::OfRange)
+            .focus(SelectionPoints::ForScript)
             .map(|(node, _)| node_to_js(cx, node)))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-focusoffset
     pub(crate) fn focus_offset(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
-        Ok(self.focus(SelectionPoints::OfRange).map_or(0, |(_, offset)| offset))
+        Ok(self.focus(SelectionPoints::ForScript).map_or(0, |(_, offset)| offset))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-iscollapsed
     pub(crate) fn is_collapsed(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        Ok(self.is_collapsed_steps(SelectionPoints::OfRange))
+        Ok(self.is_collapsed_steps(SelectionPoints::ForScript))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-rangecount
@@ -385,7 +385,7 @@ impl Selection {
         };
 
         // 4. If this selection is empty, abort these steps.
-        if this.core.is_empty() || this.focus(SelectionPoints::OfRange).is_none() {
+        if this.core.is_empty() || this.focus(SelectionPoints::ForScript).is_none() {
             return Ok(());
         }
 

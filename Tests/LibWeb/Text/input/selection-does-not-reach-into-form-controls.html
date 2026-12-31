@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<script src="include.js"></script>
+<style>
+    body { margin: 0; }
+    input, textarea, progress, meter, details, video, img, svg { display: block; width: 240px; height: 30px; font: 20px monospace; }
+</style>
+<body>
+<p id="before"></p>
+<div id="text"><input value="one two three"></div>
+<div id="empty"><input placeholder="placeholder"></div>
+<div id="number"><input type="number" value="12345"></div>
+<div id="password"><input type="password" value="one two three"></div>
+<div id="range"><input type="range"></div>
+<div id="date"><input type="date" value="2026-01-02"></div>
+<div id="button"><input type="button" value="button"></div>
+<div id="textarea"><textarea>one two three</textarea></div>
+<div id="progress"><progress value="0.5"></progress></div>
+<div id="meter"><meter value="0.5"></meter></div>
+<div id="details"><details>content</details></div>
+<div id="alternative text"><img alt="alternative text" src="data:text/plain,none"></div>
+<div id="used text"><svg><defs><text id="used" y="20">used text</text></defs><use href="#used" /></svg></div>
+<div id="author shadow tree"></div>
+<div id="beside">beside</div>
+<script>
+    const selection = getSelection();
+
+    function describe(node, offset) {
+        if (node?.nodeType === Node.TEXT_NODE)
+            return `"${node.data}" ${offset}`;
+        const next = node?.childNodes[offset];
+        return next ? `before ${next.nodeName}` : `${node?.nodeName} ${offset}`;
+    }
+
+    function printSelection(label) {
+        if (!selection.rangeCount) {
+            println(`${label}: nothing is selected`);
+            return;
+        }
+        const range = selection.getRangeAt(0);
+        const places = new Set([
+            describe(selection.anchorNode, selection.anchorOffset),
+            describe(selection.focusNode, selection.focusOffset),
+            describe(range.startContainer, range.startOffset),
+            describe(range.endContainer, range.endOffset),
+        ]);
+        println(`${label}: ${[...places].join(", ")}, ${selection.type}, isCollapsed=${selection.isCollapsed}`);
+    }
+
+    function drag(element) {
+        const { left, top, height } = element.getBoundingClientRect();
+        const y = top + height / 2;
+        internals.mouseMove(left + 30, y);
+        internals.mouseDown(left + 30, y);
+        internals.mouseMove(left + 70, y, 0, 1);
+        internals.mouseUp(left + 70, y);
+    }
+
+    promiseTest(async () => {
+        document.getElementById("author shadow tree").attachShadow({ mode: "open" }).innerHTML = '<input value="one two three">';
+        await new Promise(resolve => addEventListener("load", resolve, { once: true }));
+
+        for (const parent of document.querySelectorAll("body > div")) {
+            selection.removeAllRanges();
+            const element = (parent.shadowRoot ?? parent).lastElementChild ?? parent;
+            drag(element.querySelector("use") ?? element);
+            printSelection(parent.id);
+        }
+
+        const input = text.firstChild;
+        drag(input);
+        println(`the same range each time: ${selection.getRangeAt(0) === selection.getRangeAt(0)}`);
+        text.prepend("inserted ", "text ");
+        printSelection("nodes inserted at the start of the parent");
+        text.firstChild.remove();
+        printSelection("one of them removed");
+        selection.deleteFromDocument();
+        println(`deleteFromDocument() leaves the value: ${input.value}`);
+        selection.extend(beside.firstChild, 3);
+        printSelection("extend()");
+
+        const changesOfRange = {
+            setStart: range => range.setStart(before, 0),
+            setEnd: range => range.setEnd(beside.firstChild, 2),
+            collapse: range => range.collapse(true),
+            selectNode: range => range.selectNode(input),
+            selectNodeContents: range => range.selectNodeContents(input),
+            insertNode: range => range.insertNode(new Text("inserted")),
+            deleteContents: range => range.deleteContents(),
+        };
+        for (const [name, change] of Object.entries(changesOfRange)) {
+            drag(input);
+            const range = selection.getRangeAt(0);
+            change(range);
+            printSelection(name);
+            const [composed] = selection.getComposedRanges();
+            const isWhereRangeIs = composed.startContainer === range.startContainer && composed.startOffset === range.startOffset && composed.endContainer === range.endContainer && composed.endOffset === range.endOffset;
+            println(`    the selection is where the range is: ${isWhereRangeIs}, the same range: ${range === selection.getRangeAt(0)}, value: ${input.value}`);
+        }
+
+        drag(input);
+        const lastRange = selection.getRangeAt(0);
+        input.remove();
+        printSelection("removed control");
+        println(`the range is still that of the selection: ${lastRange === selection.getRangeAt(0)}`);
+
+        drag(textarea.firstChild);
+        selection.removeRange(selection.getRangeAt(0));
+        println(`rangeCount after removeRange(): ${selection.rangeCount}`);
+    });
+</script>
