@@ -91,6 +91,14 @@ void RemoteNavigable::replace_child(Navigable& child, GC::Ref<Navigable> replace
     m_children[*index] = replacement;
 }
 
+void RemoteNavigable::set_order_of_children(ReadonlySpan<CrossProcessId> ids)
+{
+    for (auto id : ids) {
+        if (auto index = m_children.find_first_index_if([&](auto const& child) { return child->id() == id; }); index.has_value())
+            m_children.append(m_children.take(*index));
+    }
+}
+
 // The WindowProxy of a navigable hosted by another process answers every access on the cross-origin path, so it
 // belongs to no realm.
 GC::Ptr<WindowProxy> RemoteNavigable::active_window_proxy()
@@ -131,7 +139,8 @@ GC::Ref<RemoteWindow> RemoteNavigable::active_window()
 
 Vector<GC::Root<Navigable>> RemoteNavigable::document_tree_child_navigables()
 {
-    // NB: The children are in the order the UI process learned of their creation, not in tree order.
+    // NB: The children are in the order the UI process learned of their creation, not in tree order, unless their
+    //     document was loaded from a file.
     Vector<GC::Root<Navigable>> navigables;
     for (auto& child : m_children) {
         if (child->container_is_in_document_tree())

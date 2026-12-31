@@ -4322,6 +4322,12 @@ void WebContentPage::did_change_navigable_container_state(Web::HTML::CrossProces
     navigable->update_container_state(move(state));
 }
 
+void WebContentPage::did_report_order_of_child_navigables(Web::HTML::CrossProcessId navigable_id, Vector<Web::HTML::CrossProcessId> child_navigable_ids)
+{
+    if (auto navigable = hosted_or_populating_navigable(navigable_id); navigable.has_value())
+        navigable->set_order_of_children(child_navigable_ids);
+}
+
 void WebContentPage::did_update_frame_stats_displayed(Web::HTML::CrossProcessId frame_id, bool displayed)
 {
     if (!Core::StatsLog::the())

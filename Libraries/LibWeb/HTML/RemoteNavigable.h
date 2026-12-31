@@ -31,6 +31,7 @@ public:
     void append_child(GC::Ref<Navigable>);
     void remove_child(Navigable&);
     void replace_child(Navigable& child, GC::Ref<Navigable> replacement);
+    void set_order_of_children(ReadonlySpan<CrossProcessId>);
     void remove_from_all_remote_navigables();
 
     // The local navigable populating this navigable's next document in this page, standing beside this node until

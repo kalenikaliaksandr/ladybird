@@ -506,6 +506,11 @@ void PageClient::page_did_change_navigable_container_state(Web::HTML::CrossProce
     client().async_did_change_navigable_container_state(m_id, navigable_id, state);
 }
 
+void PageClient::page_did_report_order_of_child_navigables(Web::HTML::CrossProcessId navigable_id, ReadonlySpan<Web::HTML::CrossProcessId> child_navigable_ids)
+{
+    client().async_did_report_order_of_child_navigables(m_id, navigable_id, Vector<Web::HTML::CrossProcessId> { child_navigable_ids });
+}
+
 void PageClient::page_did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::DOM::Document const& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState const& container, Web::HTML::HostedNavigableState const& hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor const& initial_history_entry, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id)
 {
     client().async_did_create_child_frame(m_id, parent_frame_id, container_document.id(), frame_id, container, hosted_state, initial_history_entry, document_id, operation_id);

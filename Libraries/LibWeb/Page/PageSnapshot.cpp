@@ -384,8 +384,15 @@ private:
     static void report_frames_again(DOM::Document& document_of_tab)
     {
         for (auto const& navigable : document_of_tab.navigable()->hosted_inclusive_descendant_navigables()) {
-            if (auto document = navigable->active_document())
-                document->report_container_state_of_child_navigables();
+            auto document = navigable->active_document();
+            if (!document)
+                continue;
+            document->report_container_state_of_child_navigables();
+            // NB: The frames in the file were made before those that load again, wherever their elements are.
+            Vector<HTML::CrossProcessId> child_navigable_ids;
+            for (auto const& child_navigable : document->document_tree_child_navigables())
+                child_navigable_ids.append(child_navigable->id());
+            document->page().client().page_did_report_order_of_child_navigables(navigable->id(), child_navigable_ids);
         }
     }
 

@@ -877,6 +877,19 @@ NonnullOwnPtr<CanonicalNavigable> CanonicalNavigable::remove_child(CanonicalNavi
     VERIFY_NOT_REACHED();
 }
 
+void CanonicalNavigable::set_order_of_children(Vector<Web::HTML::CrossProcessId> const& ids)
+{
+    if (ids.size() > m_children.size())
+        return;
+    for (auto id : ids) {
+        if (auto index = m_children.find_first_index_if([&](auto const& child) { return child->id() == id; }); index.has_value())
+            m_children.append(m_children.take(*index));
+    }
+    top_level_traversable().for_each_page_representing(*this, [&](WebContentPage& page) {
+        page.async_set_order_of_child_navigables(id(), ids);
+    });
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-target-name
 Utf16String const& CanonicalNavigable::target_name() const
 {

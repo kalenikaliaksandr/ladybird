@@ -102,6 +102,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     insert_remote_navigable(Web::PageId page_id, Web::HTML::RemoteNavigableDescriptor navigable) =|
     remove_remote_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     update_remote_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedNavigableState state) =|
+    set_order_of_child_navigables(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Vector<Web::HTML::CrossProcessId> child_navigable_ids) =|
     content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState state) =|
     close_server() =|

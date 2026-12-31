@@ -1335,8 +1335,8 @@ def test_frame_that_loads_again_sees_the_frames_around_it(binary):
     """
     look_around = """<!doctype html><script>
         const frames_around = Array.from({ length: parent.length }, (_, index) => parent[index]);
-        const has_all = [self, parent.first, parent.last].every(frame => frames_around.includes(frame));
-        const report = { path: location.pathname, why: "loaded", count: parent.length, has_all };
+        const places = [self, parent.first, parent.last].map(frame => frames_around.indexOf(frame));
+        const report = { path: location.pathname, why: "loaded", count: parent.length, places };
         const tell = () => new Image().src = `/report?${encodeURIComponent(JSON.stringify(report))}`;
         addEventListener("load", () => setTimeout(tell));
     </script>"""
@@ -1349,7 +1349,7 @@ def test_frame_that_loads_again_sees_the_frames_around_it(binary):
 
         def check_what_the_frame_sees():
             report = server.report("/frame-of-other-site", "loaded")
-            assert (report["count"], report["has_all"]) == (5, True), report
+            assert (report["count"], report["places"]) == (5, [1, 0, 4]), report
 
         check_what_the_frame_sees()
         server.run("wait_for_title", "/page", title="loaded")

@@ -301,6 +301,15 @@ void ConnectionFromClient::update_remote_navigable(Web::PageId page_id, Web::HTM
         page->page().update_remote_navigable(navigable_id, move(state));
 }
 
+void ConnectionFromClient::set_order_of_child_navigables(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Vector<Web::HTML::CrossProcessId> child_navigable_ids)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    if (auto navigable = Web::HTML::remote_navigable_with_id(page->page(), navigable_id))
+        navigable->set_order_of_children(child_navigable_ids);
+}
+
 void ConnectionFromClient::content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
 {
     if (auto page = this->page(page_id); page.has_value())

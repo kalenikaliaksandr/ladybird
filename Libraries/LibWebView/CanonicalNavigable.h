@@ -175,6 +175,7 @@ public:
 
     CanonicalNavigable& append_child(NonnullOwnPtr<CanonicalNavigable>);
     NonnullOwnPtr<CanonicalNavigable> remove_child(CanonicalNavigable&);
+    void set_order_of_children(Vector<Web::HTML::CrossProcessId> const&);
     bool is_ancestor_of(CanonicalNavigable const&) const;
     bool active_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention() const;
     void run_activation_notification_steps_for_active_document(HashTable<Web::HTML::CrossProcessId>& notified_document_ids) const;
