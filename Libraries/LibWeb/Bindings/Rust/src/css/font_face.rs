@@ -20,6 +20,7 @@ use ak::{Utf16FlyString, Utf16String};
 use libgfx_rust::face_font::RenderingTypeface;
 use libgfx_rust::font::PendingFontState;
 use libgfx_rust::font_data::FontData;
+use libgfx_rust::font_database::FontDatabase;
 use libgfx_rust::typeface::Typeface;
 use libjs_rust::api::{
     DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Realm, RecordedCell, Trace,
@@ -27,13 +28,15 @@ use libjs_rust::api::{
 };
 use libweb_rust::fonts::{
     FfiLengthResolutionContext, FfiViewportSize, FontDisplay, FontFaceDescriptor, FontFaceGroup, FontFaceKey,
-    FontFaceRuleDescriptors, FontFaceRuleId, FontFaceValues, LoadableFontSource, PublishedFontFace, ScopeSheet,
-    length_resolution_context_of_document, loadable_font_sources, set_font_face_rule_descriptor,
+    FontFaceRuleDescriptors, FontFaceRuleId, FontFaceValues, FontRule, LoadableFontSource, PublishedFontFace,
+    ScopeSheet, font_rules, length_resolution_context_of_document, loadable_font_sources,
+    set_font_face_rule_descriptor,
 };
 use libweb_rust::typed_om::parse_value_for_descriptor;
 use libweb_rust::{NativeStyleSheet, at_rule_id};
 
 use super::css_font_face_rule::handle_descriptor_change;
+use super::css_style_sheet::CSSStyleSheet;
 use super::font_computer::{
     FontComputer, FontComputerRef, font_computer_for_font_source, font_computer_of_sheet, owning_document_of_sheet,
 };
@@ -1246,6 +1249,87 @@ impl FontFace {
     }
 }
 
+impl FontFace {
+    fn from_saved_with_rule(
+        saved: &SavedFontFace,
+        rule: &RuleOfFace,
+        loader: &mut Loader<'_>,
+    ) -> Result<Self, Refusal> {
+        let vm = loader.vm();
+        let sheet = rule.sheet.native();
+        let (id, descriptors) = usize::try_from(rule.place)
+            .ok()
+            .and_then(|place| font_face_rules_of(sheet).nth(place))
+            .filter(|(_, descriptors)| descriptors.are_valid())
+            .ok_or_else(|| Refusal::damaged("a font face has a rule that is none"))?;
+        let environment = settings_object_of_realm(vm, loader.realm());
+        let face = Self::new(loader.defer_gc(), environment, sheet.is_from_injected_sheet());
+        let connection = CSS_CONNECTION_CLASS.allocate(vm, |_| CssConnection {
+            rule: id,
+            sheet: ScopeSheet::new(sheet),
+        });
+        face.css_connection.set(Some(connection));
+        face.reparse_connected_css_font_face_rule_descriptors(vm, &descriptors);
+        if Utf16String::from(face.values.borrow().family()) != saved.family {
+            return Err(Refusal::new(
+                "this build reads the @font-face rules of a style sheet otherwise",
+            ));
+        }
+        face.urls.replace(descriptors.sources());
+        face.font_status_promise.set(saved.font_status_promise);
+        // NB: A font that the document does not have in the file loads again.
+        let status_until_the_document_gives_its_font = match saved.status {
+            FontFaceLoadStatus::Loaded => FontFaceLoadStatus::Loading,
+            status => status,
+        };
+        face.status.set(status_until_the_document_gives_its_font);
+        if rule.has_installed_font && saved.status == FontFaceLoadStatus::Loaded {
+            let names: Vec<_> = descriptors
+                .sources()
+                .iter()
+                .filter_map(LoadableFontSource::local_name)
+                .collect();
+            let provider = &FontDatabase::of_process().provider;
+            if let Some(font) = names.iter().find_map(|name| provider.typeface_by_local_name(name)) {
+                face.font_download_completed.set(true);
+                face.set_parsed_font(Some(font));
+                face.status.set(FontFaceLoadStatus::Loaded);
+            }
+        }
+        Ok(face)
+    }
+
+    fn join_document_before_its_sheet(&self, vm: &Vm) -> Result<(), Refusal> {
+        let is_without_sheet = || Refusal::damaged("a font face of a rule is in no document");
+        let connection = self.css_connection.get().ok_or_else(is_without_sheet)?;
+        let font_computer = font_computer_for_font_source(vm, &self.environment).ok_or_else(is_without_sheet)?;
+        if font_computer.connected_font_face(connection.rule).is_some() {
+            return Err(Refusal::damaged("an @font-face rule has two font faces"));
+        }
+        font_computer.set_connected_font_face(vm, connection.rule, self.this());
+        font_computer.fonts().add_font(vm, self.this());
+        Ok(())
+    }
+
+    /// NB: A rule tells its face that it is gone only through the document that has its sheet.
+    fn check_that_its_sheet_is_in_its_document(&self, vm: &Vm) -> Result<(), Refusal> {
+        let connection = self.css_connection.get();
+        let is_in_its_document = connection.is_some_and(|connection| {
+            let sheet = connection.sheet();
+            sheet.is_owned_by_a_document(on_main_thread(vm))
+                && font_computer_of_sheet(vm, sheet) == font_computer_for_font_source(vm, &self.environment)
+        });
+        is_in_its_document
+            .then_some(())
+            .ok_or_else(|| Refusal::damaged("the font face of a rule has a style sheet that is not in its document"))
+    }
+
+    /// Whether the rule has to give script this very face again, as it has a promise that something may wait for.
+    pub(crate) fn is_kept_by_its_rule_for_script(&self) -> bool {
+        self.is_css_connected() && self.font_status_promise.get().is_some()
+    }
+}
+
 /// The texts of the descriptors that are set, other than the family, by their names. They parse to the same values.
 fn texts_of_descriptors(values: &FontFaceValues) -> Vec<(Utf16String, Utf16String)> {
     let others = FontFaceDescriptor::ALL
@@ -1259,13 +1343,38 @@ fn texts_of_descriptors(values: &FontFaceValues) -> Vec<(Utf16String, Utf16Strin
         .collect()
 }
 
-/// A font face that script made. The style sheets of a page make the others again.
+/// The rule that a face is connected to, https://drafts.csswg.org/css-font-loading/#font-face-css-connection
+#[derive(Snapshot, Trace)]
+struct RuleOfFace {
+    #[snapshot("style sheet")]
+    sheet: Ref<CSSStyleSheet>,
+    /// Among the @font-face rules of the sheet, at any depth.
+    #[snapshot("place")]
+    place: u64,
+    #[snapshot("has an installed font")]
+    has_installed_font: bool,
+}
+
+fn font_face_rules_of(
+    sheet: &NativeStyleSheet,
+) -> impl Iterator<Item = (FontFaceRuleId, FontFaceRuleDescriptors)> + use<> {
+    font_rules(sheet).into_iter().filter_map(|rule| match rule {
+        FontRule::FontFace { id, descriptors } => Some((id, descriptors)),
+        FontRule::FontValues(_) => None,
+    })
+}
+
+/// A font face that script made, or one of an @font-face rule that script knows. The style sheets of a page make the
+/// others again.
 #[derive(Snapshot)]
 pub(crate) struct SavedFontFace {
     #[snapshot("status")]
     status: FontFaceLoadStatus,
     #[snapshot("[[FontStatusPromise]]")]
     font_status_promise: Option<StoredPromise>,
+    /// The descriptors and sources of a face with a rule are those of the rule, and the document has its font.
+    #[snapshot("CSS connection")]
+    rule: Option<RuleOfFace>,
     #[snapshot("family")]
     family: Utf16String,
     /// The texts of the other descriptors that are set, by their names in an @font-face rule.
@@ -1309,8 +1418,27 @@ impl SavedInterface for FontFace {
             // NB: The document has the faces that script added to its fonts.
             containing_sets,
         } = self;
-        if css_connection.get().is_some() {
-            writer.refuse("FontFace: one of an @font-face rule");
+        if let Some(connection) = css_connection.get() {
+            let sheet = connection.sheet();
+            let place = font_face_rules_of(sheet).position(|(id, _)| id == connection.rule);
+            if place.is_none() {
+                writer.refuse("FontFace: one of an @font-face rule that its style sheet does not have");
+            }
+            let font = self.loaded_font();
+            return SavedFontFace {
+                status: status.get(),
+                font_status_promise: font_status_promise.get(),
+                rule: Some(RuleOfFace {
+                    sheet: CSSStyleSheet::of_native(writer.vm(), sheet),
+                    place: place.unwrap_or_default() as u64,
+                    has_installed_font: font.is_some_and(|font| font.file_of_page().is_none()),
+                }),
+                family: Utf16String::from(values.borrow().family()),
+                descriptors: Vec::new(),
+                urls: None,
+                data: None,
+                font: None,
+            };
         }
         if containing_sets.borrow().iter().any(|set| !set.is_of_a_document()) {
             writer.refuse("FontFace: one among the fonts of a worker");
@@ -1331,6 +1459,7 @@ impl SavedInterface for FontFace {
         SavedFontFace {
             status,
             font_status_promise: font_status_promise.get(),
+            rule: None,
             family: Utf16String::from(values.family()),
             descriptors: texts_of_descriptors(&values),
             urls: (!urls.is_empty()).then(|| Utf16String::from_utf8(&texts_of_urls.join(", "))),
@@ -1340,6 +1469,9 @@ impl SavedInterface for FontFace {
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        if let Some(rule) = &saved.rule {
+            return Self::from_saved_with_rule(&saved, rule, loader);
+        }
         let vm = loader.vm();
         let face = Self::new(loader.defer_gc(), settings_object_of_realm(vm, loader.realm()), false);
         let length = face.length_resolution_context(vm);
@@ -1376,6 +1508,15 @@ impl SavedInterface for FontFace {
     }
 
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        if this.is_css_connected() {
+            // NB: The sheets join the document after this, and make no other face for a rule that has one.
+            after_insertion(loader, Stage::Elements, move |loader| {
+                this.join_document_before_its_sheet(loader.vm())
+            });
+            after_insertion(loader, Stage::Interaction, move |loader| {
+                this.check_that_its_sheet_is_in_its_document(loader.vm())
+            });
+        }
         if this.load_status() == FontFaceLoadStatus::Loading {
             this.status.set(FontFaceLoadStatus::Unloaded);
             once_loaded(loader, move |vm, _| this.load_without_promise(vm));

@@ -10,22 +10,48 @@
 //! their style sheets, and one whose font is not in the file loads it again.
 
 use libgfx_rust::font_data::FontData;
+use libjs_rust::api::{CellHeader, Gc};
 use libweb_rust::dom::node_ref::NodeRef;
 
-use super::as_document;
-use super::groups::{Group, NOTHING};
+use super::groups::{Group, NOTHING, object};
 use super::parts::{NodePart, is_document_of_window, part};
 use super::prelude::*;
-use crate::css::font_face::FaceOfRule;
+use super::{as_document, name_of_cell};
+use crate::css::font_face::{FaceOfRule, FontFace};
+use crate::css::font_face_set::SavedFontFaceSet;
 
 pub(super) const GROUP: Group = Group {
-    node_parts: &[part::<LoadedFonts>()],
+    node_parts: &[part::<SavedFontFaceSet>(), part::<LoadedFonts>()],
     ..NOTHING
 };
 
 /// The most that one font, and all fonts of a document, may add to the file.
 const LARGEST_FONT: usize = 8 * 1024 * 1024;
 const LARGEST_FONTS_OF_DOCUMENT: usize = 32 * 1024 * 1024;
+
+pub(super) fn is_face_of_rule(cell: Gc<CellHeader>) -> bool {
+    name_of_cell(cell) == "FontFace" && object::<FontFace>(cell).is_css_connected()
+}
+
+impl NodePart for SavedFontFaceSet {
+    const NAME: &'static str = "document.fonts";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() || !is_document_of_window(writer, node) {
+            return None;
+        }
+        as_document(node).font_computer().fonts().saved(writer.defer_gc())
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Elements, move |loader| {
+            let fonts = as_document(node).font_computer().fonts();
+            fonts.restore(loader.vm(), self, loader.defer_gc());
+            Ok(())
+        });
+        Ok(())
+    }
+}
 
 #[derive(Snapshot)]
 struct LoadedFonts {

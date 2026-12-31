@@ -83,6 +83,22 @@ pub(crate) struct FontFaceSet {
     status: Cell<FontFaceSetLoadStatus>,
     is_pending_on_the_environment: Cell<bool>,
     ready_promise_is_resolved: Cell<bool>,
+    ready_promise_is_known_to_script: Cell<bool>,
+}
+
+/// What script has or waits for of the fonts of a document.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedFontFaceSet {
+    #[snapshot("[[ReadyPromise]]")]
+    ready_promise: Option<StoredPromise>,
+    #[snapshot("[[LoadedFonts]]")]
+    loaded_fonts: Vec<Ref<FontFace>>,
+    #[snapshot("[[FailedFonts]]")]
+    failed_fonts: Vec<Ref<FontFace>>,
+    #[snapshot("is loading")]
+    is_loading: bool,
+    #[snapshot("is ready")]
+    is_ready: bool,
 }
 
 impl Wrappable for FontFaceSet {
@@ -117,6 +133,7 @@ impl FontFaceSet {
             status: Cell::new(FontFaceSetLoadStatus::Loaded),
             is_pending_on_the_environment: Cell::new(true),
             ready_promise_is_resolved: Cell::new(false),
+            ready_promise_is_known_to_script: Cell::new(false),
         });
         object
             .ready_promise
@@ -140,6 +157,40 @@ impl FontFaceSet {
     pub(crate) fn faces_of_rules(&self, _: &DeferGc<'_>) -> Vec<Ref<FontFace>> {
         let faces = self.font_faces.borrow();
         faces.iter().copied().filter(|face| face.is_css_connected()).collect()
+    }
+
+    /// Goes through the sets that iterators of this one are of.
+    pub(crate) fn for_each_set_of_script(&self, vm: &Vm, mut callback: impl FnMut(Gc<Set>)) {
+        self.set_entries.for_each_live(vm, &mut callback);
+    }
+
+    pub(crate) fn saved(&self, _: &DeferGc<'_>) -> Option<SavedFontFaceSet> {
+        let saved = SavedFontFaceSet {
+            ready_promise: self
+                .ready_promise
+                .get()
+                .filter(|_| self.ready_promise_is_known_to_script.get()),
+            loaded_fonts: self.loaded_fonts.borrow().clone(),
+            failed_fonts: self.failed_fonts.borrow().clone(),
+            is_loading: self.status.get() == FontFaceSetLoadStatus::Loading,
+            is_ready: self.ready_promise_is_resolved.get(),
+        };
+        let is_as_new = saved.ready_promise.is_none() && saved.loaded_fonts.is_empty() && saved.failed_fonts.is_empty();
+        (!is_as_new || saved.is_loading).then_some(saved)
+    }
+
+    /// Takes the state of the set of a saved page, before a font of the document loads.
+    pub(crate) fn restore(&self, vm: &Vm, saved: SavedFontFaceSet, _: &DeferGc<'_>) {
+        if let Some(promise) = saved.ready_promise {
+            self.ready_promise.set(Some(promise));
+            self.ready_promise_is_known_to_script.set(true);
+            self.ready_promise_is_resolved.set(saved.is_ready);
+        }
+        *self.loaded_fonts.borrow_mut(vm) = saved.loaded_fonts;
+        *self.failed_fonts.borrow_mut(vm) = saved.failed_fonts;
+        if saved.is_loading {
+            self.status.set(FontFaceSetLoadStatus::Loading);
+        }
     }
 
     pub(crate) fn is_of_a_document(&self) -> bool {
@@ -613,6 +664,7 @@ impl FontFaceSet {
             self.update_layout(&*cx, false);
         }
 
+        self.ready_promise_is_known_to_script.set(true);
         Ok(self.ready_promise().load(cx))
     }
 
@@ -674,6 +726,7 @@ impl FontFaceSet {
         // AD-HOC: A promise that was resolved with a set whose "then" lookup may run script is fulfilled later, so
         //         we check whether the promise was resolved instead.
         if self.ready_promise_is_resolved.replace(false) {
+            self.ready_promise_is_known_to_script.set(false);
             let realm = self.realm;
             self.ready_promise.set(Some(with_temporary_execution_context(realm, || {
                 StoredPromise::create(vm, realm)

@@ -8,19 +8,19 @@
 // FIXME: The page sees `document.fonts` load the fonts of its sheets again.
 
 use ak::Utf16String;
-use libjs_rust::api::Trace;
+use libjs_rust::api::snapshot::GcCell;
+use libjs_rust::api::{EmbedderCell, Trace};
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedInlineStyle, SavedOverride, SavedSheetOwner};
 use libweb_rust::html::link::LinkFlags;
 
 use super::as_document;
-use super::groups::object;
-use super::groups::{Group, NOTHING};
+use super::groups::{Group, KeptByStandard, NOTHING, object};
 use super::interfaces::{interface, interface_by_hand};
 use super::parts::{NodePart, part};
 use super::prelude::*;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::interface::Ref;
+use crate::bindings::interface::{Ref, Wrapped};
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::css::css_style_sheet::CSSStyleSheet;
 use crate::css::font_face::FontFace;
@@ -62,6 +62,10 @@ pub(super) const GROUP: Group = Group {
         "StyleSheetList",
         "StyleSheetState",
     ],
+    kept_by_standards: &[KeptByStandard {
+        class: || <EmbedderCell<Wrapped<FontFace>> as GcCell>::CLASS,
+        is_kept: |cell| object::<FontFace>(cell).is_kept_by_its_rule_for_script(),
+    }],
     what_would_be_lost: &[("FontFace", |cell| {
         let is_of_script = !object::<FontFace>(cell).is_css_connected();
         is_of_script.then(|| "FontFace: one that script made".to_string())

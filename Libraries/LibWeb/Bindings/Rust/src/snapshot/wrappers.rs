@@ -29,7 +29,7 @@ use super::views::WayFromSheet;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage,
     WINDOW_PROXY as WINDOW_PROXY_KIND, WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, cells, interfaces,
-    name_of_cell, new_realm_for, nodes, realm_of_document, to_utf8, views,
+    name_of_cell, new_realm_for, nodes, realm_of_document, to_utf8, views, web_fonts,
 };
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, window_proxy_of_realm};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
@@ -182,13 +182,14 @@ fn objects_that_may_have_changes(writer: &mut Writer<'_>, realm: Gc<Realm>) -> V
     objects.into_iter().filter_map(with_subject).collect()
 }
 
-/// The objects that only show something of the window, a node or a style sheet, and that script changed. The page finds
-/// them again by an attribute, so nothing has to refer to them.
+/// The objects that only show something of the window, a node or a style sheet, and the font faces of rules, that script
+/// changed. The page finds them again by an attribute, so nothing has to refer to them.
 pub(super) fn changed_views(writer: &mut Writer<'_>) -> Vec<Gc<Object>> {
     let new_realm = new_realm_for(writer, writer.realm());
     let mut objects = objects_that_may_have_changes(writer, writer.realm());
     objects.retain(|(object, subject)| match subject {
-        Some(Subject::Node(_) | Subject::Interface(_)) | None => false,
+        Some(Subject::Interface(cell)) if !web_fonts::is_face_of_rule(*cell) => false,
+        Some(Subject::Node(_)) | None => false,
         Some(subject) => {
             counterpart(writer.vm(), new_realm, subject).is_some_and(|new| snapshot::has_changes(writer, *object, new))
         }
@@ -234,7 +235,8 @@ pub(super) fn is_led_to(writer: &mut Writer<'_>, object: Gc<Object>) -> bool {
         Subject::WayFromSheet(WayFromSheet { sheet, .. }) => {
             writer.met(sheet.upcast()).is_some() || sheet.owner_of_snapshot().is_some_and(is_met)
         }
-        Subject::Interface(cell) => writer.met(cell).is_some(),
+        // NB: The fonts of the document lead to a font face of a rule.
+        Subject::Interface(cell) => writer.met(cell).is_some() || web_fonts::is_face_of_rule(cell),
     }
 }
 

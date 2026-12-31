@@ -16,10 +16,11 @@ use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 use libjs_rust::api::snapshot::{ClassId, class_of};
 
-use super::groups::GROUPS;
+use super::groups::{GROUPS, object};
 use super::prelude::*;
 use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, views, wrappers};
 use crate::bindings::world::on_main_thread;
+use crate::css::font_face_set::FontFaceSet;
 use crate::dom::dom_event_listener::DomEventListener;
 use libweb_rust::dom::page_snapshot::SavedEventTarget;
 
@@ -195,6 +196,15 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
                 "listeners of a {} that nothing else refers to",
                 owner.as_deref().unwrap_or("something")
             ));
+        }
+    }
+    if name == "FontFaceSet" {
+        let mut has_iterator = false;
+        object::<FontFaceSet>(cell).for_each_set_of_script(writer.vm(), |set| {
+            has_iterator |= writer.met(set.upcast()).is_some();
+        });
+        if has_iterator {
+            return Some("FontFaceSet: one that script has an iterator of".to_string());
         }
     }
     let mut checks = GROUPS.iter().flat_map(|group| group.what_would_be_lost);
