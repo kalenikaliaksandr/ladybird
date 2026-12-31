@@ -8,6 +8,7 @@ use crate::snapshot::Field;
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -62,16 +63,21 @@ impl LegacyCaptureSlots {
 // [[RegExpParen1]] ... [[RegExpParen9]]
 // NB: Every match updates these, and few pages read them. So the slots after [[RegExpInput]] are kept as ranges of the
 //     string that was matched, and each read makes its string.
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub struct RegExpLegacyStaticProperties {
+    #[snapshot(in_part = "Builtin: slots of %RegExp%")]
     input: RecordedCell<Option<Gc<PrimitiveString>>>,
     /// The string that was matched, or None if the slots kept as ranges of it are empty.
+    #[snapshot(in_part = "Builtin: slots of %RegExp%")]
     match_source: RecordedCell<Option<Gc<PrimitiveString>>>,
     #[gc(untraced)]
+    #[snapshot(in_part = "Builtin: slots of %RegExp%")]
     last_match_start: Cell<usize>,
     #[gc(untraced)]
+    #[snapshot(in_part = "Builtin: slots of %RegExp%")]
     last_match_end: Cell<usize>,
     #[gc(untraced)]
+    #[snapshot(in_part = "Builtin: slots of %RegExp%")]
     captures: Cell<LegacyCaptureSlots>,
 }
 

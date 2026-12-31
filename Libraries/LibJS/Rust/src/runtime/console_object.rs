@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use libsnapshot_rust::SnapshotInParts;
+
 use crate::console::Console;
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
@@ -21,9 +23,11 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 
 #[repr(C)]
-#[derive(libgc_api::Trace)]
+#[derive(libgc_api::Trace, SnapshotInParts)]
 pub struct ConsoleObject {
+    #[snapshot(in_part = "Builtin: defined")]
     base: Object,
+    #[snapshot(made_again = "the realm makes it, and gives it its slots back")]
     console: RecordedCell<Option<Gc<Console>>>,
 }
 

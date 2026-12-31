@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use ak::{Utf16FlyString, const_str_eq};
 use foldhash::fast::RandomState;
+use libsnapshot_rust::SnapshotInParts;
 
 use super::Wire;
 use super::kinds::{Kind, Part, embedder, header, hidden_objects_of_embedder};
@@ -771,7 +772,7 @@ fn has_same_nature(page: Gc<Object>, new: Gc<Object>) -> bool {
 }
 
 /// The slots of a built-in object that running script changes, besides its properties.
-pub trait BuiltinSlots {
+pub trait BuiltinSlots: SnapshotInParts {
     fn wire() -> Wire;
     fn are_as_new(&self) -> bool;
     fn write(&self, writer: &mut Writer<'_>);

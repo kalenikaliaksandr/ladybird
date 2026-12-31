@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -50,9 +51,11 @@ pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(MapPro
 
 /// %Map.prototype%.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub struct MapPrototype {
+    #[snapshot(in_part = "Builtin: defined")]
     base: Object,
+    #[snapshot(made_again = "it stays the function that the realm made")]
     entries_function: RecordedCell<Option<Gc<FunctionObject>>>,
 }
 

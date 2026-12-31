@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
@@ -49,9 +50,11 @@ pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPr
 
 /// %Set.prototype%.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub struct SetPrototype {
+    #[snapshot(in_part = "Builtin: defined")]
     base: Object,
+    #[snapshot(made_again = "it stays the function that the realm made")]
     values_function: RecordedCell<Option<Gc<FunctionObject>>>,
 }
 

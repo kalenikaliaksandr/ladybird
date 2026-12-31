@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
@@ -28,9 +29,11 @@ use crate::runtime::shared_function_instance_data::{FunctionKind, SharedFunction
 /// A built-in function written in JavaScript, whose body the frontend compiles with the builtin abstract operations
 /// enabled the first time it is called.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub struct NativeJavaScriptBackedFunction {
+    #[snapshot(in_part = "Builtin: defined")]
     base: NativeFunction,
+    #[snapshot(made_again = "the realm makes the function with it")]
     shared_function_instance_data: RecordedCell<Gc<SharedFunctionInstanceData>>,
 }
 

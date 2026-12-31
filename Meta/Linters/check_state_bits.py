@@ -35,10 +35,12 @@ STATE_BITS = re.compile(r"\bstate_bits! \{.*?^(?P<indent> *)\}$", re.DOTALL | re
 TYPE_IN_PARTS = re.compile(
     r"#\[derive\([^)]*\bSnapshotInParts\b[^)]*\)\][^{]*\bstruct (?P<name>\w+)[^{]*\{.*?^\}$", re.DOTALL | re.MULTILINE
 )
-# What asks a type with SnapshotInParts: a type that has it as a field, the table of elements, or code that names it.
+# What asks a type with SnapshotInParts: a type that has it as a field, the table of elements, or code that names it. The
+# compiler looks at the answers in the lists of built-in classes, none of which may need to be asked.
 ASKED = re.compile(
     r"#\[snapshot\(in_parts\)\]\s*(?:pub(?:\([^)]*\))? )?(?:\w+: )?([^\n]*)|\bRustPayload for (\w+)|\b(\w+)::ANSWERS\b"
     r"|\brefuse_what_is_not_at_rest::<(\w+)>"
+    r"|\b(?:built_in_classes_with_fields|slots_of_built_in_objects) \{([^}]*)\}"
 )
 ALIAS = re.compile(r"\btype (\w+) = ([^;]*);")
 ANSWER = re.compile(r'\b(in_part|refused|quiet)\s+(?:= )?"([^"]*)"')
@@ -49,6 +51,10 @@ RECORD = re.compile(r"\b(?:struct|enum) (\w+)[^;{]*\{\n(.*?)^ *\}$", re.DOTALL |
 RECORD_WITHOUT_FIELDS = re.compile(r"\bstruct (\w+) \{\}$", re.MULTILINE)
 RECORD_BY_HAND = re.compile(
     r'^impl[^{]* KindByHand for [^{]*\{.*?\bconst NAME: [^=]*= "([^"]*)";(.*?)^\}$', re.DOTALL | re.MULTILINE
+)
+KIND_BY_HAND = re.compile(
+    r'^pub const \w+: Kind = (?:Kind \{|made_whole!\()\n    (?:name: )?"([^"]*)",\n(.*?)^[})];$',
+    re.DOTALL | re.MULTILINE,
 )
 FIELD_BY_HAND = re.compile(r'\bField::new\(\s*"([^"]*)"')
 NAMED_FIELD = re.compile(r'#\[snapshot\(\s*"([^"]*)"')
@@ -113,7 +119,7 @@ def check_answers(sources):
         fields.setdefault("window", set()).update(WINDOW_PART.findall(source))
         for record in RECORD_WITHOUT_FIELDS.findall(source):
             fields.setdefault(record, set()).add("")
-        for record, body in RECORD_BY_HAND.findall(source):
+        for record, body in RECORD_BY_HAND.findall(source) + KIND_BY_HAND.findall(source):
             fields.setdefault(record, set()).update(FIELD_BY_HAND.findall(body))
         for record, body in RECORD.findall(source):
             names = set(NAMED_FIELD.findall(body)) | {name.replace("_", " ") for name in FIELD.findall(body)}

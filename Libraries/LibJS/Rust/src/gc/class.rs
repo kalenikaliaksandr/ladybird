@@ -643,6 +643,14 @@ macro_rules! define_cell {
                         &self.base
                     }
                 }
+
+                const _: () = assert!(
+                    size_of::<$type>() == size_of::<$parent>()
+                        || !$crate::snapshot::kinds::is_built_in_and_must_not_have_fields(
+                            $crate::gc::class_id::ClassId::$type,
+                        ),
+                    concat!(stringify!($type), " has fields and is not one of built_in_classes_with_fields")
+                );
             )?
         };
     };

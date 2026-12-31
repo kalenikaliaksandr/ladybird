@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -33,9 +34,11 @@ use crate::utf16::Utf16View;
 
 /// 8 The Intl Object, https://tc39.es/ecma402/#intl-object
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub struct Intl {
+    #[snapshot(in_part = "Builtin: defined")]
     base: Object,
+    #[snapshot(in_part = "Symbol: intrinsic")]
     fallback_symbol: Gc<Symbol>, // [[FallbackSymbol]]
 }
 

@@ -27,7 +27,7 @@ mod code;
 mod description;
 mod fields;
 mod frames;
-mod kinds;
+pub(crate) mod kinds;
 mod loader;
 pub(crate) mod object;
 mod primitives;

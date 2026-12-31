@@ -12,7 +12,8 @@ use libgc_api::Trace;
 use libjs_abi::Builtin;
 use libjs_abi::direct_getter::{DirectGetter, FieldKind, WrapperLink};
 
-use libsnapshot_rust::{Kind, Part, Snapshot};
+use libsnapshot_rust::field::Answers;
+use libsnapshot_rust::{Kind, Part, Snapshot, SnapshotInParts};
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
@@ -1036,6 +1037,21 @@ define_cell!(
 
 // SAFETY: The offsets are numbers; everything else is the RawNativeFunction's.
 libgc_api::trace_fields!(unsafe DirectGetterFunction { base; untraced: descriptor });
+
+// NB: The build script compiles the type as well, without the crate that has the derive.
+impl SnapshotInParts for DirectGetterFunction {
+    const ANSWERS: Answers = &[
+        ("base", FieldAnswer::InPart("Builtin: defined")),
+        (
+            "descriptor",
+            FieldAnswer::MadeAgain("the realm makes the function with it"),
+        ),
+    ];
+
+    fn name_what_is_not_at_rest(&self, _: &mut Vec<&'static str>) {
+        let Self { base: _, descriptor: _ } = self;
+    }
+}
 
 impl DirectGetterFunction {
     pub fn create(

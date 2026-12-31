@@ -9,7 +9,7 @@
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
-use libsnapshot_rust::Obstacle;
+use libsnapshot_rust::{Obstacle, SnapshotInParts};
 use std::sync::OnceLock;
 
 use super::{Answers, Field, FieldAnswer, JsLoader, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
@@ -105,10 +105,32 @@ pub fn make_cell<T: SnapshotState + GcCell>(loader: &mut Loader<'_>) -> Gc<T> {
     cell
 }
 
+/// Nothing looks at the fields of a built-in object when a page is saved, so a page would go on without what is in one
+/// that says `quiet` or the like.
+const fn has_only_answers_that_nobody_checks<T: SnapshotInParts>() -> bool {
+    let mut index = 0;
+    while index < T::ANSWERS.len() {
+        if matches!(
+            T::ANSWERS[index].1,
+            FieldAnswer::Quiet(_)
+                | FieldAnswer::Unanswered(_)
+                | FieldAnswer::Flags(_)
+                | FieldAnswer::FlagsByClass(_)
+                | FieldAnswer::InParts(_)
+        ) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 /// Each kind comes with the classes whose cells it is for, and BUILTIN without, as Decision::BuiltIn leads to it.
 macro_rules! define_kinds {
     (
         kinds { $($id:ident $(: $($class:ident)|+)? = $kind:expr;)* }
+        built_in_classes_with_fields { $($class_with_fields:ident = $type:ty;)* }
+        slots_of_built_in_objects { $($slots:ty;)* }
         other_classes { $($decisions_for_other_classes:tt)* }
     ) => {
         $(pub const $id: &'static Kind = {
@@ -119,12 +141,30 @@ macro_rules! define_kinds {
 
         /// The decision for each class. There is no other arm on purpose: a new class of cells does not compile until
         /// somebody decides what a snapshot does with it.
-        pub fn decision_for(class: ClassId) -> Decision {
+        pub const fn decision_for(class: ClassId) -> Decision {
             use Decision::{BuiltIn, Embedder, Internal, Refused, Steps};
             match class {
                 $($($(ClassId::$class)|+ => Decision::Kind($id),)?)*
+                $(ClassId::$class_with_fields => BuiltIn,)*
                 $($decisions_for_other_classes)*
             }
+        }
+
+        const _: () = {
+            $(assert!(
+                has_only_answers_that_nobody_checks::<$type>(),
+                concat!(stringify!($type), " has a field that has to be looked at when a page is saved")
+            );)*
+            $(assert!(
+                has_only_answers_that_nobody_checks::<$slots>(),
+                concat!(stringify!($slots), " has a field that has to be looked at when a page is saved")
+            );)*
+        };
+
+        /// Whether nothing says what becomes of the fields that the class adds to the one that it extends, so that it
+        /// must not have any.
+        pub(crate) const fn is_built_in_and_must_not_have_fields(class: ClassId) -> bool {
+            matches!(decision_for(class), Decision::BuiltIn) && !matches!(class, $(ClassId::$class_with_fields)|*)
         }
     };
 }
@@ -517,6 +557,20 @@ define_kinds! {
         SEGMENT_ITERATOR: SegmentIterator =
             kind_with_extra_state::<crate::runtime::intl::segment_iterator::SegmentIterator>();
     }
+    built_in_classes_with_fields {
+        ConsoleObject = crate::runtime::console_object::ConsoleObject;
+        DirectGetterFunction = crate::layout::function_object::DirectGetterFunction;
+        Intl = crate::runtime::intl::intl::Intl;
+        MapPrototype = crate::runtime::map_prototype::MapPrototype;
+        NativeJavaScriptBackedFunction =
+            crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
+        RegExpConstructor = crate::runtime::regexp_constructor::RegExpConstructor;
+        SetPrototype = crate::runtime::set_prototype::SetPrototype;
+    }
+    slots_of_built_in_objects {
+        crate::console::Console;
+        crate::runtime::regexp_legacy_static_properties::RegExpLegacyStaticProperties;
+    }
     other_classes {
         ClassId::CapturingNativeFunction => Steps,
 
@@ -555,7 +609,6 @@ define_kinds! {
         | ClassId::PromiseResolvingElementFunction => Internal,
 
         ClassId::RawNativeFunction
-        | ClassId::NativeJavaScriptBackedFunction
         | ClassId::GlobalObject
         | ClassId::ObjectPrototype
         | ClassId::ObjectConstructor
@@ -614,14 +667,11 @@ define_kinds! {
         | ClassId::ReflectObject
         | ClassId::MathObject
         | ClassId::JSONObject
-        | ClassId::ConsoleObject
         | ClassId::ConsoleObjectPrototype
         | ClassId::ScriptObject
         | ClassId::PromisePrototype
         | ClassId::PromiseConstructor
-        | ClassId::MapPrototype
         | ClassId::MapConstructor
-        | ClassId::SetPrototype
         | ClassId::SetConstructor
         | ClassId::WeakMapPrototype
         | ClassId::WeakMapConstructor
@@ -632,7 +682,6 @@ define_kinds! {
         | ClassId::FinalizationRegistryPrototype
         | ClassId::FinalizationRegistryConstructor
         | ClassId::RegExpPrototype
-        | ClassId::RegExpConstructor
         | ClassId::ArrayBufferPrototype
         | ClassId::ArrayBufferConstructor
         | ClassId::SharedArrayBufferPrototype
@@ -674,7 +723,6 @@ define_kinds! {
         | ClassId::SuppressedErrorConstructor
         | ClassId::DatePrototype
         | ClassId::DateConstructor
-        | ClassId::Intl
         | ClassId::LocalePrototype
         | ClassId::LocaleConstructor
         | ClassId::CollatorPrototype
@@ -725,8 +773,6 @@ define_kinds! {
         | ClassId::HostArray
         | ClassId::HostModule
         | ClassId::EmbedderCell => Embedder,
-
-        ClassId::DirectGetterFunction => BuiltIn,
 
         ClassId::Console | ClassId::ConsoleClient | ClassId::SyntheticModule => {
             Refused("this kind of cell is not in snapshots yet")

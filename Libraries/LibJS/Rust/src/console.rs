@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ak::{Utf16FlyString, Utf16String};
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::console_log_level::ConsoleLogLevel;
 use crate::gc::class::{GcCell, define_cell};
@@ -66,17 +67,23 @@ pub enum PrinterArguments<'vm> {
 
 // https://console.spec.whatwg.org
 #[repr(C)]
-#[derive(libgc_api::Trace)]
+#[derive(libgc_api::Trace, SnapshotInParts)]
 pub struct Console {
+    #[snapshot(made_again = "allocating a cell makes it")]
     header: CellHeader,
+    #[snapshot(made_again = "the realm makes its console")]
     realm: Gc<Realm>,
+    #[snapshot(made_again = "whoever makes the realm gives its console one")]
     client: RecordedCell<Option<Gc<ConsoleClient>>>,
 
     #[gc(untraced)]
+    #[snapshot(in_part = "Builtin: slots of console")]
     counters: RefCell<HashMap<Utf16FlyString, u32>>,
     #[gc(untraced)]
+    #[snapshot(in_part = "Builtin: slots of console")]
     timer_table: RefCell<HashMap<Utf16FlyString, Instant>>,
     #[gc(untraced)]
+    #[snapshot(in_part = "Builtin: slots of console")]
     group_stack: RefCell<Vec<Group>>,
 }
 

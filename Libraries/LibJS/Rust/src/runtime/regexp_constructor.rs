@@ -6,6 +6,7 @@
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::gc::class::GcCell;
 use crate::interpreter::vm::Vm;
@@ -78,9 +79,11 @@ pub fn is_raw_native_function_running(
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub struct RegExpConstructor {
+    #[snapshot(in_part = "Builtin: defined")]
     base: NativeFunction,
+    #[snapshot(in_part = "Builtin: slots of %RegExp%")]
     legacy_static_properties: RegExpLegacyStaticProperties,
 }
 
