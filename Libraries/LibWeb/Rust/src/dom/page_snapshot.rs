@@ -430,12 +430,12 @@ pub fn make_node(
             is_value,
             attributes,
         } => {
-            if is_value.is_some() {
-                return None;
-            }
-            if frame.is_some() {
+            if let Some(frame) = frame {
                 // NB: It got its attributes as it was made.
-                return frame;
+                if is_value.is_some() {
+                    crate::html::custom_element_registry::set_is_value(main_thread, frame, is_value.as_ref());
+                }
+                return Some(frame);
             }
             let element = with_qualified_name(
                 main_thread,
@@ -457,6 +457,9 @@ pub fn make_node(
                     create_an_uncustomized_element(main_thread, document, interface.into(), name, registry)
                 },
             );
+            if is_value.is_some() {
+                crate::html::custom_element_registry::set_is_value(main_thread, element, is_value.as_ref());
+            }
             set_attributes(main_thread, element, attributes);
             element
         }
