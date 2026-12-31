@@ -19,7 +19,7 @@
 use core::cell::Cell;
 use std::borrow::Cow;
 
-use ak::Utf16StringUnits;
+use ak::{Utf16StringUnits, append_unsigned_leb128};
 
 /// HTML::storage_format_magic, which every storage record starts with.
 const STORAGE_FORMAT_MAGIC: [u8; 4] = *b"LBSC";
@@ -116,18 +116,6 @@ pub fn storage_serialization_record_for_undefined() -> Vec<u8> {
 
 pub fn storage_serialization_record_for_null() -> Vec<u8> {
     storage_serialization_record_for_primitive(ValueTag::NullPrimitive)
-}
-
-fn append_unsigned_leb128(data: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            data.push(byte);
-            return;
-        }
-        data.push(byte | 0x80);
-    }
 }
 
 fn append_signed_leb128(data: &mut Vec<u8>, mut value: i64) {

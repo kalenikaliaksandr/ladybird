@@ -9,7 +9,8 @@
 
 use crate::types::{AddressType, CompositeType, FieldType, HeapType, Limits, RefType, StorageType, SubType, ValType};
 
-fn encode_unsigned(mut value: u64, output: &mut Vec<u8>) {
+/// An unsigned LEB128 integer.
+pub(crate) fn encode_unsigned(mut value: u64, output: &mut Vec<u8>) {
     while value >= 0x80 {
         output.push(value as u8 | 0x80);
         value >>= 7;

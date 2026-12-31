@@ -22,14 +22,9 @@ impl ByteWriter {
         self.bytes.push(value);
     }
 
-    /// Seven bits per byte, the lowest first, with the highest bit of a byte saying that more follow.
     #[inline]
-    pub fn unsigned(&mut self, mut value: u64) {
-        while value >= 0x80 {
-            self.bytes.push(value as u8 | 0x80);
-            value >>= 7;
-        }
-        self.bytes.push(value as u8);
+    pub fn unsigned(&mut self, value: u64) {
+        ak::append_unsigned_leb128(&mut self.bytes, value);
     }
 
     #[inline]
