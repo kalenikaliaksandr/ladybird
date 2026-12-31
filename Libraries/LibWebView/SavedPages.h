@@ -132,8 +132,10 @@ struct SavedPage final : public RefCounted<SavedPage> {
     Vector<OfSite> open_broadcast_channels_of_workers;
     // Those of its workers as well.
     Vector<OfSite> open_databases;
-    // What the page still has to hear, if it is in this file alone.
+    // What the page still has to hear, as if it had been in this file alone since.
     EventsWhileAway events;
+    // When the page last did something that others can see, if it went on and did so since.
+    Optional<MonotonicTime> living_page_acted_at;
 
     bool hears_of(EventsWhileAway::Event const&) const;
     // NB: Nothing waits for a worker, so the page can't come back after such an event.

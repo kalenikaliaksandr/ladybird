@@ -127,6 +127,7 @@ public:
     virtual void did_import_service_worker_script(Web::ServiceWorker::ServiceWorkerScriptResource) override;
     virtual void did_use_service_worker_script(URL::URL) override;
     virtual void did_fetch_imported_service_worker_script_from_network() override;
+    virtual void did_send_to_server() override;
     virtual void did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message) override;
     virtual void did_post_message_to_service_worker_client(String client_id, Web::HTML::SerializedTransferRecord message) override;
     virtual void did_request_service_worker_match(Web::HTML::EnvironmentId reserved_client, URL::URL url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerControllerMatch>> reply) override;

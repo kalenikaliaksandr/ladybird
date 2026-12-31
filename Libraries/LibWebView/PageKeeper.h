@@ -114,10 +114,13 @@ public:
 
     // The living page is another one than in its file, by more than time.
     void page_went_on(StringView why);
+    // The page did something that it does not mind having done already, if it comes back as it was before.
+    void page_acted(StringView why);
     void did_change_document_of_frame();
     void will_tell_page_of_its_navigations();
     // Its workers are in its file as well.
     static void worker_went_on(WebWorkerClient const&, StringView why);
+    static void worker_acted(WebWorkerClient const&, StringView why);
     static bool writes_to_caches(Web::ServiceWorker::CacheStorageRequest const&);
     static bool writes_to_private_files(Web::FileSystem::Request const&);
     // What others of its site do waits for a page that is in a file alone. A living page hears of it by itself, and is no
@@ -197,8 +200,8 @@ public:
     bool has_to_ask_page_that_is_away() const;
     // Also for a page that has nothing to ask, but would miss what the user did before they closed its tab.
     bool has_to_have_page_back_before_it_closes() const { return has_to_ask_page_that_is_away() || keeps_input_that_acts(); }
-    // Whether the page is in its file alone, and not on its way back.
-    static bool is_away_in_a_tab(SavedPage const&);
+    // Whether a later run would have the page from this file, and the page is not on its way back.
+    static bool is_in_the_file_of_a_tab(SavedPage const&);
     static bool page_is_in_its_file_alone(WebContentPage const&);
     static bool page_of_earlier_run_has_to_be_asked(i64 session_tab_id);
     // Only the page can tell whether something of the user's is lost with it.
@@ -279,6 +282,7 @@ private:
     };
     void run_what_waited(PageHadTimeForInput);
     void forget_copy_of_living_page(StringView why);
+    void copy_lacks_what_page_did();
     bool page_may_be_stored() const;
     // These return false if the page had to go since its ports are lost.
     bool park_ports_of_frozen_page(Vector<Web::OutsidePort>);

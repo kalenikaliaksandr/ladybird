@@ -49,6 +49,15 @@ public:
     void establish(URL::URL const& url_record, Vector<Utf16String> protocols, HTML::EnvironmentSettingsObject& client);
     void fail_to_connect();
 
+    void send(ReadonlyBytes bytes, bool is_text)
+    {
+        m_client->page().client().page_did_send_to_server();
+        if (is_text)
+            m_websocket->send(StringView { bytes });
+        else
+            m_websocket->send(bytes, false);
+    }
+
     bool has_websocket() const { return m_websocket; }
     Requests::WebSocket& websocket() { return *m_websocket; }
 
@@ -67,6 +76,7 @@ private:
     ErrorOr<void> connect(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const&);
 
     GC::Ref<GC::Cell> m_web_socket;
+    GC::Ptr<HTML::EnvironmentSettingsObject> m_client;
     RefPtr<Requests::WebSocket> m_websocket;
     bool m_close_requested { false };
 };
@@ -141,17 +151,14 @@ void web_web_socket_close(void* connection, u16 code, ReadonlyBytes reason)
 
 void web_web_socket_send(void* connection, ReadonlyBytes bytes, bool is_text)
 {
-    auto& websocket = connection_from_abi(connection).websocket();
-    if (is_text)
-        websocket.send(StringView { bytes });
-    else
-        websocket.send(bytes, false);
+    connection_from_abi(connection).send(bytes, is_text);
 }
 
 void WebSocketConnection::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_web_socket);
+    visitor.visit(m_client);
 }
 
 // https://html.spec.whatwg.org/multipage/server-sent-events.html#garbage-collection
@@ -174,6 +181,8 @@ void WebSocketConnection::finalize()
 // https://websockets.spec.whatwg.org/#dom-websocket-websocket
 void WebSocketConnection::establish(URL::URL const& url_record, Vector<Utf16String> protocols, HTML::EnvironmentSettingsObject& client)
 {
+    m_client = client;
+
     // 12. Run this step in parallel:
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }, url_record, move(protocols), GC::Ref { client }), [](auto& connection, auto& url_record, auto& protocols, auto& client) {
         // 1. Establish a WebSocket connection given urlRecord, protocols, and client. [FETCH]

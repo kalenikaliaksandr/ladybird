@@ -5423,6 +5423,12 @@ void WebContentPage::did_request_service_worker_ready(Web::HTML::EnvironmentId e
     client().session().service_worker_registry->get_ready_registration(client_environment, move(creation_url), move(reply));
 }
 
+void WebContentPage::did_send_to_server()
+{
+    if (auto* view = view_if_exists())
+        view->page_keeper().page_acted("it sent something to a server"sv);
+}
+
 void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message)
 {
     auto settings = hosted_environment(source.id);
@@ -5433,7 +5439,7 @@ void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::Serv
         return;
     }
     if (auto* view = view_if_exists())
-        view->page_keeper().page_went_on("it sent its service worker a message"sv);
+        view->page_keeper().page_acted("it sent its service worker a message"sv);
     if (auto navigable = navigable_of_hosted_environment(source.id); FrameReport::is_on() && navigable.has_value())
         FrameReport::note_message(navigable->active_document(), "service worker"sv, message);
     ServiceWorkerClientEnvironment client_environment {
@@ -5456,7 +5462,7 @@ void WebContentPage::did_request_cache_storage_operation(Web::HTML::EnvironmentI
         .settings = *settings,
     };
     if (auto* view = view_if_exists(); view && PageKeeper::writes_to_caches(request))
-        view->page_keeper().page_went_on("it wrote to its caches"sv);
+        view->page_keeper().page_acted("it wrote to its caches"sv);
     client().session().service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 

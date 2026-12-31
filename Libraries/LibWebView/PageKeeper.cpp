@@ -67,7 +67,10 @@ static AK::Duration time_between_saves_while_hidden()
         return AK::Duration::from_seconds(for_testing->to_number<i64>().value_or(0));
     return AK::Duration::from_seconds(5 * 60);
 }
+static constexpr auto longest_time_between_saves_while_hidden = AK::Duration::from_seconds(60 * 60);
 static constexpr auto shortest_pause_before_next_try = AK::Duration::from_seconds(10);
+// A page that does one thing often does more right after it.
+static constexpr auto time_without_acts_before_saving_again = AK::Duration::from_seconds(3);
 static constexpr auto time_after_return_to_blame_the_page = AK::Duration::from_seconds(60);
 
 PageKeeper::PageKeeper(ViewImplementation& view)
@@ -250,10 +253,10 @@ String PageKeeper::page_for_log() const
 }
 
 // NB: The file of a page that went on shows an earlier moment. That is better than nothing if the browser is cut off, but not
-//     once it is known that the page can't be saved as it is now.
+//     once it is known that the page can't be saved as it is now, unless it has what the user typed.
 void PageKeeper::forget_older_page()
 {
-    if (!m_is_to_return)
+    if (!m_is_to_return && !(m_saved_page && m_saved_page->had_user_edits))
         forget_page("the page went on, and could not be saved since"sv);
 }
 
@@ -800,10 +803,10 @@ PageKeeper* PageKeeper::keeper_of(SavedPage const& page)
     return keeper;
 }
 
-bool PageKeeper::is_away_in_a_tab(SavedPage const& page)
+bool PageKeeper::is_in_the_file_of_a_tab(SavedPage const& page)
 {
     auto const* keeper = keeper_of(page);
-    return keeper && keeper->m_is_to_return && !keeper->m_is_returning;
+    return keeper && !keeper->m_is_returning;
 }
 
 bool PageKeeper::page_is_in_its_file_alone(WebContentPage const& page)
@@ -1355,6 +1358,23 @@ void PageKeeper::page_went_on(StringView why)
         forget_copy_of_living_page(why);
 }
 
+void PageKeeper::page_acted(StringView why)
+{
+    if (!m_view.had_user_edits())
+        return page_went_on(why);
+    if (m_saving.has_value() && m_saving->snapshot_is_taken && m_saving->after_saving == Web::AfterSavingPage::StayFrozen)
+        m_saving->is_outdated = true;
+    copy_lacks_what_page_did();
+}
+
+void PageKeeper::copy_lacks_what_page_did()
+{
+    if (m_saving.has_value() && m_saving->snapshot_is_taken)
+        m_saving->page->living_page_acted_at = MonotonicTime::now();
+    if (m_saved_page && !m_is_to_return)
+        m_saved_page->living_page_acted_at = MonotonicTime::now();
+}
+
 // NB: A newer one that is being saved meanwhile is not the worse for it.
 void PageKeeper::forget_copy_of_living_page(StringView why)
 {
@@ -1379,15 +1399,25 @@ void PageKeeper::will_tell_page_of_its_navigations()
     m_saving->page->entries_of_frames = entries_of_frames_in(m_view.page(), m_view.traversable());
 }
 
-void PageKeeper::worker_went_on(WebWorkerClient const& worker, StringView why)
+static void for_each_keeper_of_a_page_with(WebWorkerClient const& worker, Function<void(PageKeeper&)> const& callback)
 {
     if (auto* host = worker.host()) {
         host->for_each_page([&](WebContentPage& page) {
             if (auto* view = page.view_if_exists())
-                view->page_keeper().page_went_on(why);
+                callback(view->page_keeper());
             return IterationDecision::Continue;
         });
     }
+}
+
+void PageKeeper::worker_went_on(WebWorkerClient const& worker, StringView why)
+{
+    for_each_keeper_of_a_page_with(worker, [&](PageKeeper& keeper) { keeper.page_went_on(why); });
+}
+
+void PageKeeper::worker_acted(WebWorkerClient const& worker, StringView why)
+{
+    for_each_keeper_of_a_page_with(worker, [&](PageKeeper& keeper) { keeper.page_acted(why); });
 }
 
 bool PageKeeper::writes_to_caches(Web::ServiceWorker::CacheStorageRequest const& request)
@@ -1433,6 +1463,8 @@ void PageKeeper::storage_was_changed(StorageJar const& jar, EventsWhileAway::Sto
         // NB: What the page wrote before its snapshot is in the file.
         auto is_from_the_page = view.page().is_open() && static_cast<StorageAreaListener const*>(&view.page().client()) == writer;
         view.page_keeper().note_event(event, is_from_the_page ? 0 : view.page_keeper().number_of_last_event_sent());
+        if (is_from_the_page && view.had_user_edits())
+            view.page_keeper().copy_lacks_what_page_did();
         return IterationDecision::Continue;
     });
     if (auto* store = store_if_any(); store && Application::the().default_session().storage_jar.ptr() == &jar)
@@ -1460,7 +1492,7 @@ void PageKeeper::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage
         if (!is_from_the_page)
             keeper.note_event(event, keeper.number_of_last_event_sent());
         else
-            keeper.page_went_on("it sent a message"sv);
+            keeper.page_acted("it sent a message"sv);
         return IterationDecision::Continue;
     });
     if (auto* store = store_if_any())
@@ -1584,7 +1616,7 @@ void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16S
         if (!had_url(keeper.m_saved_page))
             return IterationDecision::Continue;
         keeper.store().did_change_what_record_has(*keeper.m_saved_page);
-        if (!keeper.m_is_to_return)
+        if (!keeper.m_is_to_return && !keeper.m_saved_page->had_user_edits)
             keeper.forget_copy_of_living_page("a blob URL of it was revoked since"sv);
         return IterationDecision::Continue;
     });
@@ -1673,7 +1705,7 @@ void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key
             keeper.m_saving->is_outdated = true;
         // NB: If what the user typed is in the page, it goes on with the other database, or finds the connection closed if that has
         //     another version or other object stores.
-        if (keeper.m_saved_page && keeper.m_saved_page->has_open(storage_key, name) && !(keeper.m_is_to_return && keeper.m_saved_page->had_user_edits))
+        if (keeper.m_saved_page && keeper.m_saved_page->has_open(storage_key, name) && !keeper.m_saved_page->had_user_edits)
             keeper.forget_page("a database that it has open is another one now"sv);
         return IterationDecision::Continue;
     });
@@ -1695,7 +1727,9 @@ void PageKeeper::note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> co
             m_saving->numbers_of_events_before_snapshot.append(number);
         } else if (m_saving->page->hears_of(event->event)) {
             m_saving->page->events.add(event);
-            m_saving->is_outdated |= m_saving->after_saving == Web::AfterSavingPage::GoOn || !m_saving->page->events.are_complete();
+            // NB: The copy of a page that went on hears of it as if the page had been unloaded at that moment.
+            m_saving->is_outdated |= !m_saving->page->events.are_complete()
+                || (m_saving->after_saving == Web::AfterSavingPage::GoOn && !m_saving->page->had_user_edits);
         }
         if (m_saving->snapshot_is_taken && m_saving->page->has_worker_that_hears_of(event->event))
             m_saving->is_outdated = true;
@@ -1709,13 +1743,13 @@ void PageKeeper::note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> co
     }
     if (!worker_hears_of_it && !m_saved_page->hears_of(event->event))
         return;
-    if (!m_is_to_return)
+    if (!m_is_to_return && !m_saved_page->had_user_edits)
         return forget_copy_of_living_page("it heard of something since"sv);
     store().did_change_what_record_has(*m_saved_page);
     m_saved_page->events.add(event);
     if (!m_saved_page->events.are_complete())
         return forget_page("too much happened while it was away"sv);
-    if (m_saved_page->events.take_half_of_the_room())
+    if (m_is_to_return && m_saved_page->events.take_half_of_the_room())
         PageWaker::the().wake(m_view);
 }
 
@@ -1776,22 +1810,38 @@ void PageKeeper::save_if_hidden_for_a_while(MonotonicTime now)
     if (!hidden_since.has_value() || now - *hidden_since < time_hidden_before_saving)
         return;
     auto was_tried_since_hidden = m_time_of_last_save.has_value() && *m_time_of_last_save > *hidden_since;
-    if (was_tried_since_hidden && m_saved_page)
+    auto acted_at = m_saved_page ? m_saved_page->living_page_acted_at : Optional<MonotonicTime> {};
+    // NB: The copy of a page without anything typed goes as soon as anything happens.
+    if (was_tried_since_hidden && m_saved_page && !m_saved_page->had_user_edits)
         return;
     if (!was_tried_since_hidden)
         m_pause_before_next_try.clear();
     auto waits_for_its_turn = was_tried_since_hidden || (m_saved_page && m_time_of_last_save.has_value());
-    if (waits_for_its_turn && now - *m_time_of_last_save < m_pause_before_next_try.value_or(time_between_saves_while_hidden()))
+    auto pause = m_pause_before_next_try.value_or(time_between_saves_while_hidden());
+    // NB: A copy that always goes soon after is not worth much writing, but what the user typed is.
+    if (waits_for_its_turn && !m_pause_before_next_try.has_value() && (m_saved_page || !m_view.had_user_edits())) {
+        // NB: The page would do once more what it did since, and write older data over newer. Without that, only its clocks lag.
+        auto longest_pause = acted_at.has_value() ? time_between_saves_while_hidden() : longest_time_between_saves_while_hidden;
+        auto shortest_pause = acted_at.has_value() ? min(shortest_pause_before_next_try, longest_pause) : time_between_saves_while_hidden();
+        pause = clamp(*m_time_of_last_save - *hidden_since, shortest_pause, longest_pause);
+        if (acted_at.has_value() && now - *acted_at < time_without_acts_before_saving_again)
+            pause = min(pause + pause, longest_pause);
+    }
+    if (waits_for_its_turn && now - *m_time_of_last_save < pause)
         return;
     if (!later_run_may_have_page())
         return;
     m_time_of_last_save = now;
     save(Web::AfterSavingPage::GoOn, [this](SavingOutcome outcome, StringView) {
-        if (outcome != SavingOutcome::IsRefusedForNow)
-            return m_pause_before_next_try.clear();
         m_time_of_last_save = MonotonicTime::now();
+        if (outcome == SavingOutcome::IsSaved)
+            return m_pause_before_next_try.clear();
+        if (outcome == SavingOutcome::IsRefused) {
+            m_pause_before_next_try = time_between_saves_while_hidden();
+            return;
+        }
         auto pause = m_pause_before_next_try.has_value() ? *m_pause_before_next_try + *m_pause_before_next_try : shortest_pause_before_next_try;
-        m_pause_before_next_try = min(pause, time_between_saves_while_hidden());
+        m_pause_before_next_try = min(pause, m_view.had_user_edits() ? time_between_saves_while_hidden() : longest_time_between_saves_while_hidden);
     });
 }
 

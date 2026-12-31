@@ -218,6 +218,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_dispatch_dom_content_loaded_for_service_worker_jobs(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) =|
     did_set_execution_ready_flag(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) =|
     did_request_service_worker_ready(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, URL::URL creation_url) => async (Web::ServiceWorker::ServiceWorkerRegistrationSnapshot registration)
+    did_send_to_server(Web::PageId page_id) =|
     did_post_message_to_service_worker(Web::PageId page_id, Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message) =|
     did_request_navigation_preload(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value) => async (Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState> state)
     did_request_cache_storage_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::ServiceWorker::CacheStorageRequest request) => async (Web::ServiceWorker::CacheStorageResult result)

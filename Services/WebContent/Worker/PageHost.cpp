@@ -304,6 +304,11 @@ void PageHost::page_did_call_service_worker_skip_waiting(Function<void()> on_fin
     m_client.async_did_call_service_worker_skip_waiting(m_client.agent_requests().track([on_finish = move(on_finish)](IPC::ReplyOr<void>) { on_finish(); }));
 }
 
+void PageHost::page_did_send_to_server()
+{
+    m_client.async_did_send_to_server();
+}
+
 void PageHost::page_did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, Web::ServiceWorker::ServiceWorkerId service_worker_id, Web::HTML::SerializedTransferRecord message)
 {
     m_client.async_did_post_message_to_service_worker(source, service_worker_id, move(message));

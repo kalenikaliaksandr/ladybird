@@ -253,6 +253,7 @@ class Server(webdriver.LocalHTTPServer):
         self.reports = queue.Queue()
         self.commands = queue.Queue()
         self.answers = queue.Queue()
+        self.orders = []
         self.permissions_to_act = queue.Queue()
         self.requests_to_act = queue.Queue()
         self.daemon_threads = True
@@ -376,6 +377,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.answer(204)
         assert isinstance(self.server, Server)
+        if self.path == "/orders":
+            return self.server.orders.append(body)
         self.server.answers.put(body)
 
 
@@ -4461,6 +4464,190 @@ def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(bin
                 wait_until(
                     lambda: browser.files() == browser.files("record") == [], f"the file is gone after {write_in_page}"
                 )
+
+
+def wait_until_copy_is_gone_since_page_went_on(browser, how):
+    reasons = ("/page#pushed is not saved: the page went on", "/page#pushed is gone: ")
+    wait_until(lambda: any(reason in browser.log.read_text() for reason in reasons), f"the copy goes after {how}")
+    wait_until(lambda: browser.files() == browser.files("record") == [], f"the copy is gone after {how}")
+
+
+def test_file_of_a_hidden_page_goes_when_the_page_sends_something_to_its_server(binary):
+    orders = 'fetch("/orders", { method: "POST", body: 1 });'
+    socket = """
+        const socket = new WebSocket(`ws://${location.host}/numbers?0`);
+        await new Promise(resolve => socket.onopen = resolve);
+        socket.onclose = () => {};
+    """
+    worker = f"new Worker(URL.createObjectURL(new Blob([`onmessage = () => {{ {orders.replace('/orders', '${location.origin}/orders')} }}`])))"
+    for prepares, sends in (
+        ("", orders),
+        ("", 'navigator.sendBeacon("/orders", 1);'),
+        (f"const worker = {worker};", "worker.postMessage(1);"),
+        (socket, "socket.send(1);"),
+    ):
+        pages = {
+            "/page": {"more": f'{prepares} document.addEventListener("resume", () => {{ {sends} tell("sent"); }});'},
+            "/other": {"types_text": False},
+        }
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            server.wait_for_report("/page", "sent")
+            wait_until_copy_is_gone_since_page_went_on(browser, sends)
+
+
+def hide_page_and_wait_for_its_copy(browser, server):
+    before = server.report("/page", "loaded")
+    # An extension knows of a pinned tab from the start of the next run on.
+    server.run("pin", "/page#pushed")
+    server.run("open", "/other")
+    server.wait_for_report("/other", "loaded")
+    browser.wait_for_record()
+    return before
+
+
+def kill_and_get_page_back(browser, server, before, *reasons_to_report):
+    browser.wait_for_session("/page#pushed", "pinned")
+    server.lives_that_reported()
+    browser.kill()
+    browser.start()
+    server.run("show", "/page#pushed")
+    reports = {}
+    while not reports.keys() >= {"shown", *reasons_to_report}:
+        report = server.reports.get(timeout=TIMEOUT)
+        if report["path"] == "/page":
+            assert (report["life"], report["text"]) == (before["life"], "typed by the user!"), report
+            reports[report["why"]] = report
+    return reports["shown"]
+
+
+# A kill would lose what the user typed if the copy went for each thing that goes on.
+def test_hidden_page_with_typed_text_keeps_its_copy(binary):
+    hears_of_cookies = 'cookieStore.addEventListener("change", () => tell("heard"));'
+    hears_of_storage = 'addEventListener("storage", () => tell("heard"));'
+    on_resume = 'document.addEventListener("resume", act);'
+    sets_item = 'localStorage.setItem("key", String(Math.random()));'
+    for listens, acts, when in (
+        (hears_of_cookies, 'fetch("/sets-cookie");', on_resume),
+        (hears_of_cookies, "document.cookie = `key=${Math.random()}`;", on_resume),
+        (hears_of_storage, sets_item, on_resume),
+        (hears_of_storage, sets_item, "setInterval(act, 200);"),
+        ("", 'new BroadcastChannel("news").postMessage(1);', on_resume),
+        ("", 'caches.open("box");', on_resume),
+    ):
+        pages = {
+            "/page": {"more": f"{listens} const act = () => {{ {acts} }}; {when} {USER_TYPED['more']}"},
+            "/other": {"types_text": False},
+            "/sets-cookie": {"contents": "yes", "headers": [("Set-Cookie", "key=value; Max-Age=3600")]},
+        }
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = hide_page_and_wait_for_its_copy(browser, server)
+            # The record is written again a second after something came to it.
+            time.sleep(3)
+            assert browser.files("record"), (acts, when)
+            kill_and_get_page_back(browser, server, before, *(["heard"] if listens else []))
+
+
+def test_copy_with_typed_text_is_renewed_once_the_page_did_something(binary):
+    for listens, acts in (
+        ("", 'localStorage.setItem("number", number);'),
+        ('addEventListener("storage", () => {});', 'localStorage.setItem("number", number);'),
+        ("", 'fetch("/orders", { method: "POST", body: number });'),
+    ):
+        # A page that came back from before it did so would do it once more.
+        acts_once = f"""
+            {listens}
+            let number = 0;
+            window.describe_worker = () => ({{ number }});
+            document.addEventListener("resume", () => {{
+                if (number)
+                    return;
+                ++number;
+                {acts}
+            }});
+            {USER_TYPED["more"]}
+        """
+        pages = {"/page": {"more": acts_once}, "/other": {"types_text": False}}
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = hide_page_and_wait_for_its_copy(browser, server)
+            (older,) = browser.files("record")
+
+            def is_renewed(older=older):
+                records = browser.files("record")
+                assert records, "there was a moment without a copy"
+                return older not in records
+
+            wait_until(is_renewed, "a newer copy takes the place of the older one")
+            assert kill_and_get_page_back(browser, server, before)["number"] == 1
+            assert server.orders == ([1] if "/orders" in acts else [])
+
+
+def test_copy_with_typed_text_does_not_get_old(binary):
+    pages = {"/page": USER_TYPED, "/other": {"types_text": False}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        browser.start("/page", environment={"LADYBIRD_SECONDS_BETWEEN_PAGE_SAVES_FOR_TESTING": "1"})
+        before = hide_page_and_wait_for_its_copy(browser, server)
+        (older,) = browser.files("record")
+        wait_until(lambda: older not in browser.files("record"), "a newer copy takes the place of the older one")
+        kill_and_get_page_back(browser, server, before)
+
+
+def test_older_copy_with_typed_text_stays_if_there_can_be_no_newer_one(binary):
+    writes_and_changes = f"""
+        document.addEventListener("resume", () => {{
+            localStorage.setItem("key", "value");
+            {HOLDS_WHAT_NO_FILE_HAS}
+        }}, {{ once: true }});
+        {USER_TYPED["more"]}
+    """
+    pages = {"/page": {"more": writes_and_changes}, "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = hide_page_and_wait_for_its_copy(browser, server)
+        records = browser.files("record")
+        wait_until(lambda: "/page#pushed is not saved: " in browser.log.read_text(), "the newer copy is refused")
+        assert browser.files("record") == records
+        kill_and_get_page_back(browser, server, before)
+
+
+def test_copy_of_a_hidden_page_goes_for_what_it_can_not_be_told(binary):
+    makes_file = """navigator.storage.getDirectory()
+        .then(directory => directory.getFileHandle("file", { create: true }));"""
+    gets_port = """navigator.serviceWorker.getRegistration()
+        .then(registration => registration.active.postMessage("give"));"""
+    sets_cookie = "document.cookie = `key=${Math.random()}`;"
+    registers = """
+        navigator.serviceWorker.onmessage = () => {};
+        await navigator.serviceWorker.register("/worker.js");
+        await navigator.serviceWorker.ready;
+    """
+    hears_of_cookies = 'cookieStore.addEventListener("change", () => {});'
+    for prepares, acts, user_typed in (
+        ("", makes_file, True),
+        (registers, gets_port, True),
+        # A page that has nothing to lose is loaded again.
+        (hears_of_cookies, sets_cookie, False),
+    ):
+        more = f"""
+            {prepares}
+            document.addEventListener("resume", () => {{ {acts} tell("acted"); }});
+            {USER_TYPED["more"] if user_typed else ""}
+        """
+        pages = {
+            "/page": {"more": more},
+            "/worker.js": {
+                "contents": "onmessage = ({ source }) => source.postMessage(1, [new MessageChannel().port1]);",
+                "content_type": "text/javascript",
+            },
+            "/other": {"types_text": False},
+        }
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            server.wait_for_report("/page", "acted")
+            wait_until_copy_is_gone_since_page_went_on(browser, acts)
 
 
 def test_hidden_page_that_no_later_run_may_have_is_left_alone(binary):

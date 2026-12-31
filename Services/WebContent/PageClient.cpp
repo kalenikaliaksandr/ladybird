@@ -2181,6 +2181,11 @@ void PageClient::page_did_fetch_subresource_with_service_worker(Web::HTML::Envir
     client().async_did_fetch_subresource_with_service_worker(m_id, client_id, service_worker_id);
 }
 
+void PageClient::page_did_send_to_server()
+{
+    client().async_did_send_to_server(m_id);
+}
+
 void PageClient::page_did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, Web::ServiceWorker::ServiceWorkerId service_worker_id, Web::HTML::SerializedTransferRecord message)
 {
     client().async_did_post_message_to_service_worker(m_id, source, service_worker_id, move(message));

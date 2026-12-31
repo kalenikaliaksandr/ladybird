@@ -825,7 +825,7 @@ void SavedPageStore::did_change_what_record_has(SavedPage& page)
 void SavedPageStore::write_records_that_lack_something()
 {
     for (auto& page : exchange(m_pages_whose_records_lack_something, {})) {
-        if (outlives_the_run(page) && (page_of_earlier_run(page) || PageKeeper::is_away_in_a_tab(page)))
+        if (outlives_the_run(page) && (page_of_earlier_run(page) || PageKeeper::is_in_the_file_of_a_tab(page)))
             complete_record(page, Application::the().default_session());
     }
 }

@@ -486,6 +486,11 @@ void WebWorkerClient::did_request_service_worker_ready(Web::HTML::EnvironmentId 
     session->service_worker_registry->get_ready_registration(client_environment, move(creation_url), move(reply));
 }
 
+void WebWorkerClient::did_send_to_server()
+{
+    PageKeeper::worker_acted(*this, "a worker of it sent something to a server"sv);
+}
+
 void WebWorkerClient::did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message)
 {
     auto session = m_session.strong_ref();
@@ -505,7 +510,7 @@ void WebWorkerClient::did_post_message_to_service_worker(Web::ServiceWorker::Ser
         return;
     }
 
-    PageKeeper::worker_went_on(*this, "a worker of it sent a service worker a message"sv);
+    PageKeeper::worker_acted(*this, "a worker of it sent a service worker a message"sv);
     // This process knows which kind of worker the client is.
     source.type = m_agent_type == Web::HTML::AgentType::SharedWorker ? Web::Bindings::ClientType::Sharedworker : Web::Bindings::ClientType::Worker;
     ServiceWorkerClientEnvironment client_environment {
@@ -539,7 +544,7 @@ void WebWorkerClient::did_request_cache_storage_operation(Web::HTML::Environment
         .settings = *settings,
     };
     if (PageKeeper::writes_to_caches(request))
-        PageKeeper::worker_went_on(*this, "a worker of it wrote to its caches"sv);
+        PageKeeper::worker_acted(*this, "a worker of it wrote to its caches"sv);
     session->service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 

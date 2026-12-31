@@ -59,6 +59,7 @@ endpoint WebWorkerClient {
     did_use_service_worker_script(URL::URL url) =|
     did_fetch_imported_service_worker_script_from_network() =|
     did_call_service_worker_skip_waiting() => async ()
+    did_send_to_server() =|
     did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message) =|
     did_post_message_to_service_worker_client(String client_id, Web::HTML::SerializedTransferRecord message) =|
     did_change_service_worker_pending_events(bool has_pending_events) =|

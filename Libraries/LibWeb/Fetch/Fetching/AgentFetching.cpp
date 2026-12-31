@@ -315,6 +315,8 @@ GC::Ref<Infrastructure::FetchController> fetch(HTML::EnvironmentSettingsObject& 
     //     worker's browser-level owners.
     if (page.has_top_level_traversable())
         fetch_params->set_originating_page_id(page.client().id());
+    if (!first_is_one_of(request.method(), "GET"sv, "HEAD"sv, "OPTIONS"sv))
+        page.client().page_did_send_to_server();
     fetch_params->set_cross_origin_isolated_capability(cross_origin_isolated_capability);
     fetch_params->set_has_response_body_transfer_lease(create_response_body_transfer_lease == CreateResponseBodyTransferLease::Yes);
 
