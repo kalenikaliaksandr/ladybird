@@ -604,7 +604,7 @@ static EMBEDDER: Embedder = Embedder {
 
 static IMAGE: Kind = kind_by_hand::<images::RequestKind>();
 static NODE: Kind = Kind {
-    meaning: 2,
+    meaning: 3,
     ..kind_by_hand::<nodes::NodeKind>()
 };
 static WINDOW: Kind = kind_by_hand::<window::WindowKind>();
