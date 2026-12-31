@@ -7,6 +7,7 @@
 #include <AK/Format.h>
 #include <AK/JsonArray.h>
 #include <AK/NumericLimits.h>
+#include <AK/Random.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
@@ -1686,7 +1687,9 @@ void Extension::for_each_placement_event(FFI::FfiPlacementEvent const& event, Re
 
 u64 Extension::allocate_event_token()
 {
-    static u64 s_next_token = 1;
+    // NB: A document of a saved page can still have tokens of the process that it was saved in. They cross into script as
+    //     doubles, which count exactly up to 2^53.
+    static u64 s_next_token = (get_random<u64>() >> 12) + 1;
     return s_next_token++;
 }
 
