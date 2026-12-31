@@ -35,7 +35,6 @@ use super::kinds::{self, Kind, Part, embedder, header, make_cell};
 use super::loader::check_class_of;
 use super::stream::{ByteReader, ByteWriter};
 use super::{Loader, Refusal, SnapshotField, SnapshotState, Writer};
-use crate::ast::ProgramType;
 use crate::bytecode::codegen::EnclosingEnvironmentScope;
 use crate::bytecode::executable::Executable;
 use crate::bytecode::executable_data::EnvironmentLayout;
@@ -1712,17 +1711,11 @@ fn layout_of_list(code: &mut CodeLoader<'_>, number: u32) -> Result<Option<Arc<E
     Ok(Some(layout))
 }
 
-fn write_environment_head(
-    writer: &mut Writer<'_>,
-    _kind: &'static Kind,
-    environment: &Environment,
-    bindings: Option<u32>,
-) {
+fn write_environment_head(writer: &mut Writer<'_>, environment: &Environment, bindings: Option<u32>) {
+    writer.enter_field("[[OuterEnv]]");
     if writer.is_searching() {
-        writer.enter_field("[[OuterEnv]]");
         return writer.write_optional_reference(environment.outer.get().map(Gc::upcast));
     }
-    writer.enter_field("[[OuterEnv]]");
     writer.write_head(|writer| {
         writer.write_optional_reference(environment.outer.get().map(Gc::upcast));
         if let Some(bindings) = bindings {
@@ -1734,13 +1727,12 @@ fn write_environment_head(
 /// `function` is the one that the environment is of, for a function environment.
 fn write_bindings(
     writer: &mut Writer<'_>,
-    kind: &'static Kind,
     environment: &DeclarativeEnvironment,
     function: Option<Gc<SharedFunctionInstanceData>>,
 ) {
     let bindings = environment.describe_bindings(writer.defer_gc());
     let number = number_of_bindings(writer, environment, &bindings, function);
-    write_environment_head(writer, kind, environment, Some(number));
+    write_environment_head(writer, environment, Some(number));
     writer.write_unsigned(bindings.len() as u64);
     for binding in &bindings {
         if writer.is_searching() {
@@ -1779,6 +1771,24 @@ fn read_bindings(
     Ok(())
 }
 
+/// Reads a field that all environments with a list of bindings have.
+fn read_field_of_environment(
+    kind: &'static Kind,
+    cell: Gc<CellHeader>,
+    index: usize,
+    loader: &mut Loader<'_>,
+    wire: &Wire,
+) -> Result<(), Refusal> {
+    let environment: Gc<DeclarativeEnvironment> = cell.downcast().expect("the kind is one of environments");
+    match index {
+        0 => {
+            let position = loader.index_of_record();
+            read_bindings(loader, kind, position, &environment)
+        }
+        _ => environment.read_rare_state(index - 1, loader, wire),
+    }
+}
+
 const VALUES: (&str, fn() -> Wire) = ("bindings", || Wire::list(Wire::optional(Wire::Value)));
 
 /// An environment whose bindings are variables. Its head has the [[OuterEnv]] and the names.
@@ -1802,19 +1812,11 @@ pub const DECLARATIVE_ENVIRONMENT: Kind = Kind {
         write: |cell, writer| {
             let cell = header(cell);
             let environment: Gc<DeclarativeEnvironment> = cell.downcast().expect("the kind is one of environments");
-            write_bindings(writer, kinds::DECLARATIVE_ENVIRONMENT, &environment, None);
+            write_bindings(writer, &environment, None);
             environment.write_rare_state(writer);
         },
         read_field: |cell, index, loader, wire| {
-            let cell = header(cell);
-            let environment: Gc<DeclarativeEnvironment> = cell.downcast().expect("the kind is one of environments");
-            match index {
-                0 => {
-                    let position = loader.index_of_record();
-                    read_bindings(loader, kinds::DECLARATIVE_ENVIRONMENT, position, &environment)
-                }
-                _ => environment.read_rare_state(index - 1, loader, wire),
-            }
+            read_field_of_environment(kinds::DECLARATIVE_ENVIRONMENT, header(cell), index, loader, wire)
         },
         set_initial: |_, _, _| {},
     }],
@@ -1839,22 +1841,18 @@ pub const FUNCTION_ENVIRONMENT: Kind = Kind {
             let environment: Gc<FunctionEnvironment> = cell.downcast().expect("the kind is one of environments");
             let function = as_ecmascript_function_object(environment.function_object());
             let function = function.map(|function| function.shared_data());
-            write_bindings(writer, kinds::FUNCTION_ENVIRONMENT, &environment, function);
+            write_bindings(writer, &environment, function);
             environment.write_rare_state(writer);
             environment.write_function_state(writer);
         },
         read_field: |cell, index, loader, wire| {
             let cell = header(cell);
-            let environment: Gc<FunctionEnvironment> = cell.downcast().expect("the kind is one of environments");
             let rare_fields = crate::runtime::declarative_environment::RARE_STATE_FIELD_COUNT;
-            match index {
-                0 => {
-                    let position = loader.index_of_record();
-                    read_bindings(loader, kinds::FUNCTION_ENVIRONMENT, position, &environment)
-                }
-                _ if index <= rare_fields => environment.read_rare_state(index - 1, loader, wire),
-                _ => environment.read_function_state(index - 1 - rare_fields, loader, wire),
+            if index <= rare_fields {
+                return read_field_of_environment(kinds::FUNCTION_ENVIRONMENT, cell, index, loader, wire);
             }
+            let environment: Gc<FunctionEnvironment> = cell.downcast().expect("the kind is one of environments");
+            environment.read_function_state(index - 1 - rare_fields, loader, wire)
         },
         set_initial: |_, _, _| {},
     }],
@@ -1866,23 +1864,8 @@ pub const FUNCTION_ENVIRONMENT: Kind = Kind {
 pub const MODULE_ENVIRONMENT: Kind = Kind {
     name: "ModuleEnvironment",
     parts: &[Part {
-        count: 3,
-        write: |cell, writer| {
-            let cell = header(cell);
-            let environment: Gc<ModuleEnvironment> = cell.downcast().expect("the kind is one of environments");
-            write_bindings(writer, kinds::MODULE_ENVIRONMENT, &environment, None);
-            environment.write_rare_state(writer);
-        },
         read_field: |cell, index, loader, wire| {
-            let cell = header(cell);
-            let environment: Gc<ModuleEnvironment> = cell.downcast().expect("the kind is one of environments");
-            match index {
-                0 => {
-                    let position = loader.index_of_record();
-                    read_bindings(loader, kinds::MODULE_ENVIRONMENT, position, &environment)
-                }
-                _ => environment.read_rare_state(index - 1, loader, wire),
-            }
+            read_field_of_environment(kinds::MODULE_ENVIRONMENT, header(cell), index, loader, wire)
         },
         ..DECLARATIVE_ENVIRONMENT.parts[0]
     }],
@@ -1962,7 +1945,7 @@ pub const OBJECT_ENVIRONMENT: Kind = Kind {
         write: |cell, writer| {
             let cell = header(cell);
             let environment: Gc<ObjectEnvironment> = cell.downcast().expect("the kind is one of environments");
-            write_environment_head(writer, kinds::OBJECT_ENVIRONMENT, &environment, None);
+            write_environment_head(writer, &environment, None);
             environment.write_state(writer);
         },
         ..kinds::of::<ObjectEnvironment>().parts[0]
@@ -2250,8 +2233,6 @@ unsafe impl SnapshotState for Environment {
 pub fn is_environment(value: Value) -> bool {
     value.is_cell() && class_of(value.as_cell()).is_class_of::<Environment>()
 }
-
-const _: () = assert!(matches!(ProgramType::Script, ProgramType::Script));
 
 struct PrivateScope {
     names: Vec<Utf16FlyString>,
