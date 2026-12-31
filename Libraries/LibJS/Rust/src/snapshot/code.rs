@@ -1390,15 +1390,17 @@ fn misfit_of_environment(
                         && scope.is_of_code_of_function()
                         && expected_scope.is_of_code_of_function()))
         }
-        // NB: What an eval declares is found by name.
+        // NB: What an eval declares is found by name, and so are the namespaces that a module imports. A module that
+        //     declares nothing else has no layout.
         None => {
+            let is_of_eval = |(_, flags): &(Utf16FlyString, u8)| flags & BINDING_FLAG_CAN_BE_DELETED != 0;
             expected_count == 0
                 && (list.bindings.is_empty()
-                    || expected.stops_unresolved_lookups()
-                        && list
-                            .bindings
-                            .iter()
-                            .all(|(_, flags)| flags & BINDING_FLAG_CAN_BE_DELETED != 0))
+                    || expected.stops_unresolved_lookups() && list.bindings.iter().all(is_of_eval)
+                    || list
+                        .bindings
+                        .iter()
+                        .all(|binding| !is_of_eval(binding) && expected.imports().contains_key(&binding.0)))
         }
     };
     if !is_of_scope {

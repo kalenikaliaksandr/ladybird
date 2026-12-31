@@ -1,0 +1,2 @@
+afterLoad, names: ["address","count","increment"]
+afterLoad, count: 2
