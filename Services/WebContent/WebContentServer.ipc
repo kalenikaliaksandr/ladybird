@@ -254,6 +254,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     // closed or let go on.
     save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, Web::AfterSavingPage after_saving, AK::Duration limit) => async (Web::PageSavingResult result)
     let_saved_page_go_on(Web::PageId page_id) =|
+    // What only their user can have left in the documents that the page has here, or nothing.
+    find_traces_of_user(Web::PageId page_id) => async (String traces)
     start_sending_console_output(Web::PageId page_id, bool messages, bool errors) =|
     log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message) =|
     get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id) => async (String html)

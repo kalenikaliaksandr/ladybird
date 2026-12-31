@@ -3619,6 +3619,12 @@ void ConnectionFromClient::let_saved_page_go_on(Web::PageId page_id)
         Web::let_saved_page_go_on(page->page());
 }
 
+void ConnectionFromClient::find_traces_of_user(Web::PageId page_id, IPC::Reply<String> reply)
+{
+    auto page = this->page(page_id);
+    reply(page.has_value() ? Web::traces_of_user(page->page()) : "a frame that is gone"_string);
+}
+
 void ConnectionFromClient::set_system_visibility_state(Web::PageId page_id, Web::HTML::VisibilityState system_visibility_state)
 {
     if (auto page = this->page(page_id); page.has_value())

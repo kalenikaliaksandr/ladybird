@@ -63,6 +63,7 @@ set(SOURCES
     FetchController.cpp
     FileDownloader.cpp
     FileSystemStore.cpp
+    FramesThatLoadAgain.cpp
     GamepadManager.cpp
     HeadlessWebView.cpp
     HelperProcess.cpp

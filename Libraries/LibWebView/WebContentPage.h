@@ -280,6 +280,10 @@ public:
     bool had_user_edits() const { return m_had_user_edits; }
     // For a page that comes back with what the user typed.
     void set_had_user_edits(bool had_user_edits) { m_had_user_edits = had_user_edits; }
+    // Whether the user pressed something here, or the page made something of its own of a wheel or a pinch. What the user
+    // scrolled is not known here.
+    bool user_did_something() const { return m_user_did_something; }
+    void set_user_did_something() { m_user_did_something = true; }
     bool detached_close_pending() const { return m_detached_close_pending; }
     void set_detached_close_pending(bool pending) { m_detached_close_pending = pending; }
 
@@ -589,6 +593,7 @@ private:
     bool m_needs_beforeunload_check { true };
     bool m_has_reported_needs_beforeunload_check { false };
     bool m_had_user_edits { false };
+    bool m_user_did_something { false };
     bool m_detached_close_pending { false };
     Optional<String> m_history_recorded_url_for_current_load;
     IPC::ReplyScope m_history_requests;

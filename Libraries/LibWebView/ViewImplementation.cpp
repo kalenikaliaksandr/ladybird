@@ -2458,6 +2458,19 @@ static bool dispatch_extension_command(ViewImplementation& view, Web::KeyEvent c
     return ExtensionActions::dispatch_command(view, shortcut, check_only ? ExtensionActions::CommandDispatch::CheckOnly : ExtensionActions::CommandDispatch::Execute);
 }
 
+static bool is_use_of_page(Web::InputEvent const& event, Web::EventResult result)
+{
+    // NB: The page under the pointer finishes the event even if what scrolls or zooms is around it. It does something of
+    //     its own only if it cancels the event.
+    auto may_be_for_page_around_it = event.has<Web::PinchEvent>();
+    if (auto const* mouse_event = event.get_pointer<Web::MouseEvent>()) {
+        if (first_is_one_of(mouse_event->type, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseLeave))
+            return false;
+        may_be_for_page_around_it = mouse_event->type == Web::MouseEvent::Type::MouseWheel;
+    }
+    return may_be_for_page_around_it ? result == Web::EventResult::Cancelled : result != Web::EventResult::Dropped;
+}
+
 void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
 {
     // Adjacent events can be handled by different processes, which finish them in no particular order.
@@ -2514,6 +2527,9 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
 
     auto pending = m_pending_input_events.take(*index);
     send_queued_input_events();
+
+    if (is_use_of_page(pending.event, event_result))
+        pending.endpoint->set_user_did_something();
 
     // The renderer's activation counts from when it handled the event, so the activation the event gives does too. An
     // event the page dropped gives none, and opens no link.

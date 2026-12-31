@@ -22,6 +22,7 @@
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/ExtensionContentScripts.h>
+#include <LibWebView/FramesThatLoadAgain.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PageKeeper.h>
@@ -116,9 +117,7 @@ Vector<StringView> PageKeeper::refusals() const
     auto group = traversable.active_browsing_context().group();
     refuse_if(group && group->browsing_context_set().size() > 1, "OtherTabCanReachIt"sv);
 
-    auto has_several_renderers = false;
-    traversable.for_each_hosting_page([&](WebContentPage& other_page) { has_several_renderers |= &other_page != &page; });
-    refuse_if(has_several_renderers, "SeveralRenderers"sv);
+    refusals.extend(what_keeps_frames_from_loading_again(traversable));
     auto renderer_has_other_pages = false;
     client.for_each_page([&](WebContentPage& other_page) {
         renderer_has_other_pages |= &other_page != &page;
@@ -274,7 +273,13 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
                 return;
             if (reply.is_error())
                 return weak_this->finish_saving(false, "the renderer is gone"sv);
-            weak_this->did_save(reply.release_value());
+            auto result = reply.release_value();
+            if (!result.is_saved)
+                return weak_this->did_save(move(result), {});
+            ask_what_keeps_frames_from_loading_again(weak_this->m_view.traversable(), [weak_this, generation, result = move(result)](String what_keeps_frames) mutable {
+                if (weak_this && generation == weak_this->m_generation)
+                    weak_this->did_save(move(result), what_keeps_frames);
+            });
         });
 }
 
@@ -294,7 +299,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page)
     saved_page.session_storage = session_storage.is_error() ? Vector<StorageItem> {} : session_storage.release_value();
 }
 
-void PageKeeper::did_save(Web::PageSavingResult result)
+void PageKeeper::did_save(Web::PageSavingResult result, StringView what_keeps_frames)
 {
     auto& saving = *m_saving;
     // NB: Whoever turns down a page that the renderer did save has to let it go on.
@@ -302,6 +307,8 @@ void PageKeeper::did_save(Web::PageSavingResult result)
         m_page_is_frozen = false;
     if (!result.is_saved)
         return finish_saving(false, result.report);
+    if (!what_keeps_frames.is_empty())
+        return finish_saving(false, what_keeps_frames);
     if (saving.is_outdated || saving.has_frame_with_new_document)
         return finish_saving(false, "the page went on"sv);
     auto const& traversable = m_view.traversable();

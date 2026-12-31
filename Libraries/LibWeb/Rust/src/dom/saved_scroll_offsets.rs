@@ -12,11 +12,14 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use super::cssom_view::element_scroll_offset;
 use super::document::request_rendering_update;
 use super::document_load_event_delayer::anything_is_delaying_the_load_event;
 use super::entry_node::EntryNode;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
+use super::pseudo_element::has_scrolled_pseudo_element;
+use super::tree::shadow_including_inclusive_descendants;
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::layout::layout_changes;
@@ -125,6 +128,13 @@ pub extern "C" fn rust_dom_document_keeps_saved_scroll_offsets_in_range(document
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_document_something_has_loaded(document: EntryNode<'_>) {
     something_has_loaded(document.enter().1);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_has_scrolled_element(document: EntryNode<'_>) -> bool {
+    shadow_including_inclusive_descendants(document.enter().1)
+        .filter(|node| node.is_element())
+        .any(|element| !element_scroll_offset(element).is_zero() || has_scrolled_pseudo_element(element))
 }
 
 #[unsafe(no_mangle)]

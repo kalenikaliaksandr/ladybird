@@ -11,12 +11,14 @@
 #include <LibCore/Timer.h>
 #include <LibGC/Root.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Platform/ThreadPoolWork.h>
+#include <LibWeb/Selection/Selection.h>
 
 namespace Web {
 
@@ -265,6 +267,30 @@ void let_saved_page_go_on(Page& page)
         return saver->cancel();
     page.tell_documents_to_resume();
     page.thaw_documents();
+}
+
+String traces_of_user(Page& page)
+{
+    auto has_edits = false;
+    auto is_scrolled = false;
+    auto has_selection = false;
+    for (auto const& navigable : page.hosted_navigables()) {
+        auto document = navigable->active_document();
+        if (!document)
+            continue;
+        has_edits |= document->had_user_edits();
+        is_scrolled |= !navigable->viewport_scroll_offset().is_zero() || DOM::RustFFI::rust_dom_document_has_scrolled_element(document.ptr());
+        auto selection = document->selection_object();
+        has_selection |= selection && !selection->is_collapsed();
+    }
+    StringBuilder traces;
+    if (has_edits)
+        traces.append("edits "sv);
+    if (is_scrolled)
+        traces.append("scroll positions "sv);
+    if (has_selection)
+        traces.append("a selection "sv);
+    return MUST(String::from_utf8(traces.string_view().trim_whitespace()));
 }
 
 String response_of_document_for_snapshots(DOM::Document& document)

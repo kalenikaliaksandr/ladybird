@@ -234,7 +234,9 @@ ReplicatedContainerState replicated_container_state(NavigableContainer& containe
     state.element.iframe_referrer_policy = determine_iframe_element_referrer_policy(container);
     state.element.container_policy = process_permissions_policy_attributes(container);
     state.element.used_color_scheme = DOM::RustFFI::rust_html_navigable_container_used_color_scheme_is_dark(&container) ? CSS::PreferredColorScheme::Dark : CSS::PreferredColorScheme::Light;
-    state.document.cache_mode_while_loading = container.document().cache_mode_while_loading();
+    // NB: The page has had this document already, so its frame gets it as a traversal of its history would.
+    auto shows_document_again = is<HTMLIFrameElement>(container) && DOM::RustFFI::rust_html_iframe_element_waits_for_document_that_loads_again(&container);
+    state.document.cache_mode_while_loading = shows_document_again ? HTTP::CacheMode::ForceCache : container.document().cache_mode_while_loading();
     return state;
 }
 

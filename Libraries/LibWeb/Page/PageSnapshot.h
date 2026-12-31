@@ -26,6 +26,11 @@ WEB_API void save_page(DOM::Document&, IPC::File, SavedPageKey const&, SavedPage
 // Ends the freeze of a page that was saved to be closed, or gives up on saving it.
 WEB_API void let_saved_page_go_on(Page&);
 
+// What a user can have left in the documents that the page has in this process and that loading them again would not give
+// back: text, scroll positions and selections. Script can have done the same, which nobody can tell. Empty if there is
+// nothing.
+WEB_API String traces_of_user(Page&);
+
 // The status and the headers of the response that the document was loaded from, one to a line. A line without a name says
 // that a service worker controls the document.
 WEB_API String response_of_document_for_snapshots(DOM::Document&);

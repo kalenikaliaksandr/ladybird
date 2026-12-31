@@ -918,6 +918,9 @@ void WebContentPage::did_post_message_to_navigable(Web::HTML::CrossProcessId nav
         .source_origin = origin,
         .source_navigable_id = source_navigable_id,
     };
+    traversable().find(navigable_id)->set_has_exchanged_messages_across_processes();
+    if (source_navigable_id.has_value())
+        client().hosted_navigable(*source_navigable_id)->set_has_exchanged_messages_across_processes();
     endpoint->async_deliver_posted_message(navigable_id, move(message));
 }
 

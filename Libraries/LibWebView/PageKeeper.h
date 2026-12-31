@@ -100,7 +100,7 @@ private:
     };
 
     void start_saving(Web::AfterSavingPage, size_t round, Function<void(bool)> on_done);
-    void did_save(Web::PageSavingResult);
+    void did_save(Web::PageSavingResult, StringView what_keeps_frames);
     void finish_saving(bool is_saved, StringView report);
     void forget_older_page();
     String page_for_log() const;

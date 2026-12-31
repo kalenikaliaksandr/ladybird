@@ -237,6 +237,10 @@ public:
     void send_stats_displayed_to_hosts() const;
     void send_stats_displayed_to(WebContentPage&) const;
 
+    // Whether a document that the navigable has or had sent a message to one of another process, or was sent one.
+    bool has_exchanged_messages_across_processes() const { return m_has_exchanged_messages_across_processes; }
+    void set_has_exchanged_messages_across_processes() { m_has_exchanged_messages_across_processes = true; }
+
     // The navigable's replicated state: what its host reports, and what the UI process knows of it.
     Optional<Web::HTML::ReplicatedNavigableState> replicated_state() const;
     void send_replicated_state() const;
@@ -356,6 +360,7 @@ private:
     BlobURLHandle m_pending_navigation_blob_url;
     BlobURLHandle m_document_blob_url;
     ActiveDocumentLoad m_active_document_load;
+    bool m_has_exchanged_messages_across_processes { false };
     bool m_stats_displayed { false };
     Optional<Web::DevicePixelRect> m_viewport_rect;
     Web::DevicePixelRect m_viewport_intersection;
