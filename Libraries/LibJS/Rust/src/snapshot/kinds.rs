@@ -104,13 +104,27 @@ pub fn make_cell<T: SnapshotState + GcCell>(loader: &mut Loader<'_>) -> Gc<T> {
     cell
 }
 
+/// Each kind comes with the classes whose cells it is for, and BUILTIN without, as Decision::BuiltIn leads to it.
 macro_rules! define_kinds {
-    ($($id:ident = $kind:expr;)*) => {
+    (
+        kinds { $($id:ident $(: $($class:ident)|+)? = $kind:expr;)* }
+        other_classes { $($decisions_for_other_classes:tt)* }
+    ) => {
         $(pub const $id: &'static Kind = {
             static KIND: Kind = $kind;
             &KIND
         };)*
         pub static KINDS: &[&Kind] = &[$($id,)*];
+
+        /// The decision for each class. There is no other arm on purpose: a new class of cells does not compile until
+        /// somebody decides what a snapshot does with it.
+        pub fn decision_for(class: ClassId) -> Decision {
+            use Decision::{BuiltIn, Embedder, Internal, Refused, Steps};
+            match class {
+                $($($(ClassId::$class)|+ => Decision::Kind($id),)?)*
+                $($decisions_for_other_classes)*
+            }
+        }
     };
 }
 
@@ -348,123 +362,6 @@ pub fn check_kinds() -> Result<(), Refusal> {
     Ok(())
 }
 
-define_kinds! {
-    STRING = super::primitives::STRING;
-    SYMBOL = super::primitives::SYMBOL;
-    BIG_INT = super::primitives::BIGINT;
-    REALM = super::primitives::REALM;
-    BUILTIN = super::builtins::BUILTIN;
-    GLOBAL_ENVIRONMENT = super::primitives::GLOBAL_ENVIRONMENT;
-    SCRIPT = super::code::SCRIPT;
-    DECLARATIVE_ENVIRONMENT = super::code::DECLARATIVE_ENVIRONMENT;
-    FUNCTION_ENVIRONMENT = super::code::FUNCTION_ENVIRONMENT;
-    FUNCTION = super::code::FUNCTION;
-    OBJECT = super::object::OBJECT;
-    ARRAY = super::object::ARRAY;
-    PRIVATE_ENVIRONMENT = super::code::PRIVATE_ENVIRONMENT;
-    MODULE_ENVIRONMENT = super::code::MODULE_ENVIRONMENT;
-    SOURCE_TEXT_MODULE = super::code::SOURCE_TEXT_MODULE;
-    MODULE_NAMESPACE = of::<crate::runtime::module_namespace_object::ModuleNamespaceObject>();
-    OBJECT_ENVIRONMENT = super::code::OBJECT_ENVIRONMENT;
-    JOB_CALLBACK = of::<crate::runtime::job_callback::JobCallback>();
-    DATE = of::<crate::runtime::date::Date>();
-    NUMBER_OBJECT = of::<crate::runtime::number_object::NumberObject>();
-    BOOLEAN_OBJECT = of::<crate::runtime::boolean_object::BooleanObject>();
-    STRING_OBJECT = of::<crate::runtime::string_object::StringObject>();
-    SYMBOL_OBJECT = of::<crate::runtime::symbol_object::SymbolObject>();
-    BIG_INT_OBJECT = of::<crate::runtime::big_int_object::BigIntObject>();
-    MAP = of::<crate::runtime::map::Map>();
-    SET = of::<crate::runtime::set::Set>();
-    WEAK_MAP = of::<crate::runtime::weak_map::WeakMap>();
-    WEAK_SET = of::<crate::runtime::weak_set::WeakSet>();
-    WEAK_REF = of::<crate::runtime::weak_ref::WeakRef>();
-    FINALIZATION_REGISTRY =
-        of::<crate::runtime::finalization_registry::FinalizationRegistry>();
-    SET_ITERATOR = of::<crate::runtime::set_iterator::SetIterator>();
-    PROMISE = of::<crate::runtime::promise::Promise>();
-    PROMISE_CAPABILITY = of::<crate::runtime::promise_capability::PromiseCapability>();
-    RESOLVING_FUNCTIONS = of::<crate::runtime::promise_capability::ResolvingFunctions>();
-    PROMISE_REACTION = of::<crate::runtime::promise_reaction::PromiseReaction>();
-    PROMISE_RESOLVING_FUNCTION = of::<crate::runtime::promise_resolving_function::PromiseResolvingFunction>();
-    REMAINING_ELEMENTS = of::<crate::runtime::promise_resolving_element_functions::RemainingElements>();
-    PROMISE_VALUE_LIST = of::<crate::runtime::promise_resolving_element_functions::PromiseValueList>();
-    PROMISE_ALL_RESOLVE_ELEMENT_FUNCTION = of::<crate::runtime::promise_resolving_element_functions::PromiseAllResolveElementFunction>();
-    PROMISE_ALL_SETTLED_RESOLVE_ELEMENT_FUNCTION = of::<crate::runtime::promise_resolving_element_functions::PromiseAllSettledResolveElementFunction>();
-    PROMISE_ALL_SETTLED_REJECT_ELEMENT_FUNCTION = of::<crate::runtime::promise_resolving_element_functions::PromiseAllSettledRejectElementFunction>();
-    PROMISE_ANY_REJECT_ELEMENT_FUNCTION = of::<crate::runtime::promise_resolving_element_functions::PromiseAnyRejectElementFunction>();
-    GENERATOR = super::frames::kind_with_paused_function::<crate::runtime::generator_object::GeneratorObject>();
-    ITERATOR_HELPER = super::frames::kind_with_paused_function::<crate::runtime::iterator_helper::IteratorHelper>();
-    ASYNC_GENERATOR = super::frames::kind_with_paused_function::<crate::runtime::async_generator::AsyncGenerator>();
-    ASYNC_FUNCTION = super::frames::kind_with_paused_function::<crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper>();
-    ITERATOR_RECORD = of::<crate::runtime::iterator::IteratorRecord>();
-    ITERATOR = of::<crate::runtime::iterator::Iterator>();
-    WINDOWS_ITERATOR = of::<crate::runtime::iterator_prototype::WindowsIterator>();
-    FLAT_MAP_ITERATOR = of::<crate::runtime::iterator_prototype::FlatMapIterator>();
-    CONCAT_ITERATOR = of::<crate::runtime::iterator_constructor::ConcatIterator>();
-    ZIP_ITERATOR = of::<crate::runtime::iterator_constructor::ZipIterator>();
-    ARRAY_ITERATOR = of::<crate::runtime::array_iterator::ArrayIterator>();
-    STRING_ITERATOR = of::<crate::runtime::string_iterator::StringIterator>();
-    REG_EXP_STRING_ITERATOR = of::<crate::runtime::regexp_string_iterator::RegExpStringIterator>();
-    ASYNC_FROM_SYNC_ITERATOR = of::<crate::runtime::async_from_sync_iterator::AsyncFromSyncIterator>();
-    RAW_JSON_OBJECT = of::<crate::runtime::raw_json_object::RawJSONObject>();
-    DISPOSABLE_STACK = of::<crate::runtime::disposable_stack::DisposableStack>();
-    ASYNC_DISPOSABLE_STACK = of::<crate::runtime::async_disposable_stack::AsyncDisposableStack>();
-    DISPOSABLE_RESOURCE_STACK = of::<crate::runtime::disposable_resource_stack::DisposableResourceStack>();
-    PROPERTY_ENUMERATION = super::frames::PROPERTY_ENUMERATION;
-    MAP_ITERATOR = of::<crate::runtime::map_iterator::MapIterator>();
-    ERROR = of::<crate::runtime::error::Error>();
-    EVAL_ERROR = of::<crate::runtime::error::EvalError>();
-    INTERNAL_ERROR = of::<crate::runtime::error::InternalError>();
-    RANGE_ERROR = of::<crate::runtime::error::RangeError>();
-    REFERENCE_ERROR = of::<crate::runtime::error::ReferenceError>();
-    SYNTAX_ERROR = of::<crate::runtime::error::SyntaxError>();
-    TYPE_ERROR = of::<crate::runtime::error::TypeError>();
-    URI_ERROR = of::<crate::runtime::error::URIError>();
-    AGGREGATE_ERROR = of::<crate::runtime::aggregate_error::AggregateError>();
-    SUPPRESSED_ERROR = of::<crate::runtime::suppressed_error::SuppressedError>();
-    REG_EXP_OBJECT = of::<crate::runtime::regexp_object::RegExpObject>();
-    ARRAY_BUFFER = of::<crate::runtime::array_buffer::ArrayBuffer>();
-    UINT8_ARRAY = of::<crate::runtime::typed_array::Uint8Array>();
-    UINT8_CLAMPED_ARRAY = of::<crate::runtime::typed_array::Uint8ClampedArray>();
-    UINT16_ARRAY = of::<crate::runtime::typed_array::Uint16Array>();
-    UINT32_ARRAY = of::<crate::runtime::typed_array::Uint32Array>();
-    BIG_UINT64_ARRAY = of::<crate::runtime::typed_array::BigUint64Array>();
-    INT8_ARRAY = of::<crate::runtime::typed_array::Int8Array>();
-    INT16_ARRAY = of::<crate::runtime::typed_array::Int16Array>();
-    INT32_ARRAY = of::<crate::runtime::typed_array::Int32Array>();
-    BIG_INT64_ARRAY = of::<crate::runtime::typed_array::BigInt64Array>();
-    FLOAT16_ARRAY = of::<crate::runtime::typed_array::Float16Array>();
-    FLOAT32_ARRAY = of::<crate::runtime::typed_array::Float32Array>();
-    FLOAT64_ARRAY = of::<crate::runtime::typed_array::Float64Array>();
-    DATA_VIEW = of::<crate::runtime::data_view::DataView>();
-    PROXY_OBJECT = of::<crate::runtime::proxy_object::ProxyObject>();
-    LOCALE = of::<crate::runtime::intl::locale::Locale>();
-    COLLATOR = of::<crate::runtime::intl::collator::Collator>();
-    COLLATOR_COMPARE_FUNCTION = of::<crate::runtime::intl::collator_compare_function::CollatorCompareFunction>();
-    LIST_FORMAT = of::<crate::runtime::intl::list_format::ListFormat>();
-    DISPLAY_NAMES = of::<crate::runtime::intl::display_names::DisplayNames>();
-    SEGMENTER = of::<crate::runtime::intl::segmenter::Segmenter>();
-    SEGMENTS = of::<crate::runtime::intl::segments::Segments>();
-    NUMBER_FORMAT = of::<crate::runtime::intl::number_format::NumberFormat>();
-    NUMBER_FORMAT_FUNCTION = of::<crate::runtime::intl::number_format_function::NumberFormatFunction>();
-    PLURAL_RULES = of::<crate::runtime::intl::plural_rules::PluralRules>();
-    DURATION_FORMAT = of::<crate::runtime::intl::duration_format::DurationFormat>();
-    DATE_TIME_FORMAT = of::<crate::runtime::intl::date_time_format::DateTimeFormat>();
-    DATE_TIME_FORMAT_FUNCTION = of::<crate::runtime::intl::date_time_format_function::DateTimeFormatFunction>();
-    RELATIVE_TIME_FORMAT = of::<crate::runtime::intl::relative_time_format::RelativeTimeFormat>();
-    DURATION = of::<crate::runtime::temporal::duration::Duration>();
-    INSTANT = of::<crate::runtime::temporal::instant::Instant>();
-    PLAIN_TIME = of::<crate::runtime::temporal::plain_time::PlainTime>();
-    PLAIN_DATE = of::<crate::runtime::temporal::plain_date::PlainDate>();
-    PLAIN_DATE_TIME = of::<crate::runtime::temporal::plain_date_time::PlainDateTime>();
-    PLAIN_MONTH_DAY = of::<crate::runtime::temporal::plain_month_day::PlainMonthDay>();
-    PLAIN_YEAR_MONTH = of::<crate::runtime::temporal::plain_year_month::PlainYearMonth>();
-    ZONED_DATE_TIME = of::<crate::runtime::temporal::zoned_date_time::ZonedDateTime>();
-    BOUND_FUNCTION = kind_with_extra_state::<crate::runtime::bound_function::BoundFunction>();
-    ARGUMENTS_OBJECT = kind_with_extra_state::<crate::runtime::arguments_object::ArgumentsObject>();
-    SEGMENT_ITERATOR = kind_with_extra_state::<crate::runtime::intl::segment_iterator::SegmentIterator>();
-}
-
 /// What becomes of the cells of a class.
 pub enum Decision {
     Kind(&'static Kind),
@@ -479,133 +376,148 @@ pub enum Decision {
     Refused(&'static str),
 }
 
-/// The decision for each class. There is no other arm on purpose: a new class of cells does not compile until
-/// somebody decides what a snapshot does with it.
-pub fn decision_for(class: ClassId) -> Decision {
-    use Decision::{BuiltIn, Embedder, Internal, Kind, Refused, Steps};
-    const TODO: &str = "this kind of cell is not in snapshots yet";
-    match class {
-        ClassId::PrimitiveString
-        | ClassId::RopeString
-        | ClassId::Substring
-        | ClassId::InlineString
-        | ClassId::InlineString16
-        | ClassId::InlineString48
-        | ClassId::InlineString64
-        | ClassId::InlineString128 => Kind(STRING),
-        ClassId::Symbol => Kind(SYMBOL),
-        ClassId::BigInt => Kind(BIG_INT),
-        ClassId::Realm => Kind(REALM),
-        ClassId::GlobalEnvironment => Kind(GLOBAL_ENVIRONMENT),
-        ClassId::Script => Kind(SCRIPT),
-        ClassId::ModuleEnvironment => Kind(MODULE_ENVIRONMENT),
-        ClassId::SourceTextModule => Kind(SOURCE_TEXT_MODULE),
-        ClassId::ModuleNamespaceObject => Kind(MODULE_NAMESPACE),
-        ClassId::DeclarativeEnvironment => Kind(DECLARATIVE_ENVIRONMENT),
-        ClassId::FunctionEnvironment => Kind(FUNCTION_ENVIRONMENT),
-        ClassId::EcmascriptFunctionObject | ClassId::EcmascriptFunctionObjectWithRareData => Kind(FUNCTION),
-        ClassId::Object => Kind(OBJECT),
-        ClassId::Array => Kind(ARRAY),
-        ClassId::Promise => Kind(PROMISE),
-        ClassId::PromiseCapability => Kind(PROMISE_CAPABILITY),
-        ClassId::ResolvingFunctions => Kind(RESOLVING_FUNCTIONS),
-        ClassId::PromiseReaction => Kind(PROMISE_REACTION),
-        ClassId::PromiseResolvingFunction => Kind(PROMISE_RESOLVING_FUNCTION),
-        ClassId::RemainingElements => Kind(REMAINING_ELEMENTS),
-        ClassId::PromiseValueList => Kind(PROMISE_VALUE_LIST),
-        ClassId::PromiseAllResolveElementFunction => Kind(PROMISE_ALL_RESOLVE_ELEMENT_FUNCTION),
-        ClassId::PromiseAllSettledResolveElementFunction => Kind(PROMISE_ALL_SETTLED_RESOLVE_ELEMENT_FUNCTION),
-        ClassId::PromiseAllSettledRejectElementFunction => Kind(PROMISE_ALL_SETTLED_REJECT_ELEMENT_FUNCTION),
-        ClassId::PromiseAnyRejectElementFunction => Kind(PROMISE_ANY_REJECT_ELEMENT_FUNCTION),
-        ClassId::GeneratorObject => Kind(GENERATOR),
-        ClassId::IteratorHelper => Kind(ITERATOR_HELPER),
-        ClassId::AsyncGenerator => Kind(ASYNC_GENERATOR),
-        ClassId::AsyncFunctionDriverWrapper => Kind(ASYNC_FUNCTION),
-        ClassId::IteratorRecord => Kind(ITERATOR_RECORD),
-        ClassId::Iterator => Kind(ITERATOR),
-        ClassId::WindowsIterator => Kind(WINDOWS_ITERATOR),
-        ClassId::FlatMapIterator => Kind(FLAT_MAP_ITERATOR),
-        ClassId::ConcatIterator => Kind(CONCAT_ITERATOR),
-        ClassId::ZipIterator => Kind(ZIP_ITERATOR),
-        ClassId::ArrayIterator => Kind(ARRAY_ITERATOR),
-        ClassId::StringIterator => Kind(STRING_ITERATOR),
-        ClassId::RegExpStringIterator => Kind(REG_EXP_STRING_ITERATOR),
-        ClassId::AsyncFromSyncIterator => Kind(ASYNC_FROM_SYNC_ITERATOR),
-        ClassId::RawJSONObject => Kind(RAW_JSON_OBJECT),
-        ClassId::DisposableStack => Kind(DISPOSABLE_STACK),
-        ClassId::AsyncDisposableStack => Kind(ASYNC_DISPOSABLE_STACK),
-        ClassId::DisposableResourceStack => Kind(DISPOSABLE_RESOURCE_STACK),
-        ClassId::ObjectPropertyIteratorCacheData => Kind(PROPERTY_ENUMERATION),
-        ClassId::SetIterator => Kind(SET_ITERATOR),
-        ClassId::MapIterator => Kind(MAP_ITERATOR),
-        ClassId::PrivateEnvironment => Kind(PRIVATE_ENVIRONMENT),
-        ClassId::ObjectEnvironment => Kind(OBJECT_ENVIRONMENT),
-        ClassId::JobCallback => Kind(JOB_CALLBACK),
-        ClassId::Date => Kind(DATE),
-        ClassId::NumberObject => Kind(NUMBER_OBJECT),
-        ClassId::BooleanObject => Kind(BOOLEAN_OBJECT),
-        ClassId::StringObject => Kind(STRING_OBJECT),
-        ClassId::SymbolObject => Kind(SYMBOL_OBJECT),
-        ClassId::BigIntObject => Kind(BIG_INT_OBJECT),
-        ClassId::Map => Kind(MAP),
-        ClassId::Set => Kind(SET),
-        ClassId::WeakMap => Kind(WEAK_MAP),
-        ClassId::WeakSet => Kind(WEAK_SET),
-        ClassId::WeakRef => Kind(WEAK_REF),
-        ClassId::FinalizationRegistry => Kind(FINALIZATION_REGISTRY),
-
-        ClassId::Error => Kind(ERROR),
-        ClassId::EvalError => Kind(EVAL_ERROR),
-        ClassId::InternalError => Kind(INTERNAL_ERROR),
-        ClassId::RangeError => Kind(RANGE_ERROR),
-        ClassId::ReferenceError => Kind(REFERENCE_ERROR),
-        ClassId::SyntaxError => Kind(SYNTAX_ERROR),
-        ClassId::TypeError => Kind(TYPE_ERROR),
-        ClassId::URIError => Kind(URI_ERROR),
-        ClassId::AggregateError => Kind(AGGREGATE_ERROR),
-        ClassId::SuppressedError => Kind(SUPPRESSED_ERROR),
-        ClassId::RegExpObject => Kind(REG_EXP_OBJECT),
-        ClassId::ArrayBuffer => Kind(ARRAY_BUFFER),
-        ClassId::Uint8Array => Kind(UINT8_ARRAY),
-        ClassId::Uint8ClampedArray => Kind(UINT8_CLAMPED_ARRAY),
-        ClassId::Uint16Array => Kind(UINT16_ARRAY),
-        ClassId::Uint32Array => Kind(UINT32_ARRAY),
-        ClassId::BigUint64Array => Kind(BIG_UINT64_ARRAY),
-        ClassId::Int8Array => Kind(INT8_ARRAY),
-        ClassId::Int16Array => Kind(INT16_ARRAY),
-        ClassId::Int32Array => Kind(INT32_ARRAY),
-        ClassId::BigInt64Array => Kind(BIG_INT64_ARRAY),
-        ClassId::Float16Array => Kind(FLOAT16_ARRAY),
-        ClassId::Float32Array => Kind(FLOAT32_ARRAY),
-        ClassId::Float64Array => Kind(FLOAT64_ARRAY),
-        ClassId::DataView => Kind(DATA_VIEW),
-        ClassId::ProxyObject => Kind(PROXY_OBJECT),
-        ClassId::Locale => Kind(LOCALE),
-        ClassId::Collator => Kind(COLLATOR),
-        ClassId::CollatorCompareFunction => Kind(COLLATOR_COMPARE_FUNCTION),
-        ClassId::ListFormat => Kind(LIST_FORMAT),
-        ClassId::DisplayNames => Kind(DISPLAY_NAMES),
-        ClassId::Segmenter => Kind(SEGMENTER),
-        ClassId::Segments => Kind(SEGMENTS),
-        ClassId::NumberFormat => Kind(NUMBER_FORMAT),
-        ClassId::NumberFormatFunction => Kind(NUMBER_FORMAT_FUNCTION),
-        ClassId::PluralRules => Kind(PLURAL_RULES),
-        ClassId::DurationFormat => Kind(DURATION_FORMAT),
-        ClassId::DateTimeFormat => Kind(DATE_TIME_FORMAT),
-        ClassId::DateTimeFormatFunction => Kind(DATE_TIME_FORMAT_FUNCTION),
-        ClassId::RelativeTimeFormat => Kind(RELATIVE_TIME_FORMAT),
-        ClassId::Duration => Kind(DURATION),
-        ClassId::Instant => Kind(INSTANT),
-        ClassId::PlainTime => Kind(PLAIN_TIME),
-        ClassId::PlainDate => Kind(PLAIN_DATE),
-        ClassId::PlainDateTime => Kind(PLAIN_DATE_TIME),
-        ClassId::PlainMonthDay => Kind(PLAIN_MONTH_DAY),
-        ClassId::PlainYearMonth => Kind(PLAIN_YEAR_MONTH),
-        ClassId::ZonedDateTime => Kind(ZONED_DATE_TIME),
-        ClassId::BoundFunction => Kind(BOUND_FUNCTION),
+define_kinds! {
+    kinds {
+        STRING: PrimitiveString | RopeString | Substring | InlineString | InlineString16 | InlineString48 | InlineString64
+            | InlineString128 = super::primitives::STRING;
+        SYMBOL: Symbol = super::primitives::SYMBOL;
+        BIG_INT: BigInt = super::primitives::BIGINT;
+        REALM: Realm = super::primitives::REALM;
+        BUILTIN = super::builtins::BUILTIN;
+        GLOBAL_ENVIRONMENT: GlobalEnvironment = super::primitives::GLOBAL_ENVIRONMENT;
+        SCRIPT: Script = super::code::SCRIPT;
+        DECLARATIVE_ENVIRONMENT: DeclarativeEnvironment = super::code::DECLARATIVE_ENVIRONMENT;
+        FUNCTION_ENVIRONMENT: FunctionEnvironment = super::code::FUNCTION_ENVIRONMENT;
+        FUNCTION: EcmascriptFunctionObject | EcmascriptFunctionObjectWithRareData = super::code::FUNCTION;
+        OBJECT: Object = super::object::OBJECT;
+        ARRAY: Array = super::object::ARRAY;
+        PRIVATE_ENVIRONMENT: PrivateEnvironment = super::code::PRIVATE_ENVIRONMENT;
+        MODULE_ENVIRONMENT: ModuleEnvironment = super::code::MODULE_ENVIRONMENT;
+        SOURCE_TEXT_MODULE: SourceTextModule = super::code::SOURCE_TEXT_MODULE;
+        MODULE_NAMESPACE: ModuleNamespaceObject =
+            of::<crate::runtime::module_namespace_object::ModuleNamespaceObject>();
+        OBJECT_ENVIRONMENT: ObjectEnvironment = super::code::OBJECT_ENVIRONMENT;
+        JOB_CALLBACK: JobCallback = of::<crate::runtime::job_callback::JobCallback>();
+        DATE: Date = of::<crate::runtime::date::Date>();
+        NUMBER_OBJECT: NumberObject = of::<crate::runtime::number_object::NumberObject>();
+        BOOLEAN_OBJECT: BooleanObject = of::<crate::runtime::boolean_object::BooleanObject>();
+        STRING_OBJECT: StringObject = of::<crate::runtime::string_object::StringObject>();
+        SYMBOL_OBJECT: SymbolObject = of::<crate::runtime::symbol_object::SymbolObject>();
+        BIG_INT_OBJECT: BigIntObject = of::<crate::runtime::big_int_object::BigIntObject>();
+        MAP: Map = of::<crate::runtime::map::Map>();
+        SET: Set = of::<crate::runtime::set::Set>();
+        WEAK_MAP: WeakMap = of::<crate::runtime::weak_map::WeakMap>();
+        WEAK_SET: WeakSet = of::<crate::runtime::weak_set::WeakSet>();
+        WEAK_REF: WeakRef = of::<crate::runtime::weak_ref::WeakRef>();
+        FINALIZATION_REGISTRY: FinalizationRegistry =
+            of::<crate::runtime::finalization_registry::FinalizationRegistry>();
+        SET_ITERATOR: SetIterator = of::<crate::runtime::set_iterator::SetIterator>();
+        PROMISE: Promise = of::<crate::runtime::promise::Promise>();
+        PROMISE_CAPABILITY: PromiseCapability = of::<crate::runtime::promise_capability::PromiseCapability>();
+        RESOLVING_FUNCTIONS: ResolvingFunctions = of::<crate::runtime::promise_capability::ResolvingFunctions>();
+        PROMISE_REACTION: PromiseReaction = of::<crate::runtime::promise_reaction::PromiseReaction>();
+        PROMISE_RESOLVING_FUNCTION: PromiseResolvingFunction =
+            of::<crate::runtime::promise_resolving_function::PromiseResolvingFunction>();
+        REMAINING_ELEMENTS: RemainingElements =
+            of::<crate::runtime::promise_resolving_element_functions::RemainingElements>();
+        PROMISE_VALUE_LIST: PromiseValueList =
+            of::<crate::runtime::promise_resolving_element_functions::PromiseValueList>();
+        PROMISE_ALL_RESOLVE_ELEMENT_FUNCTION: PromiseAllResolveElementFunction =
+            of::<crate::runtime::promise_resolving_element_functions::PromiseAllResolveElementFunction>();
+        PROMISE_ALL_SETTLED_RESOLVE_ELEMENT_FUNCTION: PromiseAllSettledResolveElementFunction =
+            of::<crate::runtime::promise_resolving_element_functions::PromiseAllSettledResolveElementFunction>();
+        PROMISE_ALL_SETTLED_REJECT_ELEMENT_FUNCTION: PromiseAllSettledRejectElementFunction =
+            of::<crate::runtime::promise_resolving_element_functions::PromiseAllSettledRejectElementFunction>();
+        PROMISE_ANY_REJECT_ELEMENT_FUNCTION: PromiseAnyRejectElementFunction =
+            of::<crate::runtime::promise_resolving_element_functions::PromiseAnyRejectElementFunction>();
+        GENERATOR: GeneratorObject =
+            super::frames::kind_with_paused_function::<crate::runtime::generator_object::GeneratorObject>();
+        ITERATOR_HELPER: IteratorHelper =
+            super::frames::kind_with_paused_function::<crate::runtime::iterator_helper::IteratorHelper>();
+        ASYNC_GENERATOR: AsyncGenerator =
+            super::frames::kind_with_paused_function::<crate::runtime::async_generator::AsyncGenerator>();
+        ASYNC_FUNCTION: AsyncFunctionDriverWrapper =
+            super::frames::kind_with_paused_function::<crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper>();
+        ITERATOR_RECORD: IteratorRecord = of::<crate::runtime::iterator::IteratorRecord>();
+        ITERATOR: Iterator = of::<crate::runtime::iterator::Iterator>();
+        WINDOWS_ITERATOR: WindowsIterator = of::<crate::runtime::iterator_prototype::WindowsIterator>();
+        FLAT_MAP_ITERATOR: FlatMapIterator = of::<crate::runtime::iterator_prototype::FlatMapIterator>();
+        CONCAT_ITERATOR: ConcatIterator = of::<crate::runtime::iterator_constructor::ConcatIterator>();
+        ZIP_ITERATOR: ZipIterator = of::<crate::runtime::iterator_constructor::ZipIterator>();
+        ARRAY_ITERATOR: ArrayIterator = of::<crate::runtime::array_iterator::ArrayIterator>();
+        STRING_ITERATOR: StringIterator = of::<crate::runtime::string_iterator::StringIterator>();
+        REG_EXP_STRING_ITERATOR: RegExpStringIterator =
+            of::<crate::runtime::regexp_string_iterator::RegExpStringIterator>();
+        ASYNC_FROM_SYNC_ITERATOR: AsyncFromSyncIterator =
+            of::<crate::runtime::async_from_sync_iterator::AsyncFromSyncIterator>();
+        RAW_JSON_OBJECT: RawJSONObject = of::<crate::runtime::raw_json_object::RawJSONObject>();
+        DISPOSABLE_STACK: DisposableStack = of::<crate::runtime::disposable_stack::DisposableStack>();
+        ASYNC_DISPOSABLE_STACK: AsyncDisposableStack =
+            of::<crate::runtime::async_disposable_stack::AsyncDisposableStack>();
+        DISPOSABLE_RESOURCE_STACK: DisposableResourceStack =
+            of::<crate::runtime::disposable_resource_stack::DisposableResourceStack>();
+        PROPERTY_ENUMERATION: ObjectPropertyIteratorCacheData = super::frames::PROPERTY_ENUMERATION;
+        MAP_ITERATOR: MapIterator = of::<crate::runtime::map_iterator::MapIterator>();
+        ERROR: Error = of::<crate::runtime::error::Error>();
+        EVAL_ERROR: EvalError = of::<crate::runtime::error::EvalError>();
+        INTERNAL_ERROR: InternalError = of::<crate::runtime::error::InternalError>();
+        RANGE_ERROR: RangeError = of::<crate::runtime::error::RangeError>();
+        REFERENCE_ERROR: ReferenceError = of::<crate::runtime::error::ReferenceError>();
+        SYNTAX_ERROR: SyntaxError = of::<crate::runtime::error::SyntaxError>();
+        TYPE_ERROR: TypeError = of::<crate::runtime::error::TypeError>();
+        URI_ERROR: URIError = of::<crate::runtime::error::URIError>();
+        AGGREGATE_ERROR: AggregateError = of::<crate::runtime::aggregate_error::AggregateError>();
+        SUPPRESSED_ERROR: SuppressedError = of::<crate::runtime::suppressed_error::SuppressedError>();
+        REG_EXP_OBJECT: RegExpObject = of::<crate::runtime::regexp_object::RegExpObject>();
+        ARRAY_BUFFER: ArrayBuffer = of::<crate::runtime::array_buffer::ArrayBuffer>();
+        UINT8_ARRAY: Uint8Array = of::<crate::runtime::typed_array::Uint8Array>();
+        UINT8_CLAMPED_ARRAY: Uint8ClampedArray = of::<crate::runtime::typed_array::Uint8ClampedArray>();
+        UINT16_ARRAY: Uint16Array = of::<crate::runtime::typed_array::Uint16Array>();
+        UINT32_ARRAY: Uint32Array = of::<crate::runtime::typed_array::Uint32Array>();
+        BIG_UINT64_ARRAY: BigUint64Array = of::<crate::runtime::typed_array::BigUint64Array>();
+        INT8_ARRAY: Int8Array = of::<crate::runtime::typed_array::Int8Array>();
+        INT16_ARRAY: Int16Array = of::<crate::runtime::typed_array::Int16Array>();
+        INT32_ARRAY: Int32Array = of::<crate::runtime::typed_array::Int32Array>();
+        BIG_INT64_ARRAY: BigInt64Array = of::<crate::runtime::typed_array::BigInt64Array>();
+        FLOAT16_ARRAY: Float16Array = of::<crate::runtime::typed_array::Float16Array>();
+        FLOAT32_ARRAY: Float32Array = of::<crate::runtime::typed_array::Float32Array>();
+        FLOAT64_ARRAY: Float64Array = of::<crate::runtime::typed_array::Float64Array>();
+        DATA_VIEW: DataView = of::<crate::runtime::data_view::DataView>();
+        PROXY_OBJECT: ProxyObject = of::<crate::runtime::proxy_object::ProxyObject>();
+        LOCALE: Locale = of::<crate::runtime::intl::locale::Locale>();
+        COLLATOR: Collator = of::<crate::runtime::intl::collator::Collator>();
+        COLLATOR_COMPARE_FUNCTION: CollatorCompareFunction =
+            of::<crate::runtime::intl::collator_compare_function::CollatorCompareFunction>();
+        LIST_FORMAT: ListFormat = of::<crate::runtime::intl::list_format::ListFormat>();
+        DISPLAY_NAMES: DisplayNames = of::<crate::runtime::intl::display_names::DisplayNames>();
+        SEGMENTER: Segmenter = of::<crate::runtime::intl::segmenter::Segmenter>();
+        SEGMENTS: Segments = of::<crate::runtime::intl::segments::Segments>();
+        NUMBER_FORMAT: NumberFormat = of::<crate::runtime::intl::number_format::NumberFormat>();
+        NUMBER_FORMAT_FUNCTION: NumberFormatFunction =
+            of::<crate::runtime::intl::number_format_function::NumberFormatFunction>();
+        PLURAL_RULES: PluralRules = of::<crate::runtime::intl::plural_rules::PluralRules>();
+        DURATION_FORMAT: DurationFormat = of::<crate::runtime::intl::duration_format::DurationFormat>();
+        DATE_TIME_FORMAT: DateTimeFormat = of::<crate::runtime::intl::date_time_format::DateTimeFormat>();
+        DATE_TIME_FORMAT_FUNCTION: DateTimeFormatFunction =
+            of::<crate::runtime::intl::date_time_format_function::DateTimeFormatFunction>();
+        RELATIVE_TIME_FORMAT: RelativeTimeFormat =
+            of::<crate::runtime::intl::relative_time_format::RelativeTimeFormat>();
+        DURATION: Duration = of::<crate::runtime::temporal::duration::Duration>();
+        INSTANT: Instant = of::<crate::runtime::temporal::instant::Instant>();
+        PLAIN_TIME: PlainTime = of::<crate::runtime::temporal::plain_time::PlainTime>();
+        PLAIN_DATE: PlainDate = of::<crate::runtime::temporal::plain_date::PlainDate>();
+        PLAIN_DATE_TIME: PlainDateTime = of::<crate::runtime::temporal::plain_date_time::PlainDateTime>();
+        PLAIN_MONTH_DAY: PlainMonthDay = of::<crate::runtime::temporal::plain_month_day::PlainMonthDay>();
+        PLAIN_YEAR_MONTH: PlainYearMonth = of::<crate::runtime::temporal::plain_year_month::PlainYearMonth>();
+        ZONED_DATE_TIME: ZonedDateTime = of::<crate::runtime::temporal::zoned_date_time::ZonedDateTime>();
+        BOUND_FUNCTION: BoundFunction = kind_with_extra_state::<crate::runtime::bound_function::BoundFunction>();
+        ARGUMENTS_OBJECT: ArgumentsObject =
+            kind_with_extra_state::<crate::runtime::arguments_object::ArgumentsObject>();
+        SEGMENT_ITERATOR: SegmentIterator =
+            kind_with_extra_state::<crate::runtime::intl::segment_iterator::SegmentIterator>();
+    }
+    other_classes {
         ClassId::CapturingNativeFunction => Steps,
-        ClassId::ArgumentsObject => Kind(ARGUMENTS_OBJECT),
-        ClassId::SegmentIterator => Kind(SEGMENT_ITERATOR),
 
         // Parts of other cells, and what the engine makes again.
         ClassId::Executable
@@ -816,6 +728,8 @@ pub fn decision_for(class: ClassId) -> Decision {
 
         ClassId::DirectGetterFunction => BuiltIn,
 
-        ClassId::Console | ClassId::ConsoleClient | ClassId::SyntheticModule => Refused(TODO),
+        ClassId::Console | ClassId::ConsoleClient | ClassId::SyntheticModule => {
+            Refused("this kind of cell is not in snapshots yet")
+        }
     }
 }
