@@ -1069,7 +1069,24 @@ impl Navigation {
         self.navigation_api_method_tracker_derived_result(vm, api_method_tracker)
     }
 
+    /// Whether script opened the initial about:blank with document.open(), so that it has no entries.
+    pub(crate) fn was_initial_about_blank_opened(&self) -> bool {
+        self.was_initial_about_blank_opened.get()
+    }
+
+    pub(crate) fn set_was_initial_about_blank_opened(&self) {
+        self.was_initial_about_blank_opened.set(true);
+    }
+
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#ongoing-navigate-event
+    /// Whether the object has state of a navigation, which a page snapshot does not have.
+    pub(crate) fn has_navigation_to_finish(&self) -> bool {
+        self.ongoing_navigate_event.get().is_some()
+            || self.transition.get().is_some()
+            || self.ongoing_api_method_tracker.get().is_some()
+            || !self.upcoming_traverse_api_method_trackers.borrow().is_empty()
+    }
+
     pub(crate) fn has_ongoing_navigate_event(&self) -> bool {
         self.ongoing_navigate_event.get().is_some()
     }
@@ -2203,10 +2220,7 @@ pub extern "C" fn web_rust_navigation_set_focus_changed_during_ongoing_navigatio
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_set_was_initial_about_blank_opened(navigation: &InterfaceCell) {
-    navigation
-        .object::<Navigation>()
-        .was_initial_about_blank_opened
-        .set(true);
+    navigation.object::<Navigation>().set_was_initial_about_blank_opened();
 }
 
 #[unsafe(no_mangle)]

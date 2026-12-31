@@ -1790,9 +1790,35 @@ pub(crate) fn perform_url_and_history_update_steps(
     );
 }
 
+/// Gives the active session history entry of a loaded document the state that the entry of the page had. For the
+/// navigation API it stays the entry that it is, with its id and its state, unlike one that script replaces.
+pub(crate) fn restore_the_state_of_the_active_history_entry(document: &CppDocument, serialized_data: Vec<u8>) {
+    let Some(navigable) = document.navigable() else {
+        return;
+    };
+    let entry = navigable
+        .active_session_history_entry()
+        .expect("the navigable has an active session history entry");
+    entry.set_classic_history_api_state(serialized_data);
+    navigable.finalize_a_same_document_navigation(
+        &entry,
+        Some(&entry),
+        HistoryHandlingBehavior::Replace,
+        UserNavigationInvolvement::None,
+        &entry,
+        SameDocumentNavigationKind::UrlAndHistoryUpdate,
+    );
+}
+
 /// Gives the document of a frame that was loaded from a snapshot the session history entry that its navigation to
-/// `url` would have given it. The entry replaces the one of the initial about:blank that the frame was made with.
-pub(crate) fn replace_the_history_entry_of_a_loaded_frame(vm: &Vm, document: &CppDocument, url: &Url) {
+/// `url` would have given it. The entry replaces the one of the initial about:blank that the frame was made with. If
+/// script had opened that document with document.open(), its navigation API still has no entries.
+pub(crate) fn replace_the_history_entry_of_a_loaded_frame(
+    vm: &Vm,
+    document: &CppDocument,
+    url: &Url,
+    was_initial_about_blank_opened: bool,
+) {
     let Some(navigable) = document.navigable() else {
         return;
     };
@@ -1809,10 +1835,12 @@ pub(crate) fn replace_the_history_entry_of_a_loaded_frame(vm: &Vm, document: &Cp
         .as_local_navigable_ref()
         .set_active_session_history_entry(entry.clone());
     let window = document.window().expect("the document has a Window");
-    window
-        .state()
-        .navigation(vm)
-        .initialize_the_navigation_api_entries_for_a_new_document(vm, &[Rc::as_ptr(&entry)], &entry);
+    let navigation = window.state().navigation(vm);
+    if was_initial_about_blank_opened {
+        navigation.set_was_initial_about_blank_opened();
+    } else {
+        navigation.initialize_the_navigation_api_entries_for_a_new_document(vm, &[Rc::as_ptr(&entry)], &entry);
+    }
     navigable.finalize_a_same_document_navigation(
         &entry,
         Some(&entry_to_replace),

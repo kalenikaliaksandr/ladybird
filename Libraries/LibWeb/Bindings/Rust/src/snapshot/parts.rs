@@ -745,6 +745,8 @@ struct DocumentState {
     #[snapshot("URL")]
     #[gc(untraced)]
     url: SavedUrl,
+    #[snapshot("script opened the initial about:blank")]
+    was_initial_about_blank_opened: bool,
     #[snapshot("flags")]
     #[gc(untraced)]
     flags: SavedDocumentFlags,
@@ -874,8 +876,16 @@ impl NodePart for DocumentState {
         }
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
         // NB: Where the browser loads the page again, it has a new opaque origin, for which its window loses the name.
-        if is_document_of_page(writer, node) && has_name_and_opaque_origin(&as_document(node)) {
+        let is_of_page = is_document_of_page(writer, node);
+        if is_of_page && has_name_and_opaque_origin(&as_document(node)) {
             writer.refuse("a window with a name, whose origin is opaque");
+        }
+        let was_initial_about_blank_opened = as_document(node).window().is_some_and(|window| {
+            let navigation = window.state().navigation(writer.vm());
+            navigation.was_initial_about_blank_opened()
+        });
+        if is_of_page && was_initial_about_blank_opened {
+            writer.refuse("a page that script wrote into the initial about:blank of its tab");
         }
         let mut load_timing = dom_bindings::document_load_timing_info(on_main_thread(writer.vm()), node.cell());
         Some(Self {
@@ -887,6 +897,7 @@ impl NodePart for DocumentState {
             time_origin: load_timing.navigation_start_time - estimated_monotonic_time_of_the_unix_epoch(),
             load_timing: load_moments(&mut load_timing).map(|moment| *moment).to_vec(),
             url: SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone()),
+            was_initial_about_blank_opened,
             flags: saved.flags,
         })
     }
@@ -913,7 +924,7 @@ impl NodePart for DocumentState {
             dom_snapshot::restore_document_url(cx, node.cell(), url.clone());
             let document = as_document(node);
             once_loaded(loader, move |vm, _| {
-                replace_the_history_entry_of_a_loaded_frame(vm, &document, &url);
+                replace_the_history_entry_of_a_loaded_frame(vm, &document, &url, self.was_initial_about_blank_opened);
             });
         }
         dom_snapshot::restore_document_flags(cx, node.cell(), self.flags);

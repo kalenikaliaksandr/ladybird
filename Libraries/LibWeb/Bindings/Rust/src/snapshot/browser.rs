@@ -6,8 +6,9 @@
 
 //! What the engine and the browser keep for themselves, and what every window makes for itself again.
 
-use super::groups::{Group, NOTHING};
+use super::groups::{Group, NOTHING, object};
 use super::window;
+use crate::html::navigation::Navigation;
 
 pub(super) const GROUP: Group = Group {
     kinds: &[crate::html::microtask_queue::JOB_CALLBACK_HOST_DEFINED],
@@ -98,6 +99,11 @@ pub(super) const GROUP: Group = Group {
         "WrapperWorld",
     ],
     what_would_be_lost: &[
+        ("Navigation", |cell| {
+            object::<Navigation>(cell)
+                .has_navigation_to_finish()
+                .then(|| "a navigation whose handlers are under way".to_string())
+        }),
         (
             "ModuleScript",
             crate::html::module_map::what_would_be_lost_with_module_script,

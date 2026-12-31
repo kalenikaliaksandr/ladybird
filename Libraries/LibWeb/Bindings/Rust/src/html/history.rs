@@ -28,7 +28,10 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, on_main_thread};
 use crate::dom::document::CppDocument;
-use crate::html::navigable::{SameDocumentNavigationKind, perform_url_and_history_update_steps};
+use crate::dom::event::AnyEvent;
+use crate::html::navigable::{
+    SameDocumentNavigationKind, perform_url_and_history_update_steps, restore_the_state_of_the_active_history_entry,
+};
 use crate::html::navigation::{
     NavigationHistoryBehavior, UserNavigationInvolvement, can_have_its_url_rewritten, navigation_of_window,
     structured_serialize_session_history_state,
@@ -495,11 +498,14 @@ impl History {
         self.state.get().raw_for_snapshot()
     }
 
-    /// Gives the session history entry and the object the state that the page had.
+    /// Gives the session history entry and the object the state that the page had, without a navigate event.
     // FIXME: Hub has the entries, and keeps their state.
     pub(crate) fn restore_state(&self, cx: &BrandedCallContext<'_>, state: Value) -> bool {
-        let result = self.shared_history_push_replace_state(cx, state, None, HistoryHandlingBehavior::Replace);
+        let Ok(serialized_data) = structured_serialize_session_history_state(cx, state) else {
+            return false;
+        };
+        restore_the_state_of_the_active_history_entry(&self.document, serialized_data);
         self.state.set(StoredValue::from_snapshot(state));
-        result.is_ok()
+        true
     }
 }
