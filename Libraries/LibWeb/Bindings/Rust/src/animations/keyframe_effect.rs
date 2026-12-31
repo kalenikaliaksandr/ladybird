@@ -1816,8 +1816,12 @@ impl SavedInterface for KeyframeEffect {
         Ok(effect)
     }
 
-    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
         this.effect.record().set_object_cell(NonNull::new(cell_into_abi(this)));
+        after_insertion(loader, Stage::Elements, move |_| {
+            this.effect.record().note_what_keyframes_read_of_target();
+            Ok(())
+        });
         Ok(())
     }
 }

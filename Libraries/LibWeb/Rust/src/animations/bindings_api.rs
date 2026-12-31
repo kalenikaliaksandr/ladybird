@@ -509,10 +509,15 @@ impl EffectRecordRef {
             return;
         }
         self.0.borrow_mut().set_keyframes(Some(keyframe_set.0));
+        self.note_what_keyframes_read_of_target();
+        self.invalidate();
+    }
+
+    /// Notes what the keyframes read of the target, for an effect whose target was given before it was in its document.
+    pub fn note_what_keyframes_read_of_target(&self) {
         if let Some(target) = self.target_element() {
             note_attr_names_read_by_keyframes(&self.0, target);
         }
-        self.invalidate();
     }
 
     /// Notes the cell of the object script sees of the effect, or that it has none, which the host's code reaches it
