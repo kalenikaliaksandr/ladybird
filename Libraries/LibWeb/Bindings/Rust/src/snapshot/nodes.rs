@@ -9,7 +9,7 @@
 
 use core::ptr::NonNull;
 
-use ak::Utf16String;
+use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::snapshot::{self, EmbedderDecision};
 use libjs_rust::api::{CellHeader, Gc};
 use libweb_rust::animation_snapshot;
@@ -22,6 +22,7 @@ use libweb_rust::dom::page_snapshot::{
 use libweb_rust::dom::slots::ShadowRootFlags;
 
 use super::fields::{SavedName, SavedNodeRef, SavedUrl};
+use super::parts::fly_to_utf8;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, NODE as NODE_KIND, Refusal, Snapshot, SnapshotField, Wire, Writer,
     document_for, document_of_page, frame_with_realm, navigations, page_loader, page_writer, parts, realm_of_document,
@@ -58,13 +59,19 @@ enum FrameHead {
 #[derive(Snapshot)]
 enum NodeToMake {
     #[snapshot("document of the window")]
-    Document,
+    Document {
+        mode: Utf16FlyString,
+    },
     /// The document that has the contents of the templates of the page.
     #[snapshot("document of template contents")]
-    DocumentOfTemplateContents,
+    DocumentOfTemplateContents {
+        mode: Utf16FlyString,
+    },
     /// An HTML document that nothing shows.
     #[snapshot("document without a window")]
-    DocumentWithoutWindow,
+    DocumentWithoutWindow {
+        mode: Utf16FlyString,
+    },
     #[snapshot("element")]
     Element {
         namespace: Option<SavedName>,
@@ -235,7 +242,7 @@ pub(super) fn meet_tree_of(writer: &mut Writer<'_>, node: NodeRef) -> EmbedderDe
     match dom_snapshot::describe_root(on_main_thread(writer.vm()), root.cell()) {
         SavedNode::Document => {
             let kind = kind_of_document(writer, root);
-            if matches!(kind, Some(NodeToMake::DocumentWithoutWindow))
+            if matches!(kind, Some(NodeToMake::DocumentWithoutWindow { .. }))
                 && !dom_snapshot::is_html_document_without_window(on_main_thread(writer.vm()), root.cell())
             {
                 return EmbedderDecision::Refused("another document: one of XML or with a window".to_string());
@@ -270,10 +277,18 @@ fn kind_of_document(writer: &mut Writer<'_>, document: NodeRef) -> Option<NodeTo
         return None;
     }
     let of_templates = dom_snapshot::document_of_template_contents(on_main_thread(writer.vm()), page.cell());
+    let mode = mode_of_document(writer, document);
     Some(match core::ptr::eq(document.cell(), of_templates.cell()) {
-        true => NodeToMake::DocumentOfTemplateContents,
-        false => NodeToMake::DocumentWithoutWindow,
+        true => NodeToMake::DocumentOfTemplateContents { mode },
+        false => NodeToMake::DocumentWithoutWindow { mode },
     })
+}
+
+fn mode_of_document(writer: &Writer<'_>, document: NodeRef) -> Utf16FlyString {
+    Utf16FlyString::from_utf8(dom_snapshot::mode_of_document(
+        on_main_thread(writer.vm()),
+        document.cell(),
+    ))
 }
 
 impl NodeHead {
@@ -349,7 +364,9 @@ impl FrameHead {
 impl NodeToMake {
     fn of(writer: &mut Writer<'_>, node: NodeRef, saved: SavedNode) -> Option<Self> {
         Some(match saved {
-            SavedNode::Document => kind_of_document(writer, node).unwrap_or(Self::Document),
+            SavedNode::Document => kind_of_document(writer, node).unwrap_or_else(|| Self::Document {
+                mode: mode_of_document(writer, node),
+            }),
             SavedNode::Element {
                 namespace,
                 prefix,
@@ -491,13 +508,24 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
     }
     // NB: The nodes of the tree are put into such a node once all of them have their state.
     let collects_children = !is_element && has_children;
+    // NB: What is made next is parsed as the mode of its document says.
+    let with_mode = |document: NodeRef, mode: &Utf16FlyString| {
+        let mode = fly_to_utf8(mode);
+        dom_snapshot::set_mode_of_document(cx, document.cell(), &mode)
+            .then_some(document)
+            .ok_or_else(|| Refusal::unknown_choice("mode of a document", &mode))
+    };
     let node = match head.node {
-        NodeToMake::DocumentOfTemplateContents => dom_snapshot::document_of_template_contents(cx, document.cell()),
-        NodeToMake::DocumentWithoutWindow => {
-            let other = new_html_document_without_window(&document);
-            as_node(cell_of(other.cell())).expect("a document is a node")
+        NodeToMake::DocumentOfTemplateContents { mode } => {
+            with_mode(dom_snapshot::document_of_template_contents(cx, document.cell()), &mode)?
         }
-        NodeToMake::Document => as_node(cell_of(document.cell())).expect("a document is a node"),
+        NodeToMake::DocumentWithoutWindow { mode } => {
+            let other = new_html_document_without_window(&document);
+            with_mode(as_node(cell_of(other.cell())).expect("a document is a node"), &mode)?
+        }
+        NodeToMake::Document { mode } => {
+            with_mode(as_node(cell_of(document.cell())).expect("a document is a node"), &mode)?
+        }
         NodeToMake::TemplateContents {
             template: SavedNodeRef(template),
         } => {

@@ -872,7 +872,7 @@ libsnapshot_rust::state_bits! {
             made_again "all style is computed anew, and no transition starts from the style before";
         /// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case.
         /// https://dom.spec.whatwg.org/#concept-document-quirks
-        pub DOCUMENT_STYLE_IN_QUIRKS_MODE = 1, in_part "DocumentState: mode";
+        pub DOCUMENT_STYLE_IN_QUIRKS_MODE = 1, in_part "NodeToMake: mode";
         /// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
         /// layer only where it has members, such as as an element is removed.
         /// https://drafts.csswg.org/css-position-4/#document-top-layer

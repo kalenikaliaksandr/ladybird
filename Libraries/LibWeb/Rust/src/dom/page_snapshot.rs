@@ -1197,15 +1197,15 @@ pub fn disable_selectedcontent(node: NodeRef) -> bool {
 }
 
 unsafe extern "C" {
-    fn web_page_snapshot_document_state(
+    fn web_page_snapshot_mode_of_document(document: super::node_ref::RawNodeRef) -> u8;
+    fn web_page_snapshot_set_mode_of_document(document: super::node_ref::RawNodeRef, quirks_mode: u8);
+    fn web_page_snapshot_viewport_scroll_offset(
         document: super::node_ref::RawNodeRef,
-        quirks_mode: &mut u8,
         scroll_x: &mut i32,
         scroll_y: &mut i32,
     );
-    fn web_page_snapshot_restore_document_state(
+    fn web_page_snapshot_restore_viewport_scroll_offset(
         document: super::node_ref::RawNodeRef,
-        quirks_mode: u8,
         scroll_x: i32,
         scroll_y: i32,
     );
@@ -1214,8 +1214,6 @@ unsafe extern "C" {
 /// The state of a document that is not in its nodes.
 /// https://dom.spec.whatwg.org/#document
 pub struct SavedDocument {
-    /// "no-quirks", "limited-quirks" or "quirks".
-    pub mode: &'static str,
     pub encoding: Utf16String,
     pub referrer: Utf16String,
     /// The raw value of the scroll position of the viewport.
@@ -1224,18 +1222,32 @@ pub struct SavedDocument {
     pub flags: SavedDocumentFlags,
 }
 
-pub const DOCUMENT_MODES: [&str; 3] = ["no-quirks", "limited-quirks", "quirks"];
+const DOCUMENT_MODES: [&str; 3] = ["no-quirks", "limited-quirks", "quirks"];
+
+/// "no-quirks", "limited-quirks" or "quirks".
+pub fn mode_of_document(cx: impl OnMainThread, document: &NodeCell) -> &'static str {
+    // SAFETY: The document is live.
+    DOCUMENT_MODES[usize::from(unsafe { web_page_snapshot_mode_of_document(node(cx, document)) })]
+}
+
+/// Gives the document of a loaded page its mode, which the nodes and style sheets that are made next depend on. Answers
+/// whether there is such a mode.
+pub fn set_mode_of_document(cx: impl OnMainThread, document: &NodeCell, mode: &str) -> bool {
+    let Some(mode) = DOCUMENT_MODES.iter().position(|name| *name == mode) else {
+        return false;
+    };
+    // SAFETY: The document is live.
+    unsafe { web_page_snapshot_set_mode_of_document(node(cx, document), mode as u8) };
+    true
+}
 
 pub fn saved_document(cx: impl OnMainThread, document: &NodeCell) -> SavedDocument {
     let document = node(cx, document);
-    let (mut quirks_mode, mut scroll_x, mut scroll_y) = (0, 0, 0);
+    let (mut scroll_x, mut scroll_y) = (0, 0);
     // SAFETY: The document is live.
-    unsafe {
-        web_page_snapshot_document_state(document, &mut quirks_mode, &mut scroll_x, &mut scroll_y);
-    }
+    unsafe { web_page_snapshot_viewport_scroll_offset(document, &mut scroll_x, &mut scroll_y) };
     let core = document.document_core();
     SavedDocument {
-        mode: DOCUMENT_MODES[usize::from(quirks_mode)],
         encoding: Utf16String::from_utf8(document.document_object().encoding_or_default()),
         referrer: core.referrer().to_utf16_string(),
         viewport_scroll_offset: (scroll_x, scroll_y),
@@ -1380,7 +1392,6 @@ pub fn restore_place_in_document(cx: impl OnMainThread, document: &NodeCell, sav
         .set_sequential_focus_navigation_starting_point(saved.sequential_focus_navigation_starting_point);
 }
 
-/// Gives the document of a loaded page its mode, which the nodes that are made next depend on.
 pub use super::node_core::SavedDocumentFlags;
 
 pub use crate::html::focus::SavedFocus;
@@ -1389,15 +1400,11 @@ pub fn restore_document_flags(cx: impl OnMainThread, document: &NodeCell, flags:
     node(cx, document).document_core().restore_flags(flags);
 }
 
-pub fn restore_document(cx: impl OnMainThread, document: &NodeCell, mode: &str, offset: (i32, i32)) -> bool {
+pub fn restore_viewport_scroll_offset(cx: impl OnMainThread, document: &NodeCell, offset: (i32, i32)) {
     let document = node(cx, document);
-    let Some(mode) = DOCUMENT_MODES.iter().position(|name| *name == mode) else {
-        return false;
-    };
     // SAFETY: The document is live.
-    unsafe { web_page_snapshot_restore_document_state(document, mode as u8, offset.0, offset.1) };
+    unsafe { web_page_snapshot_restore_viewport_scroll_offset(document, offset.0, offset.1) };
     keep_in_range_while_loading(document, document, css_pixel_point_of_raw_values(offset));
-    true
 }
 
 /// Focuses the area that had the focus, without events. Returns false if what moved the focus is unknown.

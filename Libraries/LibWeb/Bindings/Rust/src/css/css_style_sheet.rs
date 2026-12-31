@@ -514,6 +514,9 @@ pub(crate) struct StyleSheetKind;
 struct StyleSheetHead {
     #[snapshot("ownerNode")]
     owner: Option<SavedNodeRef>,
+    /// Of a constructed sheet. The rules are parsed as the mode of the document says.
+    #[snapshot("constructor document")]
+    constructor_document: Option<SavedNodeRef>,
     #[snapshot("location")]
     location: Option<Utf16String>,
     #[snapshot("constructor base URL")]
@@ -561,10 +564,16 @@ impl KindByHand for StyleSheetKind {
             writer.refuse("CSSStyleSheet: replace() is still under way");
         }
         refer_to_wrapper(&**sheet, writer);
-        let owner_cell = owner.map(|owner| crate::snapshot::cell_of(owner.cell()));
+        let constructor_document = is_constructed.then(|| {
+            // SAFETY: The realm keeps the document alive.
+            SavedNodeRef::of_node(unsafe { &*realm_window_associated_document(writer.realm()).cast() })
+        });
         if writer.is_searching() {
-            writer.enter_field("ownerNode");
-            writer.write_optional_reference(owner_cell);
+            let document = constructor_document.as_ref().map(|document| document.0);
+            for (name, node) in [("ownerNode", owner), ("constructor document", document)] {
+                writer.enter_field(name);
+                writer.write_optional_reference(node.map(|node| crate::snapshot::cell_of(node.cell())));
+            }
             return;
         }
         let SavedSheet {
@@ -588,6 +597,7 @@ impl KindByHand for StyleSheetKind {
             && owner.is_some_and(|owner| dom_snapshot::child_text(on_main_thread(), owner.cell()) == text);
         let head = StyleSheetHead {
             owner: owner.map(SavedNodeRef),
+            constructor_document,
             location,
             base_url,
             fetched_referrer_policy: fetched_referrer_policy.map(ReferrerPolicy::from_record),
@@ -602,6 +612,7 @@ impl KindByHand for StyleSheetKind {
         let wire = loader.head_wire();
         let StyleSheetHead {
             owner,
+            constructor_document: _,
             location,
             base_url,
             fetched_referrer_policy,

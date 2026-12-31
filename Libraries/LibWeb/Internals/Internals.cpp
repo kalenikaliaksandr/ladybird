@@ -1305,8 +1305,10 @@ void web_page_snapshot_update_layout(DOM::Document&);
 void web_page_snapshot_update_style(DOM::Document&);
 bool web_page_snapshot_has_tasks();
 bool web_page_snapshot_has_events();
-void web_page_snapshot_document_state(DOM::Document&, u8& quirks_mode, i32& scroll_x, i32& scroll_y);
-void web_page_snapshot_restore_document_state(DOM::Document&, u8 quirks_mode, i32 scroll_x, i32 scroll_y);
+u8 web_page_snapshot_mode_of_document(DOM::Document const&);
+void web_page_snapshot_set_mode_of_document(DOM::Document&, u8 quirks_mode);
+void web_page_snapshot_viewport_scroll_offset(DOM::Document const&, i32& scroll_x, i32& scroll_y);
+void web_page_snapshot_restore_viewport_scroll_offset(DOM::Document&, i32 scroll_x, i32 scroll_y);
 u32 web_internals_worker_agent_count();
 u32 web_internals_network_body_pump_count();
 u64 web_internals_speculative_request_count();
@@ -2179,18 +2181,26 @@ void web_page_snapshot_update_style(DOM::Document& document)
     document.update_style();
 }
 
-void web_page_snapshot_document_state(DOM::Document& document, u8& quirks_mode, i32& scroll_x, i32& scroll_y)
+u8 web_page_snapshot_mode_of_document(DOM::Document const& document)
 {
-    quirks_mode = to_underlying(document.mode());
+    return to_underlying(document.mode());
+}
+
+void web_page_snapshot_set_mode_of_document(DOM::Document& document, u8 quirks_mode)
+{
+    document.set_quirks_mode(static_cast<DOM::QuirksMode>(quirks_mode));
+}
+
+void web_page_snapshot_viewport_scroll_offset(DOM::Document const& document, i32& scroll_x, i32& scroll_y)
+{
     auto navigable = document.navigable();
     auto offset = navigable ? navigable->viewport_scroll_offset() : CSSPixelPoint {};
     scroll_x = offset.x().raw_value();
     scroll_y = offset.y().raw_value();
 }
 
-void web_page_snapshot_restore_document_state(DOM::Document& document, u8 quirks_mode, i32 scroll_x, i32 scroll_y)
+void web_page_snapshot_restore_viewport_scroll_offset(DOM::Document& document, i32 scroll_x, i32 scroll_y)
 {
-    document.set_quirks_mode(static_cast<DOM::QuirksMode>(quirks_mode));
     if (auto navigable = document.navigable())
         navigable->restore_viewport_scroll_offset({ CSSPixels::from_raw(scroll_x), CSSPixels::from_raw(scroll_y) });
 }

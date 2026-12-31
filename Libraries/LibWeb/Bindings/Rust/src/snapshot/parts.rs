@@ -725,8 +725,6 @@ impl NodePart for CustomElement {
 /// the parts of its window have.
 #[derive(Snapshot, Trace)]
 struct DocumentState {
-    #[snapshot("mode")]
-    mode: Utf16FlyString,
     #[snapshot("encoding")]
     encoding: Utf16String,
     #[snapshot("referrer")]
@@ -889,7 +887,6 @@ impl NodePart for DocumentState {
         }
         let mut load_timing = dom_bindings::document_load_timing_info(on_main_thread(writer.vm()), node.cell());
         Some(Self {
-            mode: Utf16FlyString::from_utf8(saved.mode),
             encoding: saved.encoding,
             referrer: saved.referrer,
             scroll_position: saved.viewport_scroll_offset,
@@ -904,10 +901,7 @@ impl NodePart for DocumentState {
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         let cx = on_main_thread(loader.vm());
-        let mode = fly_to_utf8(&self.mode);
-        if !dom_snapshot::restore_document(cx, node.cell(), &mode, self.scroll_position) {
-            return Err(Refusal::unknown_choice("mode of a document", &mode));
-        }
+        dom_snapshot::restore_viewport_scroll_offset(cx, node.cell(), self.scroll_position);
         let mut load_timing = DocumentLoadTimingInfo {
             navigation_start_time: self.time_origin + estimated_monotonic_time_of_the_unix_epoch(),
             ..Default::default()
@@ -996,8 +990,6 @@ impl NodePart for DocumentMetadata {
 /// A document that nothing shows. https://dom.spec.whatwg.org/#concept-document
 #[derive(Snapshot)]
 struct OtherDocumentState {
-    #[snapshot("mode")]
-    mode: Utf16FlyString,
     #[snapshot("encoding")]
     encoding: Utf16String,
     #[snapshot("URL")]
@@ -1014,7 +1006,6 @@ impl NodePart for OtherDocumentState {
         let cx = on_main_thread(writer.vm());
         let saved = dom_snapshot::saved_document(cx, node.cell());
         Some(Self {
-            mode: Utf16FlyString::from_utf8(saved.mode),
             encoding: saved.encoding,
             url: SavedUrl((*dom_bindings::document_url(cx, node.cell())).clone()),
         })
@@ -1022,10 +1013,6 @@ impl NodePart for OtherDocumentState {
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         let cx = on_main_thread(loader.vm());
-        let mode = fly_to_utf8(&self.mode);
-        if !dom_snapshot::restore_document(cx, node.cell(), &mode, (0, 0)) {
-            return Err(Refusal::unknown_choice("mode of a document", &mode));
-        }
         dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
         dom_snapshot::restore_document_url(cx, node.cell(), self.url.0);
         Ok(())
