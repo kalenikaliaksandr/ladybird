@@ -78,6 +78,7 @@ use crate::html::label::LabelFlags;
 use crate::html::link::LinkFlags;
 pub use crate::html::navigable_container::FrameOfSavedPage;
 use crate::html::presentational_hints::attribute_in_no_namespace;
+use crate::html::select_rendering::clone_selected_option_into_select_button;
 use crate::html::style_element::is_style_element_class;
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
 use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
@@ -820,10 +821,18 @@ pub fn restore_option(
     selectedness_update_index: u64,
 ) {
     let (mut main_thread, option) = main_thread_and_node(cx, option);
-    option::set_selectedness(&mut main_thread, option, flags & OPTION_SELECTEDNESS != 0);
+    let was_selected = option::selectedness(option);
+    let is_selected = flags & OPTION_SELECTEDNESS != 0;
+    option::set_selectedness(&mut main_thread, option, is_selected);
     option::restore_selectedness_update_index(option, selectedness_update_index);
     option::set_dirtiness(option, flags & OPTION_DIRTINESS != 0);
     option::update_selection_label(&mut main_thread, option);
+    if was_selected
+        && !is_selected
+        && let Some(select) = option::first_ancestor_of_class(option, NodeClassId::HTMLSelectElement)
+    {
+        clone_selected_option_into_select_button(&mut main_thread, select);
+    }
 }
 
 pub use crate::svg::animation::{
