@@ -75,6 +75,7 @@ class PageCoverHold;
 class NotificationBackend;
 class NotificationManager;
 class PageHost;
+class PageKeeper;
 class PageTranslation;
 class PartitionedRequestServerClient;
 class PictureInPictureManager;

@@ -104,6 +104,12 @@ Messages::WebContentClient::DidBringBackBlobUrlEntryResponse WebContentClient::d
     return { {}, 0 };
 }
 
+Messages::WebContentClient::DidLoadSavedPageResponse WebContentClient::did_load_saved_page(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_loaded, String report)
+{
+    auto* page = this->page(page_id);
+    return page && page->did_load_saved_page(document_id, is_loaded, report);
+}
+
 void WebContentClient::did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
 {
     if (auto* page = this->page(page_id)) {

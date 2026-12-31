@@ -68,6 +68,7 @@
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NavigationRequest.h>
 #include <LibWebView/NotificationManager.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/Passkeys.h>
 #include <LibWebView/PermissionManager.h>
@@ -1419,6 +1420,11 @@ void WebContentPage::did_change_needs_beforeunload_check(bool needs_beforeunload
 void WebContentPage::did_change_had_user_edits(bool had_user_edits)
 {
     m_had_user_edits = had_user_edits;
+}
+
+bool WebContentPage::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report)
+{
+    return has_traversable() && displays_tab() && view().page_keeper().did_load_saved_page(document_id, is_loaded, report);
 }
 
 void WebContentPage::did_save_session_history_entry_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state)

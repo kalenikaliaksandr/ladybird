@@ -22,6 +22,7 @@
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebCommon/HTML/TargetSnapshotParams.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/Page/SavedPage.h>
 
 namespace Web::HTML {
 
@@ -85,7 +86,13 @@ struct NavigationPDFViewer {
     Optional<NavigationFetchTimingInfoDescriptor> fetch_timing_info;
 };
 
-using NavigationDocumentContent = Variant<NavigationResponseLoadsADocument, NavigationErrorPage, NavigationPDFViewer>;
+// The document of a page that was saved, which goes on where it was. The response is the one that it was loaded from, and
+// has no body.
+struct NavigationSavedPage {
+    SavedPageToLoad page;
+};
+
+using NavigationDocumentContent = Variant<NavigationResponseLoadsADocument, NavigationErrorPage, NavigationPDFViewer, NavigationSavedPage>;
 
 struct NavigationDocument {
     Optional<Utf16String> navigation_id;

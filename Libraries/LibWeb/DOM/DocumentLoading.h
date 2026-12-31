@@ -13,11 +13,13 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWebCommon/HTML/DocumentLoading.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/Page/SavedPage.h>
 
 namespace Web {
 
 GC::Ref<HTML::PendingDocument> load_document(GC::Ref<HTML::NavigationParams> navigation_params, HTML::DocumentLoadingAlgorithm algorithm, MimeSniff::MimeType const& type);
 
+GC::Ref<HTML::PendingDocument> load_document_of_saved_page(GC::Ref<HTML::NavigationParams>, SavedPageToLoad);
 ErrorOr<GC::Ref<HTML::PendingDocument>> load_pdf_viewer(GC::Ref<HTML::NavigationParams>, GC::Ref<Fetch::Infrastructure::ResponseView>);
 
 }

@@ -84,6 +84,7 @@ set(SOURCES
     NowPlayingInfo.cpp
     PageBackingStores.cpp
     PageHost.cpp
+    PageKeeper.cpp
     PageTranslation.cpp
     PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp

@@ -1,0 +1,268 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The way of a page to its file and back, for the C++ side, which chooses the moment. The browser process opens the
+//! file, makes its key and says which build this is.
+
+use std::fs::File;
+
+use super::*;
+
+/// Takes a part of a report, which is lent for the call.
+type AppendToReport = unsafe extern "C" fn(context: *mut c_void, text: *const u8, length: usize);
+
+#[repr(u8)]
+pub enum WriteOutcome {
+    /// The page should have another try, because it has something to do.
+    Busy,
+    Refused,
+    Written,
+}
+
+#[repr(u8)]
+pub enum LoadOutcome {
+    /// The document's own load, of nothing, is not over yet.
+    TooEarly,
+    Refused,
+    Loaded,
+}
+
+/// NB: Laid out as PageFileABI in Page/PageSnapshot.cpp.
+#[repr(C)]
+pub struct PageFileAbi {
+    /// A file descriptor, or a HANDLE, that the callee takes over.
+    file: isize,
+    key: *const [u8; 32],
+    release: *const u8,
+    release_length: usize,
+    commit: *const u8,
+    commit_length: usize,
+    committed_at: u64,
+}
+
+fn report_to(context: *mut c_void, append: AppendToReport, report: &str) {
+    // SAFETY: The caller gave both for this, and the text is lent for the call.
+    unsafe { append(context, report.as_ptr(), report.len()) };
+}
+
+/// # Safety
+///
+/// The caller owns the file, and gives it away.
+unsafe fn take_file(file: isize) -> File {
+    #[cfg(unix)]
+    {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { std::os::fd::FromRawFd::from_raw_fd(file as i32) }
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(file as *mut c_void) }
+    }
+}
+
+/// # Safety
+///
+/// The bytes must be lent for the call.
+unsafe fn to_name(text: *const u8, length: usize) -> String {
+    // SAFETY: Guaranteed by the caller.
+    String::from_utf8_lossy(unsafe { ak::slice_from_raw_parts(text, length) }).into_owned()
+}
+
+/// Writes the page of the document to memory, as `body`, which web_page_snapshot_write_file() takes. The report says what
+/// became of it.
+///
+/// # Safety
+///
+/// `append` must be a function that takes `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_write(
+    document: &LentCppCell<cpp_class::Document>,
+    is_last_try: bool,
+    body: &mut *mut Vec<u8>,
+    context: *mut c_void,
+    append: AppendToReport,
+) -> WriteOutcome {
+    let vm = document.vm();
+    let document = CppDocument::from_lent(document);
+    let start = std::time::Instant::now();
+    LOSSES.take();
+    leftovers::forget_the_refused_cells();
+    let result = write_page(vm, &document);
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    let (outcome, report) = match result {
+        Err(refusals) if !is_last_try && refusals.iter().all(is_busy) => return WriteOutcome::Busy,
+        Err(refusals) => (
+            WriteOutcome::Refused,
+            format!(
+                "refused in {elapsed:.1} ms\n{}{}",
+                list_of(&refusals),
+                leftovers::describe_what_holds_the_refused_cells()
+            ),
+        ),
+        Ok(_) if response_of(&document).is_none() => (
+            WriteOutcome::Refused,
+            "refused\nthe response of the document is not known\n".to_string(),
+        ),
+        Ok(bytes) => {
+            let losses = LOSSES.take().into_iter();
+            let losses: String = losses.map(|(what, count)| format!("lost: {what} ×{count}\n")).collect();
+            let report = format!("saved {} bytes in {elapsed:.1} ms\n{losses}", bytes.len());
+            *body = Box::into_raw(Box::new(bytes));
+            (WriteOutcome::Written, report)
+        }
+    };
+    let list = leftovers::LIST.take();
+    let is_written = matches!(outcome, WriteOutcome::Written);
+    let held = (is_written && !list.is_empty()).then(leftovers::describe_what_holds_the_refused_cells);
+    report_to(context, append, &(report + &list + &held.unwrap_or_default()));
+    outcome
+}
+
+/// Writes what web_page_snapshot_write() made to the file, compressed and sealed. Any thread may do this. The report says
+/// what went wrong.
+///
+/// # Safety
+///
+/// `body` must come from web_page_snapshot_write() and is gone afterwards. `page_file` must be as it says.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_write_file(
+    body: *mut Vec<u8>,
+    page_file: &PageFileAbi,
+    context: *mut c_void,
+    append: AppendToReport,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (body, mut file, key, release, commit) = unsafe {
+        (
+            Box::from_raw(body),
+            take_file(page_file.file),
+            &*page_file.key,
+            to_name(page_file.release, page_file.release_length),
+            to_name(page_file.commit, page_file.commit_length),
+        )
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let header = container::Header {
+        release,
+        commit,
+        committed_at: page_file.committed_at,
+        saved_at: now.map_or(0, |now| now.as_secs()),
+        unpacked_size: body.len() as u64,
+    };
+    let written = container::write(&mut file, key, &header, |output| output.push(&body))
+        .and_then(|()| file.sync_data().map_err(container::Error::from));
+    match written {
+        Ok(()) => true,
+        Err(error) => {
+            report_to(context, append, &format!("not written: {error:?}\n"));
+            false
+        }
+    }
+}
+
+/// Lets go of what web_page_snapshot_write() made, for a page that is not to be written after all.
+///
+/// # Safety
+///
+/// `body` must come from web_page_snapshot_write() and is gone afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_free_body(body: *mut Vec<u8>) {
+    // SAFETY: Guaranteed by the caller.
+    drop(unsafe { Box::from_raw(body) });
+}
+
+/// Passes on the status and the headers of the response that the document was loaded from, one to a line.
+///
+/// # Safety
+///
+/// `append` must be a function that takes `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_response(
+    document: &LentCppCell<cpp_class::Document>,
+    context: *mut c_void,
+    append: AppendToReport,
+) {
+    report_to(
+        context,
+        append,
+        &response_to_load_with(&CppDocument::from_lent(document)),
+    );
+}
+
+fn read_file(file: &mut File, key: &[u8; 32]) -> Result<Vec<u8>, Refusal> {
+    let mut body = Vec::new();
+    let read = container::read(file, key, |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    });
+    read.map(|_| body)
+        .map_err(|error| Refusal::new(format!("the file cannot be read: {error:?}")))
+}
+
+/// Lists the kinds of cells in a file, for the set of stored pages, which has to have something of every kind.
+///
+/// # Safety
+///
+/// `file` must be a file that the caller owns, which is gone afterwards. `append` must be a function that takes `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_list_kinds(
+    file: isize,
+    key: &[u8; 32],
+    context: *mut c_void,
+    append: AppendToReport,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut file = unsafe { take_file(file) };
+    let kinds = read_file(&mut file, key).and_then(|body| snapshot::describe(&body));
+    report_to(context, append, &kinds.unwrap_or_else(|refusal| format!("{refusal}\n")));
+}
+
+/// Loads the page of the file into the document, which has loaded nothing. If this refuses, the process has to end: some
+/// cells may have no state.
+///
+/// # Safety
+///
+/// `file` must be a file that the caller owns, which is gone afterwards unless this is too early. `append` must be a
+/// function that takes `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_page_snapshot_load(
+    document: &LentCppCell<cpp_class::Document>,
+    file: isize,
+    key: &[u8; 32],
+    context: *mut c_void,
+    append: AppendToReport,
+) -> LoadOutcome {
+    let vm = document.vm();
+    let document = CppDocument::from_lent(document);
+    if !dom_bindings::document_is_completely_loaded(on_main_thread(vm), document.cell()) {
+        return LoadOutcome::TooEarly;
+    }
+    let start = std::time::Instant::now();
+    // SAFETY: Guaranteed by the caller.
+    let mut file = unsafe { take_file(file) };
+    let result = read_file(&mut file, key)
+        .map_err(|error| vec![error])
+        .and_then(|body| load_page(vm, &document, &body));
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    match result {
+        Ok(()) => {
+            let start = std::time::Instant::now();
+            if std::env::var_os("LADYBIRD_MEASURE_PAGE").is_some() {
+                // SAFETY: The document is live.
+                unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
+            }
+            let first_layout = start.elapsed().as_secs_f64() * 1000.0;
+            let report = format!("loaded in {elapsed:.1} ms, first style and layout {first_layout:.1} ms\n");
+            report_to(context, append, &report);
+            LoadOutcome::Loaded
+        }
+        Err(refusals) => {
+            report_to(context, append, &format!("not loaded: {}", list_of(&refusals)));
+            LoadOutcome::Refused
+        }
+    }
+}

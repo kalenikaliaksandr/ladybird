@@ -46,11 +46,9 @@ use crate::dom::document::CppDocument;
 use crate::dom::event::AnyEvent;
 use crate::dom::event_target::dispatch;
 use crate::fetch::body::{ProcessBody, fully_read};
-use crate::fetch::headers::Guard;
 use crate::fetch::infrastructure::http::response_view::{
     CppResponseView, InfrastructureResponse, mime_type_if_not_null,
 };
-use crate::fetch::response::Response;
 use crate::html::html_link_element::{LinkHeaderPhase, process_link_headers};
 use crate::html::navigation_params::CppNavigationParams;
 use crate::html::shared_resource_request::create_from_image_response_body;
@@ -148,16 +146,9 @@ impl ResponseLinkHeaders {
     }
 }
 
-unsafe extern "C" {
-    fn web_page_snapshot_load_once_complete(document: *mut c_void);
-}
-
-/// Whether the next document of the navigable is the one for the page of LADYBIRD_LOAD_PAGE, which there is one of.
-fn takes_saved_page(navigable: Option<&crate::html::navigable::CppNavigable>) -> bool {
-    static IS_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    navigable.is_some_and(crate::html::navigable::CppNavigable::is_top_level_traversable)
-        && crate::snapshot::file_to_load().is_some()
-        && !IS_TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+fn remember_response_for_snapshots(document: &CppDocument, response: &CppResponseView) {
+    let description = response.describe();
+    crate::snapshot::remember_response(document, description.status, description.header_list.borrow().headers());
 }
 
 /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
@@ -173,18 +164,7 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     let mime_type = extract_mime_type(&*response.describe().header_list.borrow());
     let transport_layer_charset = mime_type.as_ref().and_then(charset);
 
-    {
-        let description = response.describe();
-        crate::snapshot::remember_response(document, description.status, description.header_list.borrow().headers());
-    }
-
-    // A process that was started to load a saved page loads nothing instead of the response, and then the page.
-    if url.starts_with("http") && takes_saved_page(navigable.as_ref()) {
-        dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
-        // SAFETY: The document is live.
-        unsafe { web_page_snapshot_load_once_complete(document.as_ptr()) };
-        return;
-    }
+    remember_response_for_snapshots(document, &response);
 
     // 2. If document's URL is about:blank, then populate with html/head/body given document.
     // FIXME: The additional check for a non-empty body fixes issues with loading javascript urls in iframes, which
@@ -554,17 +534,39 @@ fn load_media_document(vm: &Vm, document: &CppDocument, navigation_params: &CppN
     // to be true for the Document.
 }
 
-#[derive(Trace)]
-struct StopParsingMediaDocument {
+#[derive(Clone, Trace)]
+pub(crate) struct StopParsingMediaDocument {
     document: CppDocument,
 }
 
 impl ProcessBody for StopParsingMediaDocument {
     fn process_body(&self, vm: &Vm, _data: Vec<u8>) {
-        dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), self.document.cell());
+        OnceAlgorithm::run(self.clone(), vm);
     }
 
     fn process_body_error(&self, _vm: &Vm, _error: Value) {}
+}
+
+impl OnceAlgorithm for StopParsingMediaDocument {
+    fn run(self, vm: &Vm) {
+        dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), self.document.cell());
+    }
+}
+
+#[derive(Trace)]
+pub(crate) struct SendPdfToViewer {
+    document: CppDocument,
+    response: Ref<Response>,
+}
+
+impl NativeEventListener for SendPdfToViewer {
+    fn handle_event(&self, vm: &Vm, _: AnyEvent) {
+        let Self { document, response } = self;
+        let realm = document.relevant_settings_object().realm();
+        let detail = with_call_context(vm, realm, |cx| wrap(cx, *response));
+        let event = CustomEvent::create_trusted(vm, &Utf16String::from_utf8("ladybirdpdf"), Value::from_object(detail));
+        dispatch(vm, dom_bindings::event_target_of_node(document.cell()), event.into());
+    }
 }
 
 /// Loads the document that shows the PDF of `pdf_response` in the bundled pdf.js viewer, whose page is `viewer_markup`.
@@ -583,14 +585,12 @@ pub extern "C" fn web_dom_load_pdf_document(
 
     // The viewer asks for the PDF with an event once it is ready.
     let response = Response::create(vm, CppResponseView::from_lent(pdf_response), Guard::Response);
-    let captures = (document.clone(), response);
     let ready = Utf16FlyString::from_utf8("ladybirdviewerready");
-    add_native_event_listener(vm, document.cell(), ready, captures, |vm, (document, response), _| {
-        let realm = document.relevant_settings_object().realm();
-        let detail = with_call_context(vm, realm, |cx| wrap(cx, *response));
-        let event = CustomEvent::create_trusted(vm, &Utf16String::from_utf8("ladybirdpdf"), Value::from_object(detail));
-        dispatch(vm, dom_bindings::event_target_of_node(document.cell()), event.into());
-    });
+    let send_pdf = SendPdfToViewer {
+        document: document.clone(),
+        response,
+    };
+    add_native_event_listener(vm, document.cell(), ready, send_pdf);
 
     // 6. Either associate document with a custom rendering that is not rendered using the normal Document rendering
     //    rules, or mutate document until it represents the content the user agent wants to render.
@@ -623,6 +623,19 @@ pub enum DocumentLoadingAlgorithm {
     Text,
     Media,
     Pdf,
+}
+
+/// Has the document load nothing, for a page that was saved to be loaded into it. The response is the one that the page
+/// was loaded from.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_dom_load_document_of_saved_page(
+    document: &LentCppCell<cpp_class::Document>,
+    navigation_params: &LentCppCell<cpp_class::NavigationParams>,
+) {
+    let vm = document.vm();
+    let document = CppDocument::from_lent(document);
+    remember_response_for_snapshots(&document, &CppNavigationParams::from_lent(navigation_params).response());
+    dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document

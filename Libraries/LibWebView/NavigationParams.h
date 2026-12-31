@@ -18,6 +18,16 @@ namespace WebView {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-params
 // The Hub's result of creating navigation params, before selecting the destination document.
+// NB: Shared, since navigation params can be copied, and a file can't.
+struct ReturningPage final : public RefCounted<ReturningPage> {
+    explicit ReturningPage(Web::SavedPageToLoad to_load)
+        : to_load(move(to_load))
+    {
+    }
+
+    Web::SavedPageToLoad to_load;
+};
+
 struct NavigationParams {
     RefPtr<Web::Fetch::Infrastructure::Request const> request;
     NonnullRefPtr<Web::Fetch::Infrastructure::Response const> response;
@@ -34,6 +44,8 @@ struct NavigationParams {
     Web::ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy { Web::ReferrerPolicy::ReferrerPolicy::EmptyString };
     Web::HTML::OpenerPolicy opener_policy;
     Optional<URL::URL> about_base_url;
+    // The page that goes on in the document, which then loads nothing of the response.
+    RefPtr<ReturningPage> saved_page {};
 };
 
 // The navigation params and changes to the pending entry, before selecting what the response creates.

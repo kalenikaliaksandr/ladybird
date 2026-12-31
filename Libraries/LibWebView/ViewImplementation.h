@@ -729,6 +729,8 @@ public:
     DiscardBlockers discard_blockers_of_activity(MonotonicTime now) const;
     // Whether the tab was asked to close since it was last shown.
     bool was_asked_to_close() const { return m_was_asked_to_close; }
+    // Whether the page of the tab is on its way out, by the browser's word or its own.
+    bool is_closing() const;
 
     void end_discard_request();
     bool tab_indicator_visible(TabIndicator indicator) const { return m_tab_indicators.is_visible(indicator); }
@@ -988,6 +990,7 @@ public:
     void set_context_menu_media_playback_rate(double);
 
     PageTranslation& page_translation() { return *m_page_translation; }
+    PageKeeper& page_keeper() { return *m_page_keeper; }
 
     WebContentPage& page() const;
 
@@ -1248,6 +1251,7 @@ protected:
     bool m_can_navigate_forward { false };
 
     OwnPtr<PageTranslation> m_page_translation;
+    OwnPtr<PageKeeper> m_page_keeper;
 
     void prepare_inspect_element(Gfx::IntPoint content_position);
     bool m_inspect_element_hit_test_pending { false };

@@ -174,6 +174,10 @@ public:
     bool is_the_browsers_own() const { return m_is_the_browsers_own; }
     void set_is_the_browsers_own() { m_is_the_browsers_own = true; }
 
+    // Whether the document is that of a page that was saved to a file, which goes on in it.
+    bool is_of_saved_page() const { return m_is_of_saved_page; }
+    void set_is_of_saved_page() { m_is_of_saved_page = true; }
+
     // The UUID of the WebExtension whose page this is, if its origin is that of an extension: a document created from
     // one of its URLs, or one that inherited the origin of such a document.
     Optional<String> const& extension_uuid() const { return m_extension_uuid; }
@@ -214,6 +218,7 @@ private:
     u32 m_unload_counter { 0 };
     bool m_is_local_file_content { false };
     bool m_is_the_browsers_own { false };
+    bool m_is_of_saved_page { false };
     Optional<String> m_web_ui_host;
     Optional<String> m_extension_uuid;
     String m_content_script_precursor;

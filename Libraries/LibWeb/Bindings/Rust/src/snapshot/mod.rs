@@ -16,6 +16,7 @@
 //!   what is made again. `interfaces` has what such kinds share.
 //! - `window` has what a window keeps for its script, such as timers.
 //! - `leftovers` looks at everything that is alive once the walk is done, and refuses what nobody decided about.
+//! - `page_file` has the way of a page to its file and back.
 
 mod animations;
 mod browser;
@@ -35,6 +36,7 @@ mod media;
 pub(crate) mod messages;
 pub(crate) mod nodes;
 mod observers;
+mod page_file;
 pub(crate) mod parts;
 mod performance;
 mod restrictions;
@@ -764,65 +766,6 @@ pub unsafe extern "C" fn web_page_snapshot_collect_garbage() {
     }
 }
 
-/// Writes the page of the document to the file, and what became of it to another one beside it. Returns false if the page
-/// should have another try, because it has something to do.
-///
-/// # Safety
-///
-/// `path` must be the raw word of a string that the caller lends.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_page_snapshot_save(
-    document: &LentCppCell<cpp_class::Document>,
-    path: usize,
-    is_last_try: bool,
-) -> bool {
-    let vm = document.vm();
-    // SAFETY: Guaranteed by the caller.
-    let path = to_utf8(&unsafe { ak::Utf16String::from_raw_borrowed(path) });
-    let document = CppDocument::from_lent(document);
-    let start = std::time::Instant::now();
-    LOSSES.take();
-    leftovers::forget_the_refused_cells();
-    let result = write_page(vm, &document);
-    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    let report = match &result {
-        Err(refusals) if !is_last_try && refusals.iter().all(is_busy) => return false,
-        Err(refusals) => format!(
-            "refused in {elapsed:.1} ms\n{}{}",
-            list_of(refusals),
-            leftovers::describe_what_holds_the_refused_cells()
-        ),
-        Ok(_) if response_of(&document).is_none() => "refused\nthe response of the document is not known\n".to_string(),
-        Ok(body) => match write_file(&path, body, &url_of(vm, &document), &response_to_load_with(&document)) {
-            Ok(()) => {
-                let losses = LOSSES
-                    .take()
-                    .into_iter()
-                    .map(|(what, count)| format!("lost: {what} ×{count}\n"));
-                format!(
-                    "saved {} bytes in {elapsed:.1} ms\n{}",
-                    body.len(),
-                    losses.collect::<String>()
-                )
-            }
-            Err(error) => format!("not written: {error}\n"),
-        },
-    };
-    let list = leftovers::LIST.take();
-    let held = (result.is_ok() && !list.is_empty()).then(leftovers::describe_what_holds_the_refused_cells);
-    let report = report + &list + &held.unwrap_or_default();
-    // For the set of stored pages, which has to have something of every kind.
-    if let Ok(body) = &result
-        && std::env::var_os("LADYBIRD_LIST_KINDS").is_some()
-    {
-        let _ = std::fs::write(format!("{path}.kinds"), snapshot::describe(body).unwrap_or_default());
-    }
-    // NB: The report is there at once, so that nobody reads half of it.
-    let _ = std::fs::write(format!("{path}.partial"), report);
-    let _ = std::fs::rename(format!("{path}.partial"), format!("{path}.result"));
-    true
-}
-
 unsafe extern "C" {
     fn web_page_snapshot_update_layout(document: *mut c_void);
     fn web_page_snapshot_update_style(document: *mut c_void);
@@ -869,11 +812,6 @@ pub(crate) fn remember_response(document: &CppDocument, status: u16, headers: &[
         }
     }
     RESPONSES.with_borrow_mut(|responses| responses.insert(document.as_ptr() as usize, lines));
-}
-
-fn url_of(vm: &Vm, document: &CppDocument) -> String {
-    let url = dom_bindings::document_url(on_main_thread(vm), document.cell());
-    url.serialize(liburl_rust::url::ExcludeFragment::No).to_string()
 }
 
 /// The response of a document as the browser process gives it to the page that is loaded.
@@ -925,82 +863,6 @@ fn is_busy(refusal: &Refusal) -> bool {
 /// The refusals, one to a line.
 fn list_of(refusals: &[Refusal]) -> String {
     refusals.iter().map(|refusal| format!("{refusal}\n")).collect()
-}
-
-/// Writes the body of a page to a file, compressed and sealed, with the key, the URL and the response of the document
-/// beside it.
-// FIXME: Hub makes the key of a page and keeps it with its record, and knows the build.
-fn write_file(path: &str, body: &[u8], url: &str, response: &str) -> Result<(), String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let header = container::Header {
-        release: "test".to_string(),
-        commit: "test".to_string(),
-        committed_at: 0,
-        saved_at: now.map_or(0, |now| now.as_secs()),
-        unpacked_size: body.len() as u64,
-    };
-    let failed = |error: container::Error| format!("{error:?}");
-    let key = container::new_key().map_err(failed)?;
-    let write = |name: &str, bytes: &[u8]| std::fs::write(name, bytes).map_err(|error| format!("{name}: {error}"));
-    write(&format!("{path}.key"), &key)?;
-    write(&format!("{path}.address"), url.as_bytes())?;
-    write(&format!("{path}.response"), response.as_bytes())?;
-    let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
-    container::write(&mut file, &key, &header, |output| output.push(body)).map_err(failed)
-}
-
-/// The body of a page that write_file() wrote.
-fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    let key = std::fs::read(format!("{path}.key")).map_err(|error| error.to_string())?;
-    let key = key.try_into().map_err(|_| "the key has another length".to_string())?;
-    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut body = Vec::new();
-    let read = container::read(&mut file, &key, |chunk| {
-        body.extend_from_slice(chunk);
-        Ok(())
-    });
-    read.map(|_| body).map_err(|error| format!("{error:?}"))
-}
-
-/// The file of the page that this process was started to load, for a document of the top-level window.
-pub(crate) fn file_to_load() -> Option<String> {
-    std::env::var("LADYBIRD_LOAD_PAGE").ok().filter(|path| !path.is_empty())
-}
-
-/// Loads the page of the file into the document, whose own load is over, and says how it went on standard error.
-pub(crate) fn load_page_from_file(vm: &Vm, document: &CppDocument, path: &str) {
-    let start = std::time::Instant::now();
-    let result = read_file(path)
-        .map_err(|error| vec![Refusal::new(error)])
-        .and_then(|body| load_page(vm, document, &body));
-    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    let start = std::time::Instant::now();
-    if result.is_ok() && std::env::var_os("LADYBIRD_MEASURE_PAGE").is_some() {
-        // SAFETY: The document is live.
-        unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
-    }
-    let first_layout = start.elapsed().as_secs_f64() * 1000.0;
-    let report = match result {
-        Ok(()) => format!("loaded in {elapsed:.1} ms, first style and layout {first_layout:.1} ms\n"),
-        Err(refusals) => format!("not loaded: {}", list_of(&refusals)),
-    };
-    eprintln!("PAGE SNAPSHOT: {report}");
-    let _ = std::fs::write(format!("{path}.load-result"), report);
-}
-
-/// Loads the page that this process was started to load into the document. Returns false if the document's own load is not
-/// over yet.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_snapshot_load(document: &LentCppCell<cpp_class::Document>) -> bool {
-    let vm = document.vm();
-    let document = CppDocument::from_lent(document);
-    if !dom_bindings::document_is_completely_loaded(on_main_thread(vm), document.cell()) {
-        return false;
-    }
-    if let Some(path) = file_to_load() {
-        load_page_from_file(vm, &document, &path);
-    }
-    true
 }
 
 pub(crate) fn restore_css_animations_later(loader: &mut Loader<'_>, element: NodeRef, saved: SavedCssAnimations) {

@@ -80,6 +80,7 @@
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Page/PageState.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -825,6 +826,9 @@ void LocalNavigable::restore_scroll_position_data(SessionHistoryEntry const& ent
     auto document = active_document();
     if (!document)
         return;
+    // NB: The page has its own offset, and the document has nothing to scroll until then.
+    if (is_waiting_for_saved_page(*document))
+        return;
 
     // FIXME: If the document has been scrolled by the user, return.
     auto scroll_offset = viewport_scroll_offset_in_scroll_range(*document, *scroll_position_data.viewport_scroll_position);
@@ -1457,6 +1461,9 @@ ErrorOr<GC::Ptr<PendingDocument>> LocalNavigable::prepare_navigation_population(
         },
         [&](NavigationErrorPage& error) -> ErrorOr<GC::Ptr<PendingDocument>> {
             return create_error_page(error.failed_url, error.message);
+        },
+        [&](NavigationSavedPage& saved_page) -> ErrorOr<GC::Ptr<PendingDocument>> {
+            return load_document_of_saved_page(*params, move(saved_page.page));
         },
         [&](NavigationPDFViewer& viewer) -> ErrorOr<GC::Ptr<PendingDocument>> {
             auto pdf_url = viewer.response.url().copy();

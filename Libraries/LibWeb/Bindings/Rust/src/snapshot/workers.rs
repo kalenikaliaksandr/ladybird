@@ -167,10 +167,9 @@ enum Progress {
     Written(Result<SavedAgent, String>),
     /// The worker is loaded, or says why not, and waits.
     Loaded(Result<(), String>),
-    /// The worker goes on, or ends if it is loaded and the page is not.
-    IsOver {
-        goes_on: bool,
-    },
+    /// The worker goes on. One of a page that is refused never does: its objects may have no state, so it stands still
+    /// until the process ends.
+    IsOver,
 }
 
 struct Meeting {
@@ -191,7 +190,7 @@ impl Meeting {
     /// Says how far it is, unless the meeting is over.
     fn set(&self, progress: Progress) {
         let mut current = lock(&self.progress);
-        if !matches!(*current, Progress::IsOver { .. }) {
+        if !matches!(*current, Progress::IsOver) {
             *current = progress;
             self.has_changed.notify_all();
         }
@@ -217,10 +216,8 @@ impl Meeting {
         Some(progress)
     }
 
-    /// Whether the worker goes on, once its owner knows.
-    fn wait_until_over(&self) -> bool {
-        let progress = self.wait_while(None, |progress| !matches!(progress, Progress::IsOver { .. }));
-        matches!(progress.as_deref(), Some(Progress::IsOver { goes_on: true }))
+    fn wait_until_over(&self) {
+        self.wait_while(None, |progress| !matches!(progress, Progress::IsOver));
     }
 }
 
@@ -240,7 +237,7 @@ struct RestingWorkers {
 impl Drop for RestingWorkers {
     fn drop(&mut self) {
         for (_, meeting) in &self.workers {
-            meeting.set(Progress::IsOver { goes_on: true });
+            meeting.set(Progress::IsOver);
         }
     }
 }
@@ -569,11 +566,13 @@ fn while_workers_load<T>(
         }
         Ok(())
     });
-    let goes_on = goes_on(loaded);
-    for meeting in started {
-        meeting.set(Progress::IsOver { goes_on });
+    if !goes_on(loaded) {
+        return None;
     }
-    agent.filter(|_| goes_on)
+    for meeting in started {
+        meeting.set(Progress::IsOver);
+    }
+    agent
 }
 
 /// Loads the agent of a page, and its workers.
@@ -757,8 +756,8 @@ pub unsafe extern "C" fn web_page_snapshot_lend_saved_worker(
     }
 }
 
-/// Gives the worker, in whose realm no script ran, its saved state, and waits until its owner goes on. Returns false if it
-/// does not, because something of the page is refused.
+/// Gives the worker, in whose realm no script ran, its saved state, and waits until its owner goes on, which it does not if
+/// something of the page is refused. Returns false if there is no saved state.
 ///
 /// # Safety
 ///
@@ -780,7 +779,8 @@ pub unsafe extern "C" fn web_page_snapshot_load_worker(meeting: *const c_void, g
             || super::load_agent(vm, defer_gc, realm, &saved.file.0),
             |loaded| {
                 meeting.set(Progress::Loaded(loaded.map_err(|refusals| super::list_of(&refusals))));
-                meeting.wait_until_over()
+                meeting.wait_until_over();
+                true
             },
         );
         super::run_steps_once_loaded(vm, realm, state.ok_or(())?);

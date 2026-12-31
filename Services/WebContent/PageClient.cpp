@@ -16,6 +16,7 @@
 #include <LibAudio/RecordStream.h>
 #include <LibCamera/CaptureStream.h>
 #include <LibCore/Process.h>
+#include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibGC/Heap.h>
@@ -2259,6 +2260,19 @@ void PageClient::page_did_update_session_history_entry_scroll_restoration_mode(W
 void PageClient::page_did_set_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, Utf16String const& navigable_target_name)
 {
     client().async_did_set_navigable_target_name(m_id, navigable_id, document_id, navigable_target_name);
+}
+
+void PageClient::page_did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, String report)
+{
+    if (!is_loaded)
+        dbgln("This process ends, since the saved page did not load");
+    auto may_go_on = client().did_load_saved_page(m_id, document_id, is_loaded, move(report));
+    if (is_loaded && may_go_on)
+        return;
+    // NB: Objects of the page may have no state, so nothing can run or be freed here any more, not even to close the page.
+    //     The browser process ends this one now that it has heard of it.
+    (void)Core::System::sleep_ms(1000);
+    client().die();
 }
 
 void PageClient::page_did_change_focused_navigable(Web::HTML::CrossProcessId navigable_id)

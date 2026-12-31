@@ -111,8 +111,8 @@ NavigationLoader::DocumentToPlace NavigationLoader::choose_the_document(Web::HTM
     }
 
     auto const& fetched_navigation_params = m_result->navigation_params.get<NavigationParams>();
-    auto const& document_type = content.get<Web::HTML::NavigationResponseLoadsADocument>();
-    if (document_type.algorithm != Web::HTML::DocumentLoadingAlgorithm::PDF) {
+    auto const* document_type = content.get_pointer<Web::HTML::NavigationResponseLoadsADocument>();
+    if (!document_type || document_type->algorithm != Web::HTML::DocumentLoadingAlgorithm::PDF) {
         m_document_content = move(content);
         return { fetched_navigation_params, fetched_navigation_params.origin, initiator_origin };
     }
@@ -385,6 +385,11 @@ void NavigationLoader::process_navigation_response()
         return;
     }
 
+    if (auto& saved_page = m_result->navigation_params.get<NavigationParams>().saved_page) {
+        populate_document(Web::HTML::NavigationSavedPage { move(saved_page->to_load) }, IsNavigationFailure::No);
+        return;
+    }
+
     auto const& response = *m_result->navigation_params.get<NavigationParams>().response;
     // 5.5. Otherwise, if navigationParams's response has a `Content-Disposition` header specifying the attachment
     //      disposition type:
@@ -614,7 +619,7 @@ void NavigationLoader::populate_document(Web::HTML::NavigationDocumentContent co
     auto placed_or_error = navigable.place_document(*m_document_state, choose_the_document(move(content), is_navigation_failure), population_page);
     if (!placed_or_error.is_error()) {
         m_populated_document = placed_or_error.value().document;
-        if (!m_document_content->has<Web::HTML::NavigationResponseLoadsADocument>())
+        if (!m_document_content->has<Web::HTML::NavigationResponseLoadsADocument>() && !m_document_content->has<Web::HTML::NavigationSavedPage>())
             m_populated_document->set_is_the_browsers_own();
         m_populated_document->set_page_cover_hold(move(m_page_cover_hold));
     }

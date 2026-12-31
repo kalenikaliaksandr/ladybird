@@ -14,6 +14,11 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/HTML/NavigationParams.h>
+#include <LibWeb/Page/PageSnapshot.h>
+#include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/WebIDL/CallbackType.h>
+#include <LibWebCommon/HTML/DocumentLoading.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web {
 
@@ -21,6 +26,7 @@ extern "C" {
 
 // Defined in Bindings/Rust/src/dom/document_loading.rs.
 void web_dom_load_document(DOM::Document&, HTML::NavigationParams const&, HTML::DocumentLoadingAlgorithm, FlatPtr type);
+void web_dom_load_document_of_saved_page(DOM::Document&, HTML::NavigationParams const&);
 void web_dom_load_pdf_document(DOM::Document&, Fetch::Infrastructure::ResponseView&, ReadonlyBytes viewer_markup);
 
 // Called by Bindings/Rust/src/dom/document_loading.rs.
@@ -49,6 +55,16 @@ ErrorOr<GC::Ref<HTML::PendingDocument>> load_pdf_viewer(GC::Ref<HTML::Navigation
         web_dom_load_pdf_document(document, pdf_response, *pdf_viewer_markup());
     }),
         pdf_response);
+}
+
+// The document loads nothing, and then takes the page.
+GC::Ref<HTML::PendingDocument> load_document_of_saved_page(GC::Ref<HTML::NavigationParams> navigation_params, SavedPageToLoad saved_page)
+{
+    auto holder = adopt_ref(*new SavedPageHolder(move(saved_page)));
+    return HTML::PendingDocument::create(navigation_params, HTML::DocumentLoadingAlgorithm::HTML, "text/html"_utf16_fly_string, GC::create_function(GC::Heap::the(), GC::captures(move(holder)), [](auto& holder, GC::Ref<DOM::Document> document, HTML::NavigationParams const& navigation_params) {
+        web_dom_load_document_of_saved_page(document, navigation_params);
+        load_saved_page(document, move(holder->page));
+    }));
 }
 
 // NB: Returns the pending document and the loading steps that run at activation.

@@ -1,0 +1,25 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+#include <LibWebCommon/Page/SavedPage.h>
+
+[ExistingCpp]
+struct Web::SavedPageBuild {
+    String release;
+    String commit;
+    u64 committed_at;
+}
+
+[ExistingCpp]
+struct Web::PageSavingResult {
+    bool is_saved;
+    String report;
+    double pause_in_milliseconds;
+}
+
+[ExistingCpp]
+struct Web::SavedPageToLoad {
+    IPC::File file;
+    Web::SavedPageKey key;
+    bool was_visible;
+    bool had_system_focus;
+}

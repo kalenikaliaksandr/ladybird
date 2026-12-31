@@ -10,11 +10,14 @@
 #include <AK/JsonParser.h>
 #include <AK/NumericLimits.h>
 #include <AK/QuickSort.h>
+#include <AK/Random.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/ClientConnection.h>
 #include <LibCamera/ClientConnection.h>
+#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/File.h>
 #include <LibCore/System.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/TimeZone.h>
@@ -82,6 +85,7 @@
 #include <LibWeb/MediaSession/MediaSession.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Painting/Scrolling.h>
@@ -1286,7 +1290,6 @@ void web_internals_release_memory();
 void web_internals_gc_async(bool move_cells, WebIDL::Promise&);
 bool web_internals_freeze_page(HTML::Window&, u32 milliseconds, WebIDL::Promise&);
 void web_page_snapshot_save_once_quiet(HTML::Window&, FlatPtr path, double limit);
-void web_page_snapshot_collect_garbage();
 u8 const* web_page_snapshot_class_name(GC::Cell const&, size_t& length);
 enum class PlaceOfRemoteWindow : u8 {
     Closed,
@@ -1297,16 +1300,12 @@ PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow 
 HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document&, u8 const* origin, size_t origin_length);
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
 void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* context, GC::Cell const&), void (*callback)(void* context, GC::Cell const&, u8 const* way, size_t length));
-// Implemented in Bindings/Rust/src/snapshot/mod.rs. Returns false if the page has something to do first, unless it is the last try.
-bool web_page_snapshot_save(DOM::Document&, FlatPtr path, bool is_last_try);
-bool web_page_snapshot_load(DOM::Document&);
 void web_page_snapshot_update_layout(DOM::Document&);
 void web_page_snapshot_update_style(DOM::Document&);
 bool web_page_snapshot_has_tasks();
 bool web_page_snapshot_has_events();
 void web_page_snapshot_document_state(DOM::Document&, u8& quirks_mode, i32& scroll_x, i32& scroll_y);
 void web_page_snapshot_restore_document_state(DOM::Document&, u8 quirks_mode, i32 scroll_x, i32 scroll_y);
-void web_page_snapshot_load_once_complete(DOM::Document&);
 u32 web_internals_worker_agent_count();
 u32 web_internals_network_body_pump_count();
 u64 web_internals_speculative_request_count();
@@ -2117,96 +2116,43 @@ void web_internals_gc_async(bool move_cells, WebIDL::Promise& promise)
     collect_garbage_from_the_outermost_event_loop_turn(move_cells ? MoveCells::Yes : MoveCells::No, GC::make_root(promise));
 }
 
-// The timer of the next try to save or load a page, of which there is one at a time.
-static RefPtr<Core::Timer>& page_snapshot_timer()
-{
-    static NeverDestroyed<RefPtr<Core::Timer>> timer;
-    return *timer;
-}
-
-struct PageToSave {
-    GC::Root<HTML::Window> window;
-    Utf16String path;
-    MonotonicTime deadline;
-
-    bool is_last_try() const { return MonotonicTime::now() >= deadline; }
-};
-
-static bool event_loop_is_quiet()
-{
-    auto& event_loop = HTML::main_thread_event_loop();
-    return event_loop.microtask_queue_empty() && event_loop.task_queue().is_empty() && !event_loop.running_rendering_task();
-}
-
-static void save_page_once_quiet(PageToSave save);
-
-static void try_to_save_page_again(PageToSave save)
-{
-    page_snapshot_timer() = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(20), [save = move(save)]() mutable {
-        save_page_once_quiet(move(save));
-    });
-    page_snapshot_timer()->start();
-}
-
-static void save_page_between_pumps(PageToSave save)
-{
-    Core::EventLoop::current().run_between_pumps([save = move(save)]() mutable {
-        // NB: The page may have started something when it was told to freeze.
-        if (!event_loop_is_quiet() && !save.is_last_try()) {
-            try_to_save_page_again(move(save));
-            return Core::BetweenPumps::Done;
-        }
-        auto& page = save.window->page();
-        page.freeze_documents();
-        web_page_snapshot_collect_garbage();
-        auto is_done = web_page_snapshot_save(save.window->associated_document(), save.path.raw_identity(), save.is_last_try());
-        page.thaw_documents();
-        if (!is_done) {
-            try_to_save_page_again(move(save));
-            return Core::BetweenPumps::Done;
-        }
-        Core::deferred_invoke([window = move(save.window)] { window->page().tell_documents_to_resume(); });
-        return Core::BetweenPumps::Done;
-    });
-}
-
-static void save_page_once_quiet(PageToSave save)
-{
-    // NB: Telling the page runs script, so it needs an event of its own.
-    Core::deferred_invoke([save = move(save)]() mutable {
-        // A nested event loop has script waiting further up the stack, so wait for it to finish.
-        if (Core::ThreadEventQueue::current().is_processing_nested() || (!event_loop_is_quiet() && !save.is_last_try())) {
-            try_to_save_page_again(move(save));
-            return;
-        }
-        save.window->page().tell_documents_to_freeze();
-        save_page_between_pumps(move(save));
-    });
-}
-
+// Writes the page to `path`, with its key and the response of its document beside it, and what became of it in a file that
+// is there at once.
 void web_page_snapshot_save_once_quiet(HTML::Window& window, FlatPtr path, double limit)
 {
-    auto deadline = MonotonicTime::now() + AK::Duration::from_milliseconds(static_cast<i64>(limit));
-    save_page_once_quiet({ GC::make_root(window), Utf16String::from_raw(path), deadline });
-}
-
-static void load_page_once_complete(GC::Root<DOM::Document> document)
-{
-    page_snapshot_timer() = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(1), [document = move(document)]() mutable {
-        // NB: The timer dies with the next one, and with it what this holds.
-        auto root = move(document);
-        if (Core::ThreadEventQueue::current().is_processing_nested() || !web_page_snapshot_load(*root))
-            Core::deferred_invoke([root = move(root)]() mutable { load_page_once_complete(move(root)); });
-        else
-            Core::deferred_invoke([root = move(root)] { root->page().tell_documents_to_resume(); });
-    });
-    page_snapshot_timer()->start();
-}
-
-// Loads the page of LADYBIRD_LOAD_PAGE into the document as soon as its own load, of nothing, is over.
-void web_page_snapshot_load_once_complete(DOM::Document& document)
-{
-    load_page_once_complete(GC::make_root(document));
+    auto& document = window.associated_document();
+    auto path_of_page = Utf16String::from_raw(path).to_byte_string();
+    auto write_file = [](ByteString const& path, ReadonlyBytes contents) -> ErrorOr<void> {
+        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write));
+        return file->write_until_depleted(contents);
+    };
+    auto key = get_random<SavedPageKey>();
+    auto write_what_belongs_to_it = [path_of_page, write_file, key](DOM::Document& document) -> ErrorOr<void> {
+        auto response = response_of_document_for_snapshots(document);
+        TRY(write_file(ByteString::formatted("{}.key", path_of_page), key.span()));
+        TRY(write_file(ByteString::formatted("{}.address", path_of_page), document.url().serialize().bytes()));
+        TRY(write_file(ByteString::formatted("{}.response", path_of_page), response.bytes()));
+        if (Core::Environment::has("LADYBIRD_LIST_KINDS"sv)) {
+            auto file = IPC::File::adopt_file(TRY(Core::File::open(path_of_page, Core::File::OpenMode::Read)));
+            auto kinds = kinds_of_saved_page(move(file), key);
+            TRY(write_file(ByteString::formatted("{}.kinds", path_of_page), kinds.bytes()));
+        }
+        return {};
+    };
+    auto finish = [path_of_page, write_file, write_what_belongs_to_it, document = GC::make_root(document)](PageSavingResult result) {
+        if (!result.is_saved)
+            (void)Core::System::unlink(path_of_page);
+        else if (auto written = write_what_belongs_to_it(*document); written.is_error())
+            result.report = MUST(String::formatted("not written: {}\n", written.error()));
+        auto partial_path = ByteString::formatted("{}.partial", path_of_page);
+        if (write_file(partial_path, result.report.bytes()).is_error() || Core::System::rename(partial_path, ByteString::formatted("{}.result", path_of_page)).is_error())
+            warnln("Unable to say what became of the page {}", path_of_page);
+    };
+    auto file = Core::File::open(path_of_page, Core::File::OpenMode::ReadWrite | Core::File::OpenMode::Truncate);
+    if (file.is_error())
+        return finish({ .report = MUST(String::formatted("not written: {}\n", file.error())) });
+    SavedPageBuild build { .release = "test"_string, .commit = "test"_string };
+    save_page(document, IPC::File::adopt_file(file.release_value()), key, move(build), AfterSavingPage::GoOn, AK::Duration::from_milliseconds(static_cast<i64>(limit)), move(finish));
 }
 
 bool web_page_snapshot_has_tasks()

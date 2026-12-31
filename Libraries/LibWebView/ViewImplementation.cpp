@@ -59,6 +59,7 @@
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
 #include <LibWebView/PageHost.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
@@ -182,6 +183,7 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
     TabDiscarder::did_hide_a_tab();
 
     m_page_translation = make<PageTranslation>(*this);
+    m_page_keeper = make<PageKeeper>(*this);
 
     m_repeated_crash_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(1000), [this] {
         // Reset the "crashing a lot" counter after 1 second in case we just
@@ -610,12 +612,16 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
     // NB: Extensions hear of the new URL only together with the title and favicon that no longer are the old document's.
     ExtensionTabs::change_view(*this, [&] {
         m_page_presence = PagePresence::Live;
-        // The next document inherits its host's zoom, even when the previous one had a zoom of its own.
-        set_zoom_is_per_tab(false);
-        set_document_title({});
-        set_favicon({});
+        // NB: A page that comes back is the one that the tab shows already.
+        if (!m_page_keeper->shows_returning_page()) {
+            // The next document inherits its host's zoom, even when the previous one had a zoom of its own.
+            set_zoom_is_per_tab(false);
+            set_document_title({});
+            set_favicon({});
+        }
         did_update_url();
     });
+    m_page_keeper->did_change_active_document();
     stop_showing_overdue_load();
     if (on_find_in_page)
         on_find_in_page(0, {});
@@ -940,13 +946,10 @@ bool ViewImplementation::may_be_discarded(DiscardReason reason, AK::Duration min
     return discard_blockers(reason, now) == DiscardBlockers::None;
 }
 
-// Both discard steps wait for history loads in every frame. The extension itself can be holding up the request
-// for a document until its call to tabs.discard() returns.
-static bool history_is_loading_a_document(CanonicalTraversable const& traversable)
+bool ViewImplementation::is_closing() const
 {
-    return traversable.for_each_in_inclusive_subtree([](CanonicalNavigable const& navigable) {
-        return navigable.ongoing_navigation().has<OngoingTraversal>() ? IterationDecision::Break : IterationDecision::Continue;
-    }) == IterationDecision::Break;
+    auto const& hosted_state = traversable().hosted_state();
+    return page().detached_close_pending() || (hosted_state.has_value() && hosted_state->is_closing);
 }
 
 DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, MonotonicTime now) const
@@ -957,10 +960,8 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
     auto blockers = DiscardBlockers::None;
     // Other tabs in the group can still address this document through their WindowProxies.
     auto group = traversable().active_browsing_context().group();
-    auto const& hosted_state = traversable().hosted_state();
-    auto is_closing = page().detached_close_pending() || (hosted_state.has_value() && hosted_state->is_closing);
     auto is_navigating = traversable().is_checking_if_unloading_is_canceled() || traversable().has_uncommitted_navigation();
-    if (is_discarded() || !page().is_open() || is_closing || is_navigating || traversable().has_open_dialog() || (group && group->browsing_context_set().size() > 1))
+    if (is_discarded() || !page().is_open() || is_closing() || is_navigating || traversable().has_open_dialog() || (group && group->browsing_context_set().size() > 1))
         blockers |= DiscardBlockers::NotRestorable;
     if (traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden)
         blockers |= DiscardBlockers::Visible;
@@ -6268,6 +6269,14 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
     auto recovery_mode = RecoveryMode::ShowOverlay;
     if (auto const& headless_mode = Application::browser_options().headless_mode; headless_mode.has_value())
         recovery_mode = *headless_mode == HeadlessMode::Test ? RecoveryMode::PrepareForNextNavigation : RecoveryMode::Restore;
+    // The page that was to come back is loaded instead, unless its tab was to close or to go to another page meanwhile.
+    auto closes_tab = false;
+    Optional<NavigationToRetry> navigation_away_from_returning_page;
+    if (m_page_keeper->did_lose_process()) {
+        recovery_mode = RecoveryMode::Restore;
+        closes_tab = m_was_asked_to_close || is_closing();
+        navigation_away_from_returning_page = move(crash_state.navigation_to_retry);
+    }
 
     if (recovery_mode == RecoveryMode::ShowOverlay) {
         if (crash_reason == WebContentCrashReason::ExceededMemoryLimit)
@@ -6294,7 +6303,7 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         return;
 
     // Closing the tab can destroy this view, so it's closed on a later turn of the event loop.
-    if (!respawn_web_content_process_after_crash()) {
+    if (closes_tab || !respawn_web_content_process_after_crash()) {
         if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
             Application::the().cancel_screenshot(*request_id);
         if (auto pending_screenshot = move(m_pending_screenshot))
@@ -6312,7 +6321,10 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
     // proceed without feeding an automatic restore loop. So is a page that was ended for its memory use, because
     // the restored page would grow to the limit again.
     auto restores_page = !crashed_repeatedly && crash_reason != WebContentCrashReason::ExceededMemoryLimit;
-    if (recovery_mode == RecoveryMode::Restore && restores_page) {
+    if (navigation_away_from_returning_page.has_value()) {
+        traversable().abandon_history_operations();
+        retry_navigation(navigation_away_from_returning_page.release_value(), Web::Bindings::NavigationHistoryBehavior::Auto);
+    } else if (recovery_mode == RecoveryMode::Restore && restores_page) {
         recover_current_session_history_entry_with_history_operation();
     } else if (recovery_mode == RecoveryMode::ShowOverlay) {
         traversable().abandon_history_operations();
@@ -7492,9 +7504,10 @@ void ViewImplementation::request_close()
         set_debugger_paused(false);
     }
 
+    // NB: The page can be one that stands in for a document that another process is about to show.
+    m_was_asked_to_close = true;
     if (needs_beforeunload_check()) {
         end_discard_request();
-        m_was_asked_to_close = true;
         did_change_activity();
         page().async_request_close();
         return;

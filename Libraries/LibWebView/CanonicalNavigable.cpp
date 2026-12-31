@@ -774,6 +774,8 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
     document->set_embedder_policy(navigation_params.policy_container->embedder_policy);
     document->set_csp_derived_sandboxing_flags(navigation_params.policy_container->csp_list.csp_derived_sandboxing_flags());
     document->set_permissions_policy(initialization.permissions_policy);
+    if (navigation_params.saved_page)
+        document->set_is_of_saved_page();
 
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and navigationParams's iframe element referrer policy.
@@ -1268,6 +1270,10 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host_for_site_isolation(
 // one already.
 RefPtr<WebContentClient> CanonicalNavigable::process_to_host_regardless_of_its_isolation_key(CanonicalDocument const& document, Optional<URL::Origin> const& initiator_origin) const
 {
+    // A saved page gets a process of its own, which ends if the page can't be loaded.
+    if (document.is_of_saved_page())
+        return nullptr;
+
     auto process = process_to_host_for_site_isolation(document, initiator_origin);
 
     // NB: Without site isolation, every document stays with the process holding its navigable, local file content and

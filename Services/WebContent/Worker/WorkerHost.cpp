@@ -180,7 +180,7 @@ void WorkerHost::run_saved_worker(GC::Ref<Web::Page> page, Web::HTML::RemoteEnvi
 
 void WorkerHost::load_saved_worker(GC::Ref<Web::Page> page)
 {
-    // NB: This waits until all of the page is loaded, and is false if the page is not.
+    // NB: This waits until all of the page is loaded, and for the end of the process if the page can't be.
     if (!m_saved_worker.load_saved_worker(*m_worker_global_scope)) {
         terminate();
         return;

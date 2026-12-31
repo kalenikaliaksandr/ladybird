@@ -4,9 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
-#include <LibCore/File.h>
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibFetch/ContentSecurityPolicy/RequestViolation.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
@@ -33,6 +31,7 @@
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/NavigationRequest.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
@@ -54,17 +53,6 @@ RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession
     return creation;
 }
 
-// The file of LADYBIRD_LOAD_PAGE, which only the first navigation of the process gets.
-static Optional<ByteString> take_path_of_saved_page()
-{
-    static bool s_is_taken = false;
-    auto path = Core::Environment::get("LADYBIRD_LOAD_PAGE"sv);
-    if (s_is_taken || !path.has_value() || path->is_empty())
-        return {};
-    s_is_taken = true;
-    return ByteString { *path };
-}
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
 ErrorOr<void> NavigationParamsCreation::create_the_navigation_params(RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context)
 {
@@ -78,10 +66,14 @@ ErrorOr<void> NavigationParamsCreation::create_the_navigation_params(RefPtr<Web:
         return {};
     }
 
-    // A process that was started to load a saved page asks nobody for its first page.
-    if (m_navigable.is_top_level_traversable() && Web::Fetch::Infrastructure::is_http_or_https_scheme(entry.url.scheme())) {
-        if (auto path = take_path_of_saved_page(); path.has_value())
-            return create_navigation_params_of_a_saved_page(*path);
+    // A tab that comes back to its page asks nobody for it.
+    if (m_navigable.is_top_level_traversable()) {
+        if (auto view = m_navigable.top_level_traversable().view(); view.has_value()) {
+            if (auto page = view->page_keeper().take_page_of(entry); page.has_value()) {
+                create_navigation_params_of_a_saved_page(page.release_value());
+                return {};
+            }
+        }
     }
 
     // 2. Otherwise, if all of the following are true:
@@ -347,38 +339,21 @@ void NavigationParamsCreation::create_navigation_params_from_a_srcdoc_resource()
     };
 }
 
-// The navigation params that fetching gave the document when its page was saved, with an empty body. The file beside the
-// page has the status and the headers of the response, one in a line.
-ErrorOr<void> NavigationParamsCreation::create_navigation_params_of_a_saved_page(ByteString const& path)
+// The navigation params that fetching gave the document when its page was saved. The page has the rights that follow from
+// them, whatever is in its file.
+void NavigationParamsCreation::create_navigation_params_of_a_saved_page(PageKeeper::PageToReturnTo page)
 {
     auto const& entry = m_population_request.history_entry;
     auto const& target_snapshot_params = m_population_request.target_snapshot_params;
 
-    auto file = TRY(Core::File::open(ByteString::formatted("{}.response", path), Core::File::OpenMode::Read));
-    auto bytes = TRY(file->read_until_eof());
-    auto contents = ByteString { bytes.bytes() };
-    auto lines = contents.split('\n');
-    if (lines.is_empty())
-        return Error::from_string_literal("The saved page has no response");
-
     auto response = Web::Fetch::Infrastructure::Response::create();
     response->set_url_list({ entry.url });
-    response->set_status(lines.first().to_number<u16>().value_or(200));
-    auto has_controller = false;
-    for (auto const& line : lines.span().slice(1)) {
-        // NB: No header has no name.
-        if (line.starts_with(':')) {
-            has_controller = true;
-            continue;
-        }
-        auto colon = line.find(':');
-        if (!colon.has_value())
-            return Error::from_string_literal("The response of the saved page is damaged");
-        response->header_list()->append({ line.substring(0, *colon), line.substring(*colon + 1) });
-    }
+    response->set_status(page.page->response_status);
+    for (auto const& header : page.page->response_headers)
+        response->header_list()->append(header);
 
     auto reserved_client = create_a_navigation_reserved_client(m_navigable, entry.url);
-    if (has_controller)
+    if (page.page->is_controlled_by_service_worker)
         m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, entry.url);
     auto is_a_non_secure_context = reserved_client.context->is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::No;
     auto response_policy_container = Web::HTML::create_a_policy_container_from_a_fetch_response(*response, {}, is_a_non_secure_context);
@@ -399,8 +374,6 @@ ErrorOr<void> NavigationParamsCreation::create_navigation_params_of_a_saved_page
     m_result.navigation_params = NavigationParams {
         .request = {},
         .response = move(response),
-        // NB: Nothing reads it, but an error status without a body gets an error page.
-        .response_body = MUST(ByteBuffer::copy("<!-- a saved page -->"sv.bytes())),
         .fetch_timing_info = {},
         .coop_enforcement_result = move(coop_enforcement_result),
         .reserved_environment = Web::HTML::NavigationEnvironmentDescriptor {
@@ -417,8 +390,8 @@ ErrorOr<void> NavigationParamsCreation::create_navigation_params_of_a_saved_page
         .iframe_element_referrer_policy = target_snapshot_params.iframe_element_referrer_policy,
         .opener_policy = move(opener_policy),
         .about_base_url = entry.document_state.about_base_url,
+        .saved_page = adopt_ref(*new ReturningPage(move(page.to_load))),
     };
-    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching

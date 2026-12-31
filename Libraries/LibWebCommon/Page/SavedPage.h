@@ -1,0 +1,53 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Array.h>
+#include <AK/String.h>
+#include <AK/Types.h>
+#include <LibIPC/File.h>
+#include <LibIPC/Forward.h>
+
+namespace Web {
+
+// The key that the file of a page is sealed with. The Hub makes one for each file.
+using SavedPageKey = Array<u8, 32>;
+
+// What the front of the file says of the build that wrote it, which can be read without the key.
+struct SavedPageBuild {
+    String release;
+    String commit;
+    // In seconds since the Unix epoch.
+    u64 committed_at { 0 };
+};
+
+enum class AfterSavingPage : u8 {
+    // The page runs nothing until the Hub closes it, or lets it go on.
+    StayFrozen,
+    GoOn,
+};
+
+struct PageSavingResult {
+    bool is_saved { false };
+    // Why the page can't be saved, or what it loses, one to a line.
+    String report;
+    // How long the page stood still, up to the moment when it could have gone on.
+    double pause_in_milliseconds { 0 };
+};
+
+// The file that a navigation takes its document from.
+struct SavedPageToLoad {
+    IPC::File file;
+    SavedPageKey key;
+    // What the documents of the page had last heard about the tab.
+    bool was_visible { false };
+    bool had_system_focus { false };
+};
+
+}
+
+#include <LibWebCommon/Page/SavedPageCodecs.h>

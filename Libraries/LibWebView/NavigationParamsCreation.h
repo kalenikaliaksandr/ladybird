@@ -30,6 +30,7 @@
 #include <LibWebView/NavigationParams.h>
 #include <LibWebView/OngoingNavigation.h>
 #include <LibWebView/PageCoverHold.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/ServiceWorkerNavigationBody.h>
 
 namespace WebView {
@@ -101,7 +102,7 @@ private:
     ErrorOr<void> create_the_navigation_params(RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context);
     void continue_in_parallel();
     void create_navigation_params_from_a_srcdoc_resource();
-    ErrorOr<void> create_navigation_params_of_a_saved_page(ByteString const& path);
+    void create_navigation_params_of_a_saved_page(PageKeeper::PageToReturnTo);
     ErrorOr<void> create_navigation_params_by_fetching(RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context);
     void fetch_the_next_response();
     void cancel_fetch();
