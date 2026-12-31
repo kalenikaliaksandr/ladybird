@@ -1006,7 +1006,8 @@ void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session, 
         if (page.may_get_answer_of_service_worker && !page.had_user_edits)
             return outdate_record(page);
     }
-    auto shared_data = SharedDataState::of(session, page.storage_key);
+    // NB: What others wrote while the page was nowhere else is news to it, but not what it wrote itself.
+    auto shared_data = page.went_on_beside_its_file ? page.shared_data : SharedDataState::of(session, page.storage_key);
     if (page.has_record && !page.record_lacks_something && page.events.is_empty() && shared_data == page.shared_data)
         return;
     page.shared_data = move(shared_data);

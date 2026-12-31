@@ -326,6 +326,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     page->asks_before_it_closes = page->had_user_edits && m_view.needs_beforeunload_check();
     page->session_tab_id = m_view.session_tab_id();
     page->may_outlive_the_run = page_may_be_stored();
+    page->went_on_beside_its_file = after_saving == Web::AfterSavingPage::GoOn;
 
     auto generation = ++m_generation;
     auto started = SavedPageReceiver::start(move(new_page.value().file), limits->size_of_a_file, store().waits_for_disk(), [weak_this = make_weak_ptr(), generation](ErrorOr<u64> size) {
@@ -1098,6 +1099,7 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
         return true;
     }
     store().did_return(*m_saved_page);
+    m_saved_page->went_on_beside_its_file = true;
     m_is_to_return = false;
     m_return_time = MonotonicTime::now();
     return true;

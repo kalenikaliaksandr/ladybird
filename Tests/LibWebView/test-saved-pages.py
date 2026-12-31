@@ -4487,17 +4487,19 @@ def test_file_of_a_page_goes_once_the_page_cannot_be_saved_any_more(binary):
             assert report["turn"] == 1, (leave.__name__, report)
 
 
+HANGS_AT_THE_QUIT = """
+    document.addEventListener("freeze", () => {
+        const request = new XMLHttpRequest();
+        request.open("GET", "/browser-quits", false);
+        request.send();
+        while (request.responseText === "yes");
+    });
+"""
+
+
 def test_older_pages_come_back_if_a_quit_has_no_time_for_newer_ones(binary):
-    hangs_at_the_quit = """
-        document.addEventListener("freeze", () => {
-            const request = new XMLHttpRequest();
-            request.open("GET", "/browser-quits", false);
-            request.send();
-            while (request.responseText === "yes");
-        });
-    """
     paths = [f"/page{number}" for number in range(6)]
-    pages = {path: {"more": hangs_at_the_quit, "types_text": False} for path in paths}
+    pages = {path: {"more": HANGS_AT_THE_QUIT, "types_text": False} for path in paths}
     pages["/last"] = {"types_text": False}
     with running_browser(binary, pages=pages) as (browser, server):
         never_stored = [("Cache-Control", "no-store")]
@@ -4529,6 +4531,35 @@ def test_older_pages_come_back_if_a_quit_has_no_time_for_newer_ones(binary):
                 pass
             assert report["life"] == lives[path], (path, report)
         assert not {*pages} & {*server.requests_for_pages()}
+
+
+def test_older_page_does_not_come_back_beside_the_newer_data_that_it_wrote(binary):
+    writes_once = f"""
+        let number = 0;
+        window.describe_worker = () => ({{ number, stored_number: Number(localStorage.getItem("number")) }});
+        document.addEventListener("resume", () => {{
+            if (number)
+                return;
+            localStorage.setItem("number", ++number);
+            tell("wrote");
+        }});
+        {HANGS_AT_THE_QUIT}
+    """
+    pages = {"/page": {"more": writes_once, "types_text": False}, "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        never_stored = [("Cache-Control", "no-store")]
+        server.add_page("/browser-quits", contents="no", headers=never_stored)
+        before = hide_page_and_wait_for_its_copy(browser, server)
+        server.wait_for_report("/page", "wrote")
+        browser.wait_for_session("/page#pushed", "pinned")
+        server.add_page("/browser-quits", contents="yes", headers=never_stored)
+        browser.stop()
+        server.add_page("/browser-quits", contents="no", headers=never_stored)
+        server.lives_that_reported()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "loaded")
+        assert after["life"] != before["life"] and (after["number"], after["stored_number"]) == (0, 1), (before, after)
 
 
 def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(binary):

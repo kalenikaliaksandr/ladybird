@@ -103,7 +103,10 @@ struct SavedPage final : public RefCounted<SavedPage> {
     URL::URL creation_url;
     // Whose shared data the page uses.
     String storage_key;
+    // How that was when the page last ran as it is in the file.
     Optional<SharedDataState> shared_data;
+    // Whether the page ran on in its tab since, and may have changed it.
+    bool went_on_beside_its_file { false };
     // What the history entry of a frame has from the navigation to its document, and a reload of the frame goes by.
     struct EntryOfFrame {
         // The navigation API ID of the entry, which it has again from the file.
