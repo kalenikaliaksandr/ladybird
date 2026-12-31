@@ -855,6 +855,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "requests for passkeys with conditional mediation",
     "status",
     "storage areas",
+    "style sheets of extensions",
     "user activation",
 ];
 

@@ -26,6 +26,7 @@ mod channels;
 pub(crate) mod databases;
 mod elements;
 mod events;
+mod extensions;
 pub(crate) mod fetch;
 pub(crate) mod fields;
 mod forms;

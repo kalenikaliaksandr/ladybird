@@ -36,6 +36,9 @@ void web_bindings_decide_wrapper_world_origin(GC::ForeignCell& wrapper_world, UR
 void web_bindings_restrict_compilation_in_wrapper_world(GC::ForeignCell& wrapper_world, bool allows_eval, bool allows_wasm);
 // Defined in Bindings/Rust/src/html/running_scripts.rs.
 void web_html_run_a_classic_script_for_settled_json_result(Web::HTML::ClassicScript&, bool wants_result, bool clone_result, u64 context, void (*on_settled)(u64 context, bool threw, FlatPtr string));
+// Called by Bindings/Rust/src/snapshot/extensions.rs.
+void web_page_snapshot_style_sheets_of_extensions(Web::DOM::Document&, void* context, void (*)(void* context, FlatPtr extension_uuid, FlatPtr extension_version, FlatPtr text, bool is_of_user_origin, bool is_of_content_script));
+bool web_page_snapshot_put_in_style_sheet_of_extension(Web::DOM::Document&, FlatPtr extension_uuid, FlatPtr extension_version, FlatPtr text, bool is_of_user_origin, bool is_of_content_script);
 }
 
 namespace Web::WebExtensions {
@@ -69,9 +72,20 @@ struct DocumentInjections {
 };
 
 struct InsertedStyleSheet {
+    enum class Source : u8 {
+        // It stays for as long as the document does.
+        ContentScript,
+        Injection,
+        // An injection into the page before it was saved. The extension may do it again, as it hears of a navigation.
+        InjectionBeforePageWasSaved,
+    };
+
     String extension_uuid;
+    // Says the version of the extension.
+    String api_bootstrap_json;
     Utf16String text;
     InjectedOrigin origin;
+    Source source { Source::Injection };
     u64 handle { 0 };
 };
 
@@ -101,8 +115,8 @@ static HashMap<HTML::CrossProcessId, DocumentContentScripts>& documents()
     return *documents;
 }
 
-// The style sheets that extensions put in each document, which only the extension that put one in takes out. A document
-// that is collected leaves a dead entry, which the next style sheet that an extension puts in removes.
+// The style sheets that extensions put in each document, in their order, which only the extension that put one in takes
+// out. A document that is collected leaves a dead entry, which the next style sheet that an extension puts in removes.
 static HashMap<HTML::CrossProcessId, DocumentStyleSheets>& inserted_style_sheets()
 {
     static NeverDestroyed<HashMap<HTML::CrossProcessId, DocumentStyleSheets>> sheets;
@@ -134,9 +148,76 @@ void document_has_content_scripts(DOM::Document& document, Vector<ContentScripts
     documents().set(document.id(), { document, move(scripts), Ran::Nothing });
 }
 
+static String version_of_extension(String const& api_bootstrap_json)
+{
+    auto bootstrap = JsonValue::from_string(api_bootstrap_json);
+    if (bootstrap.is_error() || !bootstrap.value().is_object())
+        return {};
+    auto manifest = bootstrap.value().as_object().get_object("manifest"sv);
+    return manifest.has_value() ? manifest->get_string("version"sv).value_or({}) : String {};
+}
+
+static void put_in_style_sheet(DOM::Document& document, InsertedStyleSheet sheet)
+{
+    auto& sheets = inserted_style_sheets();
+    sheets.remove_all_matching([](auto const&, auto const& entry) { return !entry.document; });
+    sheet.handle = CSS::StyleEngineFFI::rust_css_add_injected_style_sheet(&document, Utf16String { sheet.text }.into_raw(), sheet.origin);
+    sheets.ensure(document.id(), [&] { return DocumentStyleSheets { document, {} }; }).sheets.append(move(sheet));
+}
+
+static Vector<InsertedStyleSheet>* style_sheets_in(DOM::Document const& document)
+{
+    if (!document.optional_id().has_value())
+        return nullptr;
+    auto entry = inserted_style_sheets().find(document.id());
+    if (entry == inserted_style_sheets().end() || entry->value.document.ptr().ptr() != &document)
+        return nullptr;
+    return &entry->value.sheets;
+}
+
+// The bootstrap data of the extensions that were there as the process began to load its saved page, by their UUIDs.
+static HashMap<String, String>& extensions_of_saved_page()
+{
+    static NeverDestroyed<HashMap<String, String>> extensions;
+    return *extensions;
+}
+
 void forget_content_scripts(DOM::Document& document)
 {
-    documents().remove(document.id());
+    auto entry = documents().take(document.id());
+    if (!entry.has_value())
+        return;
+    for (auto const& scripts : entry->scripts)
+        extensions_of_saved_page().set(scripts.extension_uuid, scripts.api_bootstrap_json);
+}
+
+extern "C" void web_page_snapshot_style_sheets_of_extensions(DOM::Document& document, void* context, void (*on_style_sheet)(void* context, FlatPtr extension_uuid, FlatPtr extension_version, FlatPtr text, bool is_of_user_origin, bool is_of_content_script))
+{
+    auto const* sheets = style_sheets_in(document);
+    if (!sheets)
+        return;
+    for (auto const& sheet : *sheets) {
+        on_style_sheet(context, Utf16String::from_utf8(sheet.extension_uuid).into_raw(), Utf16String::from_utf8(version_of_extension(sheet.api_bootstrap_json)).into_raw(), Utf16String { sheet.text }.into_raw(),
+            sheet.origin == InjectedOrigin::User, sheet.source == InsertedStyleSheet::Source::ContentScript);
+    }
+}
+
+// Returns false if the extension was removed, switched off or updated since the page was saved.
+extern "C" bool web_page_snapshot_put_in_style_sheet_of_extension(DOM::Document& document, FlatPtr extension_uuid, FlatPtr extension_version, FlatPtr text, bool is_of_user_origin, bool is_of_content_script)
+{
+    auto uuid = Utf16String::from_raw(extension_uuid).to_utf8();
+    auto api_bootstrap_json = extensions_of_saved_page().get(uuid);
+    if (!api_bootstrap_json.has_value() || Utf16String::from_utf8(version_of_extension(*api_bootstrap_json)) != Utf16String::from_raw(extension_version))
+        return false;
+    InsertedStyleSheet sheet {
+        .extension_uuid = move(uuid),
+        .api_bootstrap_json = api_bootstrap_json.release_value(),
+        .text = Utf16String::from_raw(text),
+        .origin = is_of_user_origin ? InjectedOrigin::User : InjectedOrigin::Author,
+        .source = is_of_content_script ? InsertedStyleSheet::Source::ContentScript : InsertedStyleSheet::Source::InjectionBeforePageWasSaved,
+    };
+    put_in_style_sheet(document, move(sheet));
+    return true;
 }
 
 // The realm that the document's Window has in the world of the user script with the number of its registration.
@@ -345,31 +426,42 @@ static void inject_now(DOM::Document& document, ContentInjection const& injectio
     }
     case ContentInjectionKind::InsertStyleSheet: {
         auto origin = injected_origin_of(injection);
-        auto& sheets = inserted_style_sheets();
-        sheets.remove_all_matching([](auto const&, auto const& entry) { return !entry.document; });
-        auto& entry = sheets.ensure(document.id(), [&] { return DocumentStyleSheets { document, {} }; });
         for (auto const& file : injection.files) {
             auto text = Utf16String::from_utf8(file.source);
-            auto handle = CSS::StyleEngineFFI::rust_css_add_injected_style_sheet(&document, Utf16String { text }.into_raw(), origin);
-            entry.sheets.append({ injection.extension_uuid, move(text), origin, handle });
+            if (auto* sheets = style_sheets_in(document)) {
+                sheets->remove_first_matching([&](auto const& sheet) {
+                    if (sheet.source != InsertedStyleSheet::Source::InjectionBeforePageWasSaved || sheet.extension_uuid != injection.extension_uuid || sheet.origin != origin || sheet.text != text)
+                        return false;
+                    (void)CSS::StyleEngineFFI::rust_css_remove_injected_style_sheet(&document, sheet.handle);
+                    return true;
+                });
+            }
+            InsertedStyleSheet sheet {
+                .extension_uuid = injection.extension_uuid,
+                .api_bootstrap_json = injection.api_bootstrap_json,
+                .text = move(text),
+                .origin = origin,
+                .source = InsertedStyleSheet::Source::Injection,
+            };
+            put_in_style_sheet(document, move(sheet));
         }
         callback(ContentInjectionOutcome::Done, {});
         return;
     }
     case ContentInjectionKind::RemoveStyleSheet: {
         auto origin = injected_origin_of(injection);
-        if (auto entry = inserted_style_sheets().find(document.id()); entry != inserted_style_sheets().end() && entry->value.document == &document) {
+        if (auto* sheets = style_sheets_in(document)) {
             for (auto const& file : injection.files) {
                 auto text = Utf16String::from_utf8(file.source);
-                entry->value.sheets.remove_all_matching([&](auto const& sheet) {
-                    if (sheet.extension_uuid != injection.extension_uuid || sheet.origin != origin || sheet.text != text)
+                sheets->remove_all_matching([&](auto const& sheet) {
+                    if (sheet.source == InsertedStyleSheet::Source::ContentScript || sheet.extension_uuid != injection.extension_uuid || sheet.origin != origin || sheet.text != text)
                         return false;
                     (void)CSS::StyleEngineFFI::rust_css_remove_injected_style_sheet(&document, sheet.handle);
                     return true;
                 });
             }
-            if (entry->value.sheets.is_empty())
-                inserted_style_sheets().remove(entry);
+            if (sheets->is_empty())
+                inserted_style_sheets().remove(document.id());
         }
         callback(ContentInjectionOutcome::Done, {});
         return;
@@ -555,10 +647,20 @@ static void run_declared_content_scripts_whose_time_came(DOM::Document& document
         for (auto const& files : to_run) {
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts
             // INTEROP: The style sheets of content scripts are author style sheets, as in other browsers.
-            for (auto const& style_sheet : files.style_sheets)
-                CSS::StyleEngineFFI::rust_css_add_injected_style_sheet(&document, Utf16String::from_utf8(style_sheet.source).into_raw(), InjectedOrigin::Author);
-            for (auto const& style_sheet : files.user_style_sheets)
-                CSS::StyleEngineFFI::rust_css_add_injected_style_sheet(&document, Utf16String::from_utf8(style_sheet.source).into_raw(), InjectedOrigin::User);
+            auto put_in = [&](Vector<ContentScriptFile> const& style_sheets, InjectedOrigin origin) {
+                for (auto const& style_sheet : style_sheets) {
+                    InsertedStyleSheet sheet {
+                        .extension_uuid = files.extension_uuid,
+                        .api_bootstrap_json = files.api_bootstrap_json,
+                        .text = Utf16String::from_utf8(style_sheet.source),
+                        .origin = origin,
+                        .source = InsertedStyleSheet::Source::ContentScript,
+                    };
+                    put_in_style_sheet(document, move(sheet));
+                }
+            };
+            put_in(files.style_sheets, InjectedOrigin::Author);
+            put_in(files.user_style_sheets, InjectedOrigin::User);
             run_scripts(document, files, files.document_start_scripts);
             run_scripts(document, files, files.document_end_scripts);
             run_scripts(document, files, files.document_idle_scripts);

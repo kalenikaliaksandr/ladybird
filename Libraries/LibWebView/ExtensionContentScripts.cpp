@@ -99,6 +99,22 @@ void add_to_population(WebContentPage& page, NavigationLoader const& loader, Can
     for (auto const& extension : extensions) {
         if (!may_put_content_into(*extension, page, *populated_document))
             continue;
+        // NB: A saved page has what the content scripts did already, and none of them runs. It only asks which extensions
+        //     are there, for the style sheets that they put into it.
+        if (populated_document->is_of_saved_page()) {
+            initialization.content_scripts.append({
+                .extension_uuid = extension->uuid(),
+                .extension_load_serial = extension->load_serial(),
+                .api_bootstrap_json = extension->api_bootstrap_json(page.client().is_private()),
+                .style_sheets = {},
+                .user_style_sheets = {},
+                .document_start_scripts = {},
+                .document_end_scripts = {},
+                .document_idle_scripts = {},
+                .user_script_api_script = {},
+            });
+            continue;
+        }
         if (auto scripts = extension->content_scripts_of_document(initialization.creation_url, principal_url, fallback_url, !navigable->parent(), page.client().is_private()); scripts.has_value()) {
             initialization.content_scripts.append(scripts.release_value());
             extensions_with_content_scripts.set(extension->load_serial());

@@ -921,10 +921,13 @@ pub fn add_injected_sheet(
     sheet.identity()
 }
 
-pub(crate) fn has_injected_sheets(document: NodeRef) -> bool {
-    field_of(document)
-        .get()
-        .is_some_and(|data| !data.injected.borrow().is_empty())
+/// How many injected sheets `document` has, and whether one of them has an import rule.
+pub(crate) fn count_of_injected_sheets(document: NodeRef) -> (usize, bool) {
+    field_of(document).get().map_or((0, false), |data| {
+        let injected = data.injected.borrow();
+        let has_imports = injected.iter().any(|injected| injected.sheet.is_in_import_graph());
+        (injected.len(), has_imports)
+    })
 }
 
 /// Removes the injected sheet of `document` with `handle`, and returns whether there was one.

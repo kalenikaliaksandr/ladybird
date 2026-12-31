@@ -854,6 +854,12 @@ pub fn saved_sheet_owner(cx: impl OnMainThread, element: &NodeCell) -> Option<Re
     }))
 }
 
+/// How many style sheets browser extensions and `internals` put into a document, and whether one of them has an import
+/// rule.
+pub fn count_of_injected_sheets(cx: impl OnMainThread, document: &NodeCell) -> (usize, bool) {
+    crate::css::style::scope_sheets::count_of_injected_sheets(node(cx, document))
+}
+
 /// A sheet without its rules, or what of it a file has no place for.
 pub fn saved_sheet(sheet: &NativeStyleSheet) -> Result<SavedSheet, &'static str> {
     if sheet.has_imports() {
@@ -1502,9 +1508,6 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
             .is_some_and(|host| host.random_base_values_may_exist());
     if has_random_values {
         lacks.push("a style with random() in it, which would get other values");
-    }
-    if node.is_document() && crate::css::style::scope_sheets::has_injected_sheets(node) {
-        lacks.push("a style sheet that a browser extension put into the page");
     }
     let class = node.class_id();
     if !node.is_element() || class_with_state_is_known(class) {

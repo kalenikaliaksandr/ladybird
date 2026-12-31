@@ -24,7 +24,8 @@ namespace Web::WebExtensions {
 // scripts that go into it.
 WEB_API void document_has_content_scripts(DOM::Document&, Vector<ContentScriptsOfExtension>);
 
-// The saved page that the document gets has what the content scripts did as it was loaded from the network.
+// The saved page that the document gets has what the content scripts did as it was loaded from the network. The Hub also
+// names the extensions that have none for a saved page.
 void forget_content_scripts(DOM::Document&);
 
 WEB_API void cancel_declared_content_scripts(u64 extension_load_serial);
