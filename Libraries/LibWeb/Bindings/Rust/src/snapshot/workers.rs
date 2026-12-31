@@ -827,6 +827,7 @@ const PARTS_AS_OF_WINDOWS: &[&str] = &[
     "fetch() calls whose connection is lost",
     "locks",
     "module map",
+    "outstanding rejected promises weak set",
     "performance entries",
     "service workers",
     "streams that script waits for the network with",
@@ -842,6 +843,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "event timing",
     "fullscreen and pointer lock",
     "geolocation",
+    "handles given last",
     "history.state",
     "import map",
     "media devices",
@@ -850,6 +852,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "registered custom properties",
     "restrictions",
     "requests for passkeys with conditional mediation",
+    "status",
     "storage areas",
     "user activation",
 ];

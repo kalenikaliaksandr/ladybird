@@ -52,6 +52,15 @@ impl WindowIdleCallbacks {
     pub(crate) fn has_callbacks(&self) -> bool {
         !self.idle_request_callbacks.borrow().is_empty() || !self.runnable_idle_callbacks.borrow().is_empty()
     }
+
+    /// The handle that requestIdleCallback() gave last.
+    pub(crate) fn last_handle(&self) -> u32 {
+        self.idle_callback_identifier.get()
+    }
+
+    pub(crate) fn set_last_handle(&self, handle: u32) {
+        self.idle_callback_identifier.set(handle);
+    }
 }
 
 static WINDOW_IDLE_CALLBACKS_CLASS: EmbedderClass<WindowIdleCallbacks> = EmbedderClass::new("WindowIdleCallbacks");
@@ -66,7 +75,7 @@ fn idle_callbacks_if_any(vm: &Vm, window: &CppWindow) -> Option<WindowIdleCallba
     realm_data(vm, window.realm()).idle_callbacks.get()
 }
 
-fn idle_callbacks_of(vm: &Vm, window: &CppWindow) -> WindowIdleCallbacksRef {
+pub(crate) fn idle_callbacks_of(vm: &Vm, window: &CppWindow) -> WindowIdleCallbacksRef {
     let data = realm_data(vm, window.realm());
     if let Some(idle_callbacks) = data.idle_callbacks.get() {
         return idle_callbacks;

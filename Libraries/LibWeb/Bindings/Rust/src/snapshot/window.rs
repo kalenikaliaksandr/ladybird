@@ -6,7 +6,9 @@
 
 //! What a window keeps for its script besides its global object.
 
-use libjs_rust::api::{CellHeader, DeferGc, Gc, Realm, Trace, Vm};
+use core::ffi::c_void;
+
+use libjs_rust::api::{CellHeader, DeferGc, Gc, GcWeak, Promise, Realm, Trace, Vm};
 use libweb_rust::dom::bindings::EventTargetCell;
 
 use super::cells::{self, KnownCells};
@@ -26,7 +28,8 @@ use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnima
 use crate::html::import_map::SavedImportMap;
 use crate::html::module_map::{SavedModule, restore_module_map, saved_module_map};
 use crate::html::timers::{GlobalTimers, SavedTimers, timers_of};
-use crate::html::window_or_worker_global_scope::trusted_types;
+use crate::html::window_or_worker_global_scope::{global_scope_objects, global_scope_objects_if_any, trusted_types};
+use crate::request_idle_callback::idle_callbacks::idle_callbacks_of;
 use crate::trusted_types::trusted_type_policy_factory::SavedTrustedTypePolicyFactory;
 use ak::Utf16String;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
@@ -240,6 +243,36 @@ pub(super) const PARTS: &[WindowPart] = &[
         },
     },
     WindowPart {
+        name: "handles given last",
+        wire: GivenHandles::wire,
+        write: |writer, data| {
+            let document = window_of(writer.realm()).associated_document();
+            GivenHandles {
+                idle_callback: data.idle_callbacks.get().map_or(0, |callbacks| callbacks.last_handle()),
+                // SAFETY: The document is live.
+                video_frame_callback: unsafe {
+                    web_page_snapshot_video_frame_request_callback_identifier(document.as_ptr())
+                },
+            }
+            .write(writer);
+        },
+        read: |loader, wire| {
+            let handles = GivenHandles::read(loader, wire)?;
+            let window = window_of(loader.realm());
+            if handles.idle_callback != 0 {
+                idle_callbacks_of(loader.vm(), &window).set_last_handle(handles.idle_callback);
+            }
+            // SAFETY: The document is live.
+            unsafe {
+                web_page_snapshot_set_video_frame_request_callback_identifier(
+                    window.associated_document().as_ptr(),
+                    handles.video_frame_callback,
+                );
+            }
+            Ok(())
+        },
+    },
+    WindowPart {
         name: "history.state",
         wire: || Wire::Value,
         write: |writer, _| {
@@ -283,6 +316,24 @@ pub(super) const PARTS: &[WindowPart] = &[
         },
     },
     WindowPart {
+        name: "outstanding rejected promises weak set",
+        wire: Vec::<GcWeak<Promise>>::wire,
+        write: |writer, data| {
+            let promises = data.outstanding_rejected_promises_weak_set.borrow();
+            let promises = promises.iter().filter_map(GcWeak::get);
+            let promises: Vec<_> = promises
+                .map(|promise| GcWeak::new(writer.vm().heap(), promise))
+                .collect();
+            promises.write(writer);
+        },
+        read: |loader, wire| {
+            let promises = Vec::<GcWeak<Promise>>::read(loader, wire)?;
+            let data = realm_data(loader.vm(), loader.realm());
+            *data.outstanding_rejected_promises_weak_set.borrow_mut() = promises;
+            Ok(())
+        },
+    },
+    WindowPart {
         name: "registered custom properties",
         wire: Vec::<SavedRegisteredProperty>::wire,
         write: |writer, _| {
@@ -295,6 +346,25 @@ pub(super) const PARTS: &[WindowPart] = &[
             with_call_context(loader.vm(), loader.realm(), |cx| {
                 saved.into_iter().try_for_each(|registered| registered.restore(cx))
             })
+        },
+    },
+    WindowPart {
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
+        name: "status",
+        wire: Utf16String::wire,
+        write: |writer, _| {
+            let objects = global_scope_objects_if_any(writer.vm(), writer.realm());
+            objects
+                .map(|objects| objects.status.borrow().clone())
+                .unwrap_or_default()
+                .write(writer);
+        },
+        read: |loader, wire| {
+            let status = Utf16String::read(loader, wire)?;
+            if !status.is_empty() {
+                *global_scope_objects(loader.vm(), loader.realm()).status.borrow_mut() = status;
+            }
+            Ok(())
         },
     },
     WindowPart {
@@ -402,4 +472,20 @@ fn restore_event_targets(loader: &mut Loader<'_>, saved: Vec<OwnedEventTarget>) 
         state.restore_to(loader, unsafe { &**target });
     }
     Ok(())
+}
+
+/// Handles that script got, which must not be given to it a second time.
+#[derive(Snapshot)]
+struct GivenHandles {
+    /// https://w3c.github.io/requestidlecallback/#dfn-idle-callback-identifier
+    #[snapshot("idle callback identifier")]
+    idle_callback: u32,
+    /// https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
+    #[snapshot("last video frame request callback identifier")]
+    video_frame_callback: u32,
+}
+
+unsafe extern "C" {
+    fn web_page_snapshot_video_frame_request_callback_identifier(document: *mut c_void) -> u32;
+    fn web_page_snapshot_set_video_frame_request_callback_identifier(document: *mut c_void, identifier: u32);
 }
