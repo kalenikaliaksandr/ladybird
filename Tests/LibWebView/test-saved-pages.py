@@ -460,12 +460,17 @@ class Browser:
         with contextlib.closing(BiDiConnection(payload["value"]["capabilities"]["webSocketUrl"])) as bidi:
             yield lambda method, path, body=None: webdriver.request(port, method, session + path, body), bidi
         (browser_process,) = Path(f"/proc/{self.process.pid}/task/{self.process.pid}/children").read_text().split()
-        # The driver leaves the browser as a zombie, which has no command line.
-        command_line = Path(f"/proc/{browser_process}/cmdline")
-        assert command_line.read_bytes(), "the browser has ended by itself"
+
+        def browser_is_running():
+            # An ended browser is a zombie without a command line until the driver collects it.
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                return Path(f"/proc/{browser_process}/cmdline").read_bytes() != b""
+            return False
+
+        assert browser_is_running(), "the browser has ended by itself"
         status, _, response = webdriver.request(port, "DELETE", session)
         assert status == 200, response
-        wait_until(lambda: not command_line.read_bytes(), "the browser has ended")
+        wait_until(lambda: not browser_is_running(), "the browser has ended")
         self.kill()
 
     def stop(self):
