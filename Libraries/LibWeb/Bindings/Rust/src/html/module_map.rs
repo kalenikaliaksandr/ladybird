@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use ak::Utf16String;
 use libjs_rust::api::{DeferGc, Gc, Realm, Root, Trace, Vm};
 use liburl_rust::Url;
+use liburl_rust::url::ExcludeFragment;
 
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::realm_data::realm_data;
@@ -114,7 +115,13 @@ pub(crate) fn saved_module_map(writer: &mut Writer<'_>, module_map: &ModuleMap) 
             script: slot,
         });
     }
-    saved.sort_by(|a, b| a.url.0.serialize_path().cmp(b.url.0.serialize_path()));
+    // NB: The map gives them in another order each time.
+    saved.sort_by_cached_key(|module| {
+        (
+            module.url.0.serialize(ExcludeFragment::No).to_string(),
+            module.module_type.clone(),
+        )
+    });
     saved
 }
 

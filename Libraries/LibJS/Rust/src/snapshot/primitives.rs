@@ -319,6 +319,18 @@ enum WeakPart {
     UnregisterToken(u32),
 }
 
+impl WeakPart {
+    fn number(&self) -> u64 {
+        match self {
+            Self::MapEntry => 0,
+            Self::SetEntry => 1,
+            Self::WeakRefTarget => 2,
+            Self::FinalizationTarget(_) => 3,
+            Self::UnregisterToken(_) => 4,
+        }
+    }
+}
+
 const WEAK_COLLECTIONS: [&Kind; 4] = [
     kinds::WEAK_MAP,
     kinds::WEAK_SET,
@@ -386,20 +398,21 @@ impl<'a> WeakEntries<'a> {
                 });
             }
         }
-        self.pending.retain(|entry| {
-            if writer.met(entry.about).is_none() && !writer.is_a_builtin_or_well_known(entry.about) {
-                return true;
-            }
-            let collection = writer.met(entry.collection).expect("the collection is met").index;
-            let part = match entry.part {
-                WeakPart::MapEntry => 0,
-                WeakPart::SetEntry => 1,
-                WeakPart::WeakRefTarget => 2,
-                WeakPart::FinalizationTarget(_) => 3,
-                WeakPart::UnregisterToken(_) => 4,
-            };
+        let is_about_what_is_met =
+            |entry: &mut WeakEntry| writer.met(entry.about).is_some() || writer.is_a_builtin_or_well_known(entry.about);
+        let found = self.pending.extract_if(.., is_about_what_is_met).collect();
+        let mut found: Deferred<'_, Vec<WeakEntry>> = writer.defer_gc().cover(found);
+        let number_of_collection =
+            |writer: &Writer<'_>, entry: &WeakEntry| writer.met(entry.collection).expect("the collection is met").index;
+        // NB: Maps and sets give their entries in another order each time.
+        found.sort_by_cached_key(|entry| {
+            let about = writer.write_apart(|writer| writer.write_cell(entry.about)).bytes;
+            (entry.part.number(), number_of_collection(writer, entry), about)
+        });
+        for entry in found.iter() {
+            let collection = number_of_collection(writer, entry);
             self.count += 1;
-            writer.write_unsigned(part);
+            writer.write_unsigned(entry.part.number());
             writer.write_unsigned(u64::from(collection));
             writer.write_cell(entry.about);
             match entry.part {
@@ -412,8 +425,7 @@ impl<'a> WeakEntries<'a> {
                 }
                 WeakPart::SetEntry | WeakPart::WeakRefTarget => {}
             }
-            false
-        });
+        }
     }
 
     /// Has the file have what the entries are about that are left, if script gets to it from what the walk has met.

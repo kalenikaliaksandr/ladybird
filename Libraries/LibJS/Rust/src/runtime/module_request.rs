@@ -109,8 +109,20 @@ impl SnapshotField for SavedModules {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        writer.write_unsigned(self.0.len() as u64);
-        for (request, module) in &self.0 {
+        let mut modules: Vec<_> = self.0.iter().collect();
+        // NB: The map gives them in another order each time.
+        modules.sort_unstable_by(|(one, _), (other, _)| {
+            let attributes = |request: &ModuleRequest| {
+                let attributes = request.attributes.iter();
+                attributes
+                    .map(|attribute| (attribute.key.clone(), attribute.value.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let by_specifier = one.module_specifier.cmp(&other.module_specifier);
+            by_specifier.then_with(|| attributes(one).cmp(&attributes(other)))
+        });
+        writer.write_unsigned(modules.len() as u64);
+        for (request, module) in modules {
             request.module_specifier.write(writer);
             request.attributes.write(writer);
             module.write(writer);

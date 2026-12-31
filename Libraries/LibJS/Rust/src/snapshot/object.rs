@@ -191,8 +191,14 @@ fn write_object(writer: &mut Writer<'_>, object: &Object) {
 
 /// The properties whose keys are array indices, as they are stored: that decides nothing but how long the record is.
 fn write_elements(writer: &mut Writer<'_>, object: &Object) {
-    let size = object.indexed_array_like_size();
+    let size = if object.has_magical_length_property() {
+        object.indexed_array_like_size()
+    } else {
+        // NB: What an object keeps room for beyond its last element is no property of it.
+        object.indexed_indices().last().map_or(0, |last| last + 1)
+    };
     match object.indexed_storage_kind() {
+        _ if size == 0 => writer.write_byte(0),
         IndexedStorageKind::None => writer.write_byte(0),
         IndexedStorageKind::Packed | IndexedStorageKind::Holey => {
             writer.write_byte(1);
