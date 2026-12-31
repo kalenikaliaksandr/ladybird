@@ -106,7 +106,13 @@ public:
         Core::deferred_invoke([self = NonnullRefPtr { *this }] { self->tell_page_once_quiet(); });
     }
 
-    void cancel() { m_is_cancelled = true; }
+    void let_page_go_on()
+    {
+        m_is_cancelled = true;
+        // NB: The file is written from a copy of the page's state, so the page does not have to wait for its end.
+        if (m_is_writing_file)
+            ends_early();
+    }
 
 private:
     static constexpr auto shortest_pause = AK::Duration::from_milliseconds(20);
@@ -199,6 +205,7 @@ private:
     void write_file(void* body, PageSavingResult result)
     {
         auto file = take_native_handle(m_file);
+        m_is_writing_file = true;
         Platform::run_on_thread_pool<PageSavingResult>(
             [body, file, key = m_key, build = m_build, result = move(result)]() mutable {
                 PageFileABI page_file {
@@ -218,9 +225,8 @@ private:
                 return move(result);
             },
             [self = NonnullRefPtr { *this }](PageSavingResult result) {
-                if (self->m_is_cancelled)
-                    result = { .report = "refused\nthe page is to go on\n"_string };
-                self->finish(move(result));
+                if (!self->m_is_cancelled)
+                    self->finish(move(result));
             });
     }
 
@@ -252,6 +258,7 @@ private:
     Function<void(PageSavingResult)> m_on_done;
     RefPtr<Core::Timer> m_timer;
     bool m_is_frozen { false };
+    bool m_is_writing_file { false };
     bool m_is_cancelled { false };
 };
 
@@ -266,8 +273,8 @@ void save_page(DOM::Document& document, IPC::File file, SavedPageKey const& key,
 
 void let_saved_page_go_on(Page& page)
 {
-    if (auto& saver = PageSaver::current(); saver && &saver->page() == &page)
-        return saver->cancel();
+    if (auto saver = PageSaver::current(); saver && &saver->page() == &page)
+        return saver->let_page_go_on();
     page.tell_documents_to_resume();
     page.thaw_documents();
 }

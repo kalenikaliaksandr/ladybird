@@ -274,6 +274,7 @@ class Server(webdriver.LocalHTTPServer):
     def wait_for_report(self, path, why):
         while (report := self.reports.get(timeout=TIMEOUT)) and (report["path"], report["why"]) != (path, why):
             pass
+        return report
 
     def lives_that_reported(self):
         reports = []
@@ -1815,8 +1816,9 @@ def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(bin
             server.report("/page", "loaded")
             server.run("open", "/other")
             server.report("/other", "loaded")
-            assert server.report("/page", "wrote")["heard"] == ["hidden", "freeze", "resume"]
-            assert browser.files() == [], write
+            assert server.wait_for_report("/page", "wrote")["heard"] == ["hidden", "freeze", "resume"]
+            # The page went on while its file was still being written.
+            wait_until(lambda: browser.files() == browser.files("record") == [], f"the file is gone after {write}")
 
 
 def test_hidden_page_that_no_later_run_may_have_is_left_alone(binary):
