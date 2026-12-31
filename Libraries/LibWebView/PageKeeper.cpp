@@ -73,9 +73,10 @@ void PageKeeper::tab_will_close()
     if (!m_saving.has_value())
         return;
     ++m_generation;
-    m_saving->timer->stop();
-    store().remove_page(m_saving->page);
-    m_saving.clear();
+    // NB: The end of the callback can lead back here, if this was the last page that the browser waited for to quit.
+    auto saving = m_saving.release_value();
+    saving.timer->stop();
+    store().remove_page(saving.page);
 }
 
 SavedPageStore& PageKeeper::store() const
@@ -343,15 +344,12 @@ void PageKeeper::did_save(Web::PageSavingResult result, StringView what_keeps_fr
     if (history_changed || saving.page->shared_data != saving.shared_data_at_start) {
         if (saving.round == maximum_rounds)
             return finish_saving(false, "its history or its storage keeps changing"sv);
-        store().remove_page(saving.page);
-        saving.timer->stop();
-        auto after_saving = saving.after_saving;
-        auto round = saving.round + 1;
-        auto on_done = move(saving.on_done);
-        m_saving.clear();
-        if (after_saving == Web::AfterSavingPage::StayFrozen)
+        auto last_round = m_saving.release_value();
+        store().remove_page(last_round.page);
+        last_round.timer->stop();
+        if (last_round.after_saving == Web::AfterSavingPage::StayFrozen)
             m_view.page().async_let_saved_page_go_on();
-        return start_saving(after_saving, round, move(on_done));
+        return start_saving(last_round.after_saving, last_round.round + 1, move(last_round.on_done));
     }
     auto size = store().size_of_file(saving.page);
     auto limits = store().limits();
