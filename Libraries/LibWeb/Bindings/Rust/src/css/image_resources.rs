@@ -47,6 +47,7 @@ use crate::html::decoded_image_data::{DecodedImageData, data_from_ref, register_
 use crate::html::shared_resource_request::{
     PixelUse, RequestRef, SharedResourceRequest, add_callbacks, get_or_create_for_request, prune_image_caches,
 };
+use crate::snapshot::prelude::Writer;
 
 /// How many resources without clients wait for a new client before the first of them go.
 const UNUSED_RESOURCE_LIMIT: usize = 32;
@@ -115,7 +116,10 @@ struct ClientEntry {
 }
 
 /// The background images in the document that paint timing was told of, each with its element and URL.
-pub(crate) fn background_images_told_to_paint_timing(document: &CppDocument) -> Vec<(CppCell, Utf16String)> {
+pub(crate) fn background_images_told_to_paint_timing(
+    _: &Writer<'_>,
+    document: &CppDocument,
+) -> Vec<(CppCell, Utf16String)> {
     let mut images = Vec::new();
     if let Some(resources) = resources_of(document) {
         resources.append_images_told_to_paint_timing(&mut images);
