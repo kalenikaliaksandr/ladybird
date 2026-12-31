@@ -1379,6 +1379,8 @@ void ViewImplementation::load_if_deferred()
             weak_this->m_waiting_to_restore_discarded_document = false;
             if (weak_this->is_current_tab_of_window() || !Application::the().ui_places_tabs_in_windows())
                 weak_this->load_if_deferred();
+            if (!weak_this->is_restoring_discarded_document())
+                weak_this->m_page_keeper->did_stop_awaiting_page();
         });
         return;
     }
@@ -1483,6 +1485,12 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
 
     if (m_is_about_to_hear_of_lost_process) {
         run_once_loss_of_process_is_handled([this, navigation = move(navigation), initiator = move(initiator), show_pending_url]() mutable {
+            load(move(navigation), move(initiator), show_pending_url);
+        });
+        return;
+    }
+    if (m_page_keeper->keeps_input_that_acts()) {
+        m_page_keeper->run_once_page_is_back([this, navigation = move(navigation), initiator = move(initiator), show_pending_url]() mutable {
             load(move(navigation), move(initiator), show_pending_url);
         });
         return;
@@ -1673,6 +1681,8 @@ void ViewImplementation::reload(BypassCache bypass_cache)
 {
     if (m_is_about_to_hear_of_lost_process)
         return run_once_loss_of_process_is_handled([this, bypass_cache] { reload(bypass_cache); });
+    if (m_page_keeper->keeps_input_that_acts())
+        return m_page_keeper->run_once_page_is_back([this, bypass_cache] { reload(bypass_cache); });
     if (m_deferred_first_load.has_value()) {
         load_if_deferred();
         return;
@@ -1761,6 +1771,7 @@ void ViewImplementation::stop_loading()
 void ViewImplementation::did_stop_loading(Badge<CanonicalTraversable>, bool stopped_navigation)
 {
     set_loading_state(false);
+    m_page_keeper->did_stop_awaiting_page();
     if (!stopped_navigation) {
         m_last_stopped_navigation.clear();
         return;
@@ -1781,6 +1792,8 @@ void ViewImplementation::traverse_the_history_by_delta(int delta, Function<void(
 {
     if (m_is_about_to_hear_of_lost_process)
         return run_once_loss_of_process_is_handled([this, delta, on_ready = move(on_ready)]() mutable { traverse_the_history_by_delta(delta, move(on_ready)); });
+    if (m_page_keeper->keeps_input_that_acts())
+        return m_page_keeper->run_once_page_is_back([this, delta, on_ready = move(on_ready)]() mutable { traverse_the_history_by_delta(delta, move(on_ready)); });
     m_first_history_input_id = m_next_input_event_id;
     traverse_the_history_by_delta_impl(delta, move(on_ready));
 }
@@ -1802,6 +1815,8 @@ void ViewImplementation::traverse_the_history_to_step(i32 step, Function<void()>
 {
     if (m_is_about_to_hear_of_lost_process)
         return run_once_loss_of_process_is_handled([this, step, on_ready = move(on_ready)]() mutable { traverse_the_history_to_step(step, move(on_ready)); });
+    if (m_page_keeper->keeps_input_that_acts())
+        return m_page_keeper->run_once_page_is_back([this, step, on_ready = move(on_ready)]() mutable { traverse_the_history_to_step(step, move(on_ready)); });
     m_first_history_input_id = m_next_input_event_id;
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
@@ -2111,13 +2126,17 @@ static CanonicalDocument* extension_command_document(ViewImplementation& source)
 
 void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 {
-    if (!m_accepts_input || m_is_being_left_to_next_run)
+    // NB: A page that comes back while the browser quits still gets what the user did before.
+    if (!m_accepts_input || (m_is_being_left_to_next_run && !m_page_keeper->runs_what_waited()))
         return;
 
     // NB: A pinch event's scale delta must be finite to be sent over IPC. Drop a pinch event the platform gave us
     //     with a scale delta that is not finite.
     if (auto const* pinch_event = event.get_pointer<Web::PinchEvent>(); pinch_event && !isfinite(pinch_event->scale_delta))
         return;
+
+    if (m_page_keeper->page_is_awaited())
+        return m_page_keeper->keep_input_until_page_is_back(move(event));
 
     auto* key_event = event.get_pointer<Web::KeyEvent>();
     auto* mouse_event = event.get_pointer<Web::MouseEvent>();
@@ -2232,11 +2251,72 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     send_queued_input_events();
 }
 
+// NB: Input that was meant for a page that did not come back must not reach the one that is loaded in its place. The user's
+//     shortcuts are the browser's all the same.
+void ViewImplementation::drop_input_for_page_that_did_not_come_back(Badge<PageKeeper>, Web::InputEvent event)
+{
+    if (is_closing() || m_is_being_left_to_next_run || m_page_keeper->is_left_to_next_run())
+        return;
+    if (auto delta = history_traversal_delta(event)) {
+        if (on_history_traversal_from_input)
+            on_history_traversal_from_input(event);
+        return traverse_the_history_by_delta(delta);
+    }
+    if (event.has<Web::KeyEvent>() || event.has<Web::MouseEvent>())
+        finish_input_event({ .event = move(event), .endpoint = page(), .tab_page = page() }, Web::EventResult::Dropped);
+}
+
+// NB: Any other input may wait for a frame, which a hidden page has none of.
+static bool is_key_or_button(Web::InputEvent const& event)
+{
+    if (event.has<Web::KeyEvent>())
+        return true;
+    auto const* mouse_event = event.get_pointer<Web::MouseEvent>();
+    return mouse_event && first_is_one_of(mouse_event->type, Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp);
+}
+
+bool ViewImplementation::has_input_under_way() const
+{
+    return has_paste_under_way() || any_of(m_pending_input_events, [](auto const& pending) { return is_key_or_button(pending.event); });
+}
+
+void ViewImplementation::run_once_input_is_handled(Function<void()> steps)
+{
+    static constexpr auto longest_wait = AK::Duration::from_seconds(2);
+
+    if (!has_input_under_way())
+        return steps();
+    m_steps_after_input.append(move(steps));
+    if (!m_timer_for_input)
+        m_timer_for_input = Core::Timer::create_single_shot(longest_wait, [this] { run_steps_after_input(); });
+    if (!m_timer_for_input->is_active())
+        m_timer_for_input->start();
+}
+
+void ViewImplementation::run_steps_after_input()
+{
+    m_timer_for_input->stop();
+    auto weak_this = make_weak_ptr();
+    for (auto& steps : exchange(m_steps_after_input, {})) {
+        steps();
+        if (!weak_this)
+            return;
+    }
+}
+
 // Input waits for the compositor to finish scrolling for a key, so later input cannot overtake it.
 void ViewImplementation::send_queued_input_events()
 {
     // A page whose process is gone still displays the tab until another page takes its place.
     drop_input_events_if([](auto const& pending) { return !pending.endpoint->is_open(); }, FinishDroppedInput::Yes);
+
+    if (!m_steps_after_input.is_empty() && !has_input_under_way()) {
+        // NB: The browser has yet to do what the page left to it.
+        Core::deferred_invoke([weak_this = make_weak_ptr()] {
+            if (weak_this)
+                weak_this->run_steps_after_input();
+        });
+    }
 
     bool awaiting_scroll_change = false;
     bool has_earlier_pinch_yet_to_zoom = false;
@@ -4628,8 +4708,17 @@ void ViewImplementation::did_run_clipboard_command(Badge<WebContentPage>, WebCon
 
 void ViewImplementation::paste_from_clipboard(Web::Clipboard::PasteMode paste_mode)
 {
+    if (m_page_keeper->page_is_awaited())
+        return m_page_keeper->keep_input_until_page_is_back([this, paste_mode] { paste_from_clipboard(paste_mode); });
     // The user asked the browser to paste, which hands the page the system clipboard data.
-    read_clipboard_item([host = NonnullRefPtr { focused_navigable_host() }, paste_mode](Web::Clipboard::SystemClipboardItem item) {
+    ++m_pastes_under_way;
+    read_clipboard_item([weak_this = make_weak_ptr(), host = NonnullRefPtr { focused_navigable_host() }, paste_mode](Web::Clipboard::SystemClipboardItem item) {
+        ScopeGuard paste_is_over = [&] {
+            if (!weak_this)
+                return;
+            --weak_this->m_pastes_under_way;
+            weak_this->send_queued_input_events();
+        };
         if (!host->is_open())
             return;
         Web::Clipboard::apply_paste_mode(item, paste_mode);
@@ -4644,12 +4733,20 @@ void ViewImplementation::paste_from_clipboard(Web::Clipboard::PasteMode paste_mo
 
 void ViewImplementation::set_marked_text_from_input_method(Utf16String const& text)
 {
+    if (m_page_keeper->page_is_awaited()) {
+        // NB: An input method also says time and again that it has marked nothing.
+        if (!text.is_empty() || m_page_keeper->keeps_input_that_acts())
+            m_page_keeper->keep_input_until_page_is_back([this, text] { set_marked_text_from_input_method(text); });
+        return;
+    }
     auto& host = focused_navigable_host();
     host.async_set_marked_text_from_input_method(text);
 }
 
 void ViewImplementation::commit_text_from_input_method(Utf16String const& text, i32 replacement_start, i32 replacement_length)
 {
+    if (m_page_keeper->page_is_awaited())
+        return m_page_keeper->keep_input_until_page_is_back([this, text, replacement_start, replacement_length] { commit_text_from_input_method(text, replacement_start, replacement_length); });
     auto& host = focused_navigable_host();
     if (!text.is_empty())
         allow_text_replacement_request_for(text.utf16_view().code_unit_at(text.length_in_code_units() - 1));
@@ -4668,6 +4765,8 @@ void ViewImplementation::allow_text_replacement_request_for(u32 typed_code_point
 
 void ViewImplementation::unmark_text_from_input_method()
 {
+    if (m_page_keeper->page_is_awaited())
+        return m_page_keeper->keep_input_until_page_is_back([this] { unmark_text_from_input_method(); });
     auto& host = focused_navigable_host();
     host.async_unmark_text_from_input_method();
 }
@@ -4900,7 +4999,7 @@ bool ViewImplementation::had_user_edits() const
 bool ViewImplementation::needs_beforeunload_check() const
 {
     // Each page of the tab reports for the documents it hosts.
-    bool needs_beforeunload_check = false;
+    bool needs_beforeunload_check = m_page_keeper->keeps_input_that_acts();
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         if (page.needs_beforeunload_check())
             needs_beforeunload_check = true;
@@ -5410,7 +5509,7 @@ void ViewImplementation::dispatch_webdriver_content_command(u64 command_id, Opti
 
     // No page holds the navigable's document between the displayed document's unload and the activation of the
     // document another page populated to replace it, so the command waits for that document.
-    if (navigable->is_being_handed_over()) {
+    if (navigable->is_being_handed_over() || m_page_keeper->page_is_awaited()) {
         m_webdriver_commands_waiting_for_a_document.set(command_id, { navigable_id, name, move(payload), move(arguments), protocol });
         return;
     }
@@ -5478,7 +5577,7 @@ void ViewImplementation::send_webdriver_content_command(NonnullOwnPtr<RunningWeb
         running.page->async_run_webdriver_command(running.id, running.navigable_id, running.only_waits_for_navigation ? "wait_for_navigation"_string : running.name, move(payload), move(arguments), screenshot_request_id, move(on_complete));
 }
 
-void ViewImplementation::run_webdriver_commands_waiting_for_a_document(Badge<CanonicalTraversable>)
+void ViewImplementation::run_webdriver_commands_waiting_for_a_document(Badge<CanonicalTraversable, PageKeeper>)
 {
     auto commands = move(m_webdriver_commands_waiting_for_a_document);
     for (auto& [command_id, command] : commands)
@@ -6259,7 +6358,10 @@ void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
             promise->resolve({});
         });
     }
-    if (m_page_keeper->take_back_returning_page() || !m_page_keeper->later_run_may_have_page())
+    // NB: A page that stays in its file never hears of what the user did meanwhile.
+    if (!m_page_keeper->keeps_input_that_acts() && m_page_keeper->take_back_returning_page())
+        return on_done();
+    if (!m_page_keeper->later_run_may_have_page())
         return on_done();
     m_is_being_left_to_next_run = true;
     // NB: A page that woke its shared worker has no file any more that is right.
@@ -7749,6 +7851,8 @@ void ViewImplementation::remove_navigation_listener(u64 listener_id)
 
 void ViewImplementation::request_close()
 {
+    if (m_page_keeper->keeps_input_that_acts())
+        return m_page_keeper->run_once_page_is_back([this] { request_close(); });
     if (m_debugger_paused) {
         resume_debugger(DebuggerResumeMode::Continue);
         set_debugger_paused(false);

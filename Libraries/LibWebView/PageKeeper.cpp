@@ -79,7 +79,7 @@ PageKeeper::~PageKeeper() = default;
 
 void PageKeeper::tab_will_close()
 {
-    stop_returning();
+    stop_returning(PageIsBack::No);
     m_rests_for_testing = nullptr;
     forget_page("the tab is closed"sv);
     if (!m_saving.has_value())
@@ -207,6 +207,16 @@ static bool has_frame_with_other_storage(WebContentPage const& page, CanonicalTr
 }
 
 void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
+{
+    if (after_saving == Web::AfterSavingPage::GoOn)
+        return save_page_that_heard_of_all_input(after_saving, move(on_done));
+    // NB: The process of the page ends once it is saved, with all that it has not handled.
+    m_view.run_once_input_is_handled([this, after_saving, on_done = move(on_done)]() mutable {
+        save_page_that_heard_of_all_input(after_saving, move(on_done));
+    });
+}
+
+void PageKeeper::save_page_that_heard_of_all_input(Web::AfterSavingPage after_saving, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
 {
     if (m_rests_for_testing)
         return on_done(SavingOutcome::IsRefused, "the page is at rest for a test"sv);
@@ -834,6 +844,8 @@ void PageKeeper::forget_page(StringView why)
     // NB: The page is still on its way, and its process may still fail to load it. It is loaded again once it is there.
     if (m_is_returning)
         m_return_is_outdated = true;
+    else
+        let_go_of_what_waits(PageIsBack::No);
     auto page = move(m_saved_page);
     if (!page)
         return;
@@ -1005,7 +1017,7 @@ void PageKeeper::did_change_active_document()
         finish_saving(SavingOutcome::IsRefused, "the tab went on to another page"sv);
     }
     if (!shows_returning_page()) {
-        stop_returning();
+        stop_returning(PageIsBack::No);
         return forget_page("the tab went on to another page"sv);
     }
 
@@ -1033,7 +1045,7 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
         return false;
     }
     dbgln("The page {} is back: {}", page_for_log(), report.trim_whitespace());
-    stop_returning();
+    stop_returning(PageIsBack::Yes);
     if (m_saved_page)
         tell_page_what_it_missed(document_id);
     if (m_view.is_awake_in_background())
@@ -1050,30 +1062,171 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
     return true;
 }
 
-void PageKeeper::stop_returning()
+void PageKeeper::stop_returning(PageIsBack page_is_back)
 {
     m_is_returning = false;
     m_restricted_frames_to_return.clear();
     m_return_timer = nullptr;
-    for (auto& steps : exchange(m_steps_once_page_is_back, {})) {
-        Core::deferred_invoke([weak_this = make_weak_ptr(), steps = move(steps)] {
-            if (weak_this)
-                steps();
-        });
+    let_go_of_what_waits(page_is_back);
+}
+
+bool PageKeeper::page_is_awaited() const
+{
+    if (m_runs_what_waited)
+        return false;
+    // NB: The load of a page that is on its way back can be stopped until the tab has its document.
+    return !m_waited_for_page.is_empty() || shows_returning_page()
+        || ((m_is_returning || m_is_to_return) && m_view.is_restoring_discarded_document());
+}
+
+// Whether the event is one of a stream that goes on for as long as the user holds or moves something.
+static bool is_one_of_a_stream(Web::InputEvent const& event)
+{
+    if (auto const* key_event = event.get_pointer<Web::KeyEvent>())
+        return key_event->repeat;
+    auto const* mouse_event = event.get_pointer<Web::MouseEvent>();
+    if (!mouse_event || mouse_event->pointer_data.ptr())
+        return false;
+    if (mouse_event->type == Web::MouseEvent::Type::MouseWheel)
+        return !Web::wheel_step_zooms_the_browser(mouse_event->modifiers, mouse_event->wheel_delta_precision);
+    return mouse_event->type == Web::MouseEvent::Type::MouseMove;
+}
+
+static bool are_of_the_same_stream(Web::InputEvent const& a, Web::InputEvent const& b)
+{
+    auto const* key_event = a.get_pointer<Web::KeyEvent>();
+    auto const* other_key_event = b.get_pointer<Web::KeyEvent>();
+    if (key_event && other_key_event)
+        return key_event->type == other_key_event->type && key_event->key == other_key_event->key && key_event->modifiers == other_key_event->modifiers;
+    auto const* mouse_event = a.get_pointer<Web::MouseEvent>();
+    auto const* other_mouse_event = b.get_pointer<Web::MouseEvent>();
+    return mouse_event && other_mouse_event && mouse_event->type == other_mouse_event->type && mouse_event->buttons == other_mouse_event->buttons
+        && mouse_event->modifiers == other_mouse_event->modifiers && mouse_event->wheel_delta_precision == other_mouse_event->wheel_delta_precision
+        && mouse_event->scroll_gesture_phase == other_mouse_event->scroll_gesture_phase;
+}
+
+// NB: The page gets one event of each stream, and does not type on and on for what is long over. That of a wheel goes all
+//     the way that the user scrolled.
+void PageKeeper::keep_input_until_page_is_back(Web::InputEvent event)
+{
+    if (is_one_of_a_stream(event)) {
+        for (size_t i = m_waits_for_page.size(); i > 0; --i) {
+            auto const* earlier_event = m_waits_for_page[i - 1].get_pointer<Web::InputEvent>();
+            if (!earlier_event || !is_one_of_a_stream(*earlier_event))
+                break;
+            if (!are_of_the_same_stream(*earlier_event, event))
+                continue;
+            if (auto* mouse_event = event.get_pointer<Web::MouseEvent>()) {
+                auto const& earlier_mouse_event = earlier_event->get<Web::MouseEvent>();
+                mouse_event->wheel_delta_x += earlier_mouse_event.wheel_delta_x;
+                mouse_event->wheel_delta_y += earlier_mouse_event.wheel_delta_y;
+                mouse_event->wheel_tick_120ths_x += earlier_mouse_event.wheel_tick_120ths_x;
+                mouse_event->wheel_tick_120ths_y += earlier_mouse_event.wheel_tick_120ths_y;
+            }
+            m_waits_for_page.remove(i - 1);
+            break;
+        }
     }
+    append_what_waits(move(event));
+}
+
+void PageKeeper::keep_input_until_page_is_back(Function<void()> hand_to_page)
+{
+    append_what_waits(InputBesideEvents { move(hand_to_page) });
+}
+
+void PageKeeper::append_what_waits(ThingThatWaits thing)
+{
+    m_waits_for_page.append(move(thing));
+    if (!m_waited_for_page.is_empty())
+        let_go_of_what_waits(m_waited_for_page.last().page_is_back);
+}
+
+bool PageKeeper::keeps_input_that_acts() const
+{
+    auto acts = [](ThingThatWaits const& thing) {
+        auto const* event = thing.get_pointer<Web::InputEvent>();
+        if (!event)
+            return thing.has<InputBesideEvents>();
+        auto const* mouse_event = event->get_pointer<Web::MouseEvent>();
+        return !mouse_event || !first_is_one_of(mouse_event->type, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseLeave);
+    };
+    if (m_runs_what_waited)
+        return false;
+    return m_waits_until_page_handled_input || any_of(m_waits_for_page, acts)
+        || any_of(m_waited_for_page, [&](auto const& waited) { return acts(waited.thing); });
 }
 
 void PageKeeper::run_once_page_is_back(Function<void()> steps)
 {
-    if (!m_is_returning)
+    if (m_runs_what_waited || (!m_is_returning && !keeps_input_that_acts()))
         return steps();
-    m_steps_once_page_is_back.append(move(steps));
+    append_what_waits(move(steps));
+}
+
+void PageKeeper::did_stop_awaiting_page()
+{
+    if (!shows_returning_page())
+        let_go_of_what_waits(PageIsBack::No);
+}
+
+void PageKeeper::let_go_of_what_waits(PageIsBack page_is_back)
+{
+    auto is_scheduled = !m_waited_for_page.is_empty();
+    for (auto& thing : exchange(m_waits_for_page, {}))
+        m_waited_for_page.append({ move(thing), page_is_back });
+    if (is_scheduled)
+        return;
+    // NB: The page has to hear of what it missed first.
+    Core::deferred_invoke([weak_this = make_weak_ptr()] {
+        if (weak_this)
+            weak_this->run_what_waited(PageHadTimeForInput::No);
+    });
+}
+
+void PageKeeper::run_what_waited(PageHadTimeForInput page_had_time_for_input)
+{
+    auto weak_this = make_weak_ptr();
+    while (!m_waited_for_page.is_empty()) {
+        // NB: An event goes through the compositor, and anything else would overtake it. The text to paste has to be read first.
+        auto const& next_thing = m_waited_for_page.first().thing;
+        auto would_overtake_input = next_thing.has<Web::InputEvent>() ? m_view.has_paste_under_way() : m_view.has_input_under_way();
+        if (would_overtake_input && page_had_time_for_input == PageHadTimeForInput::No) {
+            m_waits_until_page_handled_input = true;
+            return m_view.run_once_input_is_handled([this] {
+                m_waits_until_page_handled_input = false;
+                run_what_waited(PageHadTimeForInput::Yes);
+            });
+        }
+        if (!next_thing.has<Function<void()>>())
+            page_had_time_for_input = PageHadTimeForInput::No;
+        auto waited = m_waited_for_page.take_first();
+        m_runs_what_waited = true;
+        waited.thing.visit(
+            [](Function<void()>& steps) { steps(); },
+            [&](Web::InputEvent& event) {
+                if (waited.page_is_back == PageIsBack::Yes)
+                    m_view.enqueue_input_event(move(event));
+                else
+                    m_view.drop_input_for_page_that_did_not_come_back({}, move(event));
+            },
+            [&](InputBesideEvents& input) {
+                if (waited.page_is_back == PageIsBack::Yes)
+                    input.hand_to_page();
+            });
+        // NB: The tab may be closed by then.
+        if (!weak_this)
+            return;
+        m_runs_what_waited = false;
+    }
+    if (!page_is_awaited())
+        m_view.run_webdriver_commands_waiting_for_a_document({});
 }
 
 void PageKeeper::fail_to_return(StringView why)
 {
     dbgln("The page {} is loaded again: {}", page_for_log(), why);
-    stop_returning();
+    stop_returning(PageIsBack::No);
     forget_page(why);
     // NB: Some objects of the page may have no state, so its process has to go. The page is loaded once it is gone.
     m_loads_page_once_process_is_gone = true;
@@ -1613,7 +1766,9 @@ bool PageKeeper::take_back_returning_page()
 {
     if (!m_is_returning || m_return_is_outdated || !m_saved_page || !store().outlives_the_run(*m_saved_page))
         return false;
-    stop_returning();
+    if (keeps_input_that_acts())
+        dbgln("The next run has the page {} without what the user did while it was on its way back", page_for_log());
+    stop_returning(PageIsBack::No);
     m_is_left_to_next_run = true;
     if (m_saved_page->has_record)
         store().did_return(*m_saved_page);
@@ -1633,7 +1788,7 @@ bool PageKeeper::did_lose_process()
     // NB: The page may be what the process ended of. Any other one stays, since a system that shuts down ends the
     //     renderers first.
     if (m_is_returning) {
-        stop_returning();
+        stop_returning(PageIsBack::No);
         forget_page("its renderer is gone"sv);
         return true;
     }

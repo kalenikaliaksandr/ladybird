@@ -57,6 +57,7 @@
 #include <QAction>
 #include <QBitmap>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QColorDialog>
 #include <QCursor>
 #include <QDeadlineTimer>
@@ -68,6 +69,7 @@
 #include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
@@ -5118,7 +5120,228 @@ TEST_CASE(stopping_the_return_of_an_unloaded_page_does_not_lose_it)
     EXPECT_EQ(run_test_in_new_process("stopping_the_return_of_an_unloaded_page_does_not_lose_it", environment), QProcess::NormalExit);
 }
 
+static void click_while_an_unloaded_page_comes_back()
+{
+    size_t loads = 0;
+    size_t clicks_before_leaving = 0;
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/clicked"sv)
+            ++clicks_before_leaving;
+        if (path == "/page"sv)
+            ++loads;
+        if (path != "/page"sv)
+            return Test::PageResponse { .body = "<title>First</title>"sv };
+        return Test::PageResponse {
+            .body = R"~~~(
+                <title>Loaded</title>
+                <style>html { height: 100% }</style>
+                <script>
+                    const many = Array.from({ length: 100000 }, (_, index) => ({ index }));
+                    let heard = [];
+                    let times = 0;
+                    document.addEventListener("resume", () => {
+                        heard = ["resume"];
+                        document.title = `Back ${++times}`;
+                    });
+                    for (const name of ["mousedown", "mouseup", "click"])
+                        addEventListener(name, event => heard.push(event.isTrusted ? name : "?"), true);
+                    addEventListener("click", () => {
+                        navigator.sendBeacon("/clicked");
+                        setTimeout(() => document.title = `Clicked ${times}: ${heard}`, 50);
+                    });
+                </script>
+            )~~~"sv,
+        };
+    } };
+    auto& window = new_window_with_blank_tabs(2);
+    auto* tab = window.current_tab();
+    auto other_tab = window.tab_index(tab) == 0 ? 1 : 0;
+    tab->view().load(server.url("127.0.0.1"sv, "/first"sv));
+    VERIFY(QTest::qWaitFor([&] { return tab->title().startsWith("First") && !tab->view().is_loading(); }));
+    tab->view().load(server.url("127.0.0.1"sv, "/page"sv));
+    VERIFY(QTest::qWaitFor([&] { return tab->title().startsWith("Loaded") && !tab->view().is_loading(); }));
+
+    auto unload_and_come_back = [&] {
+        window.activate_tab(other_tab);
+        window.unload_tab(*tab);
+        VERIFY(QTest::qWaitFor([&] { return tab->is_unloaded(); }));
+        window.activate_tab(window.tab_index(tab));
+    };
+    auto click = [&] {
+        send_mouse_event(tab->view(), QEvent::MouseButtonPress, Qt::LeftButton);
+        send_mouse_event(tab->view(), QEvent::MouseButtonRelease, Qt::NoButton);
+    };
+
+    for (int times = 1; times <= 30; ++times) {
+        unload_and_come_back();
+        QTest::qWait(10 * (times - 1));
+        click();
+        auto was_clicked = QTest::qWaitFor([&] { return tab->title().startsWith(qformatted("Clicked {}: resume,mousedown,mouseup,click", times)); });
+        EXPECT(was_clicked);
+        if (!was_clicked) {
+            warnln("{} ms after the user came back: {}", 10 * (times - 1), tab->title());
+            return;
+        }
+        EXPECT(!tab->title().contains("click,"));
+    }
+    EXPECT_EQ(loads, 1u);
+
+    // The page hears of the click before the user leaves it.
+    unload_and_come_back();
+    clicks_before_leaving = 0;
+    click();
+    tab->view().traverse_the_history_by_delta(-1);
+    EXPECT(QTest::qWaitFor([&] { return tab->title().startsWith("First") && clicks_before_leaving == 1; }));
+}
+
+TEST_CASE(clicks_on_an_unloaded_page_that_comes_back_reach_it)
+{
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
+        click_while_an_unloaded_page_comes_back();
+        return;
+    }
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    EXPECT_EQ(run_test_in_new_process("clicks_on_an_unloaded_page_that_comes_back_reach_it", environment), QProcess::NormalExit);
+}
+
 #if !defined(AK_OS_WINDOWS)
+static void use_a_tab_whose_page_is_slow_to_come_back()
+{
+    Test::PageServer server { [](StringView) {
+        return Test::PageResponse {
+            .body = R"~~~(
+                <input id="field">
+                <script>
+                    document.title = `Loaded ${location.search}`;
+                    // A page of some size is long enough on its way to be stopped there.
+                    const many = Array.from({ length: 300000 }, (_, index) => ({ index }));
+                    let heard = [];
+                    document.addEventListener("resume", () => heard.push("resume"));
+                    addEventListener("click", () => heard.push("click"));
+                    addEventListener("wheel", event => heard.push(`wheel ${event.wheelDeltaY}`), { passive: true });
+                    for (const name of ["keydown", "keyup"]) {
+                        addEventListener(name, event => {
+                            if (event.key !== "Enter")
+                                heard.push(`${name} ${event.key}${event.repeat ? " again" : ""}`);
+                            else if (name === "keyup")
+                                document.title = `Heard ${heard.splice(0).join(", ")}. Typed ${field.value}`;
+                        });
+                    }
+                    field.focus();
+                </script>
+            )~~~"sv,
+        };
+    } };
+    auto& window = new_window_with_blank_tabs(3);
+    QPointer tab = window.current_tab();
+    auto* other_tab = window.tab_at(window.tab_index(tab) == 0 ? 1 : 0);
+    auto load_page = [&](StringView number) {
+        tab->view().load(server.url("127.0.0.1"sv, MUST(String::formatted("/?{}", number))));
+        auto title = QString("Loaded ?%1").arg(QString::fromLatin1(number.characters_without_null_termination(), number.length()));
+        VERIFY(QTest::qWaitFor([&] { return tab->title() == title && !tab->view().is_loading(); }));
+    };
+    auto come_back_with_a_stopped_process = [&] {
+        auto process_before = tab->view().web_content_pid();
+        window.activate_tab(window.tab_index(other_tab));
+        window.unload_tab(*tab);
+        VERIFY(QTest::qWaitFor([&] { return tab->is_unloaded(); }));
+        window.activate_tab(window.tab_index(tab));
+        pid_t process = 0;
+        VERIFY(QTest::qWaitFor([&] {
+            process = tab->view().web_content_pid();
+            return process > 0 && process != process_before;
+        }));
+        VERIFY(kill(process, SIGSTOP) == 0);
+        return process;
+    };
+    auto send_key = [&](QEvent::Type type, Qt::Key key, QString const& text, Qt::KeyboardModifiers modifiers = Qt::NoModifier, bool is_repeated = false) {
+        QKeyEvent event(type, key, modifiers, text, is_repeated);
+        send_input_from_user(tab->view(), event);
+    };
+    auto press_and_release = [&](Qt::Key key, QString const& text, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+        send_key(QEvent::KeyPress, key, text, modifiers);
+        send_key(QEvent::KeyRelease, key, text, modifiers);
+    };
+    auto click = [&] {
+        send_mouse_event(tab->view(), QEvent::MouseButtonPress, Qt::LeftButton);
+        send_mouse_event(tab->view(), QEvent::MouseButtonRelease, Qt::NoButton);
+    };
+    auto what_page_heard = [&](pid_t process) {
+        press_and_release(Qt::Key_Return, "\r");
+        VERIFY(kill(process, SIGCONT) == 0);
+        EXPECT(QTest::qWaitFor([&] { return tab->title().startsWith("Heard"); }));
+        return ak_byte_string_from_qstring(tab->title());
+    };
+
+    load_page("typing"sv);
+    auto process = come_back_with_a_stopped_process();
+    for (auto letter : { 'h', 'e', 'l', 'l', 'o' })
+        press_and_release(static_cast<Qt::Key>(Qt::Key_A + letter - 'a'), QString(letter));
+    send_key(QEvent::KeyPress, Qt::Key_Shift, {});
+    press_and_release(Qt::Key_A, "A", Qt::ShiftModifier);
+    send_key(QEvent::KeyRelease, Qt::Key_Shift, {});
+    EXPECT_EQ(what_page_heard(process), "Heard resume, keydown h, keyup h, keydown e, keyup e, keydown l, keyup l, keydown l, keyup l, keydown o, keyup o, keydown Shift, keydown A, keyup A, keyup Shift. Typed helloA"sv);
+
+    load_page("composing"sv);
+    QGuiApplication::clipboard()->setText("pasted");
+    process = come_back_with_a_stopped_process();
+    press_and_release(Qt::Key_A, "a");
+    QInputMethodEvent marks_text("e", {});
+    send_input_from_user(tab->view(), marks_text);
+    QInputMethodEvent commits_text;
+    commits_text.setCommitString("e with an accent");
+    send_input_from_user(tab->view(), commits_text);
+    press_and_release(Qt::Key_B, "b");
+    tab->view().paste(Web::Clipboard::PasteMode::AllMimeTypes);
+    press_and_release(Qt::Key_C, "c");
+    EXPECT_EQ(what_page_heard(process), "Heard resume, keydown a, keyup a, keydown b, keyup b, keydown c, keyup c. Typed ae with an accentbpastedc"sv);
+
+    load_page("holding"sv);
+    process = come_back_with_a_stopped_process();
+    send_key(QEvent::KeyPress, Qt::Key_A, "a");
+    for (int times = 0; times < 100; ++times) {
+        send_key(QEvent::KeyPress, Qt::Key_A, "a", Qt::NoModifier, true);
+        auto position = tab->view().rect().center();
+        QWheelEvent wheel(position, tab->view().mapToGlobal(position), {}, { 0, -120 }, Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        send_input_from_user(tab->view(), wheel);
+    }
+    send_key(QEvent::KeyRelease, Qt::Key_A, "a");
+    EXPECT_EQ(what_page_heard(process), "Heard resume, keydown a, keydown a again, wheel -12000, keyup a. Typed aa"sv);
+
+    load_page("closing-the-window"sv);
+    process = come_back_with_a_stopped_process();
+    click();
+    auto window_may_close = false;
+    window.request_close_preflight([&](bool is_approved) { window_may_close = is_approved; });
+    EXPECT(QTest::qWaitFor([&] { return window_may_close; }));
+    window.cancel_window_close_preflight();
+    VERIFY(kill(process, SIGCONT) == 0);
+
+    load_page("closing-the-tab"sv);
+    process = come_back_with_a_stopped_process();
+    click();
+    tab->request_close();
+    QTest::qWait(500);
+    EXPECT(tab && window.tab_count() == 3);
+    // The user has waited for long enough.
+    if (tab)
+        tab->request_close();
+    EXPECT_EQ(window.tab_count(), 2);
+    (void)kill(process, SIGCONT);
+}
+
+TEST_CASE(tab_whose_page_is_slow_to_come_back_keeps_what_the_user_does_and_closes_if_asked_twice)
+{
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
+        use_a_tab_whose_page_is_slow_to_come_back();
+        return;
+    }
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    EXPECT_EQ(run_test_in_new_process("tab_whose_page_is_slow_to_come_back_keeps_what_the_user_does_and_closes_if_asked_twice", environment), QProcess::NormalExit);
+}
+
 TEST_CASE(tabs_restored_after_a_crash_bring_their_pages_back)
 {
     auto run = qEnvironmentVariable("LADYBIRD_TEST_QUIT");
@@ -5174,6 +5397,89 @@ TEST_CASE(tabs_restored_after_a_crash_bring_their_pages_back)
     EXPECT_EQ(run_test_in_new_process("tabs_restored_after_a_crash_bring_their_pages_back", environment), QProcess::CrashExit);
     environment.insert("LADYBIRD_TEST_QUIT", "second");
     EXPECT_EQ(run_test_in_new_process("tabs_restored_after_a_crash_bring_their_pages_back", environment), QProcess::NormalExit);
+}
+
+TEST_CASE(next_run_has_what_the_user_typed_right_before_the_quit)
+{
+    static constexpr auto process_stands_still = AK::Duration::from_milliseconds(500);
+
+    if (auto run = qEnvironmentVariable("LADYBIRD_TEST_QUIT"); run == "first") {
+        Test::PageServer server { [](StringView) {
+            return Test::PageResponse {
+                .cache_control = "max-age=0"sv,
+                .body = R"~~~(
+                    <title>Loaded</title>
+                    <input id="field">
+                    <script>
+                        const many = Array.from({ length: 300000 }, (_, index) => ({ index }));
+                        document.onresume = () => document.title = `Back with ${field.value}`;
+                        field.focus();
+                    </script>
+                )~~~"sv,
+            };
+        } };
+        auto load_and_type_while_process_stands_still = [&](BrowserWindow& window, Function<void()> before_typing) {
+            window.view().load(server.url("127.0.0.1"sv, "/"sv));
+            VERIFY(QTest::qWaitFor([&] { return window.windowTitle().startsWith("Loaded") && !window.view().is_loading(); }));
+            before_typing();
+            // The next run has a pinned tab without any setting. Nobody can unload it any more.
+            WebView::WindowRequest pin;
+            pin.kind = WebView::WindowRequest::Kind::SetTabPinned;
+            pin.view_id = window.view().view_id();
+            pin.pinned = true;
+            VERIFY(!do_window_request(pin).has_value());
+            auto process = window.view().web_content_pid();
+            VERIFY(kill(process, SIGSTOP) == 0);
+            for (auto letter : { 'h', 'e', 'l', 'l', 'o' }) {
+                QKeyEvent press(QEvent::KeyPress, Qt::Key_A + letter - 'a', Qt::NoModifier, QString(letter));
+                send_input_from_user(window.view(), press);
+                QKeyEvent release(QEvent::KeyRelease, Qt::Key_A + letter - 'a', Qt::NoModifier, QString(letter));
+                send_input_from_user(window.view(), release);
+            }
+            return process;
+        };
+        QPointer window = &new_window_with_blank_tabs(1);
+        QPointer window_whose_page_comes_back = &new_window_with_blank_tabs(2);
+        auto process = load_and_type_while_process_stands_still(*window, [] { });
+        auto process_of_page_that_comes_back = load_and_type_while_process_stands_still(*window_whose_page_comes_back, [&] {
+            auto& window = *window_whose_page_comes_back;
+            QPointer tab = window.current_tab();
+            auto process_before = tab->view().web_content_pid();
+            auto index = window.tab_index(tab);
+            window.activate_tab(index == 0 ? 1 : 0);
+            window.unload_tab(*tab);
+            VERIFY(QTest::qWaitFor([&] { return tab->is_unloaded(); }));
+            window.activate_tab(index);
+            VERIFY(QTest::qWaitFor([&] { return tab->view().web_content_pid() > 0 && tab->view().web_content_pid() != process_before; }));
+        });
+        QTimer::singleShot(process_stands_still.to_milliseconds(), [&] {
+            for (auto stopped_process : { process, process_of_page_that_comes_back })
+                VERIFY(kill(stopped_process, SIGCONT) == 0);
+        });
+        Application::the().quit();
+        EXPECT(QTest::qWaitFor([&] { return !window && !window_whose_page_comes_back; }, 6'000));
+        return;
+    } else if (run == "second") {
+        // The server is gone, so the pages can only come from their files.
+        VERIFY(Application::the().restore_previous_session({}));
+        EXPECT(QTest::qWaitFor([&] {
+            auto windows_with_what_was_typed = 0;
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                if (auto* window = as_if<BrowserWindow>(widget); window && window->windowTitle().startsWith("Back with hello"))
+                    ++windows_with_what_was_typed;
+            }
+            return windows_with_what_was_typed == 2;
+        }));
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    for (auto const* run : { "first", "second" }) {
+        environment.insert("LADYBIRD_TEST_QUIT", run);
+        EXPECT_EQ(run_test_in_new_process("next_run_has_what_the_user_typed_right_before_the_quit", environment), QProcess::NormalExit);
+    }
 }
 
 TEST_CASE(windows_are_gone_at_once_when_the_user_quits)

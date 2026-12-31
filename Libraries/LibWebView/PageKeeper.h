@@ -16,6 +16,7 @@
 #include <AK/Span.h>
 #include <AK/StringView.h>
 #include <AK/Time.h>
+#include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
 #include <AK/kmalloc.h>
@@ -25,6 +26,7 @@
 #include <LibWebCommon/FileSystem/FileSystemRequest.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
+#include <LibWebCommon/Page/QueuedInputEvent.h>
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/ServiceWorker/CacheStorageTypes.h>
 #include <LibWebView/Export.h>
@@ -167,8 +169,22 @@ public:
     bool is_left_to_next_run() const { return m_is_left_to_next_run; }
     // Leaves a page that is on its way back in its file, if the next run may have it.
     bool take_back_returning_page();
+    enum class PageIsBack : bool {
+        No,
+        Yes,
+    };
+    // The user sees the page, or its picture, before it can hear of anything. What they do meanwhile waits here and goes
+    // out in the order in which they did it.
+    bool page_is_awaited() const;
+    void keep_input_until_page_is_back(Web::InputEvent);
+    // Input that is no event. It is dropped if the page does not come back.
+    void keep_input_until_page_is_back(Function<void()> hand_to_page);
+    // Whether the page has yet to hear of a click or a key, which nothing may overtake.
+    bool keeps_input_that_acts() const;
+    bool runs_what_waited() const { return m_runs_what_waited; }
     // At once, unless the page is on its way back. It may turn out not to come.
     void run_once_page_is_back(Function<void()>);
+    void did_stop_awaiting_page();
 
     // Whether the tab shows the document of a page that is on its way back.
     bool shows_returning_page() const;
@@ -208,6 +224,7 @@ private:
     };
 
     Optional<Vector<Web::RestrictedFrameToLoad>> with_restrictions(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>) const;
+    void save_page_that_heard_of_all_input(Web::AfterSavingPage, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void start_saving(Web::AfterSavingPage, size_t round, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void did_receive_file(ErrorOr<u64> size);
     struct Obstacle {
@@ -220,7 +237,18 @@ private:
     void did_keep_page(bool is_kept);
     void finish_saving(SavingOutcome, StringView report);
     void forget_older_page();
-    void stop_returning();
+    void stop_returning(PageIsBack);
+    struct InputBesideEvents {
+        Function<void()> hand_to_page;
+    };
+    using ThingThatWaits = Variant<Function<void()>, Web::InputEvent, InputBesideEvents>;
+    void append_what_waits(ThingThatWaits);
+    void let_go_of_what_waits(PageIsBack);
+    enum class PageHadTimeForInput : bool {
+        No,
+        Yes,
+    };
+    void run_what_waited(PageHadTimeForInput);
     void forget_copy_of_living_page(StringView why);
     bool page_may_be_stored() const;
     // These return false if the page had to go since its ports are lost.
@@ -253,7 +281,14 @@ private:
     Vector<Web::RestrictedFrameToLoad> m_restricted_frames_to_return;
     bool m_loads_page_once_process_is_gone { false };
     bool m_could_not_be_woken { false };
-    Vector<Function<void()>> m_steps_once_page_is_back;
+    Vector<ThingThatWaits> m_waits_for_page;
+    struct ThingThatWaited {
+        ThingThatWaits thing;
+        PageIsBack page_is_back;
+    };
+    Vector<ThingThatWaited> m_waited_for_page;
+    bool m_runs_what_waited { false };
+    bool m_waits_until_page_handled_input { false };
     Optional<MonotonicTime> m_time_of_last_save;
     // How long the next try to save the hidden page waits, if the last one was only refused for then.
     Optional<AK::Duration> m_pause_before_next_try;

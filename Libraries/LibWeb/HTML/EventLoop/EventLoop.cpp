@@ -39,6 +39,7 @@
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Page/PageState.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -729,8 +730,8 @@ void EventLoop::process_input_events() const
         auto document = navigable.active_document();
         if (!document || document->is_decoded_svg())
             continue;
-        // NB: The input of a page waits until the page goes on.
-        if (document->hears_nothing_until_resume())
+        // NB: The input of a page waits until the page is there and goes on.
+        if (document->hears_nothing_until_resume() || is_waiting_for_saved_page(*document))
             continue;
         if (!pages.contains_slow(GC::Ref { navigable.page() }))
             pages.append(navigable.page());

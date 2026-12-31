@@ -316,6 +316,8 @@ public:
     PagePresence presence() const { return is_discarded() || m_is_awake_in_background ? PagePresence::Unloaded : PagePresence::Live; }
     bool has_discarded_document() const { return m_page_presence == PagePresence::Unloaded; }
     bool is_discarded() const { return m_deferred_first_load.has_value() || has_discarded_document(); }
+    // Whether the user came back to a document that is still to be loaded.
+    bool is_restoring_discarded_document() const { return has_discarded_document() && (m_is_loading || m_waiting_to_restore_discarded_document); }
     [[nodiscard]] bool ensure_page_for_discarded_tab();
     // Brings the page of an unloaded tab back as if the user came to the tab, but leaves the tab hidden. Returns whether
     // the page is on its way.
@@ -459,6 +461,12 @@ public:
     bool scales_frames_to_fit() const { return m_scales_frames_to_fit; }
     void enable_picture_in_picture_controls();
     void enqueue_input_event(Web::InputEvent);
+    void drop_input_for_page_that_did_not_come_back(Badge<PageKeeper>, Web::InputEvent);
+    bool has_paste_under_way() const { return m_pastes_under_way > 0; }
+    // Whether a page of the tab has yet to handle a key, a button or a paste.
+    bool has_input_under_way() const;
+    // At once, unless there is such input. The page has only so much time for it.
+    void run_once_input_is_handled(Function<void()>);
     // A view that does not accept input drops the events it gets, such as one that the user cannot see yet.
     bool accepts_input() const { return m_accepts_input; }
     void set_accepts_input(bool accepts_input) { m_accepts_input = accepts_input; }
@@ -766,7 +774,7 @@ public:
     void run_webdriver_content_command(u64 command_id, Web::WebDriver::SessionBrowsingContext, String const& name, JsonValue payload, Vector<String> arguments);
     // https://w3c.github.io/webdriver-bidi/#commands
     void run_webdriver_bidi_content_command(u64 command_id, Web::HTML::CrossProcessId navigable_id, String const& method, JsonValue params);
-    void run_webdriver_commands_waiting_for_a_document(Badge<CanonicalTraversable>);
+    void run_webdriver_commands_waiting_for_a_document(Badge<CanonicalTraversable, PageKeeper>);
     void did_set_webdriver_current_browsing_context(Badge<WebContentPage>, WebContentPage const&, u64 command_id, Web::HTML::CrossProcessId navigable_id);
     void enqueue_webdriver_mouse_event(Badge<WebContentPage>, Web::MouseEvent, Function<void()> on_handled);
     void enqueue_pinch_event_for_testing(Badge<WebContentPage>, Web::PinchEvent);
@@ -1339,6 +1347,10 @@ protected:
         WeakPtr<CanonicalDocument> shortcut_document {};
     };
     Vector<PendingInputEvent> m_pending_input_events;
+    size_t m_pastes_under_way { 0 };
+    void run_steps_after_input();
+    Vector<Function<void()>> m_steps_after_input;
+    RefPtr<Core::Timer> m_timer_for_input;
 
     // The Copy and Cut commands that a page has yet to run, which may write the clipboard until it has.
     struct ClipboardCommandInFlight {
