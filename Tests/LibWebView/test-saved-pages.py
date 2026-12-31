@@ -173,6 +173,11 @@ PAGE = """<!doctype html>
             chrome.loadTimes().navigationType,
             performance.timing.unloadEventEnd > 0,
         ],
+        activation: [
+            navigation.activation.navigationType,
+            navigation.activation.entry.url,
+            navigation.activation.from?.url,
+        ],
         heard: heard.splice(0),
         ...window.describe_worker?.(),
     });
@@ -585,7 +590,7 @@ def check_that_page_went_on(before, after):
     for name in ("counter", "box", "items"):
         assert after[name] == before[name] + 1, (name, before, after)
     assert after["title"] == f"changed {after['counter']}", after
-    for name in ("note", "text", "scroll", "history", "state", "session", "navigation"):
+    for name in ("note", "text", "scroll", "history", "state", "session", "navigation", "activation"):
         assert after[name] == before[name], (name, before, after)
     assert after["heard"] == ["hidden", "freeze", "resume", "visible"], after
 

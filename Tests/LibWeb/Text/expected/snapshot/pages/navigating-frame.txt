@@ -1,3 +1,6 @@
 later, search: "?next"
 later, keepsWindow: true
 later, readyState: "complete"
+later, leftDocument: ["?first",null]
+later, leftNavigation: [null,0]
+later, leftActivation: ["","","",-1,false,null]

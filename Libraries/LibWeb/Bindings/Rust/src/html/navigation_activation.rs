@@ -8,6 +8,7 @@
 
 use core::cell::Cell;
 
+use ak::Utf16String;
 use libjs_rust::api::{RecordedCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
@@ -15,6 +16,39 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::navigation_history_entry::NavigationHistoryEntry;
 use crate::html::navigation_type::NavigationType;
+use crate::snapshot::fields::SavedUrl;
+use crate::snapshot::prelude::*;
+
+/// A NavigationActivation in a page snapshot.
+#[derive(Snapshot)]
+pub(crate) struct SavedActivation {
+    #[snapshot("navigationType")]
+    pub(super) navigation_type: NavigationType,
+    #[snapshot("entry")]
+    pub(super) entry: SavedEntryOfActivation,
+    #[snapshot("from")]
+    pub(super) from: Option<SavedEntryOfActivation>,
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedEntryOfActivation {
+    /// None for an entry that another one replaced.
+    #[snapshot("index")]
+    pub(super) index: Option<u32>,
+    #[snapshot("key")]
+    pub(super) key: Utf16String,
+    #[snapshot("id")]
+    pub(super) id: Utf16String,
+    #[snapshot("url")]
+    pub(super) url: SavedUrl,
+    #[snapshot("sameDocument")]
+    pub(super) is_of_same_document: bool,
+    #[snapshot("hides its url")]
+    pub(super) hides_url: bool,
+    /// What StructuredSerializeForStorage made of it.
+    #[snapshot("getState()")]
+    pub(super) state: Vec<u8>,
+}
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigationactivation
 #[derive(Trace)]
@@ -53,6 +87,16 @@ impl NavigationActivation {
         self.from.set(from);
         self.entry.set(entry);
         self.navigation_type.set(navigation_type);
+    }
+
+    pub(super) fn parts(
+        &self,
+    ) -> (
+        Option<Ref<NavigationHistoryEntry>>,
+        Ref<NavigationHistoryEntry>,
+        NavigationType,
+    ) {
+        (self.from.get(), self.entry.get(), self.navigation_type.get())
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigationactivation-from

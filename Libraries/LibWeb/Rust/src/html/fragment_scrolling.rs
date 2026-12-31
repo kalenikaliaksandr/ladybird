@@ -88,7 +88,7 @@ struct DocumentFragment {
     parser_progress_search_is_pending: Cell<bool>,
     /// Each Document has a text directive user activation, which is a boolean, initially false.
     /// https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation
-    #[snapshot(lost = "that the next text fragment may scroll the page")]
+    #[snapshot(in_part = "DocumentState: text directive user activation")]
     text_directive_user_activation: Cell<bool>,
     /// The element that was scrolled to as the document loaded, and where that left the viewport.
     #[snapshot(made_again = "the document of the loaded page has loaded")]
@@ -315,6 +315,10 @@ pub(crate) fn check_if_a_text_directive_can_be_scrolled(
 /// Sets the text directive user activation of `document` to false, and answers what it was.
 fn take_text_directive_user_activation(document: NodeRef) -> bool {
     document_fragment(document).is_some_and(|fragment| fragment.text_directive_user_activation.replace(false))
+}
+
+pub(crate) fn has_text_directive_user_activation(document: NodeRef) -> bool {
+    document_fragment(document).is_some_and(|fragment| fragment.text_directive_user_activation.get())
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#the-indicated-part-of-the-document

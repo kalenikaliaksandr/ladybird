@@ -62,7 +62,7 @@ use crate::html::navigable::{
     SameDocumentNavigationKind, navigation_must_be_a_replace, perform_url_and_history_update_steps,
 };
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields};
-use crate::html::navigation_activation::NavigationActivation;
+use crate::html::navigation_activation::{NavigationActivation, SavedActivation, SavedEntryOfActivation};
 use crate::html::navigation_current_entry_change_event::NavigationCurrentEntryChangeEvent;
 use crate::html::navigation_destination::NavigationDestination;
 use crate::html::navigation_history_entry::NavigationHistoryEntry;
@@ -365,6 +365,35 @@ impl Navigation {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-activation
     pub(crate) fn set_activation(&self, activation: Ref<NavigationActivation>) {
         self.activation.set(Some(activation));
+    }
+
+    pub(crate) fn activation_to_save(&self, vm: &Vm) -> Option<SavedActivation> {
+        let (from, entry, navigation_type) = self.activation_of()?.parts();
+        Some(SavedActivation {
+            navigation_type,
+            entry: entry.to_save(vm),
+            from: from.map(|from| from.to_save(vm)),
+        })
+    }
+
+    /// Has a loaded page tell of the navigation that it came from, not of the one that loaded it.
+    pub(crate) fn restore_activation(&self, vm: &Vm, saved: Option<SavedActivation>) {
+        let Some(saved) = saved else {
+            self.activation.set(None);
+            return;
+        };
+        let restore_entry = |saved: SavedEntryOfActivation| {
+            let entry_in_list = saved
+                .index
+                .and_then(|index| self.entry_list.borrow().get(index as usize).copied());
+            entry_in_list.unwrap_or_else(|| NavigationHistoryEntry::restore_replaced(vm, &self.window, saved))
+        };
+        let from = saved.from.map(restore_entry);
+        let entry = restore_entry(saved.entry);
+        match self.activation_of() {
+            Some(activation) => activation.set(from, entry, saved.navigation_type),
+            None => self.set_activation(NavigationActivation::create(vm, from, entry, saved.navigation_type)),
+        }
     }
 
     pub(crate) fn focus_changed_during_ongoing_navigation(&self) -> bool {

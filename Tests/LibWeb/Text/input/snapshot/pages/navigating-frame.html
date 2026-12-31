@@ -11,9 +11,13 @@
             const frame = document.getElementById("frame");
             let frameHasLoadedNextDocument = false;
             let windowOfFrame;
+            let documentThatFrameLeft;
+            let navigationThatFrameLeft;
 
             function rightBeforeSave() {
                 windowOfFrame = frame.contentWindow;
+                documentThatFrameLeft = frame.contentDocument;
+                navigationThatFrameLeft = windowOfFrame.navigation;
                 frame.onload = () => (frameHasLoadedNextDocument = true);
                 // NB: An entry of its own in the session history would keep the page from being saved.
                 windowOfFrame.location.replace(new URL("?next", windowOfFrame.location));
@@ -21,11 +25,17 @@
             function isReadyFor(step) {
                 return step !== "later" || frameHasLoadedNextDocument;
             }
+            function describeEntry(entry) {
+                return [entry.key, entry.id, entry.url, entry.index, entry.sameDocument, entry.getState()];
+            }
             function later() {
                 return {
                     search: frame.contentWindow.location.search,
                     keepsWindow: frame.contentWindow === windowOfFrame,
                     readyState: frame.contentDocument.readyState,
+                    leftDocument: [new URL(documentThatFrameLeft.URL).search, documentThatFrameLeft.defaultView],
+                    leftNavigation: [navigationThatFrameLeft.currentEntry, navigationThatFrameLeft.entries().length],
+                    leftActivation: describeEntry(navigationThatFrameLeft.activation.entry),
                 };
             }
         </script>

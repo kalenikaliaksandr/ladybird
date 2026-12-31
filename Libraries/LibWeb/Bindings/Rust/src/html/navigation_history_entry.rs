@@ -15,6 +15,8 @@ use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::node_directory::unique_id_of;
+use libweb_rust::html::directive_state::DirectiveState;
+use libweb_rust::html::document_state::DocumentState;
 use libweb_rust::html::session_history_entry::SessionHistoryEntry;
 use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
@@ -24,7 +26,16 @@ use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue, on_main_thread};
+use crate::html::navigation_activation::SavedEntryOfActivation;
 use crate::html::structured_serialize::structured_deserialize_for_storage;
+use crate::snapshot::fields::SavedUrl;
+
+fn hides_url_from_other_documents(request_referrer_policy: ReferrerPolicy) -> bool {
+    matches!(
+        request_referrer_policy,
+        ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin
+    )
+}
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigationhistoryentry
 #[derive(Trace)]
@@ -57,6 +68,48 @@ impl NavigationHistoryEntry {
         })
     }
 
+    pub(super) fn to_save(&self, vm: &Vm) -> SavedEntryOfActivation {
+        let entry = &self.session_history_entry;
+        let document_state = entry.document_state().expect("the entry has a document state");
+        SavedEntryOfActivation {
+            index: u32::try_from(self.index_of(vm)).ok(),
+            key: entry.navigation_api_key(),
+            id: entry.navigation_api_id(),
+            url: SavedUrl((*entry.url()).clone()),
+            is_of_same_document: entry.document_id()
+                == Some(unique_id_of(
+                    on_main_thread(vm),
+                    self.window.associated_document().cell(),
+                )),
+            hides_url: hides_url_from_other_documents(document_state.request_referrer_policy()),
+            state: entry.navigation_api_state().to_vec(),
+        }
+    }
+
+    /// An entry of a loaded page that is no longer in the list of its Navigation, as another one replaced it.
+    pub(super) fn restore_replaced(vm: &Vm, window: &CppWindow, saved: SavedEntryOfActivation) -> Ref<Self> {
+        let document = window.associated_document();
+        // NB: A document that its frame has left has no navigable. Its entries tell script nothing.
+        let document_state_of_document = document
+            .navigable()
+            .and_then(|navigable| navigable.active_session_history_entry())
+            .and_then(|entry| entry.document_state())
+            .filter(|_| saved.is_of_same_document);
+        let entry = SessionHistoryEntry::create(DirectiveState::create(None, None));
+        entry.set_url(saved.url.0);
+        entry.set_navigation_api_key(saved.key);
+        entry.set_navigation_api_id(saved.id);
+        entry.set_navigation_api_state(saved.state);
+        entry.set_document_state(Some(document_state_of_document.unwrap_or_else(|| {
+            let document_state = DocumentState::create(document.page().client().allocate_cross_process_id());
+            if saved.hides_url {
+                document_state.set_request_referrer_policy(ReferrerPolicy::NoReferrer);
+            }
+            document_state
+        })));
+        Self::create(vm, window, entry)
+    }
+
     pub(crate) fn event_target(&self) -> &CppEventTarget {
         &self.event_target
     }
@@ -87,10 +140,7 @@ impl NavigationHistoryEntry {
         //    is "no-referrer" or "origin", then return null.
         let document_state = she.document_state().expect("the entry has a document state");
         if she.document_id() != Some(unique_id_of(on_main_thread(cx.vm()), document.cell()))
-            && matches!(
-                document_state.request_referrer_policy(),
-                ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin
-            )
+            && hides_url_from_other_documents(document_state.request_referrer_policy())
         {
             return Ok(None);
         }

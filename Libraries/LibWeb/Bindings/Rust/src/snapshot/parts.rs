@@ -54,6 +54,7 @@ use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::element_internals::ElementInternals;
 use crate::html::navigable::{CppNavigable, replace_the_history_entry_of_a_loaded_frame};
 use crate::html::navigable_scrolling::{owe_promises_of_ended_scrolls, owed_by_scrolls};
+use crate::html::navigation_activation::SavedActivation;
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use libweb_rust::dom::cssom_view::{self, PendingScrollEventType};
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
@@ -874,6 +875,13 @@ struct DocumentState {
     /// When the unload event of the document before it started and ended, in milliseconds since the time origin.
     #[snapshot("previous unload")]
     previous_unload: (f64, f64),
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-activation
+    #[snapshot("activation of the navigation API")]
+    #[gc(untraced)]
+    activation: Option<SavedActivation>,
+    /// Whether script can still have a text fragment scroll the page once.
+    #[snapshot("text directive user activation")]
+    text_directive_user_activation: bool,
     #[snapshot("URL")]
     #[gc(untraced)]
     url: SavedUrl,
@@ -1020,6 +1028,9 @@ impl NodePart for DocumentState {
         }
         let mut load_timing = dom_bindings::document_load_timing_info(on_main_thread(writer.vm()), node.cell());
         let previous_unload = as_document(node).previous_document_unload_timing();
+        let activation = as_document(node)
+            .window()
+            .and_then(|window| window.state().navigation(writer.vm()).activation_to_save(writer.vm()));
         Some(Self {
             encoding: saved.encoding,
             referrer: saved.referrer,
@@ -1032,6 +1043,8 @@ impl NodePart for DocumentState {
                 previous_unload.unload_event_start_time,
                 previous_unload.unload_event_end_time,
             ),
+            activation,
+            text_directive_user_activation: dom_snapshot::has_text_directive_user_activation(node),
             url: SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone()),
             was_initial_about_blank_opened,
             flags: saved.flags,
@@ -1058,6 +1071,15 @@ impl NodePart for DocumentState {
                 unload_event_end_time,
             },
         );
+        let document = as_document(node);
+        once_loaded(loader, move |vm, _| {
+            if let Some(window) = document.window() {
+                window.state().navigation(vm).restore_activation(vm, self.activation);
+            }
+        });
+        if self.text_directive_user_activation {
+            dom_bindings::set_text_directive_user_activation(cx, node.cell());
+        }
         dom_bindings::set_document_referrer(cx, node.cell(), self.referrer);
         let url = self.url.0;
         if is_document_that_the_browser_navigated_to(loader, node) {

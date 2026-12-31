@@ -1482,6 +1482,10 @@ pub fn searches_for_text_of_fragment(document: NodeRef) -> bool {
     crate::html::fragment_scrolling::has_pending_text_directives(document)
 }
 
+pub fn has_text_directive_user_activation(document: NodeRef) -> bool {
+    crate::html::fragment_scrolling::has_text_directive_user_activation(document)
+}
+
 /// The text that is highlighted because the fragment of the document's URL named it.
 pub fn text_fragment_ranges(document: NodeRef) -> Vec<NonNull<RangeCell>> {
     let mut ranges = Vec::new();
