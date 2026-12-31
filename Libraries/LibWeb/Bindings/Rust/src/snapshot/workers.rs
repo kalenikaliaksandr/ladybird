@@ -50,8 +50,7 @@ use crate::bindings::world_realms::realm_of_world_for_worker;
 use crate::bindings::wrapper_world::extension_world;
 use crate::fetch::request::RequestCredentials;
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
-use crate::html::broadcast_channel::a_message_may_be_on_its_way_to_another_agent;
-use crate::html::message_port::MessagePort;
+use crate::html::message_port::{MessagePort, count_of_wakes_on_their_way};
 use crate::html::port_channel::PortChannelEnd;
 use crate::html::worker::{Worker, WorkerType};
 use crate::html::worker_global_scope::{WorkerGlobalScope, WorkerGlobalScopeRef};
@@ -80,8 +79,11 @@ unsafe extern "C" {
         credentials: RequestCredentials,
         meeting: *const c_void,
     ) -> *mut c_void;
-    /// Whether something that another thread or process sent waits for this thread, besides what runs now.
-    safe fn web_page_snapshot_has_events() -> bool;
+    /// How many events that other threads and processes sent wait for this thread, besides the one that runs now.
+    safe fn web_page_snapshot_waiting_event_count() -> usize;
+    /// Waits until the browser process has all messages of the agent, and what it sent before is here. Returns whether some
+    /// of that is still to be handled.
+    fn web_page_snapshot_has_unhandled_messages_of_browser_process(settings_object: *mut c_void) -> bool;
 }
 
 /// How long an owner waits for a worker to rest. One that has something to do for longer is asked again with the next try.
@@ -90,8 +92,7 @@ const LIMIT_TO_REST: Duration = Duration::from_millis(500);
 const LIMIT_TO_LOAD: Duration = Duration::from_secs(30);
 
 pub(super) const WORKER_IS_BUSY: &str = "a worker that has something to do";
-pub(super) const EVENT_IS_WAITING: &str = "something that a worker may have sent, and that nobody has looked at yet";
-pub(super) const BROADCAST_IS_ON_ITS_WAY: &str = "a message of a BroadcastChannel that may be on its way";
+pub(super) const SOMETHING_IS_ON_ITS_WAY: &str = "something that may be on its way between a page and its workers";
 
 super::fields::named_values!(WorkerType {
     WorkerType::Classic => "classic",
@@ -301,8 +302,9 @@ impl RestingWorkers {
 /// What the agent of this thread keeps while it is written.
 struct Saving {
     channels: Arc<WrittenChannels>,
-    has_workers: bool,
-    had_events_once_workers_rested: bool,
+    /// Whether another agent of the page sent this one something that is not in the queue of a port: an exception that a
+    /// worker reports, or a message of a BroadcastChannel, which goes by way of the browser process.
+    is_something_on_its_way: bool,
     /// None if one of them has something to do. A record takes the one that it is about.
     workers: Option<Vec<(u64, Result<SavedAgent, String>)>>,
 }
@@ -320,45 +322,58 @@ thread_local! {
     static LOADING: RefCell<Option<Loading>> = const { RefCell::new(None) };
 }
 
-/// Writes the agent of a page while all of its workers rest.
-pub(super) fn while_workers_rest<R>(vm: &Vm, realm: Gc<Realm>, write: impl FnOnce() -> R) -> R {
+/// Writes the agent of a page while all of its workers rest. `ask_browser_process` has to wait for an answer: what this agent
+/// sent before is there then for the workers, which ask as well before they write themselves.
+pub(super) fn while_workers_rest<T, A, E>(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    ask_browser_process: impl FnOnce() -> Result<A, E>,
+    write: impl FnOnce(A) -> Result<T, E>,
+) -> Result<T, E> {
     let channels = Arc::default();
     let resting = RestingWorkers::call(vm, realm, &channels);
-    // NB: Writing the agent asks the browser for things, which leaves events of its own in the queue.
-    let had_events_once_workers_rested = web_page_snapshot_has_events();
+    let has_resting_workers = resting.as_ref().is_some_and(|resting| !resting.workers.is_empty());
+    // NB: This is before the question to the browser process, which can leave an event of its own.
+    let is_something_on_its_way = has_resting_workers && is_event_waiting();
+    let answer = ask_browser_process()?;
     let workers = resting.as_ref().map(RestingWorkers::write);
     SAVING.set(Some(Saving {
         channels,
-        has_workers: resting.as_ref().is_none_or(|resting| !resting.workers.is_empty()),
-        had_events_once_workers_rested,
+        is_something_on_its_way,
         workers,
     }));
-    let result = write();
+    let result = write(answer);
     SAVING.set(None);
     drop(resting);
     result
 }
 
-/// Refuses an agent one of whose workers has something to do, or sent something that is not in the queue of a port: an
-/// exception that it reports, or a message of a BroadcastChannel, which goes by way of the browser process.
+/// Whether an event waits for the thread, besides those that only wake a port. The messages of a port are in its channel.
+fn is_event_waiting() -> bool {
+    // NB: Other threads post wakes meanwhile. One that is not counted here only leads to another try.
+    let wakes = count_of_wakes_on_their_way();
+    web_page_snapshot_waiting_event_count().cast_signed() > wakes
+}
+
+/// What an agent sent before it asked this is there for every agent that asks after it. A page asks with Navigations.
+fn has_unhandled_messages_of_browser_process(realm: Gc<Realm>) -> bool {
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live.
+    unsafe { web_page_snapshot_has_unhandled_messages_of_browser_process(settings_object.as_ptr()) }
+}
+
+/// Refuses an agent one of whose workers has something to do, or that something is on its way to.
 fn check_workers(writer: &mut Writer<'_>) {
-    let (has_workers, had_events, is_busy) = SAVING.with_borrow(|saving| {
-        saving.as_ref().map_or((false, false, false), |saving| {
-            (
-                saving.has_workers,
-                saving.had_events_once_workers_rested,
-                saving.workers.is_none(),
-            )
+    let (is_something_on_its_way, is_busy) = SAVING.with_borrow(|saving| {
+        saving.as_ref().map_or((false, false), |saving| {
+            (saving.is_something_on_its_way, saving.workers.is_none())
         })
     });
     if is_busy {
         writer.refuse(WORKER_IS_BUSY);
     }
-    if has_workers && had_events {
-        writer.refuse(EVENT_IS_WAITING);
-    }
-    if has_workers && a_message_may_be_on_its_way_to_another_agent() {
-        writer.refuse(BROADCAST_IS_ON_ITS_WAY);
+    if is_something_on_its_way {
+        writer.refuse(SOMETHING_IS_ON_ITS_WAY);
     }
 }
 
@@ -681,10 +696,13 @@ pub unsafe extern "C" fn web_page_snapshot_rest(meeting: *const c_void, global_s
         return meeting.set(Progress::IsBusy);
     }
     let vm = Vm::of_this_thread();
-    let Some(resting) = RestingWorkers::call(vm, global_scope.relevant_settings_object().realm(), channels) else {
+    let realm = global_scope.relevant_settings_object().realm();
+    let Some(resting) = RestingWorkers::call(vm, realm, channels) else {
         return meeting.set(Progress::IsBusy);
     };
-    let had_events_once_workers_rested = web_page_snapshot_has_events();
+    // NB: This is before the question to the browser process, which can leave an event of its own.
+    let is_event_waiting = is_event_waiting();
+    has_unhandled_messages_of_browser_process(realm);
     meeting.set(Progress::Rests);
     let progress = meeting.wait_while(None, |progress| matches!(progress, Progress::Rests));
     let is_to_be_written = matches!(progress.as_deref(), Some(Progress::IsToBeWritten));
@@ -694,8 +712,8 @@ pub unsafe extern "C" fn web_page_snapshot_rest(meeting: *const c_void, global_s
     }
     SAVING.set(Some(Saving {
         channels: channels.clone(),
-        has_workers: !resting.workers.is_empty(),
-        had_events_once_workers_rested,
+        // NB: All agents of the page rest by now, so what they sent is here.
+        is_something_on_its_way: is_event_waiting || has_unhandled_messages_of_browser_process(realm),
         workers: Some(resting.write()),
     }));
     let written = write_worker(vm, global_scope);

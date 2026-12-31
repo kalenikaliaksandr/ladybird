@@ -12,7 +12,7 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -799,6 +799,24 @@ impl TransferredTransport {
     }
 }
 
+thread_local! {
+    static WAKES_ON_THEIR_WAY: Arc<AtomicIsize> = Arc::default();
+}
+
+/// How many events that wait for this thread only say that a port has something to read, which is in its channel. A moment
+/// after a wake was posted it can be one less, also if the wake has run by then.
+pub(crate) fn count_of_wakes_on_their_way() -> isize {
+    WAKES_ON_THEIR_WAY.with(|count| count.load(Ordering::SeqCst))
+}
+
+struct WakeOnItsWay(Arc<AtomicIsize>);
+
+impl Drop for WakeOnItsWay {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct ReadHook {
     port: GcWeak<EmbedderCell<Wrapped<MessagePort>>>,
     is_pending: Arc<AtomicBool>,
@@ -809,11 +827,14 @@ impl ReadHook {
         // NB: Queued wakes must expire with this transport even if the port survives a transfer.
         let hook = LoopBoundWeak::new(CoreEventLoop::current(), Rc::downgrade(self));
         let is_pending = self.is_pending.clone();
+        let wakes_on_their_way = WAKES_ON_THEIR_WAY.with(Arc::clone);
         Arc::new(move || {
             if is_pending.swap(true, Ordering::Relaxed) {
                 return;
             }
-            hook.post(|hook| {
+            let wake = WakeOnItsWay(wakes_on_their_way.clone());
+            hook.post(move |hook| {
+                drop(wake);
                 // NB: An arrival after the drain must be able to schedule another read.
                 hook.is_pending.store(false, Ordering::Relaxed);
                 // NB: Only skip late wakes here, as a transfer must still pick up a queued close.
@@ -823,6 +844,8 @@ impl ReadHook {
                     MessagePort::read_from_transport(port, Vm::of_this_thread());
                 }
             });
+            // NB: Counted any earlier, it could hide an event of another kind that waits.
+            wakes_on_their_way.fetch_add(1, Ordering::SeqCst);
         })
     }
 }

@@ -13,6 +13,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Worker.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
+#include <LibWeb/Page/Page.h>
 
 namespace Web::HTML {
 
@@ -28,6 +29,7 @@ u64 web_page_snapshot_token_of_worker(WorkerAgentParent*);
 void web_page_snapshot_call_worker(WorkerAgentParent*, void* meeting);
 void web_page_snapshot_describe_worker(WorkerAgentParent*, void* context, void (*)(void*, URL::FFI::RustUrl const*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials));
 WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget*, URL::FFI::RustUrl const*, EnvironmentSettingsObject*, MessagePort*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials, void* meeting);
+bool web_page_snapshot_has_unhandled_messages_of_browser_process(EnvironmentSettingsObject*);
 
 // Defined in Bindings/Rust/src/snapshot/workers.rs.
 void web_page_snapshot_leave_meeting(void* meeting);
@@ -106,6 +108,11 @@ WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget* worker, URL::F
     options.type = type;
     options.credentials = credentials;
     return WorkerAgentParent::create(move(url), options, false, outside_port, *outside_settings, *worker, AgentType::DedicatedWorker, PageSnapshotMeeting { meeting }).ptr();
+}
+
+bool web_page_snapshot_has_unhandled_messages_of_browser_process(EnvironmentSettingsObject* settings_object)
+{
+    return settings_object->page().client().has_unhandled_messages_of_browser_process();
 }
 
 PageSnapshotMeeting::~PageSnapshotMeeting()

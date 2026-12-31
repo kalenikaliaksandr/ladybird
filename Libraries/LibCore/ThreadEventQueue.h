@@ -52,6 +52,9 @@ public:
     // no longer pending, see has_pending_events().
     bool has_undispatched_events() const;
 
+    // Returns the number of events that wait, those of a batch that process() has still to dispatch included.
+    size_t waiting_event_count() const;
+
     // Frees every queued event without processing it, including the ones that are posted as others are freed.
     void discard_pending_events();
 

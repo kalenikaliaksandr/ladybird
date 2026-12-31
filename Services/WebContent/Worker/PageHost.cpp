@@ -162,6 +162,12 @@ void PageHost::page_did_close_shared_worker()
     (void)m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidCloseSharedWorker>();
 }
 
+bool PageHost::has_unhandled_messages_of_browser_process()
+{
+    (void)m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::FinishEarlierMessages>();
+    return m_client.has_unprocessed_messages();
+}
+
 void PageHost::page_did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest const& request, Function<void(IPC::ReplyOr<Web::ServiceWorker::ServiceWorkerJobResult>)> on_reply)
 {
     m_client.async_did_schedule_service_worker_job(request, m_client.agent_requests().track(move(on_reply)));

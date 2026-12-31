@@ -1308,7 +1308,7 @@ void web_page_snapshot_for_each_explicit_root(void* context, void (*callback)(vo
 void web_page_snapshot_update_layout(DOM::Document&);
 void web_page_snapshot_update_style(DOM::Document&);
 bool web_page_snapshot_has_tasks();
-bool web_page_snapshot_has_events();
+size_t web_page_snapshot_waiting_event_count();
 u8 web_page_snapshot_mode_of_document(DOM::Document const&);
 void web_page_snapshot_set_mode_of_document(DOM::Document&, u8 quirks_mode);
 void web_page_snapshot_viewport_scroll_offset(DOM::Document const&, i32& scroll_x, i32& scroll_y);
@@ -2198,11 +2198,10 @@ bool web_page_snapshot_has_tasks()
     return !event_loop.microtask_queue_empty() || !event_loop.task_queue().is_empty();
 }
 
-// Whether something that another thread or process sent waits for the thread to get to it, besides the event that runs.
-bool web_page_snapshot_has_events()
+// How much of what other threads and processes sent waits for the thread to get to it, besides the event that runs.
+size_t web_page_snapshot_waiting_event_count()
 {
-    auto const& event_queue = Core::ThreadEventQueue::current();
-    return event_queue.has_pending_events() || event_queue.has_undispatched_events();
+    return Core::ThreadEventQueue::current().waiting_event_count();
 }
 
 void web_page_snapshot_update_layout(DOM::Document& document)

@@ -234,6 +234,12 @@ bool ThreadEventQueue::has_undispatched_events() const
     return m_private->undispatched_events > 0;
 }
 
+size_t ThreadEventQueue::waiting_event_count() const
+{
+    MutexLocker locker(m_private->mutex);
+    return m_private->undispatched_events + m_private->queued_events.size();
+}
+
 bool ThreadEventQueue::has_pending_events() const
 {
     MutexLocker locker(m_private->mutex);

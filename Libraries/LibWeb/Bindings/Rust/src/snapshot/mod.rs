@@ -904,9 +904,8 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<WrittenPage,
             },
         )
     };
-    let bytes = workers::while_workers_rest(vm, realm, || {
-        // NB: The question leaves an event in the queue, so it waits until nobody looks for events of workers any more.
-        let navigations = Navigations::of_page(document).map_err(|reason| vec![Refusal::new(reason)])?;
+    let ask_browser_process = || Navigations::of_page(document).map_err(|reason| vec![Refusal::new(reason)]);
+    let bytes = workers::while_workers_rest(vm, realm, ask_browser_process, |navigations| {
         let new_realm = make_realm_to_compare_with(vm, realm);
         // NB: Getters of the new realm say what is found by which way.
         with_temporary_execution_context(new_realm, || write(new_realm, navigations))
@@ -1082,8 +1081,7 @@ fn response_of(document: &CppDocument) -> Option<String> {
 const IS_BUSY: &[&str] = &[
     fetch::STEPS_ARE_WAITING,
     leftovers::ARE_ONLY_ALIVE,
-    workers::BROADCAST_IS_ON_ITS_WAY,
-    workers::EVENT_IS_WAITING,
+    workers::SOMETHING_IS_ON_ITS_WAY,
     workers::WORKER_IS_BUSY,
     " under way",
     " on its way",

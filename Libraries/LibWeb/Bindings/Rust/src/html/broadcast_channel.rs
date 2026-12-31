@@ -11,8 +11,6 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use ak::Utf16String;
 use libjs_rust::api::{
@@ -172,18 +170,6 @@ pub(crate) fn open_channels_of_agent() -> Vec<(StorageKey, Utf16String)> {
     })
 }
 
-/// When an agent of the process last posted a message, which goes to other agents by way of the browser process.
-static LAST_MESSAGE_TO_OTHER_AGENTS: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Whether an agent of the process posted a message so short a time ago that the others may not have it.
-pub(crate) fn a_message_may_be_on_its_way_to_another_agent() -> bool {
-    const LIMIT: Duration = Duration::from_millis(100);
-    let last_message = *LAST_MESSAGE_TO_OTHER_AGENTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    last_message.is_some_and(|last_message| last_message.elapsed() < LIMIT)
-}
-
 /// Forgets the channels of the thread's agent, whose references into its heap have to go before the heap does.
 pub(crate) fn forget_broadcast_channels_of_agent() {
     BROADCAST_CHANNELS.with_borrow_mut(|channels| {
@@ -305,9 +291,6 @@ impl BroadcastChannel {
         // Steps 6-9.
         Self::deliver_message_locally(cx.vm(), message, Some(*this));
 
-        *LAST_MESSAGE_TO_OTHER_AGENTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         let settings_object = settings_object_of_realm(cx.vm(), this.realm);
         // SAFETY: The settings object is live, the name and the bytes are lent for the call, and the call takes over the
         //         duplicated descriptor.

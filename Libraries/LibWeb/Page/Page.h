@@ -1092,6 +1092,9 @@ public:
     virtual bool hold_web_lock_again(WebLocks::Command const&) { return false; }
     virtual void page_did_post_broadcast_channel_message([[maybe_unused]] HTML::PostedBroadcastChannelMessage const& message) { }
     virtual void page_did_close_shared_worker() { }
+    // Waits until the browser process has all messages of this worker, and all that it sent before are here. Returns whether
+    // some of those are still to be handled.
+    virtual bool has_unhandled_messages_of_browser_process() { return false; }
     virtual void page_did_schedule_service_worker_job([[maybe_unused]] ServiceWorker::ServiceWorkerJobRequest const& request, Function<void(IPC::ReplyOr<ServiceWorker::ServiceWorkerJobResult>)>) { }
     virtual void page_did_request_service_worker_registration([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] URL::URL const& client_url, Function<void(IPC::ReplyOr<Vector<ServiceWorker::ServiceWorkerRegistrationSnapshot>>)>) { }
     virtual void page_did_request_service_worker_registrations([[maybe_unused]] HTML::EnvironmentId const& environment_id, Function<void(IPC::ReplyOr<Vector<ServiceWorker::ServiceWorkerRegistrationSnapshot>>)>) { }

@@ -85,6 +85,7 @@ public:
     virtual void did_close_shared_worker() override;
     virtual void did_set_execution_ready_flag(Optional<URL::URL> creation_url) override;
     virtual void did_finish_loading_worker_script() override;
+    virtual void finish_earlier_messages() override { }
     virtual void did_fail_loading_worker_script() override;
     virtual void did_report_outside_settings_content_security_policy_violation(u64 policy_index, String effective_directive, URL::URL resource) override;
     virtual Messages::WebWorkerClient::DidRequestCookieResponse did_request_cookie(URL::URL, HTTP::Cookie::Source) override;
