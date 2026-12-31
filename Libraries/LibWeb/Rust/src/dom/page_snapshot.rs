@@ -1369,6 +1369,8 @@ unsafe extern "C" {
         scroll_x: i32,
         scroll_y: i32,
     );
+    fn web_page_snapshot_viewport_size(document: super::node_ref::RawNodeRef, width: &mut i32, height: &mut i32);
+    fn web_page_snapshot_restore_viewport_size(document: super::node_ref::RawNodeRef, width: i32, height: i32);
 }
 
 /// The state of a document that is not in its nodes.
@@ -1574,6 +1576,21 @@ pub fn restore_viewport_scroll_offset(cx: impl OnMainThread, document: &NodeCell
 pub fn give_keyboard_to_frame_of(cx: impl OnMainThread, document: &NodeCell) {
     // SAFETY: The document is live.
     unsafe { web_page_snapshot_give_keyboard_to_frame_of(node(cx, document)) };
+}
+
+/// The raw values of the width and the height of the viewport.
+pub fn viewport_size(cx: impl OnMainThread, document: &NodeCell) -> (i32, i32) {
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: The document is live.
+    unsafe { web_page_snapshot_viewport_size(node(cx, document), &mut width, &mut height) };
+    (width, height)
+}
+
+/// Gives the viewport of a loaded frame its size. Layout does so only for a frame that has a box, and only after the
+/// fonts and the style of the frame have asked for it.
+pub fn restore_viewport_size(cx: impl OnMainThread, document: &NodeCell, (width, height): (i32, i32)) {
+    // SAFETY: The document is live.
+    unsafe { web_page_snapshot_restore_viewport_size(node(cx, document), width, height) };
 }
 
 /// Focuses the area that had the focus, without events. Returns false if what moved the focus is unknown.

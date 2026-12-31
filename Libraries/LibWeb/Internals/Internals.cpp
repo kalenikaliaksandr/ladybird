@@ -1315,6 +1315,8 @@ void web_page_snapshot_viewport_scroll_offset(DOM::Document const&, i32& scroll_
 void web_page_snapshot_restore_viewport_scroll_offset(DOM::Document&, i32 scroll_x, i32 scroll_y);
 bool web_page_snapshot_is_in_frame_with_keyboard(DOM::Document const&);
 void web_page_snapshot_give_keyboard_to_frame_of(DOM::Document&);
+void web_page_snapshot_viewport_size(DOM::Document const&, i32& width, i32& height);
+void web_page_snapshot_restore_viewport_size(DOM::Document&, i32 width, i32 height);
 u32 web_internals_worker_agent_count();
 u32 web_internals_network_body_pump_count();
 u64 web_internals_speculative_request_count();
@@ -2247,6 +2249,20 @@ void web_page_snapshot_give_keyboard_to_frame_of(DOM::Document& document)
 {
     if (auto navigable = document.navigable())
         document.page().set_focused_navigable(*navigable);
+}
+
+void web_page_snapshot_viewport_size(DOM::Document const& document, i32& width, i32& height)
+{
+    auto navigable = document.navigable();
+    auto size = navigable ? navigable->viewport_size() : CSSPixelSize {};
+    width = size.width().raw_value();
+    height = size.height().raw_value();
+}
+
+void web_page_snapshot_restore_viewport_size(DOM::Document& document, i32 width, i32 height)
+{
+    if (auto navigable = document.navigable())
+        navigable->set_viewport_size({ CSSPixels::from_raw(width), CSSPixels::from_raw(height) });
 }
 
 u8 const* web_page_snapshot_class_name(GC::Cell const& cell, size_t& length)

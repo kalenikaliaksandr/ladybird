@@ -503,6 +503,9 @@ struct WindowOfFrame {
     /// Of the element that shows it: they restrict the document from the start.
     #[snapshot("attributes")]
     attributes: Vec<nodes::AttributeHead>,
+    /// In units of 1/64 CSS pixel.
+    #[snapshot("size of the viewport")]
+    viewport_size: (i32, i32),
     #[snapshot("session history entry")]
     history_entry: Option<HistoryEntryOfFrame>,
 }
@@ -554,6 +557,7 @@ fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
             .flatten()
             .map(nodes::AttributeHead::from)
             .collect(),
+        viewport_size: dom_snapshot::viewport_size(on_main_thread(writer.vm()), document.cell()),
         history_entry: frame.and_then(|frame| history_entry_of_frame(writer, frame)),
     };
     window.write(writer);
@@ -565,6 +569,7 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
         is_gone,
         is_restricted_by_the_browser_process,
         attributes,
+        viewport_size,
         history_entry,
     } = WindowOfFrame::read(loader, wire)?;
     let history_entry = history_entry.map(|entry| SavedHistoryEntry {
@@ -606,6 +611,7 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
             "the browser process does not know what a frame was allowed to do",
         ));
     }
+    dom_snapshot::restore_viewport_size(on_main_thread(loader.vm()), document.cell(), viewport_size);
     let realm = realm_of_document(document);
     page_loader(loader).windows.push(LoadedWindow {
         realm,
