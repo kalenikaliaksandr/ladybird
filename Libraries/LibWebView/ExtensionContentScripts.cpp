@@ -123,6 +123,11 @@ static HashMap<Web::HTML::CrossProcessId, HashTable<u64>>& injected_documents()
 
 static void cancel_injections_of(Extension const&);
 
+bool has_injected_into(Web::HTML::CrossProcessId document_id)
+{
+    return injected_documents().contains(document_id);
+}
+
 void extension_did_unload(Extension const& extension)
 {
     cancel_injections_of(extension);

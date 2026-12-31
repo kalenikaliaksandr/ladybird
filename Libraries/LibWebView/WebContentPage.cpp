@@ -1422,6 +1422,12 @@ void WebContentPage::did_change_had_user_edits(bool had_user_edits)
     m_had_user_edits = had_user_edits;
 }
 
+void WebContentPage::did_take_page_snapshot()
+{
+    if (has_traversable() && displays_tab())
+        view().page_keeper().did_take_snapshot(*this);
+}
+
 bool WebContentPage::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report)
 {
     return has_traversable() && displays_tab() && view().page_keeper().did_load_saved_page(document_id, is_loaded, report);

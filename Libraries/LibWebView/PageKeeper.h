@@ -6,10 +6,14 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
+#include <AK/Vector.h>
+#include <AK/Weakable.h>
 #include <AK/kmalloc.h>
 #include <LibCore/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -21,9 +25,10 @@
 
 namespace WebView {
 
-// Has a tab come back to a page that was saved to a file: the navigation that loads the document gets the file in place of
-// a response from the network. If anything goes wrong on the way, the page is loaded again.
-class WEBVIEW_API PageKeeper {
+// Has the page of a tab saved to a file, and has the tab come back to it: the navigation that loads the document of the
+// history entry gets the file in place of a response from the network. Everything that goes wrong on the way ends in what
+// happens without saved pages, which is that the page is loaded again.
+class WEBVIEW_API PageKeeper : public Weakable<PageKeeper> {
     AK_MAKE_NONCOPYABLE(PageKeeper);
     AK_MAKE_NONMOVABLE(PageKeeper);
 
@@ -33,7 +38,16 @@ public:
     explicit PageKeeper(ViewImplementation&);
     ~PageKeeper();
 
-    // The page to load in place of the entry's document, if there is one. The page is on its way back from then on.
+    // Why the page can't be saved as the tab is now, by name. The renderer may have more reasons.
+    Vector<StringView> refusals() const;
+    bool is_saving() const { return m_saving.has_value(); }
+
+    // A page that is to stay frozen does so until the tab lets go of it, or until let_page_go_on().
+    void save(Web::AfterSavingPage, Function<void(bool is_saved)> on_done);
+    void let_page_go_on();
+    void did_take_snapshot(WebContentPage const&);
+
+    // The page to load in place of the entry's document, if the tab has one. The page is on its way back from then on.
     struct PageToReturnTo {
         NonnullRefPtr<SavedPage const> page;
         Web::SavedPageToLoad to_load;
@@ -45,15 +59,48 @@ public:
     // Returns whether the tab has to load the page now, since the lost process was to bring it back.
     bool did_lose_process();
 
+    // The living page is another one than in its file, by more than time.
+    void page_went_on(StringView why);
+    // A page that heard the message, or would have, is no longer the one in the file.
+    static void broadcast_message_was_posted(String const& storage_key);
+
     // Whether the tab shows the document of a page that is on its way back.
     bool shows_returning_page() const;
+    void forget_page(StringView why);
+    // NB: Nobody hears any more whether a page that is being saved was. What waits for it has to go on once it lets go of
+    //     the callback.
+    void tab_will_close();
 
 private:
+    struct Saving {
+        NonnullRefPtr<SavedPage> page;
+        Web::AfterSavingPage after_saving;
+        Function<void(bool)> on_done;
+        SharedDataState shared_data_at_start;
+        size_t round { 0 };
+        bool is_outdated { false };
+        NonnullRefPtr<Core::Timer> timer;
+    };
+
+    void start_saving(Web::AfterSavingPage, size_t round, Function<void(bool)> on_done);
+    void did_save(Web::PageSavingResult);
+    void finish_saving(bool is_saved, StringView report);
+    String page_for_log() const;
     void stop_returning();
-    void fail_to_return();
+    void fail_to_return(StringView why);
+    Optional<SharedDataState> shared_data_of(String const& storage_key) const;
+    SavedPageStore& store() const;
 
     ViewImplementation& m_view;
+    Optional<Saving> m_saving;
+    // Tells the answers about a save that was given up from those about the current one.
+    u64 m_generation { 0 };
+    bool m_page_is_frozen { false };
+    RefPtr<SavedPage> m_saved_page;
+    bool m_is_to_return { false };
     bool m_is_returning { false };
+    // Whether something happened meanwhile that the page can't be told of, or its file is to be forgotten.
+    bool m_return_is_outdated { false };
     bool m_loads_page_once_process_is_gone { false };
     RefPtr<Core::Timer> m_return_timer;
 };

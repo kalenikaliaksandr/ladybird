@@ -24,6 +24,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/HelperProcess.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
@@ -1024,6 +1025,7 @@ void WorkerAgentManager::post_broadcast_channel_message(Web::HTML::PostedBroadca
     //    settings object.
     // NB: The process posting the message names this's relevant settings object.
     auto source_storage_key = obtain_a_storage_key_for_non_storage_purposes(source_settings);
+    PageKeeper::broadcast_message_was_posted(source_storage_key.to_string());
     Web::HTML::BroadcastChannelMessage message {
         .storage_key = source_storage_key,
         .channel_name = move(posted_message.channel_name),

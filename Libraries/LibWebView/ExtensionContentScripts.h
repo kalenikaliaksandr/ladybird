@@ -57,6 +57,9 @@ void document_did_go_away(WebContentPage const&, Web::HTML::CrossProcessId);
 // again.
 void extension_did_unload(Extension const&);
 
+// Whether an extension put a script or a style sheet into the document after it was created.
+bool has_injected_into(Web::HTML::CrossProcessId document_id);
+
 // Calls the callback for each active document in which the content scripts of the extension run, with the page that
 // hosts it and its navigable.
 void for_each_document(Extension const&, Function<void(WebContentPage&, CanonicalNavigable const&)> const&);

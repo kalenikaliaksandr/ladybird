@@ -56,6 +56,7 @@
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PageHost.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/Passkeys.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
@@ -569,7 +570,7 @@ bool WebContentClient::may_run_in_background() const
 
     auto now = MonotonicTime::now();
     auto is_busy_for_the_user = [&](ViewImplementation const& view) {
-        return view.is_loading() || view.has_devtools_client() || view.was_asked_to_close()
+        return view.is_loading() || view.has_devtools_client() || view.was_asked_to_close() || view.page_keeper().is_saving()
             || view.discard_blockers_of_activity(now) != DiscardBlockers::None;
     };
     for (auto const& [page_id, page] : m_pages) {
@@ -1104,8 +1105,10 @@ void WebContentClient::did_lose_process()
     for (auto& lost : lost_pages) {
         if (!lost.shows_crash_screen)
             continue;
-        if (auto view = ViewImplementation::find_view_by_id(*lost.view_id); view.has_value())
+        if (auto view = ViewImplementation::find_view_by_id(*lost.view_id); view.has_value()) {
             lost.crash_state = view->crash_state_for_web_content_process_crash();
+            view->is_about_to_hear_of_lost_process();
+        }
     }
 
     destroy_all_compositor_contexts();

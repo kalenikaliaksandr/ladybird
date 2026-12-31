@@ -36,6 +36,7 @@
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/ExtensionWebRequests.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
@@ -774,6 +775,8 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
     document->set_embedder_policy(navigation_params.policy_container->embedder_policy);
     document->set_csp_derived_sandboxing_flags(navigation_params.policy_container->csp_list.csp_derived_sandboxing_flags());
     document->set_permissions_policy(initialization.permissions_policy);
+    if (navigation_params.request || navigation_params.saved_page)
+        document->set_response(navigation_params.response->status(), header_list);
     if (navigation_params.saved_page)
         document->set_is_of_saved_page();
 
@@ -2061,6 +2064,8 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     if (document != previous_document) {
         if (!document->host())
             document->set_host(host);
+        if (auto view = top_level_traversable().view(); view.has_value() && !is_top_level_traversable())
+            view->page_keeper().page_went_on("a frame has another document"sv);
         // NB: A browsing context group switch discarded the previous document's browsing context. It is removed from
         //     its group once the switch is committed, as the navigation can be canceled until then.
         if (is_top_level_traversable() && &document->browsing_context() != &previous_document->browsing_context()) {

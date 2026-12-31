@@ -244,6 +244,7 @@ ViewImplementation::~ViewImplementation()
     on_withdraw_date_picker = nullptr;
     on_withdraw_file_picker = nullptr;
     TabPerformanceMonitor::forget_view(view_id());
+    m_page_keeper->tab_will_close();
     // Leave the views before the permission manager hears: a one-time grant that ends with this view has it revoke
     // location in every view that shows the site, and this one is on its way out.
     unregister_view();
@@ -990,7 +991,10 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
     // The user would lose what they typed, as nothing brings it back when the tab is loaded again.
     // NB: Many pages listen for beforeunload whether or not they hold anything the user would lose, so that says
     //     little about whether the tab can be unloaded.
-    if (had_user_edits())
+    // NB: A saved page has what they typed, but it can't ask whether they want to close it with that. Its file also goes
+    //     when others change what the page shares with them, so the tab is only unloaded if somebody asks for it.
+    auto is_asked_for = first_is_one_of(reason, DiscardReason::Extension, DiscardReason::UserRequest);
+    if (had_user_edits() && (!is_asked_for || needs_beforeunload_check() || !m_page_keeper->refusals().is_empty()))
         blockers |= DiscardBlockers::UserEdits;
 
     // A permission prompt would go away unanswered.
@@ -1141,6 +1145,9 @@ void ViewImplementation::end_discard_request()
     ++m_discard_generation;
     m_discard_requested = false;
     m_documents_to_discard.clear();
+    // NB: A page that was closed no longer needs to.
+    if (!has_discarded_document())
+        m_page_keeper->let_page_go_on();
     if (auto on_complete = move(m_on_discard_complete))
         on_complete();
 }
@@ -1407,6 +1414,13 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
         return;
     }
 
+    if (m_is_about_to_hear_of_lost_process) {
+        run_once_loss_of_process_is_handled([this, navigation = move(navigation), initiator = move(initiator), show_pending_url]() mutable {
+            load(move(navigation), move(initiator), show_pending_url);
+        });
+        return;
+    }
+
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
 
@@ -1590,10 +1604,13 @@ void ViewImplementation::answer_certificate_warning(Badge<CertificateUI>, URL::U
 
 void ViewImplementation::reload(BypassCache bypass_cache)
 {
+    if (m_is_about_to_hear_of_lost_process)
+        return run_once_loss_of_process_is_handled([this, bypass_cache] { reload(bypass_cache); });
     if (m_deferred_first_load.has_value()) {
         load_if_deferred();
         return;
     }
+    m_page_keeper->forget_page("it is to be loaded again"sv);
     m_history_visit_transition_for_next_load = HistoryVisitTransition::Reload;
 
     // A load stopped before its document was activated is loaded again, rather than the document it was to replace.
@@ -1662,7 +1679,8 @@ void ViewImplementation::reload_for_webdriver_bidi(BypassCache bypass_cache, Utf
 
 void ViewImplementation::stop_loading()
 {
-    if (!m_is_loading)
+    // NB: A saved page that has its document already is there a moment later. Without the rest of its file it is nothing.
+    if (!m_is_loading || m_page_keeper->shows_returning_page())
         return;
     // Only a stopped navigation that never activated its document needs reissuing on reload; a stopped
     // active-document load reloads through the session history. A navigation a history operation is finalizing is
@@ -1694,6 +1712,8 @@ void ViewImplementation::did_end_uncommitted_navigation(StringView reason)
 
 void ViewImplementation::traverse_the_history_by_delta(int delta, Function<void()> on_ready)
 {
+    if (m_is_about_to_hear_of_lost_process)
+        return run_once_loss_of_process_is_handled([this, delta, on_ready = move(on_ready)]() mutable { traverse_the_history_by_delta(delta, move(on_ready)); });
     m_first_history_input_id = m_next_input_event_id;
     traverse_the_history_by_delta_impl(delta, move(on_ready));
 }
@@ -1713,6 +1733,8 @@ void ViewImplementation::traverse_the_history_by_delta_impl(int delta, Function<
 
 void ViewImplementation::traverse_the_history_to_step(i32 step, Function<void()> on_ready)
 {
+    if (m_is_about_to_hear_of_lost_process)
+        return run_once_loss_of_process_is_handled([this, step, on_ready = move(on_ready)]() mutable { traverse_the_history_to_step(step, move(on_ready)); });
     m_first_history_input_id = m_next_input_event_id;
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
@@ -6054,6 +6076,31 @@ void ViewImplementation::commit_discard()
         return;
     }
 
+    // The page runs nothing from the moment when it is saved, so what is in the file stays right.
+    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, generation = m_discard_generation](bool is_saved) {
+        if (!m_discard_requested || generation != m_discard_generation)
+            return;
+        if (!is_saved && had_user_edits()) {
+            end_discard_request();
+            TabDiscarder::did_hide_a_tab();
+            return;
+        }
+        auto close_page = [this] {
+            auto documents_changed = traversable().active_document_ids() != m_documents_to_discard;
+            if (documents_changed || discard_blockers(m_discard_reason, MonotonicTime::now()) != DiscardBlockers::None)
+                return end_discard_request();
+            close_page_to_discard();
+        };
+        // NB: The page can have changed its history when it heard that it is to be saved.
+        if (is_saved)
+            run_after_queued_history_steps_of_discard(move(close_page));
+        else
+            close_page();
+    });
+}
+
+void ViewImplementation::close_page_to_discard()
+{
     // A RequestServer that served only this tab keeps the connections and cache entries a page of the tab would use
     // again soon. The tab doesn't load its pages again until the user comes back to it, so the server can go with the
     // processes of the tab.
@@ -6239,8 +6286,19 @@ ViewImplementation::CrashState ViewImplementation::crash_state_for_web_content_p
     return { .failed_url = move(failed_url), .navigation_to_retry = move(navigation_to_retry) };
 }
 
+// NB: The view hears of the loss of its process in a task of its own. What the user asks for before that would end with the
+//     lost page.
+void ViewImplementation::run_once_loss_of_process_is_handled(Function<void()> steps)
+{
+    Core::deferred_invoke([weak_this = make_weak_ptr(), steps = move(steps)] {
+        if (weak_this)
+            steps();
+    });
+}
+
 void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason crash_reason, CrashState crash_state)
 {
+    m_is_about_to_hear_of_lost_process = false;
     set_loading_state(false);
     traversable().clear_ongoing_navigation();
     traversable().clear_active_document_load();

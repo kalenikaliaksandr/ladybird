@@ -189,4 +189,12 @@ void WebLockRegistry::remove(WebLockClient& client, Optional<Web::HTML::Environm
     });
 }
 
+bool WebLockRegistry::has_locks(WebLockClient const& client) const
+{
+    auto is_of_client = [&](Entry const& entry) { return entry.client == &client; };
+    return any_of(m_managers, [&](auto const& manager) {
+        return any_of(manager.held, is_of_client) || any_of(manager.pending, is_of_client);
+    });
+}
+
 }

@@ -80,6 +80,7 @@
 #include <LibWeb/Loader/SourceHighlighter.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/EventHandler.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -3597,6 +3598,25 @@ void ConnectionFromClient::blob_url_entry_removed(Utf16String url)
 {
     if (auto url_record = Web::DOMURL::parse(url.utf16_view()); url_record.has_value())
         Web::FileAPI::remove_entry_from_blob_url_store(*url_record);
+}
+
+void ConnectionFromClient::save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, Web::AfterSavingPage after_saving, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply)
+{
+    auto page = this->page(page_id);
+    auto document = page.has_value() && page->page().has_local_traversable() ? page->page().local_traversable()->active_document() : nullptr;
+    if (!document) {
+        reply({ .report = "refused\nthe page is gone\n"_string });
+        return;
+    }
+    Web::save_page(*document, move(file), key, move(build), after_saving, limit, [reply = move(reply)](Web::PageSavingResult result) mutable {
+        reply(move(result));
+    });
+}
+
+void ConnectionFromClient::let_saved_page_go_on(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        Web::let_saved_page_go_on(page->page());
 }
 
 void ConnectionFromClient::set_system_visibility_state(Web::PageId page_id, Web::HTML::VisibilityState system_visibility_state)

@@ -991,6 +991,8 @@ public:
 
     PageTranslation& page_translation() { return *m_page_translation; }
     PageKeeper& page_keeper() { return *m_page_keeper; }
+    PageKeeper const& page_keeper() const { return *m_page_keeper; }
+    bool has_pending_permission_prompt() const { return !m_pending_permission_prompts.is_empty(); }
 
     WebContentPage& page() const;
 
@@ -1051,6 +1053,7 @@ protected:
     void run_after_queued_history_steps_of_discard(Function<void()>);
     void finish_discard_request();
     void commit_discard();
+    void close_page_to_discard();
     void discard_document();
     void stop_counting_as_owned_view();
     void start_being_hidden();
@@ -1141,6 +1144,7 @@ protected:
     struct CrashState;
     void discard_input_for_web_content_process_crash();
     CrashState crash_state_for_web_content_process_crash() const;
+    void is_about_to_hear_of_lost_process() { m_is_about_to_hear_of_lost_process = true; }
     void handle_web_content_process_crash(WebContentCrashReason, CrashState);
     void did_save_crash_report(ByteString report_name);
     [[nodiscard]] bool respawn_web_content_process_after_crash();
@@ -1215,6 +1219,8 @@ protected:
         bool exceeded_memory_limit { false };
     };
     Optional<CrashState> m_crash_state;
+    bool m_is_about_to_hear_of_lost_process { false };
+    void run_once_loss_of_process_is_handled(Function<void()>);
 
     double m_zoom_level { 1.0 };
     // An extension can keep the document's zoom independent of other tabs on its host.

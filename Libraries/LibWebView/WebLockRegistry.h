@@ -48,6 +48,8 @@ public:
 
     void handle(WebLockClient&, Key const&, Web::WebLocks::Command);
     void remove(WebLockClient&, Optional<Web::HTML::EnvironmentId> const&);
+    // Whether the client holds or waits for a lock.
+    bool has_locks(WebLockClient const&) const;
 
 private:
     struct Entry {

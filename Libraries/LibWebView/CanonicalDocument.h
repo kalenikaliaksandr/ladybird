@@ -14,6 +14,7 @@
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
+#include <LibHTTP/HeaderList.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/DOM/AncestorOrigins.h>
@@ -174,6 +175,15 @@ public:
     bool is_the_browsers_own() const { return m_is_the_browsers_own; }
     void set_is_the_browsers_own() { m_is_the_browsers_own = true; }
 
+    // The response that the document was loaded from, if it was.
+    u16 response_status() const { return m_response_status; }
+    RefPtr<HTTP::HeaderList> const& response_headers() const { return m_response_headers; }
+    void set_response(u16 status, NonnullRefPtr<HTTP::HeaderList> headers)
+    {
+        m_response_status = status;
+        m_response_headers = move(headers);
+    }
+
     // Whether the document is that of a page that was saved to a file, which goes on in it.
     bool is_of_saved_page() const { return m_is_of_saved_page; }
     void set_is_of_saved_page() { m_is_of_saved_page = true; }
@@ -219,6 +229,8 @@ private:
     bool m_is_local_file_content { false };
     bool m_is_the_browsers_own { false };
     bool m_is_of_saved_page { false };
+    u16 m_response_status { 0 };
+    RefPtr<HTTP::HeaderList> m_response_headers;
     Optional<String> m_web_ui_host;
     Optional<String> m_extension_uuid;
     String m_content_script_precursor;

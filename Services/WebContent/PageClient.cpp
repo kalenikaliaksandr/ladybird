@@ -2262,6 +2262,11 @@ void PageClient::page_did_set_navigable_target_name(Web::HTML::CrossProcessId na
     client().async_did_set_navigable_target_name(m_id, navigable_id, document_id, navigable_target_name);
 }
 
+void PageClient::page_did_take_snapshot()
+{
+    client().async_did_take_page_snapshot(m_id);
+}
+
 void PageClient::page_did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, String report)
 {
     if (!is_loaded)

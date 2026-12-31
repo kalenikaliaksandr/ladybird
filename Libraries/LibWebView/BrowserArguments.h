@@ -37,6 +37,7 @@ struct WEBVIEW_API BrowserArguments {
     bool allow_popups { false };
     bool disable_scripting { false };
     bool disable_sql_database { false };
+    bool enable_page_snapshots { false };
     Optional<u16> devtools_port;
     Vector<StringView> debug_processes;
     Optional<StringView> profile_process;

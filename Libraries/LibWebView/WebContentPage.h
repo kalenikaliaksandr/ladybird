@@ -278,6 +278,8 @@ public:
     // NB: Until the page reports, needs_beforeunload_check() assumes a handler, which the page may not have.
     bool has_reported_beforeunload_handler() const { return m_has_reported_needs_beforeunload_check && m_needs_beforeunload_check; }
     bool had_user_edits() const { return m_had_user_edits; }
+    // For a page that comes back with what the user typed.
+    void set_had_user_edits(bool had_user_edits) { m_had_user_edits = had_user_edits; }
     bool detached_close_pending() const { return m_detached_close_pending; }
     void set_detached_close_pending(bool pending) { m_detached_close_pending = pending; }
 
@@ -379,6 +381,7 @@ private:
     Optional<u64> connect_to_indexed_db(Web::HTML::EnvironmentId const& environment_id);
     virtual void did_change_needs_beforeunload_check(bool needs_beforeunload_check) override;
     virtual void did_change_had_user_edits(bool had_user_edits) override;
+    virtual void did_take_page_snapshot() override;
     bool did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report);
     virtual void did_save_session_history_entry_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state) override;
     virtual void did_consume_user_activation(Web::HTML::UserActivationConsumption consumption) override;

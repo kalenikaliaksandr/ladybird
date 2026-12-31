@@ -303,6 +303,8 @@ public:
     virtual bool platform_prefers_more_contrast() const { return false; }
     // Tells every page of a change to what platform_prefers_more_contrast() returns.
     void platform_contrast_preference_changed();
+    // Null unless the pages of unloaded tabs are saved.
+    SavedPageStore* saved_page_store() { return m_saved_page_store.ptr(); }
     // The system theme of the browser's windows, as the UI gave it last, which the pages that no window shows have too,
     // so that they see the colors and the color scheme that the user sees.
     Core::AnonymousBuffer const& browser_system_theme() const { return m_browser_system_theme; }
@@ -1115,6 +1117,7 @@ private:
 #endif
     OwnPtr<ProcessManager> m_process_manager;
     OwnPtr<TabDiscarder> m_tab_discarder;
+    OwnPtr<SavedPageStore> m_saved_page_store;
 
     Web::CSS::PreferredColorScheme m_color_scheme { Web::CSS::PreferredColorScheme::Auto };
     Core::AnonymousBuffer m_browser_system_theme;

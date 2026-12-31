@@ -11,6 +11,7 @@
 #include <AK/JsonObject.h>
 #include <AK/LexicalPath.h>
 #include <AK/Math.h>
+#include <AK/Random.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/TemporaryChange.h>
@@ -92,6 +93,7 @@
 #include <LibWebView/NoOpDefaultBrowser.h>
 #include <LibWebView/NoOpNotificationBackend.h>
 #include <LibWebView/NotificationManager.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
@@ -99,6 +101,7 @@
 #include <LibWebView/ProcessType.h>
 #include <LibWebView/ReportSubmission.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ServiceWorkerStore.h>
@@ -559,6 +562,7 @@ void BrowserArguments::add_options(Core::ArgsParser& args_parser)
     args_parser.add_option(allow_popups, "Disable popup blocking by default", "allow-popups");
     args_parser.add_option(disable_scripting, "Disable scripting by default", "disable-scripting");
     args_parser.add_option(disable_sql_database, "Disable SQL database", "disable-sql-database");
+    args_parser.add_option(enable_page_snapshots, "Save the page of a tab that is unloaded, so that it comes back as it was (experimental)", "enable-page-snapshots");
     args_parser.add_option(file_scheme_urls_have_tuple_origins, "Treat file:// URLs as having tuple origins", "tuple-file-origins");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
@@ -747,6 +751,7 @@ ErrorOr<void> BrowserArguments::build_options(BrowserOptions& browser_options, R
         .disable_sandbox = disable_sandbox ? DisableSandbox::Yes : DisableSandbox::No,
         .disable_zygote = disable_zygote ? DisableZygote::Yes : DisableZygote::No,
         .force_video_decoder_server = force_video_decoder_server ? ForceVideoDecoderServer::Yes : ForceVideoDecoderServer::No,
+        .enable_page_snapshots = enable_page_snapshots ? EnablePageSnapshots::Yes : EnablePageSnapshots::No,
     };
 
     if (web_content_memory_limit_in_mebibytes.has_value()) {
@@ -2917,7 +2922,9 @@ TabProcesses Application::tab_processes() const
 bool Application::tabs_may_share_processes() const
 {
     // NB: Tests run side by side, and must not take each other's state with them.
+    // NB: A process saves only a page that it has to itself.
     return m_web_content_options.is_test_mode == IsTestMode::No
+        && !m_saved_page_store
         && tab_processes() != TabProcesses::PerTab;
 }
 
@@ -3127,6 +3134,24 @@ ErrorOr<void> Application::launch_services()
     if (!m_browser_options.headless_mode.has_value() && !m_browser_options.webdriver_browser_endpoint.has_value())
         m_tab_discarder = make<TabDiscarder>();
 
+    // A headless run, a browser that WebDriver drives, and one that logs process statistics never join a browser
+    // already running on their profile.
+    auto might_share_profile = m_browser_options.headless_mode.has_value() || m_browser_options.webdriver_browser_endpoint.has_value() || m_stats_log;
+
+    if (m_browser_options.enable_page_snapshots == EnablePageSnapshots::Yes) {
+        auto directory = might_share_profile
+            ? LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("ladybird-saved-pages-{:016x}", get_random<u64>())).string()
+            : LexicalPath::join(profile().paths().cache, "SavedPages"sv).string();
+        // NB: Nobody has the keys of what an earlier run left there.
+        if (FileSystem::exists(directory))
+            (void)FileSystem::remove(directory, FileSystem::RecursionMode::Allowed);
+        auto store = SavedPageStore::create_temporary(move(directory));
+        if (store.is_error())
+            warnln("Unable to save the pages of unloaded tabs, so they are loaded again: {}", store.error());
+        else
+            m_saved_page_store = store.release_value();
+    }
+
     if (m_browser_options.disable_sql_database == DisableSQLDatabase::No) {
         auto database_path = profile().paths().data;
         auto database = TRY(Database::Database::create(database_path, "Ladybird"sv));
@@ -3176,10 +3201,6 @@ ErrorOr<void> Application::launch_services()
             indexed_db_outcome = Database::MigrationOutcome::DatabaseTooNew;
             service_workers_outcome = Database::MigrationOutcome::DatabaseTooNew;
         }
-
-        // A headless run, a browser that WebDriver drives, and one that logs process statistics never join a browser
-        // already running on their profile.
-        auto might_share_profile = m_browser_options.headless_mode.has_value() || m_browser_options.webdriver_browser_endpoint.has_value() || m_stats_log;
 
         if (cookies_outcome == Database::MigrationOutcome::Success) {
             // FIXME: The UI decides which windows to restore after the Hub opens the jar. Account for an explicit
@@ -4613,6 +4634,14 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
     if (options.delete_download_history == ClearBrowsingDataOptions::Delete::Yes) {
         if (!m_file_downloader.remove_inactive_downloads_created_since(options.since, { .all_private_sessions = true }))
             failed = true;
+    }
+
+    // NB: A page has the data of its site in many forms, and says nothing about how old each is.
+    if (m_saved_page_store && (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes || options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes)) {
+        ViewImplementation::for_each_view([](ViewImplementation& view) {
+            view.page_keeper().forget_page("the browsing data is cleared"sv);
+            return IterationDecision::Continue;
+        });
     }
 
     if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {

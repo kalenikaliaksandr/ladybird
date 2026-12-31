@@ -161,6 +161,8 @@ private:
         StringBuilder report;
         void* body = nullptr;
         auto outcome = web_page_snapshot_write(*m_document, is_last_try(), &body, &report, append_to_report);
+        if (outcome == WriteOutcome::Written)
+            page().client().page_did_take_snapshot();
         if (outcome != WriteOutcome::Written || m_after_saving == AfterSavingPage::GoOn)
             thaw();
         if (outcome == WriteOutcome::Busy)
