@@ -33,6 +33,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/ParkedPorts.h>
 #include <LibWebView/PartsAtRest.h>
+#include <LibWebView/ReasonNotToSave.h>
 #include <LibWebView/SavedPageReceiver.h>
 #include <LibWebView/SavedPages.h>
 
@@ -51,8 +52,8 @@ public:
     explicit PageKeeper(ViewImplementation&);
     ~PageKeeper();
 
-    // Why the page can't be saved as the tab is now, by name. The renderer may have more reasons.
-    Vector<StringView> refusals() const;
+    // Why the page can't be saved as the tab is now. The renderer may have more reasons.
+    Vector<ReasonNotToSave> refusals() const;
     bool is_saving() const { return m_saving.has_value(); }
 
     enum class SavingOutcome : u8 {
@@ -236,7 +237,7 @@ private:
         Function<void(SavingOutcome, StringView why_not_saved)> on_done;
         size_t round { 0 };
         bool snapshot_is_taken { false };
-        Vector<StringView> refusals_at_snapshot {};
+        Vector<ReasonNotToSave> refusals_at_snapshot {};
         bool has_lost_shared_worker { false };
         // Each with its number among those that the renderer was sent.
         EventsWhileAway events_before_snapshot;

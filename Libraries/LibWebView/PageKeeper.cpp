@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/AllOf.h>
 #include <AK/AnyOf.h>
 #include <AK/HashTable.h>
 #include <AK/MemoryStream.h>
@@ -122,18 +121,19 @@ static Optional<Web::ServiceWorker::ServiceWorkerId> id_of_service_worker_of(Can
     return ServiceWorkerRegistry::active_service_worker_of_client(environment_id_of(document)).map([](auto const& service_worker) { return service_worker.id; });
 }
 
-Vector<StringView> PageKeeper::refusals() const
+Vector<ReasonNotToSave> PageKeeper::refusals() const
 {
-    Vector<StringView> refusals;
-    auto refuse_if = [&](bool applies, StringView name) {
+    using enum ReasonNotToSave::Passes;
+    Vector<ReasonNotToSave> refusals;
+    auto refuse_if = [&](bool applies, StringView name, ReasonNotToSave::Passes passes = No) {
         if (applies)
-            refusals.append(name);
+            refusals.append({ name, passes });
     };
 
     refuse_if(!Application::the().saved_page_store(), "StoreIsOff"sv);
     refuse_if(m_view.is_private() == IsPrivate::Yes, "PrivateSession"sv);
     refuse_if(m_view.has_devtools_client(), "DevToolsConnected"sv);
-    refuse_if(m_view.is_loading(), "Loading"sv);
+    refuse_if(m_view.is_loading(), "Loading"sv, Yes);
     refuse_if(m_view.crash_overlay_active(), "Crashed"sv);
     refuse_if(m_view.is_discarded() || !m_view.page().is_open(), "Unloaded"sv);
     refuse_if(m_could_not_be_woken, "CouldNotBeWoken"sv);
@@ -150,9 +150,9 @@ Vector<StringView> PageKeeper::refusals() const
         "NotAWebPage"sv);
     refuse_if(!document.response_headers(), "NoResponse"sv);
     refuse_if(m_view.is_closing(), "Closing"sv);
-    refuse_if(traversable.is_checking_if_unloading_is_canceled() || traversable.has_uncommitted_navigation(), "NavigationRuns"sv);
-    refuse_if(traversable.has_open_dialog() || m_view.has_pending_permission_prompt(), "UserIsAsked"sv);
-    refuse_if(m_view.discard_blockers_of_activity(MonotonicTime::now()) != DiscardBlockers::None, "UsesDevices"sv);
+    refuse_if(traversable.is_checking_if_unloading_is_canceled() || traversable.has_uncommitted_navigation(), "NavigationRuns"sv, Yes);
+    refuse_if(traversable.has_open_dialog() || m_view.has_pending_permission_prompt(), "UserIsAsked"sv, Yes);
+    refuse_if(m_view.discard_blockers_of_activity(MonotonicTime::now()) != DiscardBlockers::None, "UsesDevices"sv, Yes);
     refuse_if(m_view.page_translation().is_translated(), "Translated"sv);
 
     refuse_if(has_frame_with_several_history_entries(traversable), "FrameHasSeveralHistoryEntries"sv);
@@ -189,10 +189,9 @@ Vector<StringView> PageKeeper::refusals() const
     return refusals;
 }
 
-static PageKeeper::SavingOutcome outcome_of_refusals(Vector<StringView> const& refusals)
+static PageKeeper::SavingOutcome outcome_of_refusals(ReadonlySpan<ReasonNotToSave> refusals)
 {
-    auto all_of_them_pass = all_of(refusals, [](StringView name) { return name.is_one_of("Loading"sv, "NavigationRuns"sv, "UserIsAsked"sv, "UsesDevices"sv); });
-    return all_of_them_pass ? PageKeeper::SavingOutcome::IsRefusedForNow : PageKeeper::SavingOutcome::IsRefused;
+    return all_of_them_pass(refusals) ? PageKeeper::SavingOutcome::IsRefusedForNow : PageKeeper::SavingOutcome::IsRefused;
 }
 
 // The renderer of the page can have frames of other origins in it, which have storage of their own.
@@ -237,7 +236,7 @@ void PageKeeper::save_page_that_heard_of_all_input(Web::AfterSavingPage after_sa
         return;
     }
     if (auto refusals = this->refusals(); !refusals.is_empty()) {
-        auto why_not_saved = ByteString::join(", "sv, refusals);
+        auto why_not_saved = names_of(refusals);
         if (Application::the().saved_page_store())
             dbgln("The page {} is not saved: {}", page_for_log(), why_not_saved);
         forget_older_page();
@@ -417,7 +416,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
         WorkerAgentManager::the().for_each_client([&](WebWorkerClient& worker) {
             if (worker.host() != &page.client() || !WebLockRegistry::the().has_locks(worker))
                 return IterationDecision::Continue;
-            m_saving->refusals_at_snapshot.append("LockHeld"sv);
+            m_saving->refusals_at_snapshot.append({ "LockHeld"sv });
             return IterationDecision::Break;
         });
     }
@@ -543,7 +542,7 @@ Optional<PageKeeper::Obstacle> PageKeeper::what_happened_since_snapshot() const
     if (m_saving->after_saving == Web::AfterSavingPage::StayFrozen && is_navigating)
         return Obstacle { SavingOutcome::IsRefusedForNow, "a navigation began while it was saved"_string };
     if (auto reasons = what_keeps_frames_from_loading_again(traversable); !reasons.is_empty())
-        return Obstacle { SavingOutcome::IsRefused, MUST(String::join(", "sv, reasons)) };
+        return Obstacle { outcome_of_refusals(reasons), MUST(String::from_byte_string(names_of(reasons))) };
     if (has_frame_with_several_history_entries(traversable))
         return Obstacle { SavingOutcome::IsRefused, "FrameHasSeveralHistoryEntries"_string };
     return {};
@@ -576,7 +575,7 @@ void PageKeeper::keep_page_once_complete()
     if (!saving.what_keeps_frames->is_empty())
         return finish_saving(SavingOutcome::IsRefused, *saving.what_keeps_frames);
     if (!saving.refusals_at_snapshot.is_empty()) {
-        auto refusals = ByteString::join(", "sv, saving.refusals_at_snapshot);
+        auto refusals = names_of(saving.refusals_at_snapshot);
         return finish_saving(outcome_of_refusals(saving.refusals_at_snapshot), refusals);
     }
     if (auto obstacle = what_happened_since_snapshot(); obstacle.has_value())

@@ -8,9 +8,9 @@
 
 #include <AK/Function.h>
 #include <AK/String.h>
-#include <AK/StringView.h>
 #include <AK/Vector.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/ReasonNotToSave.h>
 
 namespace WebView {
 
@@ -18,8 +18,8 @@ namespace WebView {
 // comes back, and may be others then, as after a reload of the tab. So the page can only be saved if nobody would miss what
 // they were: neither the user, nor a document that they exchanged messages with.
 
-// Why the frames can't load again, by name, as far as the browser knows.
-Vector<StringView> what_keeps_frames_from_loading_again(CanonicalTraversable const&);
+// Why the frames can't load again, as far as the browser knows.
+Vector<ReasonNotToSave> what_keeps_frames_from_loading_again(CanonicalTraversable const&);
 
 // Asks the processes of the frames for what the user left in them that the browser does not hear of. Once all have
 // answered, this says why the frames can't load again, or nothing. It never does if one of the processes hangs.

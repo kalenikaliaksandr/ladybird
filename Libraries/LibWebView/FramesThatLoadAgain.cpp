@@ -49,7 +49,7 @@ static bool would_get_other_rights(CanonicalNavigable const& frame)
     return permissions_policy.inherited_policy != document.permissions_policy().inherited_policy;
 }
 
-Vector<StringView> what_keeps_frames_from_loading_again(CanonicalTraversable const& traversable)
+Vector<ReasonNotToSave> what_keeps_frames_from_loading_again(CanonicalTraversable const& traversable)
 {
     auto const* page = traversable.active_document().host().ptr();
     auto page_has_frame_inside = false;
@@ -73,17 +73,17 @@ Vector<StringView> what_keeps_frames_from_loading_again(CanonicalTraversable con
         return IterationDecision::Continue;
     });
 
-    Vector<StringView> reasons;
+    Vector<ReasonNotToSave> reasons;
     if (page_has_frame_inside)
-        reasons.append("PageReachesIntoFrame"sv);
+        reasons.append({ "PageReachesIntoFrame"sv });
     if (was_used)
-        reasons.append("FrameWasUsed"sv);
+        reasons.append({ "FrameWasUsed"sv });
     if (talks)
-        reasons.append("FrameTalks"sv);
+        reasons.append({ "FrameTalks"sv });
     if (have_history)
-        reasons.append("FrameHasHistory"sv);
+        reasons.append({ "FrameHasHistory"sv });
     if (have_other_rights)
-        reasons.append("FrameHadOtherRights"sv);
+        reasons.append({ "FrameHadOtherRights"sv });
     return reasons;
 }
 
@@ -103,7 +103,7 @@ struct AnswersOfFrames : public RefCounted<AnswersOfFrames> {
         if (!traces.is_empty())
             return on_done(MUST(String::formatted("FrameWasUsed: {}", traces)));
         // NB: The frames went on while the page was saved, and one of them may have sent its first message.
-        on_done(traversable ? MUST(String::join(", "sv, what_keeps_frames_from_loading_again(*traversable))) : "the tab is gone"_string);
+        on_done(traversable ? MUST(String::from_byte_string(names_of(what_keeps_frames_from_loading_again(*traversable)))) : "the tab is gone"_string);
     }
 
     WeakPtr<CanonicalTraversable> traversable;
