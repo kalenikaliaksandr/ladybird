@@ -183,7 +183,8 @@ fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
     }
     repaint_text(main_thread, input);
 
-    if facts & INPUT_FACT_HAS_SELECTABLE_TEXT != 0 {
+    // NB: The document of a saved page has the selection that it had.
+    if facts & INPUT_FACT_HAS_SELECTABLE_TEXT != 0 && !crate::dom::page_snapshot::is_loading_a_page() {
         if given_by_keyboard {
             set_the_selection_range(
                 main_thread,

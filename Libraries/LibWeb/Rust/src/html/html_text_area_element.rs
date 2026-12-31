@@ -594,7 +594,10 @@ pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, text_area: No
             return;
         }
         repaint_text(main_thread, text_area);
-        remove_all_ranges_of(main_thread, text_area.document());
+        // NB: The document of a saved page has the selection that it had.
+        if !crate::dom::page_snapshot::is_loading_a_page() {
+            remove_all_ranges_of(main_thread, text_area.document());
+        }
         return;
     }
 

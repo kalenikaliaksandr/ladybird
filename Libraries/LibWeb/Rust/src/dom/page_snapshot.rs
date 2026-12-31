@@ -44,7 +44,7 @@ use super::node_objects;
 use super::node_ref::NodeRef;
 use super::prefix::{CharacterDataPrefix, prefix_of};
 use super::qualified_name;
-use super::range::{RangeCell, RangeCore};
+use super::range::{RangeCell, RangeCore, are_in_order, is_in_its_node, start_container};
 use super::rare_extras::RareExtras;
 use super::saved_scroll_offsets::keep_in_range_while_loading;
 use super::shadow_root::{AttachShadowRootOptions, attach_a_shadow_root, core_of};
@@ -81,11 +81,11 @@ pub use crate::html::navigable_container::FrameOfSavedPage;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::select_rendering::clone_selected_option_into_select_button;
 use crate::html::style_element::is_style_element_class;
-use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
-use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
+use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core, text_node};
+use crate::html::{html_text_area_element, image_button, input_shadow_tree, link, option, script, style_element};
 use crate::layout::layout_changes;
 use crate::namespace;
-use crate::selection::core::{SelectionCore, SelectionDirection};
+use crate::selection::core::{SelectionCore, SelectionDirection, selection_object_of};
 use crate::stage::MainThread;
 use crate::svg::{svg_image_element, use_element};
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
@@ -1077,6 +1077,108 @@ pub fn saved_selection(selection: &SelectionCore) -> (Option<NonNull<RangeCell>>
         selection.has_composed_range(),
         name.expect("every direction has a name").1,
     )
+}
+
+/// A boundary point inside the shadow tree that the user agent makes for a text control.
+pub struct PlaceInControl {
+    pub part: PartOfControl,
+    pub offset: u32,
+}
+
+pub enum PartOfControl {
+    /// The text node with what the user edits.
+    Text,
+    /// The element that holds only the text node.
+    ParentOfText,
+    /// A part of a control without such a text, as a slider or the fields of a date are: the index of each node on the way
+    /// to it from the root of the tree, which is made as a whole.
+    Other(Vec<u32>),
+}
+
+/// The element that holds the text node of the control, whose shadow tree is there.
+fn parent_of_text(control: NodeRef) -> Option<NodeRef> {
+    // NB: An input without a value has no text node before it is focused.
+    if control.class_id() == NodeClassId::HTMLInputElement {
+        return input_shadow_tree::inner_text_element(control);
+    }
+    text_node(&control)?.parent()
+}
+
+fn way_from_root(node: NodeRef) -> Vec<u32> {
+    let mut way: Vec<_> = core::iter::successors(Some(node), |node| node.parent())
+        .take_while(|node| node.parent().is_some())
+        .map(|node| core::iter::successors(node.previous_sibling(), |node| node.previous_sibling()).count() as u32)
+        .collect();
+    way.reverse();
+    way
+}
+
+/// The text control that the selection is in, as it is once the user pressed there, and where it starts and ends.
+pub fn saved_selection_in_control(
+    cx: impl OnMainThread,
+    selection: &SelectionCore,
+) -> Option<(NodeRef, PlaceInControl, PlaceInControl)> {
+    let (start, end) = selection.points(&main_thread(cx))?;
+    let root = start.0.root();
+    if !root.is_user_agent_internal_shadow_root() || end.0.root() != root {
+        return None;
+    }
+    let control = root.host().filter(is_text_control)?;
+    let place_of = |(node, offset): (NodeRef, u32)| {
+        let part = match (text_node(&control), parent_of_text(control)) {
+            (Some(text), _) if node == text => PartOfControl::Text,
+            (_, Some(parent)) if node == parent => PartOfControl::ParentOfText,
+            (None, None) => PartOfControl::Other(way_from_root(node)),
+            _ => return None,
+        };
+        Some(PlaceInControl { part, offset })
+    };
+    Some((control, place_of(start)?, place_of(end)?))
+}
+
+/// Whether the range is one that restore_selection_in_control() makes again.
+pub fn is_range_of_selection_in_control(cx: impl OnMainThread, range: &RangeCell) -> bool {
+    let document = node(cx, start_container(cx, range)).document();
+    selection_object_of(document).is_some_and(|selection| {
+        selection.range() == Some(NonNull::from(range)) && saved_selection_in_control(cx, selection).is_some()
+    })
+}
+
+/// Returns whether the control has such places.
+pub fn restore_selection_in_control(
+    cx: impl OnMainThread,
+    selection: &SelectionCore,
+    control: &NodeCell,
+    start: &PlaceInControl,
+    end: &PlaceInControl,
+) -> bool {
+    let (mut main_thread, control) = main_thread_and_node(cx, control);
+    if !is_text_control(&control) {
+        return false;
+    }
+    // NB: The style of an input has it make its shadow tree, and the loaded page has none yet.
+    if control.class_id() == NodeClassId::HTMLInputElement {
+        input_shadow_tree::create_shadow_tree_if_needed(&mut main_thread, control);
+        let _ = input_shadow_tree::ensure_text_node(&mut main_thread, control);
+    }
+    let node_at = |place: &PlaceInControl| {
+        let node = match &place.part {
+            PartOfControl::Text => text_node(&control),
+            PartOfControl::ParentOfText => parent_of_text(control),
+            PartOfControl::Other(way) => way.iter().try_fold(control.shadow_root()?, |parent, &index| {
+                parent.children().nth(index as usize)
+            }),
+        }?;
+        is_in_its_node(cx, (node.cell(), place.offset)).then_some((node, place.offset))
+    };
+    let (Some(start), Some(end)) = (node_at(start), node_at(end)) else {
+        return false;
+    };
+    if !are_in_order(cx, (start.0.cell(), start.1), (end.0.cell(), end.1)) {
+        return false;
+    }
+    selection.restore_new_range(&mut main_thread, (start, end));
+    true
 }
 
 pub fn restore_selection_range(cx: impl OnMainThread, selection: &SelectionCore, range: Option<NonNull<RangeCell>>) {

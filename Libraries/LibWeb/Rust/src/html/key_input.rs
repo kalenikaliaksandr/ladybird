@@ -1223,7 +1223,8 @@ pub extern "C" fn rust_html_note_keyboard_scroll_state_taken(document: EntryNode
 
 /// Places the cursor in `element`, where it is a contenteditable element that received the focus, as `focused` says.
 pub(crate) fn editing_host_focus_changed(main_thread: &mut MainThread<'_>, element: NodeRef, focused: bool) {
-    if !focused {
+    // NB: The document of a saved page has the selection that it had.
+    if !focused || crate::dom::page_snapshot::is_loading_a_page() {
         return;
     }
     let Some(prefix) = element.html_element_prefix() else {

@@ -33,7 +33,7 @@ use crate::dom::node_iterator::node_of_wrapper;
 use crate::dom::range::{Range, range_exception};
 use crate::dom::static_range::StaticRange;
 use crate::snapshot::prelude::*;
-use libweb_rust::dom::page_snapshot as dom_snapshot;
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, PartOfControl, PlaceInControl};
 
 pub(crate) fn object_of_range(range: &RangeCell) -> Ref<Range> {
     // SAFETY: The range of a selection or a document is a live Range.
@@ -467,16 +467,69 @@ pub extern "C" fn web_dom_document_create_selection(document: &LentCppCell<cpp_c
     selection_core::associate_with_document(on_main_thread(vm), document.cell(), interface_object_ref(selection));
 }
 
+/// The shadow tree of a text control is made anew with the page, so this says what its node is there for.
+#[derive(Snapshot)]
+struct SavedPlaceInControl {
+    #[snapshot("part")]
+    part: SavedPartOfControl,
+    #[snapshot("offset")]
+    offset: u32,
+}
+
+#[derive(Snapshot)]
+enum SavedPartOfControl {
+    #[snapshot("text")]
+    Text {},
+    #[snapshot("parent of the text")]
+    ParentOfText {},
+    #[snapshot("other part")]
+    Other { indices_from_root: Vec<u32> },
+}
+
+impl From<PlaceInControl> for SavedPlaceInControl {
+    fn from(PlaceInControl { part, offset }: PlaceInControl) -> Self {
+        let part = match part {
+            PartOfControl::Text => SavedPartOfControl::Text {},
+            PartOfControl::ParentOfText => SavedPartOfControl::ParentOfText {},
+            PartOfControl::Other(indices_from_root) => SavedPartOfControl::Other { indices_from_root },
+        };
+        Self { part, offset }
+    }
+}
+
+impl From<SavedPlaceInControl> for PlaceInControl {
+    fn from(SavedPlaceInControl { part, offset }: SavedPlaceInControl) -> Self {
+        let part = match part {
+            SavedPartOfControl::Text {} => PartOfControl::Text,
+            SavedPartOfControl::ParentOfText {} => PartOfControl::ParentOfText,
+            SavedPartOfControl::Other { indices_from_root } => PartOfControl::Other(indices_from_root),
+        };
+        Self { part, offset }
+    }
+}
+
+#[derive(Snapshot)]
+struct SelectionInControl {
+    #[snapshot("text control")]
+    control: SavedNodeRef,
+    #[snapshot("start")]
+    start: SavedPlaceInControl,
+    #[snapshot("end")]
+    end: SavedPlaceInControl,
+}
+
 /// https://w3c.github.io/selection-api/#selection-interface, which the document of a page has from the start.
 pub(crate) struct SelectionKind;
 
 impl KindByHand for SelectionKind {
     const NAME: &'static str = "Selection";
-    const FIELD_COUNT: usize = 2;
+    const FIELD_COUNT: usize = 3;
 
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("range", Wire::optional(Wire::Reference)));
         fields.push(Field::new("direction", Wire::Bytes));
+        let in_control = Field::new("place in a text control", Option::<SelectionInControl>::wire());
+        fields.push(in_control.absent_before("a page with such a selection was refused"));
     }
 
     fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
@@ -486,11 +539,21 @@ impl KindByHand for SelectionKind {
         if has_composed_range {
             writer.refuse("a selection across shadow trees");
         }
+        let cx = crate::bindings::world::on_main_thread(writer.vm());
+        let in_control = dom_snapshot::saved_selection_in_control(cx, &selection.core);
+        let range = range.filter(|_| in_control.is_none());
         writer.write_optional_reference(range.map(|range| {
             // SAFETY: The selection keeps its range alive.
             unsafe { libjs_rust::api::Gc::from_non_null(range.cast()) }
         }));
         writer.write_bytes(direction.as_bytes());
+        in_control
+            .map(|(control, start, end)| SelectionInControl {
+                control: SavedNodeRef(control),
+                start: start.into(),
+                end: end.into(),
+            })
+            .write(writer);
         refer_to_wrapper(&**selection, writer);
     }
 
@@ -503,7 +566,7 @@ impl KindByHand for SelectionKind {
         Ok(unsafe { libjs_rust::api::Gc::from_non_null(selection.cast()) })
     }
 
-    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, _: &Wire) -> Result<(), Refusal> {
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
         // SAFETY: The kind is that of selections.
         let selection: Ref<Selection> = unsafe { cell.cast_unchecked() };
         if index == 0 {
@@ -516,6 +579,22 @@ impl KindByHand for SelectionKind {
                     range,
                 );
                 Ok(())
+            });
+        } else if index == 2 {
+            let Some(SelectionInControl { control, start, end }) = Option::<SelectionInControl>::read(loader, wire)?
+            else {
+                return Ok(());
+            };
+            after_insertion(loader, Stage::Interaction, move |loader| {
+                dom_snapshot::restore_selection_in_control(
+                    crate::bindings::world::on_main_thread(loader.vm()),
+                    &selection.core,
+                    control.0.cell(),
+                    &start.into(),
+                    &end.into(),
+                )
+                .then_some(())
+                .ok_or_else(|| Refusal::damaged("a selection in another tree of a text control"))
             });
         } else {
             let direction = String::from_utf8_lossy(loader.read_bytes()?).into_owned();

@@ -241,6 +241,20 @@ pub fn is_in_its_node(cx: impl OnMainThread, (node, offset): (&NodeCell, u32)) -
     offset as usize <= node.length()
 }
 
+/// Whether the start and the end are of one tree, or of trees with one shadow-including root, and in this order.
+pub fn are_in_order(cx: impl OnMainThread, start: (&NodeCell, u32), end: (&NodeCell, u32)) -> bool {
+    let main_thread = MainThread::of(cx);
+    // SAFETY: The nodes are live, and nothing changes the DOM while the token is borrowed.
+    let (start_node, end_node) = unsafe {
+        (
+            Node::from_cell(start.0, &main_thread),
+            Node::from_cell(end.0, &main_thread),
+        )
+    };
+    start_node.shadow_including_root() == end_node.shadow_including_root()
+        && position_of_boundary_point((start_node, start.1), (end_node, end.1)) != RelativeBoundaryPointPosition::After
+}
+
 /// The caller asks is_in_its_node() once the nodes have their children, before it registers the range.
 pub fn new_live_range_core_in_nodes_without_children_yet(
     cx: impl OnMainThread,

@@ -375,6 +375,15 @@ impl SelectionCore {
         }
     }
 
+    pub(crate) fn restore_new_range(
+        &self,
+        main_thread: &mut MainThread<'_>,
+        (start, end): (BoundaryPoint, BoundaryPoint),
+    ) {
+        let range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
+        self.restore_range(main_thread, Some(range));
+    }
+
     pub(crate) fn restore_direction(&self, direction: SelectionDirection) {
         self.direction.set(direction);
     }

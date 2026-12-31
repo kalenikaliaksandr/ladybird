@@ -560,6 +560,14 @@ pub fn event_target_is_node(cx: impl OnMainThread, this: &EventTargetCell) -> bo
     target.as_node().is_some()
 }
 
+/// Whether the event target is a node in a shadow tree that the user agent made, as those of text controls are.
+pub fn event_target_is_in_user_agent_shadow_tree(cx: impl OnMainThread, this: &EventTargetCell) -> bool {
+    let target = event_target(cx, this);
+    target
+        .as_node()
+        .is_some_and(|node| node.root().is_user_agent_internal_shadow_root())
+}
+
 /// The event target that the C++ object a wrapper wraps is, if it is one that has any of the EVENT_TARGET_* flags.
 ///
 /// # Safety

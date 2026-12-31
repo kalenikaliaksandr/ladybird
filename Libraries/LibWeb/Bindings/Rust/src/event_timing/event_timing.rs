@@ -859,7 +859,11 @@ pub(crate) fn finalize_event_timing_of_dispatch(
         return;
     };
     let processing_end = clock_window.relevant_settings_object().current_high_resolution_time();
-    let target_node = dom_bindings::event_target_is_node(cx, target).then(|| {
+    // NB: The target attribute would never expose a node of a shadow tree of the user agent, see
+    //     is_exposed_for_paint_timing().
+    let may_be_exposed = dom_bindings::event_target_is_node(cx, target)
+        && !dom_bindings::event_target_is_in_user_agent_shadow_tree(cx, target);
+    let target_node = may_be_exposed.then(|| {
         // SAFETY: The target is a live cell of LibWeb's C++ code.
         unsafe { CppCell::from_raw(core::ptr::from_ref(target).cast_mut().cast()) }
     });

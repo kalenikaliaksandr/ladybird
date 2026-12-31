@@ -944,6 +944,108 @@ def test_user_input_during_a_failed_load_reaches_no_page(binary):
         assert browser.renderers_of_failed_loads()
 
 
+# WebDriver opens its windows in the process of the page that is there, and such a page is not saved. So the extension
+# opens this one.
+class DrivenTab:
+    def __init__(self, request, server, path):
+        self.request = request
+        windows_before = set(self.ask("GET", "/window/handles"))
+        server.run("open", path)
+        (window,) = set(self.ask("GET", "/window/handles")) - windows_before
+        self.ask("POST", "/window", {"handle": window})
+        self.wait_until_loaded()
+
+    def ask(self, method, path, body=None):
+        status, payload, response = self.request(method, path, body)
+        assert status == 200, response
+        return payload["value"]
+
+    def run(self, script):
+        return self.ask("POST", "/execute/sync", {"script": script, "args": []})
+
+    # The tab shows an empty document at first.
+    def wait_until_loaded(self):
+        script = "return location.protocol === 'http:' && document.readyState === 'complete';"
+        wait_until(lambda: self.run(script), "the page is loaded")
+
+    def use_mouse(self, *actions):
+        mouse = {"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": actions}
+        self.ask("POST", "/actions", {"actions": [mouse]})
+
+    def type_key(self, key):
+        actions = [{"type": "keyDown", "value": key}, {"type": "keyUp", "value": key}]
+        self.ask("POST", "/actions", {"actions": [{"type": "key", "id": "keyboard", "actions": actions}]})
+
+
+def test_selection_in_a_text_control_comes_back(binary):
+    text = "written before"
+    style = "<style>* { font: 20px monospace } #control { display: block; width: 240px }</style>"
+    controls = {
+        "/input": f'<input id="control" value="{text}">',
+        "/textarea": f'<textarea id="control" rows="1">{text}</textarea>',
+        "/editable": f'<div id="control" contenteditable>{text}</div>',
+    }
+    pages = {
+        path: {"contents": f"<!doctype html>{style}{control}<p>beside it</p>"} for path, control in controls.items()
+    }
+    describe = """
+        const { id, value, textContent, selectionStart, selectionEnd, selectionDirection } = document.activeElement;
+        const { type, anchorNode, anchorOffset, focusNode, focusOffset } = getSelection();
+        return {
+            focused: id,
+            text: value ?? textContent,
+            offsets: [selectionStart ?? focusOffset, selectionEnd ?? anchorOffset, selectionDirection],
+            selection: [type, anchorNode?.nodeName, anchorOffset, focusNode?.nodeName, focusOffset, `${getSelection()}`],
+        };
+    """
+    select_what_is_beside = "getSelection().selectAllChildren(document.querySelector('p'));"
+    keep_range = "window.range = getSelection().getRangeAt(0);"
+
+    with running_browser(binary, pages=pages) as (browser, server):
+        with browser.under_webdriver() as (request, _):
+
+            def open_and_drag_over_text(path):
+                tab = DrivenTab(request, server, path)
+                control = tab.run("return document.getElementById('control');")
+                tab.use_mouse(
+                    {"type": "pointerMove", "origin": control, "x": -20, "y": 0},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pointerMove", "origin": control, "x": -60, "y": 0},
+                    {"type": "pointerUp", "button": 0},
+                )
+                state = tab.run(describe)
+                assert (state["focused"], state["text"]) == ("control", text), state
+                assert 0 < state["offsets"][0] < state["offsets"][1] < len(text), state
+                return tab
+
+            for path in pages:
+                for script in ("", select_what_is_beside):
+                    tab = open_and_drag_over_text(path)
+                    tab.run(script)
+                    before = tab.run(describe)
+                    assert before["focused"] == "control", before
+                    assert (before["selection"][1] == "P") == bool(script), before
+                    assert server.run("unload", path) is True
+                    server.run("show", path)
+                    tab.wait_until_loaded()
+                    assert server.requests_for_pages() == [path], (path, script)
+                    after = tab.run(describe)
+                    assert after == before, (path, script, before, after)
+                    if not script:
+                        tab.type_key("!")
+                        start, end, _ = before["offsets"]
+                        assert tab.run(describe)["text"] == f"{text[:start]}!{text[end:]}", (path, before)
+                    server.run("close", path)
+
+            # No file has the nodes inside of the control, so script would have another range afterwards.
+            tab = open_and_drag_over_text("/input")
+            tab.run(keep_range)
+            assert server.run("unload", "/input") is True
+            server.run("show", "/input")
+            tab.wait_until_loaded()
+            assert server.requests_for_pages() == ["/input", "/input"]
+
+
 def test_what_the_user_does_during_a_failed_load_is_not_lost(binary):
     pages = {
         "/page": {"more": TAKES_LONG_TO_LOAD + HOLDS_CACHE + "return;"},

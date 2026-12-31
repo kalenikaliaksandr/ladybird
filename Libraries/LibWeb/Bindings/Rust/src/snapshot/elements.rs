@@ -6,14 +6,18 @@
 
 //! The DOM: custom elements, internals, ranges, the selection, listeners and what only shows something of nodes.
 
-use libjs_rust::api::EmbedderCell;
 use libjs_rust::api::snapshot::GcCell;
+use libjs_rust::api::{EmbedderCell, Vm};
+use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 use super::groups::{Group, NOTHING};
 use super::groups::{RealmOfObjects, object};
 use super::interfaces::{interface, interface_by_hand, internal};
 use super::parts;
 use crate::bindings::interface::Wrapped;
+use crate::bindings::world::on_main_thread;
+use crate::dom::abstract_range::cell_of_range;
+use crate::dom::range::Range;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::selection::selection::Selection;
 
@@ -21,7 +25,7 @@ pub(super) const GROUP: Group = Group {
     kinds: &[
         interface_by_hand::<CustomElementRegistry, crate::html::custom_element_registry::RegistryKind>(),
         interface::<crate::html::element_internals::ElementInternals>("ElementInternals"),
-        interface::<crate::dom::range::Range>("Range"),
+        interface::<Range>("Range"),
         interface_by_hand::<Selection, crate::selection::selection::SelectionKind>(),
         interface::<crate::dom::tree_walker::TreeWalker>("TreeWalker"),
         internal::<crate::html::custom_element_registry::CustomElementDefinition>("custom element definition"),
@@ -58,6 +62,8 @@ pub(super) const GROUP: Group = Group {
         "NodeList",
         // Where the caret was painted last.
         "Position",
+        // That of a selection in a text control, which the selection has as places in the control.
+        "Range",
         "RustEventTarget",
         "SVGAnimatedLength",
         "SVGAnimatedString",
@@ -70,6 +76,12 @@ pub(super) const GROUP: Group = Group {
         ("CustomElementRegistry", |cell| {
             let has_definitions = object::<CustomElementRegistry>(cell).has_definitions();
             has_definitions.then(|| "definitions of a custom element registry that nothing refers to".to_string())
+        }),
+        ("Range", |cell| {
+            let cx = on_main_thread(Vm::of_this_thread());
+            let range = object::<Range>(cell);
+            let is_made_again = dom_snapshot::is_range_of_selection_in_control(cx, cell_of_range(&range));
+            (!is_made_again).then(|| "a Range that nothing else in the file refers to".to_string())
         }),
         ("Selection", |cell| {
             object::<Selection>(cell)
