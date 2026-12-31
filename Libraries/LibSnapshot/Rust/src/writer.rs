@@ -87,6 +87,12 @@ struct Section {
     records: ByteWriter,
 }
 
+struct WeakTarget {
+    cell: Option<AnyCell>,
+    by: Option<Reference>,
+    may_be_gone: bool,
+}
+
 /// NB: Nothing is collected while a writer lives, so what it is lent to may hold cells in any way.
 pub struct Writer<'a> {
     _deferral: &'a dyn DefersCollections,
@@ -96,7 +102,7 @@ pub struct Writer<'a> {
     sections: Vec<Section>,
     numbers: Numbers,
     /// The targets of weak references, which are looked up once the walk is done, and the records that have them.
-    weak_targets: Vec<(Option<AnyCell>, Option<Reference>)>,
+    weak_targets: Vec<WeakTarget>,
     weak_targets_met: usize,
     /// How the record that led to a cell first holds it, if it does so weakly.
     held_weakly_as: HashMap<AnyCell, &'static str>,
@@ -210,7 +216,22 @@ impl<'a> Writer<'a> {
     /// A reference that does not keep its cell alive. See meet_weak_targets().
     pub fn write_weak_reference(&mut self, cell: Option<AnyCell>) {
         self.output.unsigned(self.weak_targets.len() as u64);
-        self.weak_targets.push((cell, self.writing));
+        self.weak_targets.push(WeakTarget {
+            cell,
+            by: self.writing,
+            may_be_gone: false,
+        });
+    }
+
+    /// A weak reference to something that nobody would miss if only the engine still knows of it. It is null in the
+    /// file unless something else there refers to the cell.
+    pub fn write_weak_reference_to_what_others_refer_to(&mut self, cell: Option<AnyCell>) {
+        self.output.unsigned(self.weak_targets.len() as u64);
+        self.weak_targets.push(WeakTarget {
+            cell,
+            by: self.writing,
+            may_be_gone: true,
+        });
     }
 
     /// Meets a cell that the record of `by` only holds weakly. The caller knows that it is alive.
@@ -238,9 +259,9 @@ impl<'a> Writer<'a> {
     pub fn meet_weak_targets(&mut self) -> bool {
         let targets = self.weak_targets.split_off(self.weak_targets_met);
         self.weak_targets_met += targets.len();
-        for &(target, by) in &targets {
-            if let Some(target) = target {
-                self.meet_weakly_held(target, by, "a weak reference");
+        for target in &targets {
+            if let (Some(cell), false) = (target.cell, target.may_be_gone) {
+                self.meet_weakly_held(cell, target.by, "a weak reference");
             }
         }
         let any = !targets.is_empty();
@@ -541,8 +562,9 @@ impl<'a> Writer<'a> {
     }
 
     pub fn write_sections(&mut self, file: &mut ByteWriter) -> Result<(), Vec<Refusal>> {
-        let is_missing =
-            |(target, _): &(Option<AnyCell>, _)| target.is_some_and(|cell| self.numbers.get(cell).is_none());
+        let is_missing = |target: &WeakTarget| {
+            !target.may_be_gone && target.cell.is_some_and(|cell| self.numbers.get(cell).is_none())
+        };
         if !self.is_refused() && self.weak_targets.iter().any(is_missing) {
             self.refuse("a weak reference to something alive that the file does not have");
         }
@@ -566,8 +588,8 @@ impl<'a> Writer<'a> {
             file.length_and_bytes(&section.records.bytes);
         }
         file.unsigned(self.weak_targets.len() as u64);
-        for (target, _) in &self.weak_targets {
-            match target.and_then(|cell| self.numbers.get(cell)) {
+        for target in &self.weak_targets {
+            match target.cell.and_then(|cell| self.numbers.get(cell)) {
                 Some(reference) => {
                     file.unsigned(u64::from(reference.kind) + 1);
                     file.unsigned(u64::from(reference.index));

@@ -32,6 +32,7 @@ use crate::streams::cross_realm_transform::{
     cross_realm_transform_close_algorithm, cross_realm_transform_pull_algorithm,
 };
 use crate::streams::generic_transform_stream::RustTransformSteps;
+use crate::streams::readable_byte_stream_controller::EndOfTransmission;
 use crate::streams::readable_stream::{
     ReadableStream, readable_stream_from_iterable_cancel_algorithm, readable_stream_from_iterable_pull_algorithm,
 };
@@ -124,6 +125,12 @@ pub(crate) enum PullAlgorithm {
     /// The pullAlgorithm of the stream that the chunks of a response body are forwarded into.
     #[snapshot("forward a response body")]
     ForwardResponseBody(Gc<EmbedderCell<ResponseBodyForwarding>>),
+    /// The pullAlgorithm of a stream of a loaded page that ForwardResponseBody would find the end of the body for.
+    #[snapshot("find the end of a response body")]
+    FindEndOfResponseBody {
+        stream: Ref<ReadableStream>,
+        end: EndOfTransmission,
+    },
     /// The pullAlgorithm of a stream that a test makes of bytes.
     #[snapshot("bytes of a test")]
     UnpulledBytes(Gc<EmbedderCell<UnpulledBytes>>),
@@ -153,6 +160,10 @@ impl PullAlgorithm {
             }
             Self::TransformStream(stream) => transform_stream_default_source_pull_algorithm(cx, *stream),
             Self::CrossRealm(port) => cross_realm_transform_pull_algorithm(cx, *port),
+            Self::FindEndOfResponseBody { stream, end } => {
+                end.tell(cx.vm(), *stream);
+                resolved_with_undefined(cx)
+            }
             Self::WithByteReadingSupport(pull_algorithm) => {
                 // 1. Let result be the result of running pullAlgorithm, if pullAlgorithm was given, or null otherwise.
                 //    If this throws an exception e, return a promise rejected with e.

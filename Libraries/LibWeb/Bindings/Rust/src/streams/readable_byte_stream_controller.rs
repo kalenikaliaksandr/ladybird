@@ -2059,7 +2059,7 @@ pub(crate) enum SavedQueueEntry {
 
 /// How the transmission of the bytes of a response's body ended, for a stream that is still to be told,
 /// https://fetch.spec.whatwg.org/#concept-http-network-fetch
-#[derive(Snapshot, Trace)]
+#[derive(Clone, Copy, Snapshot, Trace)]
 pub(crate) enum EndOfTransmission {
     #[snapshot("done normally")]
     DoneNormally,
@@ -2225,9 +2225,18 @@ impl SavedInterface for ReadableByteStreamController {
                 };
                 saved.queue.push(entry);
             }
-            saved.pull_algorithm = Some(PullAlgorithm::ReturnsResolvedUndefined);
+            // NB: A stream that chunks are forwarded into hears of the end when it is read, however long ago that was.
+            let is_forwarded = matches!(saved.pull_algorithm, Some(PullAlgorithm::ForwardResponseBody(_)));
+            let end_is_found_by_pull = is_forwarded && !saved.pulling;
+            saved.pull_algorithm = Some(match saved.stream {
+                Some(stream) if end_is_found_by_pull => PullAlgorithm::FindEndOfResponseBody { stream, end },
+                _ => PullAlgorithm::ReturnsResolvedUndefined,
+            });
             saved.cancel_algorithm = Some(CancelAlgorithm::ReturnsResolvedUndefined);
             (saved.pulling, saved.pull_again) = (false, false);
+            if end_is_found_by_pull {
+                return saved;
+            }
             if matches!(end, EndOfTransmission::DoneNormally) && !saved.queue.is_empty() {
                 saved.close_requested = true;
             } else {
@@ -2287,7 +2296,7 @@ impl SavedInterface for ReadableByteStreamController {
 
 impl EndOfTransmission {
     /// Queues the task that ends the stream, as the in-parallel steps of HTTP-network fetch do.
-    fn tell(self, vm: &Vm, stream: Ref<ReadableStream>) {
+    pub(crate) fn tell(self, vm: &Vm, stream: Ref<ReadableStream>) {
         let error = match self {
             Self::DoneNormally => None,
             Self::Failed { error } => Some(error),

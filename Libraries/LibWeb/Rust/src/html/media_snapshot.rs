@@ -136,6 +136,16 @@ pub(crate) fn has_ended_for_page(element: &NodeRef) -> bool {
     resource_that_is_not_back(element).is_some_and(|resource| resource.has_ended.get())
 }
 
+/// Whether the element is at the end that it had played to, where it stays until it is played or sought.
+fn stands_where_it_had_ended(element: &NodeRef, resource: &ResourceOfSavedPage) -> bool {
+    let core = media_core(element);
+    resource.has_ended.get()
+        && core.ready_state.get() >= resource.ready_state
+        && core.network_state.get() == resource.network_state
+        && core.default_playback_start_position.get() == 0.0
+        && !core.has(MEDIA_SEEKING)
+}
+
 /// Looks whether the element got as far as it was.
 pub(crate) fn look_whether_resource_is_back(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let Some(resource) = resource_of_saved_page(&element) else {
@@ -264,7 +274,7 @@ pub fn media_state_of_name(name: &str) -> Option<&'static str> {
 
 pub(crate) fn saved_media(main_thread: &mut MainThread<'_>, element: NodeRef) -> Result<SavedMedia, &'static str> {
     let core = media_core(&element);
-    let (network_state, ready_state) = (core.network_state.get(), core.ready_state.get());
+    let (network_state, ready_state) = (network_state_for_page(&element), ready_state_for_page(&element));
     if core.has(MEDIA_PLAYS_MEDIA_STREAM) || core.has_media_stream_provider() {
         return Err("a video or audio element that plays a MediaStream");
     }
@@ -281,8 +291,9 @@ pub(crate) fn saved_media(main_thread: &mut MainThread<'_>, element: NodeRef) ->
     if is_of_page && network_state != NETWORK_EMPTY && network_state != NETWORK_NO_SOURCE {
         return Err("a video or audio element that plays a Blob");
     }
-    if resource_that_is_not_back(&element).is_some() || network_state == NETWORK_LOADING && ready_state == HAVE_NOTHING
-    {
+    let is_still_to_arrive =
+        resource_that_is_not_back(&element).is_some_and(|resource| !stands_where_it_had_ended(&element, &resource));
+    if is_still_to_arrive || network_state == NETWORK_LOADING && ready_state == HAVE_NOTHING {
         return Err("a video or audio element that is about to load");
     }
     if core.has(MEDIA_SEEKING) {
@@ -319,7 +330,7 @@ pub(crate) fn saved_media(main_thread: &mut MainThread<'_>, element: NodeRef) ->
         timeline_offset: core.timeline_offset.get(),
         buffered: buffered_ranges(main_thread, element),
         paused: core.paused(),
-        ended: core.has(MEDIA_ENDED),
+        ended: core.has(MEDIA_ENDED) || has_ended_for_page(&element),
         default_playback_rate: core.default_playback_rate.get(),
         playback_rate: core.playback_rate.get(),
         volume: core.volume.get(),

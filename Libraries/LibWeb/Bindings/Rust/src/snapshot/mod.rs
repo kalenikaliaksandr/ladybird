@@ -59,7 +59,8 @@ use libjs_rust::api::snapshot::{
     empty_registers_that_a_paused_function_never_reads_again, kind_by_hand,
 };
 pub(crate) use libjs_rust::api::snapshot::{
-    Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor, Wire, Writer,
+    Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor,
+    WeakToWhatOthersReferTo, Wire, Writer,
 };
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, Object, Realm, Vm, wrappable_of};
 use libsnapshot_rust::container;
@@ -92,8 +93,9 @@ pub(crate) mod prelude {
         SavedInterface, for_each_embedder_cell, for_each_object, refer_to_wrapper, saved_by_its_fields,
     };
     pub(crate) use super::{
-        Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor, Wire,
-        Writer, after_insertion, document_of_page, note_loss, once_loaded, page_loader, page_writer, to_utf8,
+        Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor,
+        WeakToWhatOthersReferTo, Wire, Writer, after_insertion, document_of_page, note_loss, once_loaded, page_loader,
+        page_writer, to_utf8,
     };
 }
 

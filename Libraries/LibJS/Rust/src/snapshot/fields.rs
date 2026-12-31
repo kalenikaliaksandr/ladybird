@@ -6,6 +6,8 @@
 
 //! How each type of field of a cell is written and read.
 
+use libgc_api::Trace;
+
 use super::SnapshotField;
 use super::Wire;
 use super::{Loader, Refusal, Writer};
@@ -82,6 +84,24 @@ impl<T: GcCell + Extends<CellHeader>> SnapshotField for GcWeak<T> {
             .downcast::<T>()
             .ok_or_else(|| Refusal::damaged("a weak reference has the wrong type"))?;
         Ok(Self::new(loader.vm().heap(), target))
+    }
+}
+
+/// A weak reference to something that nobody would miss if only the engine still knows of it.
+#[derive(Trace)]
+pub struct WeakToWhatOthersReferTo<T>(pub GcWeak<T>);
+
+impl<T: GcCell + Extends<CellHeader>> SnapshotField for WeakToWhatOthersReferTo<T> {
+    fn wire() -> Wire {
+        Wire::WeakReference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_weak_reference_to_what_others_refer_to(self.0.get().map(|cell| cell.as_non_null().cast()));
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        GcWeak::read(loader, wire).map(Self)
     }
 }
 

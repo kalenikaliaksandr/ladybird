@@ -42,6 +42,7 @@ pub use crate::runtime::error_data::SavedErrorData;
 pub use builtins::{BuiltinSlots, has_changes, may_have_changes, read_changes, wire_of_changes, write_changes};
 pub use code::{CodeLoader, name_of_function, place_of, write_function_code};
 pub use description::describe;
+pub use fields::WeakToWhatOthersReferTo;
 pub use frames::{GeneratorBrand, HasPausedFunction, empty_registers_that_a_paused_function_never_reads_again};
 pub use kinds::{
     Embedder, EmbedderDecision, ExtraState, HiddenObject, InCell, KindByHand, StateOfEmbedderCell, embedder, header,

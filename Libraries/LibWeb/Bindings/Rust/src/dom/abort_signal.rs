@@ -585,7 +585,9 @@ pub(crate) struct SavedAbortSignal {
     #[snapshot("source signals")]
     source_signals: Vec<Ref<AbortSignal>>,
     #[snapshot("dependent signals")]
-    dependent_signals: Vec<Ref<AbortSignal>>,
+    dependent_signals: Vec<WeakToWhatOthersReferTo<EmbedderCell<Wrapped<AbortSignal>>>>,
+    #[snapshot("dependent signals that are not garbage")]
+    kept_dependent_signals: Vec<Ref<AbortSignal>>,
     #[snapshot("dependent")]
     dependent: bool,
 }
@@ -593,7 +595,15 @@ pub(crate) struct SavedAbortSignal {
 impl SavedInterface for AbortSignal {
     type Saved = SavedAbortSignal;
 
-    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        // NB: What acts on something that died does nothing.
+        let is_written = |algorithm: &AbortAlgorithm| !algorithm.is_dead() && !algorithm.is_made_again();
+        let has_something_to_do = |signal: &Ref<Self>| {
+            let algorithms = signal.abort_algorithms.borrow();
+            algorithms.iter().any(|(_, algorithm)| is_written(algorithm))
+                || signal.event_target.has_event_listener("abort")
+        };
+        let heap = writer.vm().heap();
         let Self {
             event_target,
             abort_reason,
@@ -603,34 +613,39 @@ impl SavedInterface for AbortSignal {
             source_signals,
             dependent_signals,
             live_dependent_signals_after_pruning: _,
-            kept_dependent_signals: _,
+            kept_dependent_signals,
             kept_by_source_signals: _,
             dependent,
         } = self;
-        // NB: What acts on something that died does nothing.
         let abort_algorithms = abort_algorithms.borrow();
-        let is_written = |algorithm: &AbortAlgorithm| !algorithm.is_dead() && !algorithm.is_made_again();
         let algorithms = abort_algorithms.iter().filter(|(_, algorithm)| is_written(algorithm));
         SavedAbortSignal {
             event_target: event_target.clone(),
             abort_reason: abort_reason.get(),
             abort_algorithms: algorithms.cloned().collect(),
             source_signals: source_signals.borrow().clone(),
-            dependent_signals: dependent_signals.borrow().iter().filter_map(GcWeak::get).collect(),
+            dependent_signals: dependent_signals
+                .borrow()
+                .iter()
+                .filter_map(GcWeak::get)
+                .map(|signal| WeakToWhatOthersReferTo(GcWeak::new(heap, signal)))
+                .collect(),
+            kept_dependent_signals: kept_dependent_signals
+                .borrow()
+                .iter()
+                .filter(|signal| has_something_to_do(signal))
+                .copied()
+                .collect(),
             dependent: dependent.get(),
         }
     }
 
-    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
-        let vm = loader.vm();
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
         let algorithms = saved.abort_algorithms;
         if !algorithms.is_sorted_by(|(id, _), (next_id, _)| id < next_id) {
             return Err(Refusal::damaged("abort algorithms are not in their order"));
         }
-        let dependent_signals = saved
-            .dependent_signals
-            .into_iter()
-            .map(|signal| GcWeak::new(vm.heap(), signal));
+        let dependent_signals = saved.dependent_signals.into_iter().map(|signal| signal.0);
         Ok(Self {
             event_target: saved.event_target,
             abort_reason: RecordedCell::new(saved.abort_reason),
@@ -638,7 +653,7 @@ impl SavedInterface for AbortSignal {
             next_abort_algorithm_id: Cell::new(algorithms.last().map_or(0, |(id, _)| *id)),
             abort_algorithms: GcRefCell::new(algorithms),
             source_signals: GcRefCell::new(saved.source_signals),
-            dependent_signals: RefCell::new(dependent_signals.collect()),
+            dependent_signals: RefCell::new(dependent_signals.filter(|signal| signal.get().is_some()).collect()),
             live_dependent_signals_after_pruning: Cell::new(0),
             kept_dependent_signals: GcRefCell::default(),
             kept_by_source_signals: Cell::new(false),

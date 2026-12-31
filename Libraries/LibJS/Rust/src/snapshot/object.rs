@@ -417,8 +417,12 @@ pub fn read_object_from_root(
     } else {
         // NB: Another list has the object as its prototype already, or it has too many properties to share a shape.
         object.set_prototype(vm, prototype);
-        if count >= MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY as usize {
+        let has_parameter_map = flags & HAS_PARAMETER_MAP != 0;
+        if has_parameter_map || count >= MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY as usize {
             object.start_with_dictionary_shape(vm);
+        }
+        if has_parameter_map {
+            object.shape().set_has_parameter_map();
         }
         for position in 0..count {
             let value = loader.read_value_as(super::ValueType::Property)?;
