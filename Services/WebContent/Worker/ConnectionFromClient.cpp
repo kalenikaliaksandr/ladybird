@@ -592,10 +592,10 @@ void ConnectionFromClient::service_worker_heartbeat(IPC::Reply<> reply)
     reply();
 }
 
-void ConnectionFromClient::dispatch_service_worker_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin origin, Web::HTML::SerializedTransferRecord message, u64 timeout_ms)
+void ConnectionFromClient::dispatch_service_worker_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin origin, Web::HTML::SerializedTransferRecord message, u64 timeout_ms, IPC::Reply<> reply)
 {
     if (m_service_worker_host)
-        m_service_worker_host->dispatch_message_event(move(source), origin, move(message), AK::Duration::from_milliseconds(timeout_ms));
+        m_service_worker_host->dispatch_message_event(move(source), origin, move(message), AK::Duration::from_milliseconds(timeout_ms), move(reply));
 }
 
 void ConnectionFromClient::service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message)

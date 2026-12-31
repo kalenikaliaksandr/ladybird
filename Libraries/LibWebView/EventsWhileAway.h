@@ -15,6 +15,8 @@
 #include <AK/Vector.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibURL/Origin.h>
+#include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebView/StorageJar.h>
 
@@ -51,10 +53,19 @@ public:
         // NB: Not an IPC::MessageDataType, which takes a kilobyte for the smallest message.
         ByteBuffer serialized_message;
     };
-    using Event = Variant<StorageChanged, CookiesChanged, BroadcastMessagePosted>;
+    struct ServiceWorkerMessagePosted {
+        // The page's environment, which has the same ID once the page is back.
+        Web::HTML::EnvironmentId client_id;
+        Web::ServiceWorker::ServiceWorkerDescriptor source;
+        URL::Origin origin;
+        ByteBuffer serialized_message;
+    };
+    using Event = Variant<StorageChanged, CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted>;
+    // Those with contents that only a process of the same build can read.
+    using Message = Variant<CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted>;
 
-    // The form that goes between processes, which only another process of the same build can read.
-    static ErrorOr<ByteBuffer> encode(Variant<CookiesChanged, BroadcastMessagePosted> const&);
+    // The form that goes between processes.
+    static ErrorOr<ByteBuffer> encode(Message const&);
     static ErrorOr<Event> decode(ReadonlyBytes);
 
     void add(Event const&);

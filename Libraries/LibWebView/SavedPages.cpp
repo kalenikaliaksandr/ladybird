@@ -25,6 +25,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/SavedPages.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StringFFI.h>
 
 namespace WebView {
@@ -66,7 +67,8 @@ bool SavedPage::hears_of(EventsWhileAway::Event const& event) const
         [&](EventsWhileAway::CookiesChanged const&) { return observes_cookies; },
         [&](EventsWhileAway::BroadcastMessagePosted const& message) {
             return open_broadcast_channels.contains_slow(OfSite { message.storage_key.to_string(), Utf16String::from_utf16(message.channel_name.view()) });
-        });
+        },
+        [&](EventsWhileAway::ServiceWorkerMessagePosted const& message) { return message.client_id == environment_id; });
 }
 
 bool SavedPage::has_open(String const& storage_key, Optional<Utf16String> const& database) const
@@ -238,11 +240,17 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
             page->response_status = record->response_status;
             for (auto const& header : ReadonlySpan<FFI::FfiResponseHeader> { record->response_headers, record->response_header_count })
                 page->response_headers.append({ string_view(header.name), string_view(header.value) });
+            page->environment_id = Web::HTML::EnvironmentId::from_string(MUST(String::from_utf8(string_view(record->environment_id))));
+            page->is_controlled_by_service_worker = record->is_controlled_by_service_worker;
             page->had_session_cookies = record->had_session_cookies;
             auto url = URL::Parser::basic_parse(string_view(record->url));
             if (!url.has_value())
                 return;
             page->url = url.release_value();
+            auto creation_url = URL::Parser::basic_parse(string_view(record->creation_url));
+            if (!creation_url.has_value() || !creation_url->origin().is_same_origin(page->url.origin()))
+                return;
+            page->creation_url = creation_url.release_value();
             page->storage_key = MUST(String::from_utf8(string_view(record->storage_key)));
             page->shared_data = SharedDataState {
                 .indexed_db = MUST(String::from_utf8(string_view(record->indexed_db))),
@@ -363,7 +371,7 @@ bool SavedPageStore::outlives_the_run(SavedPage const& page) const
 void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool is_kept)> on_done)
 {
     page->has_record = false;
-    if (!outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete())
+    if (!outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete() || page->may_get_answer_of_service_worker)
         return on_done(false);
     Vector<FFI::FfiResponseHeader> headers;
     for (auto const& header : page->response_headers)
@@ -395,6 +403,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     auto channels = lend_things_of_sites(page->open_broadcast_channels);
     auto databases = lend_things_of_sites(page->open_databases);
     auto url = page->url.serialize();
+    auto creation_url = page->creation_url.serialize();
     Vector<ByteBuffer> messages;
     auto missed_events = lend_missed_events(page->events, messages);
     if (missed_events.is_error()) {
@@ -409,8 +418,11 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .response_status = page->response_status,
         .response_headers = headers.data(),
         .response_header_count = headers.size(),
+        .environment_id = ffi_bytes(page->environment_id.to_string()),
+        .is_controlled_by_service_worker = page->is_controlled_by_service_worker,
         .had_session_cookies = page->had_session_cookies,
         .url = ffi_bytes(url),
+        .creation_url = ffi_bytes(creation_url),
         .storage_key = ffi_bytes(page->storage_key),
         .indexed_db = ffi_bytes(page->shared_data->indexed_db),
         .local_storage = ffi_bytes(page->shared_data->local_storage),
@@ -569,6 +581,12 @@ void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& s
 
 void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session)
 {
+    // NB: A page that asked nothing before it was saved waits for nothing, whoever its service worker works for by now.
+    if (page.may_get_answer_of_service_worker) {
+        page.may_get_answer_of_service_worker = session.service_worker_registry->clients_may_get_answer(page.storage_key);
+        if (page.may_get_answer_of_service_worker)
+            return outdate_record(page);
+    }
     auto shared_data = SharedDataState::of(session, page.storage_key);
     if (page.has_record && page.events.is_empty() && shared_data == page.shared_data)
         return;

@@ -37,6 +37,7 @@
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <WebContent/CapturedReply.h>
 #include <WebContent/Worker/PageHost.h>
 #include <WebContent/Worker/ServiceWorkerFetchConnection.h>
 #include <WebContent/Worker/ServiceWorkerHost.h>
@@ -416,17 +417,18 @@ void ServiceWorkerHost::registration_update_via_cache_changed(Web::ServiceWorker
 }
 
 // https://w3c.github.io/ServiceWorker/#service-worker-postmessage-options
-void ServiceWorkerHost::dispatch_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord message, AK::Duration timeout)
+void ServiceWorkerHost::dispatch_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord message, AK::Duration timeout, IPC::Reply<> reply)
 {
     if (!m_global_scope)
         return;
 
     // 6.2. Queue a task on the DOM manipulation task source to run the following steps:
     auto record = make<Web::HTML::SerializedTransferRecord>(move(message));
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_settings_object(*m_global_scope), GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *this }, move(source), origin, move(record), timeout), [](auto& protected_this, auto& source, auto& origin, auto& record, auto timeout) {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_settings_object(*m_global_scope), GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *this }, move(source), origin, move(record), timeout, move(reply)), [](auto& protected_this, auto& source, auto& origin, auto& record, auto timeout, auto& reply) {
         auto event_id = Web::ServiceWorker::dispatch_message_event(*protected_this->m_global_scope, source, origin, move(*record), protected_this.ptr(), [](void* ctx, bool has_pending_events) {
             static_cast<ServiceWorkerHost*>(ctx)->pending_events_changed(has_pending_events);
         });
+        reply();
         if (event_id == 0)
             return;
 

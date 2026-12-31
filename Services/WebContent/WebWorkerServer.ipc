@@ -55,7 +55,7 @@ endpoint WebWorkerServer {
     dispatch_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, u64 timeout_ms) => async (bool succeeded)
     service_worker_heartbeat() => async ()
     request_service_worker_client_snapshots(Vector<Web::HTML::EnvironmentId> client_ids) => async (Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots)
-    dispatch_service_worker_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin origin, Web::HTML::SerializedTransferRecord message, u64 timeout_ms) =|
+    dispatch_service_worker_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin origin, Web::HTML::SerializedTransferRecord message, u64 timeout_ms) => async ()
     service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message) =|
     service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller) =|
     connect_service_worker_fetch_channel(IPC::ChannelEnd<ServiceWorkerFetchServerEndpoint> handle, Optional<Web::HTML::EnvironmentId> client_id, Optional<Web::HTML::EnvironmentId> script_request_client_id) =|

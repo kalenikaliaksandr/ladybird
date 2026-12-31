@@ -73,12 +73,18 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // The response that its document came with, from which the origin and the policies follow.
     u16 response_status { 200 };
     Vector<HTTP::Header> response_headers;
+    // The environment of its window, by which its service worker knows it.
+    Web::HTML::EnvironmentId environment_id;
     bool is_controlled_by_service_worker { false };
+    // The answer to what the page sent its service worker may still come. A later run could not say whether it did.
+    bool may_get_answer_of_service_worker { false };
     // Whether the page, or a frame in it, may show what belongs to a login that ends with the session.
     bool had_session_cookies { false };
 
     // What the document was at.
     URL::URL url;
+    // What it was loaded from, which decides on its service worker. Script may have changed the other one since.
+    URL::URL creation_url;
     // Whose shared data the page uses.
     String storage_key;
     Optional<SharedDataState> shared_data;

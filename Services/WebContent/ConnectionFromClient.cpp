@@ -108,6 +108,7 @@
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/Attribute.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
+#include <WebContent/CapturedReply.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/DevToolsDebugger.h>
 #include <WebContent/PageClient.h>
@@ -118,9 +119,6 @@
 #include <WebContent/WebDriverBiDi.h>
 #include <WebContent/WebDriverConnection.h>
 #include <WebContent/Worker/WorkerThread.h>
-
-template<typename... Values>
-struct GC::IsUntracedCapture<IPC::Reply<Values...>> : TrueType { };
 
 namespace WebContent {
 

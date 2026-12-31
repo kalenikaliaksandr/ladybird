@@ -26,8 +26,10 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalDocument.h>
+#include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/NavigationRequest.h>
@@ -345,20 +347,25 @@ void NavigationParamsCreation::create_navigation_params_of_a_saved_page(PageKeep
 {
     auto const& entry = m_population_request.history_entry;
     auto const& target_snapshot_params = m_population_request.target_snapshot_params;
+    auto const& creation_url = page.page->creation_url;
 
     auto response = Web::Fetch::Infrastructure::Response::create();
-    response->set_url_list({ entry.url });
+    response->set_url_list({ creation_url });
     response->set_status(page.page->response_status);
     for (auto const& header : page.page->response_headers)
         response->header_list()->append(header);
 
-    auto reserved_client = create_a_navigation_reserved_client(m_navigable, entry.url);
+    // NB: The document that the tab had when its page was saved still stands for the page here, until this navigation
+    //     replaces it.
+    auto const& id_when_saved = page.page->environment_id;
+    auto is_id_free = !CanonicalEnvironmentSettingsObject::id_is_in_use(id_when_saved) || m_navigable.active_document().relevant_global_object().relevant_settings_object().id() == id_when_saved;
+    auto reserved_client = create_a_navigation_reserved_client(m_navigable, creation_url, !id_when_saved.is_empty() && is_id_free ? id_when_saved : Web::HTML::EnvironmentId::generate());
     if (page.page->is_controlled_by_service_worker)
-        m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, entry.url);
+        m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, creation_url);
     auto is_a_non_secure_context = reserved_client.context->is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::No;
     auto response_policy_container = Web::HTML::create_a_policy_container_from_a_fetch_response(*response, {}, is_a_non_secure_context);
     auto sandboxing_flags = target_snapshot_params.sandboxing_flags | response_policy_container->csp_list.csp_derived_sandboxing_flags();
-    auto origin = Web::HTML::determine_the_origin(entry.url, sandboxing_flags, entry.document_state.initiator_origin);
+    auto origin = Web::HTML::determine_the_origin(creation_url, sandboxing_flags, entry.document_state.initiator_origin);
     auto opener_policy = Web::HTML::obtain_an_opener_policy(*response->header_list(), is_a_non_secure_context);
 
     auto const& active_document = m_navigable.active_document();
@@ -368,8 +375,8 @@ void NavigationParamsCreation::create_navigation_params_of_a_saved_page(PageKeep
         .opener_policy = active_document.opener_policy(),
         .current_context_is_navigation_source = false,
     };
-    auto coop_enforcement_result = Web::HTML::enforce_a_responses_opener_policy(active_document.is_initial_about_blank(), entry.url, origin, opener_policy, current_enforcement_result);
-    auto policy_container = Web::HTML::determine_navigation_params_policy_container(entry.url, {}, {}, {}, response_policy_container);
+    auto coop_enforcement_result = Web::HTML::enforce_a_responses_opener_policy(active_document.is_initial_about_blank(), creation_url, origin, opener_policy, current_enforcement_result);
+    auto policy_container = Web::HTML::determine_navigation_params_policy_container(creation_url, {}, {}, {}, response_policy_container);
 
     m_result.navigation_params = NavigationParams {
         .request = {},

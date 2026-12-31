@@ -384,6 +384,12 @@ impl ServiceWorkerContainer {
         })
     }
 
+    pub(crate) fn has_event_listeners(&self) -> bool {
+        ["controllerchange", "message", "messageerror"]
+            .iter()
+            .any(|event_type| self.event_target.has_event_listener(event_type))
+    }
+
     /// The ready promise of the page, if script asked for it.
     pub(crate) fn saved_ready_promise(&self, writer: &mut Writer<'_>) -> Option<StoredPromise> {
         let Self {

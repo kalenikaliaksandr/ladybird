@@ -244,6 +244,7 @@ class Server(webdriver.LocalHTTPServer):
         self.commands = queue.Queue()
         self.answers = queue.Queue()
         self.permissions_to_act = queue.Queue()
+        self.requests_to_act = queue.Queue()
         self.daemon_threads = True
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -325,7 +326,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/report?"):
             self.answer(204)
             return server.reports.put(json.loads(urllib.parse.unquote(self.path.partition("?")[2])))
-        if self.path == "/act":
+        if self.path.partition("?")[0] == "/act":
+            server.requests_to_act.put(self.path)
             server.permissions_to_act.get()
         if self.path not in server.pages:
             return self.answer(204)
@@ -487,6 +489,34 @@ class Browser:
     def wait_until_renderer_of_failed_load_ended(self):
         (process,) = self.renderers_of_failed_loads()
         wait_until(lambda: not Path(f"/proc/{process}").exists(), "the renderer of the page has ended")
+
+    # Those of workers as well.
+    def renderers(self):
+        assert self.process
+        renderers = []
+        for process in filter(str.isdigit, os.listdir("/proc")):
+            with contextlib.suppress(OSError):
+                is_ours = os.getsid(int(process)) == self.process.pid
+                if is_ours and Path(f"/proc/{process}/comm").read_text() == "ladybird-render\n":
+                    renderers.append(int(process))
+        return renderers
+
+    @contextlib.contextmanager
+    def stopped_browser_process(self):
+        assert self.process
+        session = self.process.pid
+
+        def is_the_one(process):
+            with contextlib.suppress(OSError):
+                is_of_this_browser = os.getsid(int(process)) == session
+                return is_of_this_browser and Path(f"/proc/{process}/comm").read_text() == "ladybird-hub\n"
+
+        (process,) = filter(is_the_one, filter(str.isdigit, os.listdir("/proc")))
+        os.kill(int(process), signal.SIGSTOP)
+        try:
+            yield
+        finally:
+            os.kill(int(process), signal.SIGCONT)
 
     def files(self, extension="page"):
         return sorted(self.saved_pages.glob(f"*.{extension}"))
@@ -1142,6 +1172,341 @@ def test_frame_of_another_origin_hears_of_what_others_did_while_it_was_away(bina
         assert server.requests_for_pages() == ["/page", "/frame", "/teller", "/teller"]
 
 
+# In seconds, from termination_delay() in ServiceWorkerRegistry.cpp.
+TIME_UNTIL_SERVICE_WORKER_STOPS = 10
+# Waits for the server before it answers, and then tells all of its clients too.
+SERVICE_WORKER = """
+    const version = VERSION;
+    const run = String(Math.random());
+    const send = report => fetch(`/report?${encodeURIComponent(JSON.stringify({ path: "/worker.js", ...report }))}`);
+    oninstall = () => skipWaiting();
+    onactivate = event => event.waitUntil(clients.claim());
+    onfetch = event => {
+        if (new URL(event.request.url).pathname === "/version")
+            event.respondWith(new Response(`version ${version}`));
+        if (new URL(event.request.url).pathname === "/run")
+            event.respondWith(new Response(run));
+    };
+    onmessage = event => event.waitUntil((async () => {
+        await fetch("/held");
+        event.source.postMessage(`answer to ${event.data}`);
+        const windows = await clients.matchAll();
+        for (const client of windows)
+            client.postMessage({ url: new URL(client.url).pathname, state: client.visibilityState });
+        // The browser process has heard of all once it has answered.
+        const client = await clients.get(event.source.id);
+        await send({ why: "answered", clients: windows.length, finds_page: client?.id === event.source.id });
+    })());
+"""
+
+
+def service_worker(version, more=""):
+    return {"contents": SERVICE_WORKER.replace("VERSION", str(version)) + more, "content_type": "text/javascript"}
+
+
+USES_SERVICE_WORKER = """
+    const { serviceWorker } = navigator;
+    let messages = 0;
+    serviceWorker.onmessage = ({ data, source }) => {
+        heard.push(`${JSON.stringify(data)} from ${source === serviceWorker.controller ? "the controller" : "another"}`);
+        // Two reports at once can overtake each other.
+        if (++messages === 2)
+            tell("messages");
+    };
+    const registration = await serviceWorker.register("/worker.js");
+    if (!serviceWorker.controller)
+        await new Promise(resolve => serviceWorker.addEventListener("controllerchange", resolve, { once: true }));
+    const version_of_worker = async () => (await fetch("/version")).text();
+    heard.push(await version_of_worker());
+    serviceWorker.addEventListener("controllerchange", async () => {
+        heard.push("another controller", await version_of_worker());
+        tell("controllerchange");
+    });
+"""
+ASKS_SERVICE_WORKER = USES_SERVICE_WORKER + 'serviceWorker.controller.postMessage("a question");'
+
+
+def report_after_others(server, why):
+    """The report of the page with what it heard before the others, too."""
+    heard = []
+    while True:
+        report = server.reports.get(timeout=TIMEOUT)
+        if report["path"] == "/page":
+            heard += report["heard"]
+            if report["why"] == why:
+                return report | {"heard": heard}
+
+
+@contextlib.contextmanager
+def browser_with_service_worker(binary, more, more_of_worker=""):
+    pages = {"/page": {"more": more}, "/worker.js": service_worker(1, more_of_worker), "/held": {}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        answer_may_come = server.held_paths["/held"] = threading.Event()
+        browser.start("/page")
+        before = report_after_others(server, "loaded")
+        assert before["heard"][0] == "version 1", before
+        yield browser, server, before, answer_may_come
+
+
+def pin_unloaded_page(browser, server):
+    # The next run opens a pinned tab without being asked to.
+    server.run("pin", "/page#pushed")
+    browser.wait_for_session("/page#pushed", "pinned")
+
+
+def check_that_page_gets_answers(server, before):
+    after = report_after_others(server, "messages")
+    assert after["life"] == before["life"], after
+    messages = [line for line in after["heard"] if line.endswith("from the controller")]
+    assert messages == [
+        '"answer to a question" from the controller',
+        '{"url":"/page","state":"hidden"} from the controller',
+    ], messages
+
+
+def test_page_gets_the_answer_of_its_service_worker(binary):
+    with browser_with_service_worker(binary, ASKS_SERVICE_WORKER) as (browser, server, before, answer_may_come):
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files()) == 1
+        assert browser.files("record") == [], "a later run would not know whether the answer has come"
+        answer_may_come.set()
+        answered = server.report("/worker.js", "answered")
+        assert (answered["clients"], answered["finds_page"]) == (1, True), answered
+        server.run("show", "/page#pushed")
+        check_that_page_gets_answers(server, before)
+
+
+def test_page_gets_the_answer_of_its_service_worker_in_the_next_run(binary):
+    with browser_with_service_worker(binary, ASKS_SERVICE_WORKER) as (browser, server, before, answer_may_come):
+        assert server.run("unload", "/page#pushed") is True
+        pin_unloaded_page(browser, server)
+        answer_may_come.set()
+        server.report("/worker.js", "answered")
+        wait_until(lambda: len(browser.files("record")) == 1, "a later run may have the page")
+        browser.stop()
+        browser.start()
+        server.run("show", "/page#pushed")
+        check_that_page_gets_answers(server, before)
+
+
+def test_page_whose_service_worker_did_not_answer_is_loaded_again_by_the_next_run(binary):
+    with browser_with_service_worker(binary, ASKS_SERVICE_WORKER) as (browser, server, before, answer_may_come):
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files()) == 1
+        pin_unloaded_page(browser, server)
+        browser.stop()
+        answer_may_come.set()
+        browser.start()
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "loaded")["life"] != before["life"]
+
+
+def test_page_goes_on_with_its_service_worker(binary):
+    with browser_with_service_worker(binary, USES_SERVICE_WORKER) as (browser, server, before, _):
+        for end in (None, browser.stop, browser.kill):
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files("record")) == 1
+            pin_unloaded_page(browser, server)
+            if end:
+                end()
+                browser.start()
+            server.run("pin", "/page#pushed", pinned=False)
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "shown")
+            assert after["life"] == before["life"], after
+            assert not any("controller" in line for line in after["heard"]), after
+        assert server.requests_for_pages().count("/page") == 1
+
+
+def test_service_worker_of_a_page_that_is_away_stops(binary):
+    tells_run = """
+        const tell_run = async () => {
+            heard.push(await (await fetch("/run")).text());
+            tell("run");
+        };
+        document.addEventListener("visibilitychange", () => document.hidden || tell_run());
+        await tell_run();
+    """
+    with browser_with_service_worker(binary, USES_SERVICE_WORKER + tells_run) as (browser, server, before, _):
+        run = before["heard"][-1]
+        for time_away, is_same_run in ((0, True), (TIME_UNTIL_SERVICE_WORKER_STOPS * 1.5, False)):
+            assert server.run("unload", "/page#pushed") is True
+            time.sleep(time_away)
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "run")
+            assert after["life"] == before["life"], after
+            assert (after["heard"][-1] == run) is is_same_run, after
+
+
+def test_page_hears_of_the_service_worker_that_took_over_while_it_was_away(binary):
+    updates = {"more": "await (await navigator.serviceWorker.ready).update();", "types_text": False}
+    with browser_with_service_worker(binary, USES_SERVICE_WORKER) as (browser, server, before, _):
+        server.add_page("/updates", **updates)
+        assert server.run("unload", "/page#pushed") is True
+        server.add_page("/worker.js", types_text=False, **service_worker(2))
+        server.run("open", "/updates")
+        server.report("/updates", "loaded")
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "controllerchange")
+        assert after["life"] == before["life"], after
+        assert after["heard"][-2:] == ["another controller", "version 2"], after
+
+
+def test_page_goes_on_after_its_service_worker_answered_at_once(binary):
+    answers_at_once = 'onmessage = ({ source }) => source.postMessage("an answer");'
+    asks_twice = (
+        USES_SERVICE_WORKER
+        + """
+        for (let time = 0; time < 2; ++time) {
+            const answer = new Promise(resolve => serviceWorker.addEventListener("message", resolve, { once: true }));
+            serviceWorker.controller.postMessage("a question");
+            await answer;
+        }
+    """
+    )
+    with browser_with_service_worker(binary, asks_twice, answers_at_once) as (browser, server, before, _):
+        for end in (browser.stop, browser.kill):
+            assert server.run("unload", "/page#pushed") is True
+            wait_until(lambda: len(browser.files("record")) == 1, "a later run may have the page")
+            pin_unloaded_page(browser, server)
+            end()
+            browser.start()
+            server.run("pin", "/page#pushed", pinned=False)
+            server.run("show", "/page#pushed")
+            assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+
+
+def test_later_run_has_the_page_once_its_service_worker_ended(binary):
+    with browser_with_service_worker(binary, ASKS_SERVICE_WORKER) as (browser, server, before, _):
+        assert server.run("unload", "/page#pushed") is True
+        assert browser.files("record") == []
+        for process in browser.renderers():
+            os.kill(process, signal.SIGKILL)
+        browser.wait_for_record()
+
+
+def test_page_gets_an_answer_that_comes_while_it_is_saved(binary):
+    asks = MANY_OBJECTS + ASKS_SERVICE_WORKER
+    with browser_with_service_worker(binary, asks) as (browser, server, before, answer_may_come):
+        unload_and_act_meanwhile(browser, server, answer_may_come.set)
+        server.wait_for_report("/worker.js", "answered")
+        browser.wait_for_record()
+        pin_unloaded_page(browser, server)
+        browser.kill()
+        browser.start()
+        server.run("show", "/page#pushed")
+        check_that_page_gets_answers(server, before)
+
+
+def test_page_that_is_on_its_way_back_gets_no_record(binary):
+    asks_before_it_is_saved = """
+        document.addEventListener("visibilitychange", () => {
+            if (document.hidden)
+                serviceWorker.controller.postMessage("a question");
+        });
+    """
+    asks = TAKES_LONG_TO_LOAD + USES_SERVICE_WORKER + asks_before_it_is_saved
+    with browser_with_service_worker(binary, asks) as (browser, server, _, answer_may_come):
+        for delay_in_milliseconds in range(0, 200, 10):
+            assert server.run("unload", "/page#pushed") is True
+            assert browser.files("record") == []
+            server.run("show", "/page#pushed")
+            time.sleep(delay_in_milliseconds / 1000)
+            answer_may_come.set()
+            # If the browser ends now, the page may be why, and no later run tries it again.
+            awaited = {("/worker.js", "answered"), ("/page", "shown")}
+            deadline = time.monotonic() + TIMEOUT
+            while awaited:
+                assert browser.files("record") == [], f"after {delay_in_milliseconds} ms"
+                assert time.monotonic() < deadline, awaited
+                with contextlib.suppress(queue.Empty):
+                    report = server.reports.get_nowait()
+                    awaited.discard((report["path"], report["why"]))
+            answer_may_come.clear()
+
+
+def test_page_that_is_back_gets_no_record_of_what_it_was(binary):
+    # The browser process forgets the file of a page that is back once the page gets a message.
+    gives_no_answer = 'onmessage = event => event.waitUntil(fetch("/held").then(() => send({ why: "done" })));'
+    with browser_with_service_worker(binary, ASKS_SERVICE_WORKER, gives_no_answer) as (browser, server, _, may_end):
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files()) == 1
+        server.run("show", "/page#pushed")
+        server.wait_for_report("/page", "shown")
+        may_end.set()
+        server.wait_for_report("/worker.js", "done")
+        for _ in range(20):
+            assert browser.files("record") == [], "the page has gone on since it was saved"
+            time.sleep(0.05)
+
+
+def test_page_whose_question_crossed_a_report_of_its_service_worker_waits_for_the_answer(binary):
+    # The browser process gets the question and the report that the event of the greeting is over at once, in any order.
+    # It hears only a while later that the worker works on the question.
+    takes_long = """
+        const answer = onmessage;
+        onmessage = event => {
+            if (event.data === "a greeting")
+                return event.waitUntil(fetch("/act?worker"));
+            for (const end = Date.now() + 1500; Date.now() < end;);
+            answer(event);
+        };
+    """
+    greets_and_asks = (
+        USES_SERVICE_WORKER
+        + """
+        const greet_and_ask = async () => {
+            serviceWorker.controller.postMessage("a greeting");
+            await fetch("/act");
+            serviceWorker.controller.postMessage("a question");
+        };
+        serviceWorker.addEventListener("message", ({ data }) => {
+            if (typeof data !== "string")
+                return;
+            tell("answer");
+            greet_and_ask();
+        });
+        greet_and_ask();
+    """
+    )
+    with browser_with_service_worker(binary, greets_and_asks, takes_long) as (browser, server, before, answer_may_come):
+        for _ in range(4):
+            asking = {server.requests_to_act.get(timeout=TIMEOUT) for _ in range(2)}
+            assert asking == {"/act", "/act?worker"}, asking
+            with browser.stopped_browser_process():
+                for _ in range(2):
+                    server.permissions_to_act.put(None)
+                time.sleep(0.2)
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files()) == 1
+            assert browser.files("record") == [], "the question is not answered yet"
+            answer_may_come.set()
+            server.wait_for_report("/worker.js", "answered")
+            answer_may_come.clear()
+            server.run("show", "/page#pushed")
+            assert server.wait_for_report("/page", "answer")["life"] == before["life"]
+
+
+def test_page_with_a_frame_that_listens_to_service_workers_is_not_saved(binary):
+    adds_frame = (
+        USES_SERVICE_WORKER
+        + """
+        const frame = document.createElement("iframe");
+        document.body.append(frame);
+    """
+    )
+    for more, is_saved in (
+        (adds_frame, True),
+        (adds_frame + "frame.contentWindow.navigator.serviceWorker.onmessage = () => {};", False),
+    ):
+        with browser_with_service_worker(binary, more) as (browser, server, before, _):
+            server.run("unload", "/page#pushed")
+            assert len(browser.files()) == is_saved, more
+            if is_saved:
+                server.run("show", "/page#pushed")
+                assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+
+
 def unload_and_tell(browser, server):
     before = server.report("/page", "loaded")
     assert server.run("unload", "/page#pushed") is True
@@ -1205,6 +1570,8 @@ HOLDS_CACHE = """
     });
 """
 DELETES_CACHE = {"more": 'caches.delete("box").then(() => tell("deleted")); return;', "types_text": False}
+# It takes a while to save such a page, and to load it.
+MANY_OBJECTS = "window.many = Array.from({ length: 3000000 }, (_, index) => ({ index }));"
 TAKES_LONG_TO_LOAD = "window.many = Array.from({ length: 300000 }, (_, index) => ({ index }));"
 
 
@@ -2178,6 +2545,16 @@ def test_hidden_page_that_no_later_run_may_have_is_left_alone(binary):
         assert len(browser.files()) == 1
         server.run("show", "/page#pushed")
         assert server.report("/page", "shown")["heard"] == ["hidden", "visible"]
+
+
+def unload_and_act_meanwhile(browser, server, act):
+    """Has something happen once the browser gets the file of the page, which takes a while if the page is large."""
+    files = browser.files()
+    server.commands.put({"name": "unload", "path": "/page#pushed"})
+    wait_until(lambda: any(file.stat().st_size for file in browser.files() if file not in files), "a file is written")
+    act()
+    assert server.answers.get(timeout=TIMEOUT) is True
+    assert len(browser.files()) == 1
 
 
 def test_hidden_page_is_saved_again_after_a_while(binary):

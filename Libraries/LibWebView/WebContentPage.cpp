@@ -5429,6 +5429,8 @@ void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::Serv
         client().did_misbehave("did_post_message_to_service_worker"sv, "a page sent a message from a client that is not a window"sv);
         return;
     }
+    if (auto* view = view_if_exists())
+        view->page_keeper().page_went_on("it sent its service worker a message"sv);
     if (auto navigable = navigable_of_hosted_environment(source.id); FrameReport::is_on() && navigable.has_value())
         FrameReport::note_message(navigable->active_document(), "service worker"sv, message);
     ServiceWorkerClientEnvironment client_environment {

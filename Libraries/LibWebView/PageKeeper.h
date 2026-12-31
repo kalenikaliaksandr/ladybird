@@ -89,12 +89,20 @@ public:
     // NB: These are called right after the pages that are awake were sent the event.
     static void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
     static void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
+    // NB: This one is called right before.
+    static void service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord const&);
+    static void service_worker_has_no_more_to_answer();
+    static void service_worker_ended_at_work();
     void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
     // A page that has the database open would have been asked to let go of it before it was upgraded or deleted. Without a
     // name, it is about every database of the storage key.
     static void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
     // Saves the page of a tab that the user hasn't seen for a while, in case the browser is cut off.
     void save_if_hidden_for_a_while(MonotonicTime now);
+
+    // The environment of a page that is in its file alone, or null if the tab has none. Service workers still find it among
+    // their clients.
+    CanonicalEnvironmentSettingsObject const* environment_of_sleeping_page() const;
 
     bool later_run_may_have_page() const;
     // The tab is one of the last run, whose page may be there.

@@ -124,10 +124,18 @@ pub struct PageRecord {
     pub response_status: u16,
     #[snapshot("response headers")]
     pub response_headers: Vec<ResponseHeader>,
+    /// The ID of the environment of its window.
+    #[snapshot("environment")]
+    pub environment_id: Utf16String,
+    #[snapshot("is controlled by a service worker")]
+    pub is_controlled_by_service_worker: bool,
     #[snapshot("had session cookies")]
     pub had_session_cookies: bool,
     #[snapshot("URL")]
     pub url: Utf16String,
+    /// What the document was loaded from. Script may have changed the other one since.
+    #[snapshot("creation URL")]
+    pub creation_url: Utf16String,
     #[snapshot("storage key")]
     pub storage_key: Utf16String,
     #[snapshot("state of IndexedDB")]

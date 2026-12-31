@@ -160,8 +160,11 @@ pub struct FfiPageRecord {
     response_status: u16,
     response_headers: *const FfiResponseHeader,
     response_header_count: usize,
+    environment_id: FfiBytes,
+    is_controlled_by_service_worker: bool,
     had_session_cookies: bool,
     url: FfiBytes,
+    creation_url: FfiBytes,
     storage_key: FfiBytes,
     indexed_db: FfiBytes,
     local_storage: FfiBytes,
@@ -208,8 +211,11 @@ impl FfiPageRecord {
                         value: Bytes(header.value.as_slice().to_vec()),
                     })
                     .collect(),
+                environment_id: text(self.environment_id),
+                is_controlled_by_service_worker: self.is_controlled_by_service_worker,
                 had_session_cookies: self.had_session_cookies,
                 url: text(self.url),
+                creation_url: text(self.creation_url),
                 storage_key: text(self.storage_key),
                 indexed_db: text(self.indexed_db),
                 local_storage: text(self.local_storage),
@@ -280,14 +286,22 @@ impl FfiPageRecord {
             })
             .collect();
         let texts = [
+            &record.environment_id,
             &record.url,
+            &record.creation_url,
             &record.storage_key,
             &record.indexed_db,
             &record.local_storage,
         ]
         .map(to_utf8);
-        let [url, storage_key, indexed_db, local_storage] =
-            texts.each_ref().map(|text| FfiBytes::from_slice(text.as_bytes()));
+        let [
+            environment_id,
+            url,
+            creation_url,
+            storage_key,
+            indexed_db,
+            local_storage,
+        ] = texts.each_ref().map(|text| FfiBytes::from_slice(text.as_bytes()));
         let observed_texts: Vec<_> = record.observed_local_storage.iter().map(to_utf8).collect();
         let observed: Vec<_> = observed_texts
             .iter()
@@ -310,8 +324,11 @@ impl FfiPageRecord {
             response_status: record.response_status,
             response_headers: headers.as_ptr(),
             response_header_count: headers.len(),
+            environment_id,
+            is_controlled_by_service_worker: record.is_controlled_by_service_worker,
             had_session_cookies: record.had_session_cookies,
             url,
+            creation_url,
             storage_key,
             indexed_db,
             local_storage,

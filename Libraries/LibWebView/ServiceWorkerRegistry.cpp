@@ -21,10 +21,12 @@
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/FrameReport.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ServiceWorkerStore.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebWorkerClient.h>
@@ -81,6 +83,11 @@ static bool should_skip_event(StringView event_name, Vector<String> const& set_o
 
     // 2. Return false.
     return false;
+}
+
+ServiceWorkerClientConnection::ServiceWorkerClientConnection()
+    : m_connection(WeakPtr<WebContentClient> {})
+{
 }
 
 ServiceWorkerClientConnection::ServiceWorkerClientConnection(WebContentClient& client)
@@ -247,6 +254,22 @@ void ServiceWorkerRegistry::for_each_hosted_client(Function<IterationDecision(Ho
     if (decision == IterationDecision::Break)
         return;
 
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto const* settings = &view.session() == &m_session ? view.page_keeper().environment_of_sleeping_page() : nullptr;
+        if (!settings)
+            return IterationDecision::Continue;
+        decision = callback(HostedClient {
+            .connection = {},
+            .settings = *settings,
+            .is_window = true,
+            .agent_type = {},
+            .outside_settings_id = {},
+        });
+        return decision;
+    });
+    if (decision == IterationDecision::Break)
+        return;
+
     WorkerAgentManager::the().for_each_agent_environment([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& settings, BrowsingSession const* session, Web::HTML::AgentType agent_type) {
         if (decision == IterationDecision::Break || agent_type == Web::HTML::AgentType::ServiceWorker || session != &m_session)
             return;
@@ -318,6 +341,9 @@ Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_f
 
 void ServiceWorkerRegistry::control_client_of_saved_page(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, URL::URL const& url)
 {
+    // NB: In the same run it is still the client that it was, and its service worker may be another one by now.
+    if (active_service_worker_of_client(reserved_client.id).has_value())
+        return;
     auto partition = partition_of_reserved_client_of_navigation(reserved_client);
     if (!partition.has_value() || !url.origin().is_same_origin(partition->storage_key.origin))
         return;
@@ -1553,6 +1579,7 @@ void ServiceWorkerRegistry::finish_update(OngoingUpdate ongoing_update)
             .set_of_event_types_to_handle = {},
             .skip_waiting_flag = false,
             .has_pending_events = false,
+            .message_events_being_dispatched = 0,
             .agent_id = {},
             .process = {},
             .awaited_step = AwaitedStep::None,
@@ -1862,7 +1889,7 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
         if (exchange(worker->activate_event_waits_for_run, false))
             dispatch_lifecycle_event(*worker, ServiceWorkerLifecycleEvent::Activate);
         for (auto& waiting_message : exchange(worker->messages_waiting_for_run, {}))
-            worker->process->async_dispatch_service_worker_message_event(move(waiting_message.source), waiting_message.origin, move(waiting_message.message), lifecycle_event_deadline().to_milliseconds());
+            send_message_to_running_worker(*worker, move(waiting_message));
         stop_workers_of_partitions_without_clients();
         return;
     }
@@ -1889,7 +1916,7 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
     auto messages_waiting_for_run = exchange(worker->messages_waiting_for_run, {});
     if (!should_skip_event("message"sv, worker->set_of_event_types_to_handle)) {
         for (auto& waiting_message : messages_waiting_for_run)
-            worker->process->async_dispatch_service_worker_message_event(move(waiting_message.source), waiting_message.origin, move(waiting_message.message), lifecycle_event_deadline().to_milliseconds());
+            send_message_to_running_worker(*worker, move(waiting_message));
     }
 
     // 17. Else, invoke Install algorithm with job, worker, and registration as its arguments.
@@ -2220,13 +2247,42 @@ void ServiceWorkerRegistry::service_worker_did_call_skip_waiting(Web::HTML::Work
     reply();
 }
 
+void ServiceWorkerRegistry::send_message_to_running_worker(ServiceWorkerRecord& worker, MessageWaitingForRun message)
+{
+    ++worker.message_events_being_dispatched;
+    auto did_dispatch = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](auto reply) {
+        auto* worker = weak_this ? weak_this->service_worker_of_agent(agent_id) : nullptr;
+        if (!worker)
+            return;
+        --worker->message_events_being_dispatched;
+        if (!worker->is_idle())
+            return;
+        if (reply.is_error())
+            PageKeeper::service_worker_ended_at_work();
+        else
+            PageKeeper::service_worker_has_no_more_to_answer();
+    };
+    worker.process->async_dispatch_service_worker_message_event(move(message.source), message.origin, move(message.message), lifecycle_event_deadline().to_milliseconds(), move(did_dispatch));
+}
+
+bool ServiceWorkerRegistry::clients_may_get_answer(String const& storage_key) const
+{
+    return any_of(m_service_workers, [&](auto const& entry) {
+        auto const& worker = *entry.value;
+        return !worker.is_idle() && worker.partition.storage_key.to_string() == storage_key;
+    });
+}
+
 void ServiceWorkerRegistry::service_worker_did_change_pending_events(Web::HTML::WorkerAgentId agent_id, bool has_pending_events)
 {
     auto* worker = service_worker_of_agent(agent_id);
-    if (!worker || worker->has_pending_events == has_pending_events)
+    if (!worker)
         return;
-    worker->has_pending_events = has_pending_events;
+    auto had_pending_events = exchange(worker->has_pending_events, has_pending_events);
     if (has_pending_events)
+        return;
+    PageKeeper::service_worker_has_no_more_to_answer();
+    if (!had_pending_events)
         return;
     stop_workers_of_partitions_without_clients();
     pending_events_of_service_worker_ended(worker->registration_id);
@@ -2324,7 +2380,7 @@ void ServiceWorkerRegistry::dispatch_message_event(Partition const& sender_parti
 
     //    2. Queue a task on the DOM manipulation task source to run the following steps:
     // NB: The worker's process queues the task, and ends the event at its deadline.
-    service_worker.process->async_dispatch_service_worker_message_event(move(source), origin, move(message), lifecycle_event_deadline().to_milliseconds());
+    send_message_to_running_worker(service_worker, { move(source), origin, move(message) });
 }
 
 // https://w3c.github.io/ServiceWorker/#client-postmessage-options
@@ -2349,7 +2405,8 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
             page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
                 if (settings.id().to_string() != client_id || partition_of(settings) != service_worker->partition)
                     return IterationDecision::Continue;
-                target_connection = ServiceWorkerClientConnection { client };
+                // NB: A page that is on its way back hears of the message with all else that it missed.
+                target_connection = client.waits_for_saved_page() ? ServiceWorkerClientConnection {} : ServiceWorkerClientConnection { client };
                 target_client = settings.id();
                 if (auto navigable = page.navigable_of_hosted_environment(settings.id()); FrameReport::is_on() && navigable.has_value())
                     FrameReport::note_message("service worker"sv, navigable->active_document(), message);
@@ -2370,6 +2427,16 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
         });
     }
 
+    if (!target_client.has_value()) {
+        for_each_hosted_client([&](HostedClient const& client) {
+            if (client.settings.id().to_string() != client_id || partition_of(client.settings) != service_worker->partition)
+                return IterationDecision::Continue;
+            target_connection = client.connection;
+            target_client = client.settings.id();
+            return IterationDecision::Break;
+        });
+    }
+
     // 4.3. If targetClient is null, return.
     if (!target_client.has_value())
         return;
@@ -2378,7 +2445,10 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
     // 4.5. Add a task that runs the following steps to destination's client message queue:
     // NB: The target client's process adds the task.
     auto source = ServiceWorkerDescriptor { .id = service_worker->id, .script_url = service_worker->script_url, .state = service_worker->state };
+    PageKeeper::service_worker_message_was_posted(*target_client, source, service_worker->partition.storage_key.origin, message);
     target_connection->visit_open_connection([&](auto& client) {
+        if constexpr (IsSame<RemoveCVReference<decltype(client)>, WebContentClient>)
+            client.will_send_event();
         client.async_service_worker_message_to_client(*target_client, source, service_worker->partition.storage_key.origin, move(message));
     });
 }
@@ -2440,8 +2510,18 @@ bool ServiceWorkerRegistry::has_client_in_partition(Partition const& partition) 
 {
     // The reserved client of a navigation that the Hub fetches has no environment settings object yet, but is a
     // client of the worker whose registration it uses.
+    // NB: A page that is in a file needs no worker that runs, only that its events get to an end.
+    auto is_in_a_file = [&](Web::HTML::EnvironmentId const& client_id) {
+        bool is_in_a_file = false;
+        ViewImplementation::for_each_view([&](ViewImplementation& view) {
+            auto const* settings = view.page_keeper().environment_of_sleeping_page();
+            is_in_a_file = settings && settings->id() == client_id;
+            return is_in_a_file ? IterationDecision::Break : IterationDecision::Continue;
+        });
+        return is_in_a_file;
+    };
     for (auto const& client : m_controlled_clients) {
-        if (auto worker = m_service_workers.get(client.active_service_worker); worker.has_value() && (*worker)->partition == partition)
+        if (auto worker = m_service_workers.get(client.active_service_worker); worker.has_value() && (*worker)->partition == partition && !is_in_a_file(client.id))
             return true;
     }
 
@@ -2926,6 +3006,32 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
         });
         return IterationDecision::Continue;
     });
+    // NB: No process can describe a page that is in a file.
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto const* settings = &view.session() == &m_session ? view.page_keeper().environment_of_sleeping_page() : nullptr;
+        if (!settings || partition_of(*settings) != worker->partition || !matches(settings->id(), ClientType::Window))
+            return IterationDecision::Continue;
+        auto url = settings->creation_url();
+        if (!url.has_value())
+            return IterationDecision::Continue;
+        request.clients.append({
+            .id = settings->id(),
+            .type = ClientType::Window,
+            .creation_order = settings->creation_order(),
+            .last_focus_order = view.traversable().last_focus_order(),
+            .snapshot = ServiceWorkerClientSnapshot {
+                .id = settings->id(),
+                .url = url.release_value(),
+                .type = ClientType::Window,
+                .frame_type = Web::Bindings::FrameType::TopLevel,
+                .visibility_state = Web::Bindings::DocumentVisibilityState::Hidden,
+                .focused = false,
+                .ancestor_origins = {},
+            },
+            .awaiting_snapshot = false,
+        });
+        return IterationDecision::Continue;
+    });
     WorkerAgentManager::the().for_each_agent_environment([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& settings, BrowsingSession const* session, Web::HTML::AgentType agent_type) {
         if (agent_type == Web::HTML::AgentType::ServiceWorker || session != &m_session)
             return;
@@ -3118,12 +3224,14 @@ void ServiceWorkerRegistry::service_worker_process_did_exit(Web::HTML::WorkerAge
 
 void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
 {
+    auto was_idle = worker.is_idle();
     m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet& waiting_get) { return waiting_get.agent_id == worker.agent_id; });
     m_client_navigations.remove_all_matching([&](ClientNavigation const& navigation) { return navigation.agent_id == worker.agent_id; });
     worker.agent_id = {};
     worker.process = nullptr;
     worker.unanswered_heartbeat = false;
     worker.messages_waiting_for_run.clear();
+    worker.message_events_being_dispatched = 0;
 
     m_clients_requests.remove_all_matching([&](auto const& request) { return request->worker_id == worker.id; });
 
@@ -3176,6 +3284,8 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
     // NB: The steps above can remove the worker.
     if (had_pending_events)
         pending_events_of_service_worker_ended(registration_id);
+    if (!was_idle)
+        PageKeeper::service_worker_ended_at_work();
 }
 
 void ServiceWorkerRegistry::forget_service_worker_if_unused(ServiceWorkerId worker_id)
@@ -4046,6 +4156,7 @@ void ServiceWorkerRegistry::load_stored_registrations(Function<bool(Partition co
                                                  .set_of_event_types_to_handle = move(stored_worker->set_of_event_types_to_handle),
                                                  .skip_waiting_flag = false,
                                                  .has_pending_events = false,
+                                                 .message_events_being_dispatched = 0,
                                                  .agent_id = {},
                                                  .process = {},
                                                  .awaited_step = AwaitedStep::None,

@@ -46,6 +46,8 @@ class WEBVIEW_API ServiceWorkerClientConnection {
 public:
     explicit ServiceWorkerClientConnection(WebContentClient&);
     explicit ServiceWorkerClientConnection(WebWorkerClient&);
+    // Of a page that is in a file, which no process hosts.
+    ServiceWorkerClientConnection();
 
     void const* identity() const;
 
@@ -121,6 +123,9 @@ public:
     void service_worker_did_import_script(Web::HTML::WorkerAgentId, Web::ServiceWorker::ServiceWorkerScriptResource);
     void service_worker_did_call_skip_waiting(Web::HTML::WorkerAgentId, IPC::Reply<>);
     void service_worker_did_change_pending_events(Web::HTML::WorkerAgentId, bool has_pending_events);
+    // Whether a service worker has an event to handle, which may be a message of a client with that storage key.
+    bool clients_may_get_answer(String const& storage_key) const;
+    void stop_workers_of_partitions_without_clients();
     void terminate_service_worker_for_testing(Web::ServiceWorker::ServiceWorkerId, bool kill_process);
 
     void navigation_preload(ServiceWorkerClientEnvironment const&, Web::ServiceWorker::ServiceWorkerRegistrationId, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation, ByteString header_value, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState>> reply);
@@ -199,6 +204,8 @@ private:
         Vector<String> set_of_event_types_to_handle;
         bool skip_waiting_flag { false };
         bool has_pending_events { false };
+        // It says that a message event is dispatched only after it has said that it has pending events because of that.
+        size_t message_events_being_dispatched { 0 };
 
         Optional<Web::HTML::WorkerAgentId> agent_id;
         RefPtr<WebWorkerClient> process;
@@ -221,6 +228,8 @@ private:
         RefPtr<Core::Timer> heartbeat_timer;
         bool unanswered_heartbeat { false };
         RefPtr<Web::ServiceWorker::FetchEventChannel> fetch_channel_of_hub;
+
+        bool is_idle() const { return !has_pending_events && message_events_being_dispatched == 0 && messages_waiting_for_run.is_empty(); }
     };
 
     struct HubFetchEvent {
@@ -354,6 +363,7 @@ private:
     void handle_service_worker_client_unload(Web::HTML::EnvironmentId const&);
     void finish_clients_gets_waiting_for(Web::HTML::EnvironmentId const&);
     void notify_controller_change(Web::HTML::EnvironmentId const&, Web::ServiceWorker::ServiceWorkerDescriptor const&);
+    void send_message_to_running_worker(ServiceWorkerRecord&, MessageWaitingForRun);
 
     struct HostedClient {
         ServiceWorkerClientConnection connection;
@@ -409,7 +419,6 @@ private:
     void start_heartbeat(ServiceWorkerRecord&);
     void send_heartbeat(ServiceWorkerRecord&);
     bool has_client_in_partition(Partition const&) const;
-    void stop_workers_of_partitions_without_clients();
     void stop_idle_workers_of_partition(Partition const&);
     bool service_worker_has_no_pending_events(Optional<Web::ServiceWorker::ServiceWorkerId>) const;
     void pending_events_of_service_worker_ended(Web::ServiceWorker::ServiceWorkerRegistrationId);

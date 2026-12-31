@@ -46,24 +46,39 @@ void EventsWhileAway::add(Event const& event)
                 size += sizeof(cookie) + cookie.name.bytes().size() + cookie.value.bytes().size();
             return m_room.add(size);
         },
-        [&](BroadcastMessagePosted const& message) { return m_room.add(message.serialized_message.size()); });
+        [&](auto const& message) { return m_room.add(message.serialized_message.size()); });
     if (has_room)
         return m_events.append(event);
     m_are_complete = false;
     m_events.clear();
 }
 
-ErrorOr<ByteBuffer> EventsWhileAway::encode(Variant<CookiesChanged, BroadcastMessagePosted> const& event)
+enum class KindOfMessage : u8 {
+    CookiesChanged,
+    BroadcastMessagePosted,
+    ServiceWorkerMessagePosted,
+};
+
+ErrorOr<ByteBuffer> EventsWhileAway::encode(Message const& message)
 {
     IPC::MessageBuffer buffer;
     IPC::Encoder encoder { buffer };
-    TRY(encoder.encode(event.has<CookiesChanged>()));
-    TRY(event.visit(
+    TRY(encoder.encode(message.visit(
+        [](CookiesChanged const&) { return KindOfMessage::CookiesChanged; },
+        [](BroadcastMessagePosted const&) { return KindOfMessage::BroadcastMessagePosted; },
+        [](ServiceWorkerMessagePosted const&) { return KindOfMessage::ServiceWorkerMessagePosted; })));
+    TRY(message.visit(
         [&](CookiesChanged const& changed) { return encoder.encode(changed.cookies); },
         [&](BroadcastMessagePosted const& posted) -> ErrorOr<void> {
             TRY(encoder.encode(posted.storage_key));
             TRY(encoder.encode(posted.channel_name));
             TRY(encoder.encode(posted.source_origin));
+            return encoder.encode(posted.serialized_message);
+        },
+        [&](ServiceWorkerMessagePosted const& posted) -> ErrorOr<void> {
+            TRY(encoder.encode(posted.client_id));
+            TRY(encoder.encode(posted.source));
+            TRY(encoder.encode(posted.origin));
             return encoder.encode(posted.serialized_message);
         }));
     return ByteBuffer::copy(buffer.data().span());
@@ -74,14 +89,25 @@ ErrorOr<EventsWhileAway::Event> EventsWhileAway::decode(ReadonlyBytes bytes)
     FixedMemoryStream stream { bytes };
     Queue<IPC::Attachment> attachments;
     IPC::Decoder decoder { stream, attachments };
-    if (TRY(decoder.decode<bool>()))
+    switch (TRY(decoder.decode<KindOfMessage>())) {
+    case KindOfMessage::CookiesChanged:
         return CookiesChanged { TRY(decoder.decode<Vector<HTTP::Cookie::Cookie>>()) };
-    return BroadcastMessagePosted {
-        .storage_key = TRY(decoder.decode<Web::StorageAPI::StorageKey>()),
-        .channel_name = TRY(decoder.decode<Utf16FlyString>()),
-        .source_origin = TRY(decoder.decode<URL::Origin>()),
-        .serialized_message = TRY(decoder.decode<ByteBuffer>()),
-    };
+    case KindOfMessage::BroadcastMessagePosted:
+        return BroadcastMessagePosted {
+            .storage_key = TRY(decoder.decode<Web::StorageAPI::StorageKey>()),
+            .channel_name = TRY(decoder.decode<Utf16FlyString>()),
+            .source_origin = TRY(decoder.decode<URL::Origin>()),
+            .serialized_message = TRY(decoder.decode<ByteBuffer>()),
+        };
+    case KindOfMessage::ServiceWorkerMessagePosted:
+        return ServiceWorkerMessagePosted {
+            .client_id = TRY(decoder.decode<Web::HTML::EnvironmentId>()),
+            .source = TRY(decoder.decode<Web::ServiceWorker::ServiceWorkerDescriptor>()),
+            .origin = TRY(decoder.decode<URL::Origin>()),
+            .serialized_message = TRY(decoder.decode<ByteBuffer>()),
+        };
+    }
+    return Error::from_string_literal("A message of another kind");
 }
 
 }

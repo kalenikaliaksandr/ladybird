@@ -76,6 +76,8 @@ struct RestrictedFrameToLoad {
 struct SavedPageToLoad {
     IPC::File file;
     SavedPageKey key;
+    // What the document is at. Script may have changed it since the document was created.
+    URL::URL url;
     // What the documents of the page had last heard about the tab.
     bool was_visible { false };
     bool had_system_focus { false };

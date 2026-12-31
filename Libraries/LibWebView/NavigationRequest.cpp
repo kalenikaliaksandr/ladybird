@@ -278,12 +278,13 @@ void ReservedClientLifetime::did_become_window() const
 ReservedClientLifetime::~ReservedClientLifetime()
 {
     reserved_clients().remove_first_matching([&](auto const& id) { return id == m_id; });
-    if (!m_became_window)
+    // NB: The ID of a saved page is still that of the document that stands for it.
+    if (!m_became_window && !CanonicalEnvironmentSettingsObject::id_is_in_use(m_id))
         ServiceWorkerRegistry::environment_was_discarded(m_id);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
-NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable const& navigable, URL::URL const& current_url)
+NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable const& navigable, URL::URL const& current_url, Web::HTML::EnvironmentId id)
 {
     using Context = Web::Fetch::Infrastructure::ReservedClientContext;
 
@@ -321,7 +322,6 @@ NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable 
         };
     }
     auto is_secure = is_secure_context(*top_level_creation_url, top_level_origin);
-    auto id = Web::HTML::EnvironmentId::generate();
     return NavigationReservedClient {
         .id = id,
         .context = make_ref_counted<Web::Fetch::Infrastructure::ReservedClientContextSnapshot>(Context {

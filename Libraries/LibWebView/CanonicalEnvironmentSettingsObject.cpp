@@ -47,8 +47,10 @@ CanonicalEnvironmentSettingsObject::CanonicalEnvironmentSettingsObject(Web::HTML
 CanonicalEnvironmentSettingsObject::~CanonicalEnvironmentSettingsObject()
 {
     auto& ids = live_environment_ids();
-    if (!--ids.find(m_id.to_string())->value)
-        ids.remove(m_id.to_string());
+    // NB: A saved page that comes back takes the ID over from the document that stood for it meanwhile.
+    if (--ids.find(m_id.to_string())->value)
+        return;
+    ids.remove(m_id.to_string());
     ServiceWorkerRegistry::environment_was_discarded(m_id);
 }
 

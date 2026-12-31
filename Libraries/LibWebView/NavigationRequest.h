@@ -58,7 +58,8 @@ struct NavigationReservedClient {
 };
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
-// The reserved client of a navigation request of the navigable, for the request's current URL.
-WEBVIEW_API NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable const&, URL::URL const& current_url);
+// The reserved client of a navigation request of the navigable, for the request's current URL. A saved page that comes back
+// has the ID that it had.
+WEBVIEW_API NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable const&, URL::URL const& current_url, Web::HTML::EnvironmentId = Web::HTML::EnvironmentId::generate());
 
 }

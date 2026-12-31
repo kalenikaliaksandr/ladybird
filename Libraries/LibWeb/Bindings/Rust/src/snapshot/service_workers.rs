@@ -14,8 +14,9 @@
 use ak::Utf16String;
 use libjs_rust::api::{DeferGc, MarkedVec, Realm, Trace, Vm};
 
+use super::is_page;
 use super::prelude::*;
-use super::window::WindowPart;
+use super::window::{WindowPart, window_of};
 use crate::bindings::interface::Ref;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::StoredPromise;
@@ -65,6 +66,14 @@ impl SavedServiceWorkers {
             writer.refuse("a message of a service worker on its way");
         }
         let controller = active_service_worker_of(writer.realm());
+        let hears_of_service_workers = data
+            .service_worker_container
+            .get()
+            .is_some_and(|container| container.has_event_listeners());
+        // NB: A frame comes back as another client, so what its service worker sends it meanwhile would be lost.
+        if hears_of_service_workers && !is_page(writer, &window_of(writer.realm()).associated_document()) {
+            writer.refuse("a frame that listens to service workers");
+        }
         Self {
             service_worker_objects: data.service_worker_objects.borrow().clone(),
             registration_objects: data.service_worker_registration_objects.borrow().clone(),
@@ -91,10 +100,11 @@ impl SavedServiceWorkers {
         if let Some(ready_promise) = self.ready_promise {
             ServiceWorkerContainer::of_service_worker_client(vm, realm).restore_ready_promise(vm, ready_promise);
         }
-        // NB: A page that had no controller has none, as nobody looked for one when it was loaded.
         let has_other_controller = match (self.controller, active_service_worker_of(realm)) {
             (Some(before), Some(now)) => before.id != now.id || super::to_utf8(&before.script_url) != now.script_url,
-            _ => false,
+            // NB: A service worker can take over a page while that is in its file.
+            (None, Some(_)) => true,
+            (_, None) => false,
         };
         if has_other_controller {
             ServiceWorkerContainer::of_service_worker_client(vm, realm).note_other_controller_than_when_saved();

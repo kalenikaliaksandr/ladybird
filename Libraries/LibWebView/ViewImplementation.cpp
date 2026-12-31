@@ -65,6 +65,7 @@
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/SavedPages.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/TabDiscarder.h>
 #include <LibWebView/TabPerformanceMonitor.h>
@@ -6167,6 +6168,7 @@ void ViewImplementation::close_page_to_discard()
 
     discard_document();
     end_discard_request();
+    session().service_worker_registry->stop_workers_of_partitions_without_clients();
 }
 
 void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)

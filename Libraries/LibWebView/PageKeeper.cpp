@@ -105,6 +105,16 @@ static bool has_frame_with_several_history_entries(CanonicalTraversable const& t
     return has_several;
 }
 
+static Web::HTML::EnvironmentId const& environment_id_of(CanonicalDocument const& document)
+{
+    return document.relevant_global_object().relevant_settings_object().id();
+}
+
+static Optional<Web::ServiceWorker::ServiceWorkerId> id_of_service_worker_of(CanonicalDocument const& document)
+{
+    return ServiceWorkerRegistry::active_service_worker_of_client(environment_id_of(document)).map([](auto const& service_worker) { return service_worker.id; });
+}
+
 Vector<StringView> PageKeeper::refusals() const
 {
     Vector<StringView> refusals;
@@ -157,16 +167,18 @@ Vector<StringView> PageKeeper::refusals() const
     refuse_if(has_workers, "HasWorkers"sv);
 
     auto has_extension_scripts = false;
-    auto has_service_worker = false;
+    auto has_frame_with_service_worker_of_its_own = false;
     traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
         auto const& frame_document = navigable.active_document();
         auto const& scripts = frame_document.extensions_with_content_scripts();
         has_extension_scripts |= (scripts.has_value() && !scripts->is_empty()) || ExtensionContentScripts::has_injected_into(frame_document.id());
-        has_service_worker |= ServiceWorkerRegistry::active_service_worker_of_client(frame_document.relevant_global_object().relevant_settings_object().id()).has_value();
+        // NB: A frame that comes back gets the service worker of the document that it is in, as a new one does.
+        if (auto const* container_document = navigable.container_document())
+            has_frame_with_service_worker_of_its_own |= id_of_service_worker_of(frame_document) != id_of_service_worker_of(*container_document);
         return IterationDecision::Continue;
     });
     refuse_if(has_extension_scripts, "ExtensionWorld"sv);
-    refuse_if(has_service_worker, "ServiceWorkerControlsIt"sv);
+    refuse_if(has_frame_with_service_worker_of_its_own, "FrameHasServiceWorkerOfItsOwn"sv);
 
     refuse_if(m_view.session().blob_url_store && !m_view.session().blob_url_store->entries_added_by(client.make_weak_ptr<WebContentClient>()).is_empty(), "BlobURL"sv);
     refuse_if(WebLockRegistry::the().has_locks(page), "LockHeld"sv);
@@ -286,6 +298,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
 
     page->history_entry_id = traversable.session_history().current_entry().navigation_api_id;
     page->storage_key = storage_key->to_string();
+    page->environment_id = environment_id_of(document);
     page->response_status = document.response_status();
     page->response_headers = SavedPage::headers_to_keep(*document.response_headers());
     page->was_visible = traversable.system_visibility_state() == Web::HTML::VisibilityState::Visible;
@@ -373,6 +386,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
     m_saving->refusals_at_snapshot = refusals();
     auto& saved_page = *m_saving->page;
     saved_page.url = m_view.url();
+    saved_page.creation_url = m_view.traversable().active_document().creation_url();
     if (auto frames = with_restrictions(page, restricted_frames); frames.has_value())
         saved_page.restricted_frames = frames.release_value();
     else
@@ -384,6 +398,8 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
         saved_page.had_session_cookies |= m_view.session().cookie_jar->has_session_cookies_of_site(navigable.active_document().creation_url());
         return IterationDecision::Continue;
     });
+    saved_page.is_controlled_by_service_worker = id_of_service_worker_of(m_view.traversable().active_document()).has_value();
+    saved_page.may_get_answer_of_service_worker = m_view.session().service_worker_registry->clients_may_get_answer(saved_page.storage_key);
     auto& client = page.client();
     for (auto const& area : StorageAreaRegistry::the().areas_of(client)) {
         if (listens_to.storage_events && area.location.storage_endpoint == StorageEndpointType::LocalStorage)
@@ -544,6 +560,8 @@ void PageKeeper::did_keep_page(bool is_kept)
     // NB: The newer one is there before the older one goes. The copy of a page that goes on is only of use to a later run.
     if (is_kept)
         Application::the().did_keep_page_of_session_tab();
+    else if (saving.after_saving == Web::AfterSavingPage::GoOn && saving.page->may_get_answer_of_service_worker)
+        return finish_saving(SavingOutcome::IsRefusedForNow, "a service worker may still answer it"sv);
     else if (saving.after_saving == Web::AfterSavingPage::GoOn)
         return finish_saving(SavingOutcome::IsRefused, "no later run can have it"sv);
     forget_page("a newer one takes its place"sv);
@@ -554,6 +572,9 @@ void PageKeeper::did_keep_page(bool is_kept)
     m_time_of_last_save = MonotonicTime::now();
     m_return_time.clear();
     m_is_to_return = saving.after_saving == Web::AfterSavingPage::StayFrozen;
+    // NB: The service worker may have ended its work since the snapshot.
+    if (m_is_to_return && m_saved_page->may_get_answer_of_service_worker)
+        complete_record();
     dbgln("Saved the page {}, which stood still for {} ms", page_for_log(), saving.result->pause_in_milliseconds);
     finish_saving(SavingOutcome::IsSaved, {});
 }
@@ -682,13 +703,14 @@ static Optional<ByteString> path_of_page_to_load_for_testing()
     return ByteString { *path };
 }
 
-static ErrorOr<PageKeeper::PageToReturnTo> open_page_for_testing(ByteString const& path)
+static ErrorOr<PageKeeper::PageToReturnTo> open_page_for_testing(ByteString const& path, URL::URL const& url)
 {
     auto read_file = [&](StringView extension) -> ErrorOr<ByteBuffer> {
         auto file = TRY(Core::File::open(ByteString::formatted("{}.{}", path, extension), Core::File::OpenMode::Read));
         return file->read_until_eof();
     };
     auto page = adopt_ref(*new SavedPage);
+    page->creation_url = url;
     auto key = TRY(read_file("key"sv));
     if (key.size() != page->key.size())
         return Error::from_string_literal("The key of the page has another length");
@@ -724,6 +746,7 @@ static ErrorOr<PageKeeper::PageToReturnTo> open_page_for_testing(ByteString cons
         .to_load = {
             .file = IPC::File::adopt_file(move(file)),
             .key = page_key,
+            .url = url,
             .was_visible = true,
             .had_system_focus = true,
             .restricted_frames = move(restricted_frames),
@@ -736,7 +759,7 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
     static bool s_page_for_testing_is_taken = false;
     if (auto path = path_of_page_to_load_for_testing(); path.has_value() && !s_page_for_testing_is_taken && Web::Fetch::Infrastructure::is_http_or_https_scheme(entry.url.scheme())) {
         s_page_for_testing_is_taken = true;
-        auto page = open_page_for_testing(*path);
+        auto page = open_page_for_testing(*path, entry.url);
         if (!page.is_error()) {
             m_is_returning = true;
             m_return_is_outdated = false;
@@ -764,6 +787,7 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
             .to_load = {
                 .file = move(file),
                 .key = m_saved_page->key,
+                .url = entry.url,
                 .was_visible = m_saved_page->was_visible,
                 .had_system_focus = m_saved_page->had_system_focus,
                 .restricted_frames = m_saved_page->restricted_frames,
@@ -980,6 +1004,70 @@ void PageKeeper::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage
         store->note_event_for_pages_of_earlier_runs(posted);
 }
 
+void PageKeeper::service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord const& message)
+{
+    if (!any_page_is_in_a_file())
+        return;
+    // NB: What a message hands over lives in the process that gets it.
+    auto can_wait = message.transfer_data_holders.is_empty() && message.shared_buffers.is_empty() && message.shared_blob_bytes.is_empty();
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto& keeper = view.page_keeper();
+        auto is_for = [&](RefPtr<SavedPage const> page) { return page && page->environment_id == client_id; };
+        if (!is_for(keeper.m_saved_page) && !(keeper.m_saving.has_value() && is_for(keeper.m_saving->page)))
+            return IterationDecision::Continue;
+        if (can_wait) {
+            keeper.note_event(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())) }, keeper.number_of_last_event_sent() + 1);
+            return IterationDecision::Break;
+        }
+        if (keeper.m_saving.has_value())
+            keeper.m_saving->is_outdated = true;
+        if (keeper.m_saved_page)
+            keeper.forget_page("a service worker handed something over to it"sv);
+        return IterationDecision::Break;
+    });
+}
+
+void PageKeeper::service_worker_has_no_more_to_answer()
+{
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto& keeper = view.page_keeper();
+        // NB: What is in the file of a page that went on may be done already.
+        auto is_away = keeper.m_is_to_return && !keeper.m_is_returning;
+        if (is_away && keeper.m_saved_page && keeper.m_saved_page->may_get_answer_of_service_worker)
+            keeper.complete_record();
+        return IterationDecision::Continue;
+    });
+}
+
+void PageKeeper::service_worker_ended_at_work()
+{
+    if (auto const* store = store_if_any(); !store || !store->is_left_to_next_run())
+        return service_worker_has_no_more_to_answer();
+    // NB: It ended because the browser quits. The page would wait for the answer in the next run.
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto& keeper = view.page_keeper();
+        auto forget_in_next_run = [](SavedPage& page) {
+            if (page.may_get_answer_of_service_worker)
+                page.may_outlive_the_run = false;
+        };
+        if (keeper.m_saved_page)
+            forget_in_next_run(*keeper.m_saved_page);
+        if (keeper.m_saving.has_value())
+            forget_in_next_run(keeper.m_saving->page);
+        return IterationDecision::Continue;
+    });
+}
+
+CanonicalEnvironmentSettingsObject const* PageKeeper::environment_of_sleeping_page() const
+{
+    auto const& document = m_view.traversable().active_document();
+    if (!m_saved_page || !m_is_to_return || document.host())
+        return nullptr;
+    // NB: The document of a tab of the last run, which the user has not come back to yet, is another one.
+    auto const& settings = document.relevant_global_object().relevant_settings_object();
+    return settings.id() == m_saved_page->environment_id ? &settings : nullptr;
+}
+
 void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)
 {
     if (m_saved_page || m_saving.has_value())
@@ -1057,6 +1145,19 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
                     .serialized_message = Web::HTML::IPCSerializationRecord { move(serialized_message) },
                     .shared_store_lifeline = {},
                 });
+            },
+            [&](EventsWhileAway::ServiceWorkerMessagePosted const& posted) {
+                IPC::MessageDataType serialized_message;
+                serialized_message.append(posted.serialized_message.data(), posted.serialized_message.size());
+                client.will_send_event();
+                client.async_service_worker_message_to_client(environment_id_of(m_view.traversable().active_document()), posted.source, posted.origin,
+                    Web::HTML::SerializedTransferRecord {
+                        .serialized = Web::HTML::IPCSerializationRecord { move(serialized_message) },
+                        .transfer_data_holders = {},
+                        .shared_buffers = {},
+                        .shared_blob_bytes = {},
+                        .shared_store_lifeline = {},
+                    });
             });
     }
     // NB: A page that has no listener for them was told of no change, and reads its own copy of what is stored.
