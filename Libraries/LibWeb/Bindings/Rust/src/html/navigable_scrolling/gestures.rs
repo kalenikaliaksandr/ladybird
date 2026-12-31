@@ -11,15 +11,16 @@ use ak::time::MonotonicTime;
 use libcompositing_rust::css_pixels::CssPixelPoint;
 pub(crate) use libcompositing_rust::scrolling::ScrollGesturePhase;
 use libcompositing_rust::scrolling::USER_SCROLL_SETTLE_DELAY;
-use libjs_rust::api::{MarkedVec, Vm};
+use libjs_rust::api::Vm;
+use libweb_rust::dom::bindings::document_is_hidden;
 
 use super::perform::ScrollOfScrollingBox;
 use super::{
-    Deadline, Document, NavigableScrolling, ScrollBehavior, ScrollBoxLookup, ScrollSequence, ScrollTrigger,
-    SnapPositionSelection, SnapSelectionStrategy, SnapSelectionStrategyType, StableId, UserScrollGesture,
-    UserScrollGestureHold, UserScrollInput, subtract,
+    A_SCROLL_IS_UNDER_WAY, Deadline, Document, EndOfUnseenScroll, NavigableScrolling, NodeKind, OwedByScrolls,
+    ScrollBehavior, ScrollBoxLookup, ScrollSequence, ScrollTrigger, SnapPositionSelection, SnapSelectionStrategy,
+    SnapSelectionStrategyType, StableId, UserScrollGesture, UserScrollGestureHold, UserScrollInput, on_main_thread,
+    subtract,
 };
-use crate::bindings::cpp_cell::CppCell;
 
 impl NavigableScrolling {
     pub(super) fn scroll_sequence_index(&self, id: StableId) -> Option<usize> {
@@ -264,17 +265,81 @@ impl NavigableScrolling {
             })
     }
 
-    pub(super) fn owed_scrollend_events<'vm>(&self, vm: &'vm Vm) -> Option<MarkedVec<'vm, CppCell>> {
-        let targets = MarkedVec::new(vm);
-        let Some(document) = self.active_document() else {
-            return Some(targets);
+    /// Where the smooth scroll of a hidden page takes its box, if one runs.
+    fn end_of_unseen_scroll(&self, document: &Document) -> Result<Option<EndOfUnseenScroll>, &'static str> {
+        let operations = self.pending_async_scroll_operations.borrow();
+        let main_thread_scrolls = self.main_thread_smooth_scrolls.borrow();
+        let of_compositor = operations.iter().map(|operation| {
+            (
+                operation.trigger,
+                operation.stable_node_id,
+                operation.destination_scroll_offset,
+            )
+        });
+        let of_main_thread = main_thread_scrolls.iter().map(|scroll| {
+            (
+                scroll.trigger,
+                Some(scroll.stable_node_id),
+                Some(scroll.destination_scroll_offset),
+            )
+        });
+        let mut scrolls = of_compositor.chain(of_main_thread).peekable();
+        let Some(&(_, Some(id), Some(destination))) = scrolls.peek() else {
+            return scrolls.next().map_or(Ok(None), |_| Err(A_SCROLL_IS_UNDER_WAY));
         };
+        let mut is_of_one_box = true;
+        for (trigger, box_of_scroll, _) in scrolls {
+            if trigger != ScrollTrigger::Programmatic {
+                return Err(A_SCROLL_IS_UNDER_WAY);
+            }
+            is_of_one_box &= box_of_scroll == Some(id);
+        }
+        if !document_is_hidden(on_main_thread(), document.node()) {
+            return Err(A_SCROLL_IS_UNDER_WAY);
+        }
+        if !is_of_one_box {
+            return Err("smooth scrolls of several boxes of a hidden page");
+        }
+        if !matches!(id.kind, NodeKind::Viewport | NodeKind::Element) {
+            return Err("a smooth scroll of the visual viewport or of a pseudo-element of a hidden page");
+        }
+        // NB: A hidden page can have let go of its layout. The scroll was given a snap position when it was asked for.
+        let mut offset = destination;
+        if let Some(scroll_box) = document.scroll_box(id, ScrollBoxLookup::Committed) {
+            offset = scroll_box.clamp_scroll_offset(destination);
+            let strategy = SnapSelectionStrategy::default();
+            if scroll_box.select_snap_destination(offset, &strategy).position != offset {
+                return Err("a smooth scroll of a hidden page that ends at no snap position");
+            }
+        }
+        let target = document
+            .scroll_event_target(id)
+            .and_then(|target| document.cell_of_scroll_event_target(&target))
+            .ok_or(A_SCROLL_IS_UNDER_WAY)?;
+        Ok(Some(EndOfUnseenScroll {
+            node: target,
+            offset,
+            moves_the_box: self.scroll_offset_for(id) != Some(offset),
+        }))
+    }
+
+    pub(super) fn owed_by_scrolls<'vm>(&self, vm: &'vm Vm) -> Result<OwedByScrolls<'vm>, &'static str> {
+        let mut owed = OwedByScrolls::nothing(vm);
+        owed.promises
+            .extend_from_slice(&self.promises_of_scrolls_ended_before_load.borrow());
         // NB: A scroll whose box is gone can still owe script a promise.
-        if !self.pending_async_scroll_operations.borrow().is_empty()
-            || !self.instant_scrolls_awaiting_answers.borrow().is_empty()
-            || !self.main_thread_smooth_scrolls.borrow().is_empty()
-        {
-            return None;
+        for instant_scroll in self.instant_scrolls_awaiting_answers.borrow().iter() {
+            owed.promises.push(instant_scroll.promise);
+        }
+        let Some(document) = self.active_document() else {
+            return Ok(owed);
+        };
+        owed.end_of_unseen_scroll = self.end_of_unseen_scroll(&document)?;
+        for operation in self.pending_async_scroll_operations.borrow().iter() {
+            owed.promises.extend_from_slice(&operation.promises);
+        }
+        for smooth_scroll in self.main_thread_smooth_scrolls.borrow().iter() {
+            owed.promises.extend_from_slice(&smooth_scroll.promises);
         }
         let mut sequences = self.sequences.borrow_mut(self.vm());
         insertion_sort_by_last_move(&mut sequences);
@@ -284,15 +349,15 @@ impl NavigableScrolling {
             }
             // NB: A box can still have to snap at the end of its gesture.
             if sequence.user_gesture.is_some() || self.is_held(sequence.stable_node_id) {
-                return None;
+                return Err(A_SCROLL_IS_UNDER_WAY);
             }
             if sequence.moved
                 && let Some(target) = document.cell_of_scroll_event_target(&sequence.target)
             {
-                targets.push(target);
+                owed.scrollend_events.push(target);
             }
         }
-        Some(targets)
+        Ok(owed)
     }
 
     pub(super) fn schedule_end_of_user_scroll_gesture_input(&self) {

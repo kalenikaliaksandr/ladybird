@@ -284,6 +284,13 @@ class Server(webdriver.LocalHTTPServer):
             pass
         return report
 
+    def wait_for_report_that_starts_with(self, path, start_of_why):
+        while (report := self.reports.get(timeout=TIMEOUT)) and not (
+            report["path"] == path and report["why"].startswith(start_of_why)
+        ):
+            pass
+        return report
+
     def lives_that_reported(self):
         reports = []
         while not self.reports.empty():
@@ -2972,6 +2979,36 @@ def test_page_hears_of_what_happens_while_it_comes_back(binary):
                 assert server.wait_for_report("/page", f"heard {number}")["life"] == life, action
                 server.run("close", "/other#pushed")
                 server.run("wait_for_tabs", None, paths=["/page#pushed"])
+
+
+SCROLLS_WHILE_HIDDEN = """
+    const order = [];
+    for (const type of ["scroll", "scrollend"])
+        document.addEventListener(type, () => order.push(type));
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden)
+            return;
+        order.length = 0;
+        scrollTo({ top: scrollY + 400, behavior: "BEHAVIOR" }).then(() => {
+            order.push("promise");
+            tell(`scrolled: ${order}`);
+        });
+    });
+"""
+
+
+def test_page_that_scrolls_while_it_is_hidden_goes_on(binary):
+    for behavior in ("instant", "smooth"):
+        pages = {"/page": {"more": SCROLLS_WHILE_HIDDEN.replace("BEHAVIOR", behavior)}, "/other": {"types_text": False}}
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            assert server.run("unload", "/page#pushed") is True
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report_that_starts_with("/page", "scrolled")
+            assert after["why"] == "scrolled: scroll,scrollend,promise", (behavior, after)
+            assert (after["life"], after["scroll"]) == (before["life"], before["scroll"] + 400), (behavior, after)
 
 
 # These get their listeners back after the page has its storage.

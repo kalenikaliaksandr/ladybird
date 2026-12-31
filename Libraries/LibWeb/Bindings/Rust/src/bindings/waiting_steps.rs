@@ -21,8 +21,8 @@ libjs_rust::api::native_steps! {
     "css-view-transitions/call the update callback" = crate::view_transition::view_transition::UpdateCallbackSettled: waited_for;
     "css-view-transitions/skip the view transition" = crate::view_transition::view_transition::SkippedTransition: written world_reaction;
     "css/image decode" = crate::css::image_resources::ImageResourceLoaded: waited_for;
-    "cssom-view/perform a scroll of the viewport" = crate::html::navigable_scrolling::perform::ViewportScrolled: waited_for;
-    "cssom-view/scroll a target into view" = crate::html::navigable_scrolling::scroll_into_view::TargetScrolled: waited_for;
+    "cssom-view/perform a scroll of the viewport" = crate::html::navigable_scrolling::perform::ViewportScrolled: written waiting_for_all;
+    "cssom-view/scroll a target into view" = crate::html::navigable_scrolling::scroll_into_view::TargetScrolled: written world_reaction;
     "cssom/CSSStyleProperties/get" = crate::css::css_style_properties::CSSPropertyGetter: made_again "CSSStyleProperties";
     "cssom/CSSStyleProperties/set" = crate::css::css_style_properties::CSSPropertySetter: made_again "CSSStyleProperties";
     "deadlines of a scroll gesture" = crate::html::navigable_scrolling::ScrollDeadline: made_again "NavigableScrolling";

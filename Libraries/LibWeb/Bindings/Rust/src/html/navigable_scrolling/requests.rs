@@ -135,6 +135,30 @@ impl NavigableScrolling {
         });
     }
 
+    /// The frame that a loaded page starts with fires the events of these scrolls, so the next one resolves their promises.
+    pub(super) fn resolve_promises_of_scrolls_ended_before_load(&self) {
+        if self.promises_of_scrolls_ended_before_load.borrow().is_empty() {
+            return;
+        }
+        let has_fired_events = core::mem::replace(
+            &mut self.state.borrow_mut().has_fired_events_of_scrolls_ended_before_load,
+            true,
+        );
+        if has_fired_events {
+            self.resolve_all_promises_of_scrolls_ended_before_load();
+        } else {
+            self.request_frame(None);
+        }
+    }
+
+    fn resolve_all_promises_of_scrolls_ended_before_load(&self) {
+        let promises = MarkedVec::new(self.vm());
+        promises.extend_from_slice(&core::mem::take(
+            &mut *self.promises_of_scrolls_ended_before_load.borrow_mut(self.vm()),
+        ));
+        self.resolve_promises_of_finished_scroll(&promises);
+    }
+
     fn finish_instant_scrolls(&self, finishes: impl Fn(&InstantScrollAwaitingAnswer) -> bool) {
         let finished = MarkedVec::new(self.vm());
         self.instant_scrolls_awaiting_answers
@@ -151,6 +175,7 @@ impl NavigableScrolling {
 
     pub(super) fn resolve_all_pending_async_scroll_operations(&self) {
         let vm = self.vm();
+        self.resolve_all_promises_of_scrolls_ended_before_load();
         self.finish_instant_scrolls(|_| true);
 
         // NB: The scrolls finish last to first, each with its promises in order.

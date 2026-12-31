@@ -159,6 +159,7 @@ pub extern "C" fn web_navigable_scrolling_run_scrolls_for_rendering_update(
         return;
     }
     let _call_in = scrolling.call_in();
+    scrolling.resolve_promises_of_scrolls_ended_before_load();
     scrolling.process_main_thread_smooth_scrolls();
     if let Some(updates) = &updates {
         scrolling.adopt_async_scroll_updates(updates);

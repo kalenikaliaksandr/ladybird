@@ -23,6 +23,7 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{WaitForAllCallbacks, wait_for_all};
 use crate::bindings::world::StoredPromise;
+use crate::snapshot::prelude::*;
 
 /// Whether a programmatic scroll still needs a snap position selected for its destination, or was given a destination
 /// that snap position selection already produced.
@@ -1152,8 +1153,9 @@ impl NavigableScrolling {
 }
 
 /// When the promise to perform a scroll of the viewport settles, https://drafts.csswg.org/cssom-view/#viewport-perform-a-scroll
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct ViewportScrolled {
+    #[snapshot("scrollPromise")]
     scroll_promise: StoredPromise,
 }
 

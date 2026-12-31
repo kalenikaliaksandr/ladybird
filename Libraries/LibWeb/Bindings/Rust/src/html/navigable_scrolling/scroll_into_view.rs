@@ -20,6 +20,9 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{realm_of_node_document, with_temporary_execution_context};
 use crate::bindings::promise::get_promise_for_wait_for_all;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::dom::abstract_range::cell_of_range;
+use crate::dom::static_range::StaticRange;
+use crate::snapshot::prelude::*;
 
 struct Steps<'vm> {
     behavior: ScrollBehavior,
@@ -204,7 +207,7 @@ pub extern "C" fn web_dom_scroll_into_view(
 }
 
 /// When the promises to scroll the target into view have settled, https://drafts.csswg.org/cssom-view-1/#scroll-a-target-into-view
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub(crate) struct TargetScrolled;
 
 impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for TargetScrolled {

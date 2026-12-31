@@ -231,14 +231,57 @@ fn scrolling_of_document(document: &NodeCell) -> Option<ScrollingRef> {
     Some(unsafe { Gc::from_non_null(scrolling.cast()) })
 }
 
-/// The targets of the scrollend events that the scrolls of the navigable of `document` still owe, in the order they fire
-/// in. None while a scroll or the gesture of one goes on.
-pub(crate) fn owed_scrollend_events<'vm>(vm: &'vm Vm, document: &CppDocument) -> Option<MarkedVec<'vm, CppCell>> {
+/// Why a page can't be saved for now.
+const A_SCROLL_IS_UNDER_WAY: &str = "a scroll that is still under way";
+
+/// Where a smooth scroll that script asked for takes its box, while the page is hidden and nobody sees it on its way.
+pub(crate) struct EndOfUnseenScroll {
+    /// The document, for its viewport, or an element.
+    pub(crate) node: CppCell,
+    pub(crate) offset: CssPixelPoint,
+    pub(crate) moves_the_box: bool,
+}
+
+/// What the scrolls of a navigable still owe script, once each is where it goes.
+pub(crate) struct OwedByScrolls<'vm> {
+    pub(crate) end_of_unseen_scroll: Option<EndOfUnseenScroll>,
+    /// The targets of the scrollend events, in the order they fire in.
+    pub(crate) scrollend_events: MarkedVec<'vm, CppCell>,
+    /// NB: The compositor answers no scroll while the page is hidden.
+    pub(crate) promises: MarkedVec<'vm, StoredPromise>,
+}
+
+impl<'vm> OwedByScrolls<'vm> {
+    fn nothing(vm: &'vm Vm) -> Self {
+        Self {
+            end_of_unseen_scroll: None,
+            scrollend_events: MarkedVec::new(vm),
+            promises: MarkedVec::new(vm),
+        }
+    }
+}
+
+/// What the scrolls of the navigable of `document` still owe, or what about them keeps the page from being saved.
+pub(crate) fn owed_by_scrolls<'vm>(vm: &'vm Vm, document: &CppDocument) -> Result<OwedByScrolls<'vm>, &'static str> {
     let Some(scrolling) = scrolling_of_document(document.cell()) else {
-        return Some(MarkedVec::new(vm));
+        return Ok(OwedByScrolls::nothing(vm));
     };
     let _call_in = scrolling.call_in();
-    scrolling.owed_scrollend_events(vm)
+    scrolling.owed_by_scrolls(vm)
+}
+
+/// Has the navigable of `document` resolve the promises of scrolls that ended before the page was saved, after the scroll
+/// and scrollend events that are still to come.
+pub(crate) fn owe_promises_of_ended_scrolls(vm: &Vm, document: &CppDocument, promises: &[StoredPromise]) {
+    let Some(scrolling) = scrolling_of_document(document.cell()) else {
+        return;
+    };
+    let _call_in = scrolling.call_in();
+    scrolling
+        .promises_of_scrolls_ended_before_load
+        .borrow_mut(vm)
+        .extend_from_slice(promises);
+    scrolling.request_frame(None);
 }
 
 /// Adds a promise to each wheel scroll in flight of the navigable of `document`, which it resolves as it ends, and hands
@@ -515,6 +558,7 @@ struct State {
     user_scroll_gesture_hold_counts: HashMap<StableId, usize>,
     compositor_wheel_latched_scroller: Option<StableId>,
     scroll_sequences_may_have_completed: bool,
+    has_fired_events_of_scrolls_ended_before_load: bool,
     user_scroll_gesture_travels_under_momentum: bool,
     /// The operations whose wait is expected to begin, and whether each has ended already.
     async_scroll_operations_with_expected_wait: HashMap<u64, bool>,
@@ -539,6 +583,7 @@ pub(crate) struct NavigableScrolling {
     sequences: GcRefCell<Vec<ScrollSequence>>,
     pending_async_scroll_operations: GcRefCell<Vec<PendingAsyncScrollOperation>>,
     instant_scrolls_awaiting_answers: GcRefCell<Vec<InstantScrollAwaitingAnswer>>,
+    promises_of_scrolls_ended_before_load: GcRefCell<Vec<StoredPromise>>,
     main_thread_smooth_scrolls: GcRefCell<Vec<MainThreadSmoothScroll>>,
     timer: GcRefCell<Option<CppTimer>>,
     active_document: GcRefCell<Option<Document>>,
@@ -604,6 +649,7 @@ fn create(vm: &Vm, navigable: CppCell, active_document: Option<Document>) -> Scr
         sequences: GcRefCell::new(Vec::new()),
         pending_async_scroll_operations: GcRefCell::new(Vec::new()),
         instant_scrolls_awaiting_answers: GcRefCell::new(Vec::new()),
+        promises_of_scrolls_ended_before_load: GcRefCell::new(Vec::new()),
         main_thread_smooth_scrolls: GcRefCell::new(Vec::new()),
         timer: GcRefCell::new(None),
         active_document: GcRefCell::new(active_document),
@@ -780,6 +826,7 @@ enum ScrollEventTarget {
     VisualViewportOf(CppCell),
 }
 
+/// Resolves the promise of a scroll that has ended.
 fn queue_resolution_of(vm: &Vm, promise: StoredPromise) {
     // NB: The microtask belongs to no document, and resolves the promise with an execution context of its realm.
     queue_a_microtask(vm, promise.realm(), promise, |vm, promise| {
@@ -967,7 +1014,9 @@ impl NavigableScrolling {
             }
         };
         note(
-            !self.main_thread_smooth_scrolls.borrow().is_empty() || state.scroll_sequences_may_have_completed,
+            !self.main_thread_smooth_scrolls.borrow().is_empty()
+                || !self.promises_of_scrolls_ended_before_load.borrow().is_empty()
+                || state.scroll_sequences_may_have_completed,
             ScrollingWork::RUNS_SCROLLS_FOR_RENDERING_UPDATE,
         );
         note(

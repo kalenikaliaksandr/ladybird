@@ -41,7 +41,7 @@ use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::bindings::realm_data::wrapper_world_of;
-use crate::bindings::world::{StoredValue, on_main_thread};
+use crate::bindings::world::{StoredPromise, StoredValue, on_main_thread};
 use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper_and_allow_cached_additions, wrapper_is_preserved};
 use crate::bindings::wrapper_world::WrapperWorld;
 use crate::dom::document::CppDocument;
@@ -53,7 +53,7 @@ use crate::dom::mutation_observer::MutationObserver;
 use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::element_internals::ElementInternals;
 use crate::html::navigable::{CppNavigable, replace_the_history_entry_of_a_loaded_frame};
-use crate::html::navigable_scrolling::owed_scrollend_events;
+use crate::html::navigable_scrolling::{owe_promises_of_ended_scrolls, owed_by_scrolls};
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use libweb_rust::dom::cssom_view::{self, PendingScrollEventType};
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
@@ -1365,6 +1365,19 @@ impl NodePart for SnappedScrollContainers {
 struct PendingScrollEvents {
     #[snapshot("pending scroll events")]
     events: Vec<PendingScrollEvent>,
+    #[snapshot("promises of scrolls")]
+    promises: Vec<StoredPromise>,
+    #[snapshot("end of a smooth scroll that nobody saw")]
+    end_of_unseen_scroll: Option<ScrolledNode>,
+}
+
+#[derive(Snapshot, Trace)]
+struct ScrolledNode {
+    #[snapshot("the document, for its viewport, or an element")]
+    node: SavedNodeRef,
+    /// In units of 1/64 CSS pixel.
+    #[snapshot("scroll position")]
+    offset: (i32, i32),
 }
 
 #[derive(Snapshot, Trace)]
@@ -1380,29 +1393,58 @@ impl NodePart for PendingScrollEvents {
     const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        let Some(owed_scrollend_events) = owed_scrollend_events(writer.vm(), &as_document(node)) else {
-            writer.refuse("a scroll that is still under way");
-            return None;
+        let owed = match owed_by_scrolls(writer.vm(), &as_document(node)) {
+            Ok(owed) => owed,
+            Err(why) => {
+                writer.refuse(why);
+                return None;
+            }
         };
+        let unseen = owed.end_of_unseen_scroll.as_ref();
+        let moved = unseen.filter(|end| end.moves_the_box).map(|end| end.node.as_ptr());
         let pending = cssom_view::pending_scroll_events(on_main_thread(writer.vm()), node.cell());
         let pending = pending
             .into_iter()
             .map(|(target, event_type)| (target.as_ptr(), event_type == PendingScrollEventType::ScrollEnd));
-        let owed_scrollend_events = owed_scrollend_events.values();
-        let owed = owed_scrollend_events.iter().map(|target| (target.as_ptr(), true));
+        let owed_scrollend_events = owed.scrollend_events.values();
+        let owed_scrollend_events = owed_scrollend_events.iter().map(|target| (target.as_ptr(), true));
         let events: Vec<_> = pending
-            .chain(owed)
+            .chain(moved.map(|target| (target, false)))
+            .chain(owed_scrollend_events)
+            .chain(moved.map(|target| (target, true)))
             .map(|(target, is_scrollend)| PendingScrollEvent {
                 // SAFETY: The document and the scrolls of its navigable keep the targets of their events alive.
                 target: SavedEventTargetRef(unsafe { CppEventTarget::from_raw(target) }),
                 is_scrollend,
             })
             .collect();
-        (!events.is_empty()).then_some(Self { events })
+        let promises = owed.promises.to_vec();
+        let end_of_unseen_scroll = unseen.map(|end| {
+            note_loss("the rest of the way of a smooth scroll in a hidden page");
+            ScrolledNode {
+                // SAFETY: The scrolls of the navigable keep the node alive.
+                node: SavedNodeRef::of_node(unsafe { &*end.node.as_ptr().cast() }),
+                offset: (end.offset.x.raw_value(), end.offset.y.raw_value()),
+            }
+        });
+        let is_something = !events.is_empty() || !promises.is_empty() || end_of_unseen_scroll.is_some();
+        is_something.then_some(Self {
+            events,
+            promises,
+            end_of_unseen_scroll,
+        })
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         after_insertion(loader, Stage::Listeners, move |loader| {
+            if let Some(ScrolledNode { node, offset }) = &self.end_of_unseen_scroll {
+                let cx = on_main_thread(loader.vm());
+                if node.0.is_document() {
+                    dom_snapshot::restore_viewport_scroll_offset(cx, node.0.cell(), *offset);
+                } else {
+                    dom_snapshot::restore_element_scroll_offset(cx, node.0.cell(), *offset);
+                }
+            }
             for event in &self.events {
                 let event_type = if event.is_scrollend {
                     PendingScrollEventType::ScrollEnd
@@ -1416,6 +1458,7 @@ impl NodePart for PendingScrollEvents {
                     event_type,
                 );
             }
+            owe_promises_of_ended_scrolls(loader.vm(), &as_document(node), &self.promises);
             Ok(())
         });
         Ok(())
