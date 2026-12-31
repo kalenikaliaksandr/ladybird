@@ -262,6 +262,8 @@ public:
 
     void tell_of_noted_change_of_system_focus();
     bool freeze_for_testing(u32 milliseconds, WebIDL::Promise&);
+    // Has the mouse leave the page as if it left the window. A press or a drag that is going on is cancelled.
+    void tell_documents_that_mouse_left();
     // Fires freeze at the documents of the page that this process hosts, unless they were told already. Not from a
     // rendering update.
     void tell_documents_to_freeze();

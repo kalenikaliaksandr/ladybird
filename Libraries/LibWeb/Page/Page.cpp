@@ -386,6 +386,15 @@ GC::RootVector<GC::Ref<DOM::Document>> Page::fully_active_hosted_documents()
     return documents;
 }
 
+void Page::tell_documents_that_mouse_left()
+{
+    HTML::main_thread_event_loop().finish_rendering_update_in_flight();
+    for (auto const& navigable : hosted_navigables()) {
+        if (navigable->is_local_root() && !navigable->has_been_destroyed())
+            (void)handle_mousecancel(*navigable);
+    }
+}
+
 void Page::tell_documents_to_freeze()
 {
     // NB: The rest of a rendering update in flight runs script, and the updates of other pages wait for it.

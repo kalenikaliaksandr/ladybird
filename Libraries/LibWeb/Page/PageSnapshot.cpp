@@ -151,6 +151,9 @@ private:
                 return finish({ .report = "refused\na script that waits for a nested event loop\n"_string });
             return try_again();
         }
+        // NB: The page goes on in a process that does not know what the mouse was over.
+        if (m_after_saving == AfterSavingPage::StayFrozen)
+            page().tell_documents_that_mouse_left();
         page().tell_documents_to_freeze();
         Core::EventLoop::current().run_between_pumps([self = NonnullRefPtr { *this }] {
             self->write_page();

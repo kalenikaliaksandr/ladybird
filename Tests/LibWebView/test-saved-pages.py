@@ -72,6 +72,10 @@ const commands = {
         await browser.tabs.discard(tab.id);
         return (await browser.tabs.get(tab.id)).discarded;
     },
+    // The user can come back before the tab is unloaded.
+    async start_to_unload({ path }) {
+        commands.unload({ path }).catch(() => {});
+    },
     async show({ path }) {
         const tab = await browser.tabs.update((await tab_at(path)).id, { active: true });
         return { title: tab.title, discarded: tab.discarded };
@@ -1134,6 +1138,95 @@ def test_selection_in_a_text_control_comes_back(binary):
             server.run("show", "/input")
             tab.wait_until_loaded()
             assert server.requests_for_pages() == ["/input", "/input"]
+
+
+def test_mouse_leaves_a_page_before_it_is_unloaded(binary):
+    menu = """<!doctype html>
+        <style>body { margin: 0 } #menu { width: 200px; height: 100px }</style>
+        <div id="menu">open</div>
+        <script>
+            var menu = document.getElementById("menu");
+            var heard = [];
+            for (const type of ["mouseenter", "pointercancel", "click"])
+                menu.addEventListener(type, () => heard.push(type));
+            menu.onmouseleave = async () => {
+                heard.push("mouseleave");
+                await fetch("/answer");
+                menu.textContent = "closed";
+            };
+            document.onfreeze = () => heard.push("freeze");
+            document.onresume = () => heard.push("resume");
+        </script>
+    """
+    pages = {
+        "/menu": {"contents": menu},
+        "/frame": {"contents": '<!doctype html><body style="margin: 0"><iframe src="/menu" frameborder="0"></iframe>'},
+        "/answer": {"contents": "yes"},
+    }
+    describe = """
+        const { menu, heard, navigator } = frames[0] ?? window;
+        return [menu.textContent, heard, navigator.userActivation.hasBeenActive];
+    """
+
+    def move_to(x):
+        return {"type": "pointerMove", "origin": "viewport", "x": x, "y": 50}
+
+    def check(tab, *expected):
+        assert tuple(tab.run(describe)) == expected, (tab.run(describe), expected)
+
+    with running_browser(binary, pages=pages) as (browser, server):
+        with browser.under_webdriver() as (request, _):
+            for path in ("/menu", "/frame"):
+                tab = DrivenTab(request, server, path)
+                tab.use_mouse(move_to(50))
+                check(tab, "open", ["mouseenter"], False)
+
+                # The page is tried again until it has its answer.
+                answer_may_come = server.held_paths["/answer"] = threading.Event()
+                threading.Timer(0.5, answer_may_come.set).start()
+                assert server.run("unload", path) is True
+                assert answer_may_come.is_set()
+                requests = server.requests_for_pages()
+                server.run("show", path)
+                tab.wait_until_loaded()
+                assert server.requests_for_pages() == [], requests
+                heard = ["mouseenter", "mouseleave", "freeze", "resume"]
+                check(tab, "closed", heard, False)
+
+                tab.use_mouse(move_to(60), move_to(70))
+                check(tab, "closed", [*heard, "mouseenter"], False)
+                server.run("close", path)
+
+            # The user comes back before the page is saved.
+            tab = DrivenTab(request, server, "/menu")
+            tab.use_mouse(move_to(50))
+            answer_may_come = server.held_paths["/answer"] = threading.Event()
+            assert server.requests_for_pages() == ["/menu"]
+            server.run("start_to_unload", "/menu")
+            assert server.requests.get(timeout=TIMEOUT) == "/answer"
+            server.run("show", "/menu")
+            answer_may_come.set()
+            wait_until(lambda: tab.run(describe)[0] == "closed", "the menu is closed")
+            tab.use_mouse(move_to(60), move_to(70))
+            _, heard, _ = tab.run(describe)
+            assert [event for event in heard if event.startswith("mouse")] == ["mouseenter", "mouseleave", "mouseenter"]
+            assert server.requests_for_pages() == []
+            server.run("close", "/menu")
+
+            tab = DrivenTab(request, server, "/menu")
+            assert server.run("unload", "/menu") is True
+            server.run("show", "/menu")
+            tab.wait_until_loaded()
+            check(tab, "open", ["freeze", "resume"], False)
+
+            tab.use_mouse(move_to(50), {"type": "pointerDown", "button": 0})
+            assert server.run("unload", "/menu") is True
+            server.run("show", "/menu")
+            tab.wait_until_loaded()
+            tab.use_mouse({"type": "pointerUp", "button": 0})
+            heard = ["freeze", "resume", "mouseenter", "pointercancel", "mouseleave", "freeze", "resume"]
+            text, heard_by_now, _ = tab.run(describe)
+            assert (text, heard_by_now[: len(heard)], "click" in heard_by_now) == ("closed", heard, False), heard_by_now
 
 
 def test_what_the_user_does_during_a_failed_load_is_not_lost(binary):
