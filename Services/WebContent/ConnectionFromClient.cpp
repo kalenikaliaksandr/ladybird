@@ -3696,7 +3696,7 @@ void ConnectionFromClient::find_traces_of_user(Web::PageId page_id, IPC::Reply<S
     reply(page.has_value() ? Web::traces_of_user(page->page()) : "a frame that is gone"_string);
 }
 
-void ConnectionFromClient::try_to_save_frame(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply)
+void ConnectionFromClient::try_to_save_frame(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply)
 {
     auto page = this->page(page_id);
     auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
@@ -3705,7 +3705,7 @@ void ConnectionFromClient::try_to_save_frame(Web::PageId page_id, Web::HTML::Cro
         reply({ .report = "refused\nthe frame is gone\n"_string });
         return;
     }
-    Web::save_page(*document, move(file), key, {}, Web::AfterSavingPage::GoOn, limit, [reply = move(reply)](Web::PageSavingResult result, auto) mutable {
+    Web::save_page(*document, move(file), key, move(build), Web::AfterSavingPage::GoOn, limit, [reply = move(reply)](Web::PageSavingResult result, auto) mutable {
         reply(move(result));
     });
 }

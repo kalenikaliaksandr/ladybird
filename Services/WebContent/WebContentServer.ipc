@@ -265,7 +265,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     find_traces_of_user(Web::PageId page_id) => async (String traces)
     // Writes the document of a frame, and what is inside of it here, to a file that nobody loads, to find out what of it
     // can't be saved.
-    try_to_save_frame(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit) => async (Web::PageSavingResult result)
+    try_to_save_frame(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, AK::Duration limit) => async (Web::PageSavingResult result)
     start_sending_console_output(Web::PageId page_id, bool messages, bool errors) =|
     log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message) =|
     get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id) => async (String html)
