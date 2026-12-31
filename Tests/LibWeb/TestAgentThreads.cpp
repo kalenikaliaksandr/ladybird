@@ -5,6 +5,7 @@
  */
 
 #include <AK/Atomic.h>
+#include <AK/HashMap.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -45,8 +46,10 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
+#include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/HTML/WorkerTypes.h>
+#include <LibWebCommon/WebLocks/Messages.h>
 
 // A worker's agent on a thread, as a WebContent process will host it, without the process and its connections around it.
 // The script uses what a worker can do without a network. Every part of it reaches state that used to be the process's.
@@ -270,7 +273,6 @@ static constexpr auto AGENT_SCRIPT = R"~~~(
         const matrix = new DOMMatrix([1, 2, 3, 4, 5, 6]).translate(1, 2);
         check("matrix", matrix.e === 12);
 
-        // NB: The agents have the same storage key, so they share the lock: one agent holds it at a time.
         let clientId;
         const result = await navigator.locks.request("lock", async lock => {
             const holders = (await navigator.locks.query()).held.filter(held => held.name === lock.name);
@@ -377,6 +379,28 @@ public:
     // The Hub's answer never comes.
     bool asked_for_a_service_worker_match() const { return m_asked_for_a_service_worker_match; }
 
+    // The browser process shares locks between agents. Here each agent has its own, so that none of them waits.
+    virtual void send_web_lock_command(Web::WebLocks::Command const& command) override
+    {
+        switch (command.operation) {
+        case Web::WebLocks::Operation::Request:
+            m_held_locks.set(command.id, { command.name, command.environment_id, command.shared, true });
+            return Web::WebLocks::deliver_notice({ command.id, Web::WebLocks::Outcome::Granted });
+        case Web::WebLocks::Operation::Release:
+            m_held_locks.remove(command.id);
+            return Web::WebLocks::deliver_notice({ command.id, Web::WebLocks::Outcome::Released });
+        case Web::WebLocks::Operation::Query: {
+            Web::WebLocks::Notice notice { command.id, Web::WebLocks::Outcome::Snapshot };
+            for (auto const& lock : m_held_locks)
+                notice.locks.append(lock.value);
+            return Web::WebLocks::deliver_notice(move(notice));
+        }
+        case Web::WebLocks::Operation::Abort:
+        case Web::WebLocks::Operation::TerminateWorker:
+            VERIFY_NOT_REACHED();
+        }
+    }
+
     // The page stays alive until the agent's heap goes, so this runs at the start of the heap's last collection.
     Function<void()> on_finalize;
 
@@ -403,6 +427,7 @@ private:
 
     GC::Ref<Web::Page> m_page;
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
+    HashMap<u64, Web::WebLocks::LockInfo> m_held_locks;
     bool m_asked_for_a_service_worker_match { false };
 };
 
