@@ -498,6 +498,15 @@ impl CSSStyleSheet {
     }
 }
 
+/// Whether a number in a @counter-style rule can depend on the viewport. The parser drops descriptors whose numbers are
+/// in the wrong order, and a sheet of a saved page is parsed before its viewport has a size.
+fn has_counter_style_with_a_calculation(text: &Utf16String) -> bool {
+    let text = to_utf8(text).to_ascii_lowercase();
+    text.split("@counter-style")
+        .skip(1)
+        .any(|rest| rest.split('}').next().is_some_and(|rule| rule.contains('(')))
+}
+
 /// Style sheets, all of whose state is in the head, as what is about a sheet needs one when it is made.
 pub(crate) struct StyleSheetKind;
 
@@ -572,6 +581,9 @@ impl KindByHand for StyleSheetKind {
             }
         };
         let text = sheet.text_for_snapshot(writer);
+        if has_counter_style_with_a_calculation(&text) {
+            writer.refuse("a counter style with a calculation, which the size of the viewport can make invalid");
+        }
         let is_text_of_owner = location.is_none()
             && owner.is_some_and(|owner| dom_snapshot::child_text(on_main_thread(), owner.cell()) == text);
         let head = StyleSheetHead {
