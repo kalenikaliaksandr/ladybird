@@ -274,6 +274,14 @@ void PageHost::did_finish_loading_worker_script()
     m_client.async_did_finish_loading_worker_script();
 }
 
+Optional<Vector<Web::OutsidePort>> PageHost::did_load_saved_shared_worker()
+{
+    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidLoadSavedSharedWorker>();
+    if (!response || !response->goes_on())
+        return {};
+    return response->take_outside_ports();
+}
+
 void PageHost::did_fail_loading_worker_script()
 {
     if (auto* link = m_client.dedicated_worker_thread_link()) {

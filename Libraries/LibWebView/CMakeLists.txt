@@ -88,6 +88,7 @@ set(SOURCES
     PageBackingStores.cpp
     PageHost.cpp
     PageKeeper.cpp
+    ParkedPorts.cpp
     PageTranslation.cpp
     PartitionedRequestServerClient.cpp
     PartsAtRest.cpp

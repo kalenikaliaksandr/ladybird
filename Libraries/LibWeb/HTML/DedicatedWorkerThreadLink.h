@@ -8,8 +8,10 @@
 
 #include <AK/AtomicRefCounted.h>
 #include <AK/ByteBuffer.h>
+#include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullRefPtr.h>
+#include <AK/Optional.h>
 #include <AK/StdLibExtras.h>
 #include <AK/Vector.h>
 #include <LibHTTP/Header.h>
@@ -47,7 +49,8 @@ public:
 
     // These are called on the worker's thread.
     void say_that_worker_is_busy() const;
-    void rest_while_page_is_saved(WorkerGlobalScope&) const;
+    // Returns false if the worker is to end now, as its owner is gone.
+    bool rest_while_page_is_saved(WorkerGlobalScope&) const;
 
     struct SavedWorker {
         URL::URL url;
@@ -58,7 +61,10 @@ public:
         bool has_own_controller { false };
     };
     SavedWorker saved_worker() const;
-    bool load_saved_worker(WorkerGlobalScope&) const;
+    // One with a file of its own needs its ports once it is loaded, or is not to go on if it gets none.
+    bool load_saved_worker(WorkerGlobalScope&, Function<Optional<Vector<OutsidePort>>()> ask_for_outside_ports) const;
+    // For the thread of a worker that was not loaded. Some of its objects may have no state, so its heap can't go away.
+    [[noreturn]] static void stand_still_until_the_process_ends();
 
 private:
     void* m_meeting { nullptr };

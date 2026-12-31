@@ -107,7 +107,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState state) =|
     close_server() =|
-    [NotRouted] start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type) =|
+    [NotRouted] start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type, Web::HTML::WorkerAgentId agent_id, Optional<Web::SavedWorkerToLoad> saved_worker) =|
 
     [NotRouted] get_window_handle(Web::PageId page_id) => (String handle)
     set_window_handle(Web::PageId page_id, String handle) =|
@@ -255,7 +255,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     // Writes the page to the file, for another process to go on with. One that is to stay frozen runs nothing until it is
     // closed or let go on.
     save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, Web::AfterSavingPage after_saving, AK::Duration limit) => async (Web::PageSavingResult result)
-    let_saved_page_go_on(Web::PageId page_id) =|
+    let_saved_page_go_on(Web::PageId page_id, Vector<Web::OutsidePort> outside_ports) =|
     // The three steps in which all processes of a tab come to a common rest. The documents stand still from the answer to
     // the first, if it is empty, until the last. Nobody writes or closes anything for it yet.
     come_to_rest(Web::PageId page_id, AK::Duration limit) => async (String what_keeps_it_busy)

@@ -148,7 +148,7 @@ static void process_main_script_response(GC::Ref<Web::HTML::WorkerGlobalScope> w
     process_custom_fetch_response->function()(response, body_bytes);
 }
 
-void WorkerHost::run_saved_worker(GC::Ref<Web::Page> page, Web::HTML::RemoteEnvironmentSettings const& outside_settings)
+void WorkerHost::run_saved_worker(GC::Ref<Web::Page> page, Web::HTML::RemoteEnvironmentSettings const& outside_settings, bool has_process_to_itself)
 {
     GC::Ref const worker_global_scope { *m_worker_global_scope };
     GC::Ref const inside_settings { *m_inside_settings };
@@ -158,7 +158,7 @@ void WorkerHost::run_saved_worker(GC::Ref<Web::Page> page, Web::HTML::RemoteEnvi
     inside_settings->set_creation_url(saved_worker.url);
     auto response = response_from_worker_script_response({ .url = saved_worker.url, .status = saved_worker.status, .header_list = move(saved_worker.header_list), .body = {} });
     auto ignore_script = GC::create_function(GC::Heap::the(), [](GC::Ref<Web::Fetch::Infrastructure::ResponseView>, Web::Fetch::Infrastructure::FetchAlgorithms::BodyBytes) { });
-    process_main_script_response(worker_global_scope, inside_settings, outside_settings, m_is_shared, false, ignore_script, response, Empty {});
+    process_main_script_response(worker_global_scope, inside_settings, outside_settings, m_is_shared, has_process_to_itself, ignore_script, response, Empty {});
 
     inside_settings->set_execution_ready(true);
     as<WebWorker::PageHost>(page->client()).did_set_execution_ready_flag(inside_settings->creation_url());
@@ -181,12 +181,13 @@ void WorkerHost::run_saved_worker(GC::Ref<Web::Page> page, Web::HTML::RemoteEnvi
 void WorkerHost::load_saved_worker(GC::Ref<Web::Page> page)
 {
     // NB: This waits until all of the page is loaded, and for the end of the process if the page can't be.
-    if (!m_saved_worker.load_saved_worker(*m_worker_global_scope)) {
-        // NB: Another page may have become an owner of a shared worker meanwhile.
-        if (m_is_shared)
-            as<WebWorker::PageHost>(page->client()).did_fail_loading_worker_script();
-        terminate();
-        return;
+    auto is_loaded = m_saved_worker.load_saved_worker(*m_worker_global_scope, [&] {
+        return as<WebWorker::PageHost>(page->client()).did_load_saved_shared_worker();
+    });
+    if (!is_loaded) {
+        // NB: Only a shared worker with a file of its own gets here. The pages in its process go on without it.
+        as<WebWorker::PageHost>(page->client()).did_fail_loading_worker_script();
+        Web::HTML::PageSnapshotMeeting::stand_still_until_the_process_ends();
     }
     m_saved_worker = {};
     notify_script_ran();
@@ -278,7 +279,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
     }
 
     if (m_saved_worker) {
-        run_saved_worker(page, outside_settings);
+        run_saved_worker(page, outside_settings, has_process_to_itself);
         return;
     }
 

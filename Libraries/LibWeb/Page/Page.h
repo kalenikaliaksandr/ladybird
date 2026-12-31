@@ -273,6 +273,8 @@ public:
     bool freeze_documents();
     bool has_frozen_documents() const { return !m_frozen_documents.is_empty(); }
     void thaw_documents();
+    // For a page that closes. The tasks that would destroy its documents otherwise are held as well.
+    void destroy_frozen_documents();
     void tell_documents_to_resume();
     // For a page that was saved with other answers to these.
     void tell_of_change_of_system_focus_since(bool had_system_focus);

@@ -19,13 +19,43 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
-use libipc_rust::TransportHandle;
 use libipc_rust::transport::Transport;
+use libipc_rust::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, TransportHandle};
 
 use crate::html::structured_serialize::transfer_record::PortMessage;
 
 /// Tells the owner of an end that there is something to read. Any thread may call it.
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// A way to a port in another process.
+pub(crate) struct PortLink {
+    pub(crate) handle: TransportHandle,
+    /// The other end of the link has the same number and nothing else does, so whoever gets hold of both ends can tell that
+    /// they belong together.
+    pub(crate) id: u64,
+}
+
+impl Encode for PortLink {
+    fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
+        self.id.encode(encoder)?;
+        self.handle.encode(encoder)
+    }
+
+    fn encode_owned(self, encoder: &mut Encoder) -> Result<(), EncodeError> {
+        self.id.encode(encoder)?;
+        self.handle.encode_owned(encoder)
+    }
+}
+
+impl Decode for PortLink {
+    const MIN_ENCODED_SIZE: usize = u64::MIN_ENCODED_SIZE + TransportHandle::MIN_ENCODED_SIZE;
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let id = decoder.decode()?;
+        let handle = decoder.decode()?;
+        Ok(Self { handle, id })
+    }
+}
 
 #[derive(Default)]
 struct Side {
@@ -36,7 +66,7 @@ struct Side {
     /// The end of this side is gone, closed or out of this process, so nothing reaches it through the channel anymore.
     is_gone: bool,
     /// What this side changes over to, once the other side has left the process.
-    transport: Option<TransportHandle>,
+    transport: Option<PortLink>,
 }
 
 impl Side {
@@ -61,12 +91,24 @@ fn lock(sides: &Mutex<Sides>) -> MutexGuard<'_, Sides> {
     sides.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn create_paired_handles() -> (TransportHandle, TransportHandle) {
+/// A number that no other process gives anything either.
+fn random_number() -> u64 {
+    let mut number = [0u8; 8];
+    libcrypto_rust::fill_with_random(&mut number).expect("the system provides random bytes");
+    u64::from_ne_bytes(number)
+}
+
+fn create_link() -> (PortLink, PortLink) {
     let (local, remote) = Transport::create_paired().expect("a transport pair can be created");
     let local = local
         .release_for_transfer()
         .expect("a new transport can be transferred");
-    (TransportHandle(local), TransportHandle(remote))
+    let id = random_number();
+    let to_end = |handle| PortLink {
+        handle: TransportHandle(handle),
+        id,
+    };
+    (to_end(local), to_end(remote))
 }
 
 /// What read() found.
@@ -74,7 +116,7 @@ pub(crate) enum PeerState {
     Connected,
     Gone,
     /// The peer has left the process, and this is how to reach it.
-    Transport(TransportHandle),
+    Transport(PortLink),
 }
 
 /// What look() found.
@@ -105,7 +147,7 @@ impl PortChannelEnd {
     }
 
     /// An end that another process handed over: its queued messages, and how to reach the peer, if it is still there.
-    pub(crate) fn from_elsewhere(messages: Vec<PortMessage>, transport: Option<TransportHandle>) -> Self {
+    pub(crate) fn from_elsewhere(messages: Vec<PortMessage>, transport: Option<PortLink>) -> Self {
         let (end, peer) = Self::create_pair();
         {
             let mut sides = lock(&end.sides);
@@ -139,9 +181,12 @@ impl PortChannelEnd {
         steps(&side.queue, peer)
     }
 
-    /// Has the messages wait for this end, which is new.
-    pub(crate) fn set_queue(&self, messages: Vec<PortMessage>) {
-        lock(&self.sides)[self.index].queue = messages.into();
+    /// Has the messages wait for this end before all others.
+    pub(crate) fn add_first(&self, messages: Vec<PortMessage>) {
+        let queue = &mut lock(&self.sides)[self.index].queue;
+        for message in messages.into_iter().rev() {
+            queue.push_front(message);
+        }
     }
 
     /// Sets what tells the owner of this end that there is something to read, or nothing for an end on its way to another
@@ -204,12 +249,12 @@ impl PortChannelEnd {
 
     /// Moves the channel over to a transport as this end goes to another process, which gets what this returns: the
     /// messages that wait for this end, and the transport handle of its side, if the peer is still there.
-    pub(crate) fn leave_process(self) -> (Vec<PortMessage>, Option<TransportHandle>) {
+    pub(crate) fn leave_process(self) -> (Vec<PortMessage>, Option<PortLink>) {
         let needs_new_transport = {
             let sides = lock(&self.sides);
             sides[self.index].transport.is_none() && !sides[self.peer_index()].is_gone
         };
-        let new_transport = needs_new_transport.then(create_paired_handles);
+        let new_transport = needs_new_transport.then(create_link);
 
         // NB: The queue and the change over are one step: the peer can send until it finds its transport, and what it
         //     sends must be in the queue that goes along, or on that transport.
@@ -229,8 +274,17 @@ impl PortChannelEnd {
         (messages, Some(own_handle))
     }
 
+    /// Has the peer go on with a port of another process, which has sent it the messages, or is gone after them.
+    pub(crate) fn give_way_to_port_elsewhere(self, messages: Vec<PortMessage>, transport: Option<PortLink>) {
+        let mut sides = lock(&self.sides);
+        sides[self.peer_index()].queue.extend(messages);
+        if let Some(transport) = transport {
+            self.hand_peer_transport(sides, transport);
+        }
+    }
+
     /// Gives the peer the handle to change over to, and ends this side.
-    fn hand_peer_transport(&self, mut sides: MutexGuard<'_, Sides>, handle: TransportHandle) {
+    fn hand_peer_transport(&self, mut sides: MutexGuard<'_, Sides>, handle: PortLink) {
         sides[self.index].is_gone = true;
         let peer = &mut sides[self.peer_index()];
         peer.transport = Some(handle);
@@ -273,7 +327,7 @@ struct ParkedEnd {
     end: PortChannelEnd,
     /// The handle for the peer of the end, if the data holder also carries a transport, for the case that it arrives
     /// in another process.
-    peer_transport: Option<TransportHandle>,
+    peer_transport: Option<PortLink>,
 }
 
 fn parked_ends() -> MutexGuard<'static, HashMap<u64, ParkedEnd>> {
@@ -283,18 +337,16 @@ fn parked_ends() -> MutexGuard<'static, HashMap<u64, ParkedEnd>> {
 
 /// Parks the end, and returns its token. If the end may arrive in another process, this also returns what the data
 /// holder has to carry for that case.
-pub(crate) fn park_end(end: PortChannelEnd, may_leave_process: bool) -> (u64, Option<TransportHandle>) {
+pub(crate) fn park_end(end: PortChannelEnd, may_leave_process: bool) -> (u64, Option<PortLink>) {
     let (carried_transport, peer_transport) = if may_leave_process {
-        let (carried_transport, peer_transport) = create_paired_handles();
+        let (carried_transport, peer_transport) = create_link();
         (Some(carried_transport), Some(peer_transport))
     } else {
         (None, None)
     };
     let mut parked_ends = parked_ends();
     // NB: The token can arrive in another process, where it must not stand for an end of that process.
-    let mut token = [0u8; 8];
-    libcrypto_rust::fill_with_random(&mut token).expect("the system provides random bytes");
-    let mut token = u64::from_ne_bytes(token);
+    let mut token = random_number();
     while token == 0 || parked_ends.contains_key(&token) {
         token = token.wrapping_add(1);
     }

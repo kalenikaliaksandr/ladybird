@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/WeakPtr.h>
+#include <LibIPC/Connection.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebCommon/WebLocks/Messages.h>
 #include <LibWebView/Export.h>
@@ -22,6 +24,9 @@ public:
     void submit_web_lock_command(BrowsingSession const&, CanonicalEnvironmentSettingsObject const&, Web::WebLocks::Command);
     bool hold_again(BrowsingSession const&, CanonicalEnvironmentSettingsObject const&, Web::WebLocks::Command);
     void add_dedicated_worker(Web::HTML::EnvironmentId const&, u64 token, WebWorkerClient&);
+    // Those of its workers as well.
+    void for_each_dedicated_worker(Function<void(WebWorkerClient const&)> const&) const;
+    bool has_dedicated_worker(IPC::ConnectionBase const&) const;
     void end_web_lock_client();
     void end_web_lock_environment(Web::HTML::EnvironmentId const&);
 

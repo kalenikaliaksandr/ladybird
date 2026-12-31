@@ -34,6 +34,23 @@ void WebLockClient::add_dedicated_worker(Web::HTML::EnvironmentId const& owner, 
     m_workers.append({ owner, token, worker.make_weak_ptr<WebWorkerClient>() });
 }
 
+void WebLockClient::for_each_dedicated_worker(Function<void(WebWorkerClient const&)> const& callback) const
+{
+    for (auto const& worker : m_workers) {
+        if (auto client = worker.client.strong_ref()) {
+            callback(*client);
+            client->for_each_dedicated_worker(callback);
+        }
+    }
+}
+
+bool WebLockClient::has_dedicated_worker(IPC::ConnectionBase const& connection) const
+{
+    auto has_it = false;
+    for_each_dedicated_worker([&](WebWorkerClient const& worker) { has_it |= &worker == &connection; });
+    return has_it;
+}
+
 void WebLockClient::remove_web_locks(Optional<Web::HTML::EnvironmentId> const& environment, Optional<u64> worker_token)
 {
     if (!worker_token.has_value())

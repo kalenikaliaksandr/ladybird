@@ -553,10 +553,17 @@ void ConnectionFromClient::close_server()
     shutdown();
 }
 
-void ConnectionFromClient::start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type)
+void ConnectionFromClient::start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type, Web::HTML::WorkerAgentId agent_id, Optional<Web::SavedWorkerToLoad> saved_worker)
 {
     // NB: The UI process notices a transport that nobody takes up, and tells the owners that their worker is gone.
-    if (auto result = WebWorker::start_worker_thread(move(worker_end), agent_type); result.is_error())
+    auto result = [&] -> ErrorOr<void> {
+        if (saved_worker.has_value())
+            return WebWorker::start_thread_of_saved_shared_worker(move(worker_end), agent_id, saved_worker.release_value());
+        if (agent_type == Web::HTML::AgentType::SharedWorker)
+            return WebWorker::start_shared_worker_thread(move(worker_end), agent_id, {});
+        return WebWorker::start_worker_thread(move(worker_end), agent_type);
+    }();
+    if (result.is_error())
         dbgln("Unable to start a thread for a worker: {}", result.error());
 }
 
@@ -824,6 +831,7 @@ void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
     while (!events_for_other_pages.is_empty())
         m_input_event_queue.enqueue(events_for_other_pages.dequeue());
 
+    Web::close_saved_page(page->page());
     page->page().discard();
 }
 
@@ -3623,10 +3631,10 @@ void ConnectionFromClient::save_page(Web::PageId page_id, IPC::File file, Web::S
     });
 }
 
-void ConnectionFromClient::let_saved_page_go_on(Web::PageId page_id)
+void ConnectionFromClient::let_saved_page_go_on(Web::PageId page_id, Vector<Web::OutsidePort> outside_ports)
 {
     if (auto page = this->page(page_id); page.has_value())
-        Web::let_saved_page_go_on(page->page());
+        Web::let_saved_page_go_on(page->page(), move(outside_ports));
 }
 
 // Whether the message leaves a page that stands still as it is, so that it can come between the moment when the page came

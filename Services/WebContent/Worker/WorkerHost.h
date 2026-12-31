@@ -77,7 +77,7 @@ private:
 
     void connect_shared_worker_impl(Web::HTML::TransferDataEncoder message_port_data, Web::HTML::SerializedEnvironmentSettingsObject const&, ShouldAppendOwner);
     void flush_pending_shared_worker_connections();
-    void run_saved_worker(GC::Ref<Web::Page>, Web::HTML::RemoteEnvironmentSettings const& outside_settings);
+    void run_saved_worker(GC::Ref<Web::Page>, Web::HTML::RemoteEnvironmentSettings const& outside_settings, bool has_process_to_itself);
     void load_saved_worker(GC::Ref<Web::Page>);
 
     GC::Root<Web::HTML::WorkerGlobalScope> m_worker_global_scope;

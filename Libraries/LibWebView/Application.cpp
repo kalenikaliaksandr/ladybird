@@ -4684,8 +4684,6 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
             view.page_keeper().forget_page("the next run does not have the tab"sv);
             continue;
         }
-        if (view.is_discarded())
-            continue;
         view.leave_page_to_next_run([leaving] { });
     }
 }

@@ -225,11 +225,11 @@ PAGE = """<!doctype html>
 """
 
 
-def wait_until(condition, what, timeout=TIMEOUT):
+def wait_until(condition, what, timeout=TIMEOUT, interval=0.05):
     deadline = time.monotonic() + timeout
     while not condition():
         assert time.monotonic() < deadline, f"waited in vain until {what}"
-        time.sleep(0.05)
+        time.sleep(interval)
 
 
 class Server(webdriver.LocalHTTPServer):
@@ -1006,6 +1006,309 @@ def test_copy_of_a_page_has_its_workers(binary):
             browser.stop()
 
 
+def test_page_goes_on_with_its_worker(binary):
+    pages = {"/page": COUNTS_WITH_WORKER, "/worker.js": COUNTING_WORKER}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "counted")
+        for _ in range(3):
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files()) == 1
+            server.run("show", "/page#pushed")
+            after = server.report("/page", "shown")
+            check_that_page_and_worker_went_on(before, after)
+            before = after
+        assert server.requests_for_pages() == ["/page", "/worker.js"]
+
+
+@contextlib.contextmanager
+def pages_that_share_a_worker(binary, environment=None):
+    pages = {"/page": COUNTS_WITH_SHARED_WORKER, "/other": COUNTS_WITH_SHARED_WORKER, "/worker.js": COUNTING_WORKER}
+    with running_browser(binary, pages=pages) as (browser, server):
+        browser.start("/page", environment=environment)
+        before = {"/page": server.report("/page", "counted")}
+        server.run("open", "/other")
+        before["/other"] = server.report("/other", "counted")
+        assert before["/page"]["worker_life"] == before["/other"]["worker_life"], before
+        assert server.requests_for_pages() == ["/page", "/worker.js", "/other"]
+        yield browser, server, before
+
+
+def show_and_check(server, before, *paths):
+    for path in paths:
+        server.run("show", f"{path}#pushed")
+        after = server.report(path, "shown")
+        check_that_page_and_worker_went_on(before[path], after)
+        before[path] = after
+
+
+def test_page_hears_what_its_shared_worker_sent_while_it_was_away(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        for _ in range(3):
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files()) == 1
+            time.sleep(0.5)
+            show_and_check(server, before, "/page", "/other")
+        assert server.requests_for_pages() == []
+
+
+def count_of_saved_shared_workers(browser):
+    return browser.log.read_text(errors="replace").count("Saved the shared worker")
+
+
+# Returns the file of the worker.
+def unload_pages_and_wait_for_worker(browser, server, *paths):
+    count_before = count_of_saved_shared_workers(browser)
+    for path in paths:
+        assert server.run("unload", f"{path}#pushed") is True
+    # The worker is saved some time after its last page, and tells nobody.
+    wait_until(lambda: count_of_saved_shared_workers(browser) > count_before, "the shared worker is saved")
+    return max(browser.files(), key=lambda file: file.stat().st_mtime_ns)
+
+
+def test_shared_worker_is_away_with_all_of_its_pages(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        for paths in (("/page", "/other"), ("/other", "/page")):
+            unload_pages_and_wait_for_worker(browser, server, "/page", "/other")
+            show_and_check(server, before, *paths)
+        assert server.requests_for_pages() == []
+
+
+def test_shared_worker_that_has_no_room_goes_on(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, _):
+        size_of_worker = unload_pages_and_wait_for_worker(browser, server, "/page", "/other").stat().st_size
+        size_of_all = sum(file.stat().st_size for file in browser.files())
+    limit = {"LADYBIRD_SAVED_PAGES_SIZE_FOR_TESTING": str(size_of_all - size_of_worker // 2)}
+    with pages_that_share_a_worker(binary, limit) as (browser, server, before):
+        for path in before:
+            assert server.run("unload", f"{path}#pushed") is True
+        wait_until(
+            lambda: "/worker.js is not saved: NoRoomForItsFile" in browser.log.read_text(errors="replace"),
+            "the shared worker finds no room",
+        )
+        assert len(browser.files()) == 2
+        show_and_check(server, before, "/page", "/other")
+        assert server.requests_for_pages() == []
+
+
+def test_shared_worker_that_leads_to_another_one_leaves_no_file(binary):
+    connects_two_workers = """
+        window.workers = ["one", "two"].map(name => new SharedWorker("/worker.js", name));
+        const { port1, port2 } = new MessageChannel();
+        for (const [index, port] of [port1, port2].entries()) {
+            workers[index].port.postMessage(port, [port]);
+            await new Promise(resolve => { workers[index].port.onmessage = resolve; });
+        }
+    """
+    keeps_port = """
+        onconnect = ({ ports: [port] }) => {
+            port.onmessage = ({ data }) => {
+                self.portToOtherWorker = data;
+                port.postMessage("has it");
+            };
+        };
+    """
+    pages = {
+        "/page": {"more": connects_two_workers},
+        "/worker.js": {"contents": keeps_port, "content_type": "text/javascript"},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        files_of_page = browser.files()
+        goes_on = "is not saved: a port of it leads to somebody who is not away"
+        wait_until(lambda: browser.log.read_text(errors="replace").count(goes_on) >= 2, "both workers go on")
+        assert browser.files() == files_of_page
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "shown")["life"] == before["life"]
+
+
+# The worker is in a process of its own then.
+def test_shared_worker_of_a_cross_origin_isolated_page_goes_on(binary):
+    page = {
+        "types_text": False,
+        "more": "if (!crossOriginIsolated) throw new Error();" + COUNTS_WITH_SHARED_WORKER["more"],
+        "headers": [("Cross-Origin-Opener-Policy", "same-origin"), ("Cross-Origin-Embedder-Policy", "require-corp")],
+    }
+    with running_browser(binary, "/page", pages={"/page": page, "/worker.js": COUNTING_WORKER}) as (browser, server):
+        before = {"/page": server.report("/page", "counted")}
+        assert server.requests_for_pages() == ["/page", "/worker.js"]
+        for _ in range(2):
+            unload_pages_and_wait_for_worker(browser, server, "/page")
+            show_and_check(server, before, "/page")
+        assert server.requests_for_pages() == []
+
+
+def test_shared_worker_that_lets_too_much_wait_goes_on(binary):
+    sends_much = """
+        const { port } = new SharedWorker("/worker.js");
+        await new Promise(resolve => { port.onmessage = resolve; });
+        port.postMessage(new Uint8Array(20 << 20));
+    """
+    # A port that nobody starts keeps what it gets.
+    keeps_all = 'onconnect = ({ ports }) => { self.port = ports[0]; port.postMessage("ready"); };'
+    pages = {
+        "/page": {"more": sends_much},
+        "/worker.js": {"contents": keeps_all, "content_type": "text/javascript"},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        goes_on = "/worker.js is not saved: too much waits for it"
+        wait_until(lambda: goes_on in browser.log.read_text(errors="replace"), "the shared worker goes on")
+        assert len(browser.files()) == 1
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "shown")["life"] == before["life"]
+
+
+def test_page_goes_on_if_its_shared_worker_ends_while_it_is_saved(binary):
+    ends_once_it_may = """
+        onconnect = ({ ports: [port] }) => {
+            port.postMessage("ready");
+            self.ending ??= fetch("/act").then(() => close());
+        };
+    """
+    has_much = "window.much = crypto.getRandomValues(new Uint8Array(65536)); window.more = [];"
+    fills_file = "for (let i = 0; i < 1000; ++i) more.push(much.slice());"
+    pages = {
+        "/page": {"more": uses_worker('new SharedWorker("/worker.js").port'), "types_text": False},
+        "/other": {
+            "more": uses_worker('new SharedWorker("/worker.js").port') + has_much + fills_file,
+            "types_text": False,
+        },
+        "/worker.js": {"contents": ends_once_it_may, "content_type": "text/javascript"},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        server.requests_to_act.get(timeout=TIMEOUT)
+        server.run("open", "/other")
+        before = server.report("/other", "loaded")
+        server.run("show", "/page#pushed")
+        server.run("start_to_unload", "/other#pushed")
+        wait_until(lambda: any(file.stat().st_size for file in browser.files()), "the page is written", interval=0.001)
+        with browser.stopped_browser_process():
+            server.permissions_to_act.put(None)
+            # The worker ends before the browser hears that the page is saved.
+            time.sleep(0.5)
+        time.sleep(0.5)
+        server.lives_that_reported()
+        server.run("show", "/other#pushed")
+        assert server.wait_for_report("/other", "shown")["life"] == before["life"]
+
+
+def test_page_whose_shared_worker_ended_meanwhile_is_loaded_again(binary):
+    ends_worker = {"more": 'new SharedWorker("/worker.js").port.postMessage("close");', "types_text": False}
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        server.add_page("/ends-worker", **ends_worker)
+        assert server.run("unload", "/page#pushed") is True
+        server.run("open", "/ends-worker")
+        server.report("/ends-worker", "loaded")
+        wait_until(lambda: browser.files() == [], "the page is gone")
+        server.run("show", "/page#pushed")
+        after = server.report("/page", "counted")
+        assert after["turn"] == 1, after
+        assert after["worker_life"] != before["/page"]["worker_life"], after
+
+
+def test_new_page_gets_another_worker_if_the_file_of_the_worker_is_damaged(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        damage(unload_pages_and_wait_for_worker(browser, server, "/page", "/other"))
+        server.add_page("/new", **COUNTS_WITH_SHARED_WORKER)
+        server.run("open", "/new")
+        new_life = server.report("/new", "counted")["worker_life"]
+        assert new_life != before["/page"]["worker_life"]
+        for path in before:
+            server.run("show", f"{path}#pushed")
+            after = server.report(path, "counted")
+            assert after["turn"] == 1, after
+            assert after["worker_life"] == new_life, after
+
+
+def uses_worker(worker):
+    return f"""
+        window.port = {worker};
+        await new Promise(resolve => {{ port.onmessage = resolve; }});
+    """
+
+
+def worker_that_answers_after(steps):
+    contents = f"""
+        const run = async port => {{
+            {steps}
+            port.postMessage("ready");
+        }};
+        if (self.DedicatedWorkerGlobalScope)
+            run(self);
+        self.onconnect = ({{ ports }}) => run(ports[0]);
+    """
+    return {"contents": contents, "content_type": "text/javascript"}
+
+
+def test_page_whose_worker_would_have_heard_of_others_is_loaded_again(binary):
+    holds_database_and_channel = """
+        self.channel = new BroadcastChannel("news");
+        self.database = await new Promise(resolve => {
+            const request = indexedDB.open("database");
+            request.onupgradeneeded = () => request.result.createObjectStore("store");
+            request.onsuccess = () => resolve(request.result);
+        });
+    """
+    opens_database = """await new Promise(resolve => {{
+        const request = indexedDB.open("database", {version});
+        request.onsuccess = () => {{
+            request.result.transaction("store", "readwrite").objectStore("store").put(1, 1).onsuccess = resolve;
+        }};
+    }});"""
+    # The browser process has heard of a message once it has answered.
+    steps_of_others = {
+        'new BroadcastChannel("other news").postMessage(1); await cookieStore.getAll();': True,
+        'new BroadcastChannel("news").postMessage(1); await cookieStore.getAll();': False,
+        opens_database.format(version=1): True,
+        opens_database.format(version=2): False,
+    }
+    dedicated_worker = 'new Worker("/worker.js")'
+    shared_worker = 'new SharedWorker("/worker.js").port'
+    for worker, is_another_run in ((dedicated_worker, False), (dedicated_worker, True), (shared_worker, False)):
+        for steps, goes_on in steps_of_others.items():
+            pages = {
+                "/page": {"more": uses_worker(worker)},
+                "/worker.js": worker_that_answers_after(holds_database_and_channel),
+                "/other": {"more": steps, "types_text": False},
+            }
+            with running_browser(binary, "/page", pages=pages) as (browser, server):
+                before = server.report("/page", "loaded")
+                if worker is shared_worker:
+                    unload_pages_and_wait_for_worker(browser, server, "/page")
+                else:
+                    assert server.run("unload", "/page#pushed") is True
+                    assert len(browser.files()) == 1
+                if is_another_run:
+                    browser.stop()
+                    browser.start()
+                server.run("open", "/other")
+                server.wait_for_report("/other", "loaded")
+                # The next run does not list the tab of the page before the user selects it, so it has to be the last one.
+                server.run("close", "about:blank")
+                server.run("close", "/other#pushed")
+                after = server.wait_for_report("/page", "shown" if goes_on else "loaded")
+                assert (after["life"] == before["life"]) is goes_on, (worker, is_another_run, steps)
+
+
+def test_page_whose_worker_has_what_no_file_has_is_not_saved(binary):
+    for steps in (
+        'await new Promise(resolve => navigator.locks.request("lock", () => new Promise(resolve)));',
+        'URL.createObjectURL(new Blob(["text"]));',
+        "navigator.serviceWorker.onmessage = () => {};",
+    ):
+        pages = {
+            "/page": {"more": uses_worker('new Worker("/worker.js")')},
+            "/worker.js": worker_that_answers_after(steps),
+        }
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            server.report("/page", "loaded")
+            assert server.run("unload", "/page#pushed") is True
+            assert browser.files() == [], steps
+
+
 WRITES_DATABASE = {
     "more": """
         indexedDB.open("database").onupgradeneeded = event => {
@@ -1261,6 +1564,33 @@ def test_frame_of_another_origin_hears_of_what_others_did_while_it_was_away(bina
         assert after["life"] == before["life"], after
         assert sorted(after["heard"]) == ["hello from other.site.localhost", "key is from other.site.localhost"], after
         assert server.requests_for_pages() == ["/page", "/frame", "/teller", "/teller"]
+
+
+def test_worker_of_an_opaque_origin_hears_nothing_from_other_origins(binary):
+    # Each worker of a data: URL has an origin of its own.
+    worker = """
+        const channel = new BroadcastChannel("news");
+        channel.onmessage = ({ data }) => postMessage(`heard ${data}`);
+        onmessage = ({ data }) => {
+            channel.postMessage(data);
+            postMessage("posted");
+        };
+    """
+    page = f"""
+        const worker = new Worker("data:text/javascript," + encodeURIComponent({json.dumps(worker)}));
+        worker.onmessage = ({{ data }}) => tell(data);
+        worker.postMessage(`text of ${{location.pathname}}`);
+        return;
+    """
+    pages = {"/page": {"more": page}, "/other": {"more": page, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "posted")
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files()) == 1
+        server.run("open", "/other")
+        server.report("/other", "posted")
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "shown")["life"] == before["life"]
 
 
 # In seconds, from termination_delay() in ServiceWorkerRegistry.cpp.
@@ -2437,7 +2767,6 @@ USER_TYPED = {"more": 'internals.sendText(field, "!");'}
 def test_page_that_cannot_be_saved(binary):
     pages = {
         "/drop": {"more": HOLDS_WHAT_NO_FILE_HAS, "types_text": False},
-        "/worker": {"more": 'window.worker = new Worker("data:text/javascript,");', "types_text": False},
         "/typed": {
             "more": HOLDS_WHAT_NO_FILE_HAS + 'internals.sendText(field, "typed");',
             "types_text": False,
@@ -2491,12 +2820,12 @@ def test_page_that_takes_a_lock_before_it_rests_is_not_saved(binary):
     check_that_hidden_page_is_not_saved(binary, holds_lock_while_it_rests, "LockHeld")
 
 
-def test_page_that_starts_a_worker_before_it_rests_is_not_saved(binary):
+def test_page_whose_worker_takes_a_lock_before_it_rests_is_not_saved(binary):
     has_worker_while_it_rests = """
         document.addEventListener("freeze", () => { window.worker = new Worker("/worker"); });
         document.addEventListener("resume", () => worker.terminate());
     """
-    check_that_hidden_page_is_not_saved(binary, has_worker_while_it_rests, "HasWorkers")
+    check_that_hidden_page_is_not_saved(binary, has_worker_while_it_rests, "LockHeld")
 
 
 def test_page_whose_import_would_give_another_module_by_now_is_not_saved(binary):
@@ -2720,17 +3049,29 @@ def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(bin
         'caches.open("box")',
         'navigator.storage.getDirectory().then(directory => directory.getFileHandle("file", { create: true }))',
     ):
-        writes_once_it_is_saved = f"""
-            document.addEventListener("resume", () => {write}.then(() => tell("wrote")));
-        """
-        pages = {"/page": {"more": writes_once_it_is_saved}, "/other": {"types_text": False}}
-        with running_browser(binary, "/page", pages=pages) as (browser, server):
-            server.report("/page", "loaded")
-            server.run("open", "/other")
-            server.report("/other", "loaded")
-            assert server.wait_for_report("/page", "wrote")["heard"] == ["hidden", "freeze", "resume"]
-            # The page went on while its file was still being written.
-            wait_until(lambda: browser.files() == browser.files("record") == [], f"the file is gone after {write}")
+        writes_in_worker = 'new Promise(resolve => { worker.onmessage = resolve; worker.postMessage("write"); })'
+        for write_in_page in (write, writes_in_worker):
+            writes_once_it_is_saved = f"""
+                window.worker = new Worker("/worker.js");
+                document.addEventListener("resume", () => {write_in_page}.then(() => tell("wrote")));
+            """
+            pages = {
+                "/page": {"more": writes_once_it_is_saved},
+                "/worker.js": {
+                    "contents": f'onmessage = () => {write}.then(() => postMessage("wrote"));',
+                    "content_type": "text/javascript",
+                },
+                "/other": {"types_text": False},
+            }
+            with running_browser(binary, "/page", pages=pages) as (browser, server):
+                server.report("/page", "loaded")
+                server.run("open", "/other")
+                server.report("/other", "loaded")
+                assert server.wait_for_report("/page", "wrote")["heard"] == ["hidden", "freeze", "resume"]
+                # The page went on while its file was still being written.
+                wait_until(
+                    lambda: browser.files() == browser.files("record") == [], f"the file is gone after {write_in_page}"
+                )
 
 
 def test_hidden_page_that_no_later_run_may_have_is_left_alone(binary):
@@ -2966,6 +3307,33 @@ def test_page_goes_on_after_a_quit(binary):
             assert (after["turn"], after["text"]) == (before["turn"] + 1, before["text"]), after
             before = after
         assert server.requests_for_pages() == ["/page"]
+
+
+def test_page_on_its_way_back_goes_on_after_a_quit(binary):
+    takes_long_to_be_saved = """
+        document.addEventListener("freeze", () => {
+            const end = performance.now() + 500;
+            while (performance.now() < end);
+        });
+    """
+    pages = {"/page": {"types_text": False}, "/other": {"more": takes_long_to_be_saved, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+        for path in pages:
+            browser.wait_for_session(f"{path}#pushed", "1")
+        assert server.run("unload", "/page#pushed") is True
+        server.commands.put({"name": "show", "path": "/page#pushed"})
+        wait_until(lambda: not browser.files("record"), "the page is on its way back", interval=0.001)
+        # The other page is still being saved when this one is back.
+        browser.stop()
+        server.lives_that_reported()
+        browser.start()
+        while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/page":
+            pass
+        assert report["life"] == before["life"], (before, report)
+        assert server.requests_for_pages() == ["/page", "/other"]
 
 
 def test_closed_tab_leaves_no_page(binary):

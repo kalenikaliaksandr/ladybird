@@ -156,6 +156,8 @@ pub struct PageRecord {
     pub observes_cookies: bool,
     #[snapshot("open broadcast channels")]
     pub open_broadcast_channels: Vec<OfSite>,
+    #[snapshot("open broadcast channels of its workers")]
+    pub open_broadcast_channels_of_workers: Vec<OfSite>,
     #[snapshot("open databases")]
     pub open_databases: Vec<OfSite>,
     #[snapshot("missed events")]

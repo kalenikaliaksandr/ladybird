@@ -122,7 +122,7 @@ private:
     virtual void content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState) override;
     virtual void close_server() override;
-    virtual void start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type) override;
+    virtual void start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type, Web::HTML::WorkerAgentId, Optional<Web::SavedWorkerToLoad>) override;
     virtual Messages::WebContentServer::GetWindowHandleResponse get_window_handle(Web::PageId page_id) override;
     virtual void set_window_handle(Web::PageId page_id, String handle) override;
     virtual void run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id, IPC::Reply<Web::WebDriver::Response> reply) override;
@@ -264,7 +264,7 @@ private:
     virtual void set_has_devtools_client(Web::PageId page_id, bool has_devtools_client) override;
     virtual void save_session_history_entry_states(Web::PageId page_id, IPC::Reply<> reply) override;
     virtual void save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, Web::AfterSavingPage after_saving, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply) override;
-    virtual void let_saved_page_go_on(Web::PageId page_id) override;
+    virtual void let_saved_page_go_on(Web::PageId page_id, Vector<Web::OutsidePort>) override;
     virtual void come_to_rest(Web::PageId page_id, AK::Duration limit, IPC::Reply<String> reply) override;
     virtual void look_again_at_rest(Web::PageId page_id, IPC::Reply<Web::PartAtRest> reply) override;
     virtual void let_part_go_on(Web::PageId page_id, bool will_be_asked_again) override;

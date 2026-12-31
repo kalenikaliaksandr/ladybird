@@ -56,6 +56,7 @@ enum class InvalidateDisplayList;
 enum class TraversalDecision;
 
 struct AsyncScrollOperation;
+struct OutsidePort;
 struct RemoteInputEventTarget;
 
 }

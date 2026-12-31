@@ -25,6 +25,7 @@
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
+#include <LibWebCommon/HTML/WorkerTypes.h>
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/BlobURLStore.h>
@@ -50,6 +51,12 @@ struct SharedDataState {
     static Optional<SharedDataState> of(BrowsingSession&, String const& storage_key);
 
     bool operator==(SharedDataState const&) const = default;
+};
+
+// A file of the store, and the key that it is sealed with.
+struct SavedFile {
+    ByteString name;
+    Web::SavedPageKey key;
 };
 
 // What the Hub knows of a page that was saved to a file. The file is the work of a renderer, so everything that gives
@@ -113,11 +120,15 @@ struct SavedPage final : public RefCounted<SavedPage> {
     Vector<String> observed_local_storage;
     bool observes_cookies { false };
     Vector<OfSite> open_broadcast_channels;
+    Vector<OfSite> open_broadcast_channels_of_workers;
+    // Those of its workers as well.
     Vector<OfSite> open_databases;
     // What the page still has to hear, if it is in this file alone.
     EventsWhileAway events;
 
     bool hears_of(EventsWhileAway::Event const&) const;
+    // NB: Nothing waits for a worker, so the page can't come back after such an event.
+    bool has_worker_that_hears_of(EventsWhileAway::Event const&) const;
     bool has_open(String const& storage_key, Optional<Utf16String> const& database) const;
 
     // Those that nobody has revoked since.
@@ -137,8 +148,32 @@ struct SavedPage final : public RefCounted<SavedPage> {
     static Vector<HTTP::Header> headers_to_keep(HTTP::HeaderList const&);
 };
 
+// Without a name, whether any is of the storage key.
+bool contains_thing_of_site(ReadonlySpan<SavedPage::OfSite>, String const& storage_key, Optional<Utf16String> const& name);
+ErrorOr<Vector<SavedPage::OfSite>> open_databases_of(IndexedDBClientOwner const&);
 // Nothing for an environment of an opaque origin: nobody else is of it, and its text is that of all other opaque origins.
 void append_storage_key_shared_with_others(Vector<String>&, CanonicalEnvironmentSettingsObject const&);
+
+// What the Hub knows of a shared worker that was saved to a file, as all the pages that own it are away.
+struct SavedSharedWorker {
+    SavedFile file;
+    u64 file_size { 0 };
+    Web::SavedWorkerEnvironment environment;
+    // Its own, and those of its dedicated workers.
+    Vector<SavedPage::OfSite> open_broadcast_channels;
+    Vector<SavedPage::OfSite> open_databases;
+
+    // What the SharedWorker constructor finds it by.
+    URL::URL url;
+    Utf16String name;
+    Optional<Utf16String> top_level_site;
+    bool has_cross_site_ancestor { false };
+    // What a constructor has to agree with.
+    Web::HTML::WorkerType type {};
+    Web::HTML::RequestCredentials credentials {};
+    bool extended_lifetime { false };
+    bool is_secure_context { false };
+};
 
 // The files of saved pages, and what an earlier run of the browser left of them.
 class WEBVIEW_API SavedPageStore {
@@ -159,6 +194,14 @@ public:
     static Web::SavedPageBuild const& build();
     bool is_temporary() const { return !m_store; }
 
+    struct NewFile {
+        SavedFile saved;
+        NonnullOwnPtr<Core::File> file;
+    };
+    ErrorOr<NewFile> create_file();
+    ErrorOr<IPC::File> open_file(ByteString const& name) const;
+    void remove_file(ByteString const& name);
+
     // Makes a page with a new file and a new key.
     struct NewPage {
         NonnullRefPtr<SavedPage> page;
@@ -168,7 +211,7 @@ public:
     ErrorOr<IPC::File> open_page(SavedPage const&) const;
     void remove_page(SavedPage&);
 
-    // What the files of all pages may take together, and that of one.
+    // What all files may take together, and one of them.
     struct Limits {
         u64 size_of_all_files { 0 };
         u64 size_of_a_file { 0 };
@@ -208,7 +251,7 @@ public:
 private:
     bool add_missed_event(SavedPage&, EventsWhileAway::Event const&);
     SavedPageStore(ByteString directory, FFI::Store*);
-    ByteString path_of(SavedPage const&) const;
+    ByteString path_of(ByteString const& name) const;
     void did_write_record(u64 number, bool is_written);
 
     ByteString m_directory;

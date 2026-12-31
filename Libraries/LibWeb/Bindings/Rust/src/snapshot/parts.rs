@@ -28,7 +28,9 @@ use super::groups::GROUPS;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
-use super::{as_document, document_for, note_loss, once_loaded, page_loader, page_writer, realm_of_document};
+use super::{
+    as_document, before_page_is_back, document_for, note_loss, once_loaded, page_loader, page_writer, realm_of_document,
+};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
@@ -988,7 +990,7 @@ impl NodePart for DocumentState {
             }
             dom_snapshot::restore_document_url(cx, node.cell(), url.clone());
             let document = as_document(node);
-            once_loaded(loader, move |vm, _| {
+            before_page_is_back(loader, move |vm, _| {
                 replace_the_history_entry_of_a_loaded_frame(vm, &document, &url, self.was_initial_about_blank_opened);
             });
         }

@@ -29,6 +29,8 @@ ErrorOr<void> start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint>, Web:
 
 // Starts the thread of a shared worker in the process of its owner, whose other owners in this process reach it by its ID.
 ErrorOr<void> start_shared_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint>, Web::HTML::WorkerAgentId, Web::HTML::PageSnapshotMeeting saved_worker);
+// Starts the thread of a shared worker that goes on from a file of its own. Fails if the file is no good.
+ErrorOr<void> start_thread_of_saved_shared_worker(IPC::ChannelEnd<WebWorkerServerEndpoint>, Web::HTML::WorkerAgentId, Web::SavedWorkerToLoad);
 // Returns false for one that no owner in this process started.
 bool call_shared_worker_to_rest_while_page_is_saved(Web::HTML::WorkerAgentId, Web::HTML::PageSnapshotMeeting);
 

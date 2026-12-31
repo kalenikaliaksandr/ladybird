@@ -19,6 +19,7 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
 #include <WebContent/Worker/DedicatedWorkerThreadLink.h>
@@ -158,6 +159,11 @@ ErrorOr<void> start_shared_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint
         worker_threads().event_loops_of_shared_workers.remove(agent_id);
     }
     return result;
+}
+
+ErrorOr<void> start_thread_of_saved_shared_worker(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::WorkerAgentId agent_id, Web::SavedWorkerToLoad saved_worker)
+{
+    return start_shared_worker_thread(move(worker_end), agent_id, Web::meeting_with_saved_shared_worker(move(saved_worker)));
 }
 
 bool call_shared_worker_to_rest_while_page_is_saved(Web::HTML::WorkerAgentId agent_id, Web::HTML::PageSnapshotMeeting meeting)

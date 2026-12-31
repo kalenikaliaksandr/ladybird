@@ -28,6 +28,9 @@ fn record_of_bytes<'a>(defer_gc: &'a DeferGc<'a>, bytes: Vec<u8>) -> Deferred<'a
     })
 }
 
+/// NB: Such a message is soon delivered as a rule.
+pub(super) const MESSAGE_IS_MORE_THAN_BYTES: &str = "a message on its way that transfers or shares something";
+
 /// https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeforstorage
 pub(crate) struct SavedMessage(Vec<u8>);
 
@@ -35,7 +38,7 @@ impl SavedMessage {
     /// The message with the bytes, or None if it is more than bytes, which refuses the page.
     pub(crate) fn of(writer: &mut Writer<'_>, only_bytes: Option<Vec<u8>>) -> Option<Self> {
         let Some(bytes) = only_bytes else {
-            writer.refuse("a message on its way that transfers or shares something");
+            writer.refuse(MESSAGE_IS_MORE_THAN_BYTES);
             return None;
         };
         // NB: The page's realm gets nothing from this.

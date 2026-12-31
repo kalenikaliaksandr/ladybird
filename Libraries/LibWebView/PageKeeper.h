@@ -6,9 +6,11 @@
 
 #pragma once
 
+#include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/Span.h>
 #include <AK/StringView.h>
@@ -19,11 +21,14 @@
 #include <LibCore/Forward.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibIPC/Connection.h>
+#include <LibWebCommon/FileSystem/FileSystemRequest.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebCommon/Page/SavedPage.h>
+#include <LibWebCommon/ServiceWorker/CacheStorageTypes.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/ParkedPorts.h>
 #include <LibWebView/PartsAtRest.h>
 #include <LibWebView/SavedPageReceiver.h>
 #include <LibWebView/SavedPages.h>
@@ -80,10 +85,31 @@ public:
     // Returns whether the tab has to load the page now, since the lost process was to bring it back.
     bool did_lose_process();
 
+    // The page that is on its way back, if there is one.
+    RefPtr<SavedPage const> returning_page() const { return m_is_returning ? m_saved_page : nullptr; }
+    bool has_page_to_return_to() const { return m_saved_page && m_is_to_return; }
+
+    // The document of the tab goes away, and the page with it unless it is to return.
+    void page_goes_away();
+    // Forgets a page that is away, as something happened that it would have heard of. One that is on its way back finds out
+    // by itself.
+    static void forget_page_that_is_away(SavedPage const&, StringView why);
+
+    // Has the files of other pages go if the store has no room for a new one otherwise. Returns false, and has none go, if
+    // that is not enough.
+    static bool make_room_for_file(u64 size_of_file, Web::AfterSavingPage, u64 size_of_all_files, ReadonlySpan<NonnullRefPtr<SavedPage const>> pages_that_need_it);
+
+    // The page may stand still already, and never hear of it.
+    void did_lose_shared_worker(StringView why);
+
     // The living page is another one than in its file, by more than time.
     void page_went_on(StringView why);
     void did_change_document_of_frame();
     void will_tell_page_of_its_navigations();
+    // Its workers are in its file as well.
+    static void worker_went_on(WebWorkerClient const&, StringView why);
+    static bool writes_to_caches(Web::ServiceWorker::CacheStorageRequest const&);
+    static bool writes_to_private_files(Web::FileSystem::Request const&);
     // What others of its site do waits for a page that is in a file alone. A living page hears of it by itself, and is no
     // longer the one in its file then.
     // NB: These are called right after the pages that are awake were sent the event.
@@ -139,6 +165,7 @@ private:
         size_t round { 0 };
         bool snapshot_is_taken { false };
         Vector<StringView> refusals_at_snapshot {};
+        bool has_lost_shared_worker { false };
         // Each with its number among those that the renderer was sent.
         EventsWhileAway events_before_snapshot;
         Vector<u64> numbers_of_events_before_snapshot {};
@@ -172,7 +199,10 @@ private:
     void stop_returning();
     void forget_copy_of_living_page(StringView why);
     bool page_may_be_stored() const;
-    static bool make_room_for(SavedPage const&, Web::AfterSavingPage, u64 size_of_all_files);
+    // These return false if the page had to go since its ports are lost.
+    bool park_ports_of_frozen_page(Vector<Web::OutsidePort>);
+    bool tell_frozen_page_to_go_on();
+    static PageKeeper* keeper_of(SavedPage const&);
     static SavedPageStore* store_if_any();
     static bool any_page_is_in_a_file();
     // Where the event is among those that the renderer of the page was sent.
@@ -186,6 +216,8 @@ private:
     // Tells the answers about a save that was given up from those about the current one.
     u64 m_generation { 0 };
     bool m_page_is_frozen { false };
+    // Those of the page that is frozen or away.
+    OwnPtr<ParkedPorts> m_ports;
     RefPtr<SavedPage> m_saved_page;
     // Whether the page is there to come back, and not in case the browser is cut off.
     bool m_is_to_return { false };

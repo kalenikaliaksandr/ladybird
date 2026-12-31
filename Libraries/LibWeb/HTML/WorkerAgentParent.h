@@ -55,6 +55,7 @@ public:
     // Whether the worker has not taken the port that it is connected with yet, which only one in this process ever does.
     bool is_still_to_be_connected() const;
     WorkerOptions const& worker_options() const { return m_worker_options; }
+    bool has_extended_lifetime() const { return m_extended_lifetime; }
     URL::URL const& url() const { return m_url; }
 
 protected:

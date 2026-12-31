@@ -18,6 +18,7 @@
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/ImageDecoderManager.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/Utilities.h>
@@ -94,6 +95,19 @@ void WebWorkerClient::did_close_shared_worker()
     end_web_lock_client();
     ExtensionWebRequests::requester_did_close(m_resource_requester_id);
     WorkerAgentManager::the().shared_worker_did_close(m_agent_id);
+}
+
+void WebWorkerClient::did_save_shared_worker(Web::WorkerSavingResult result, IPC::Reply<bool, Vector<Web::OutsidePort>> reply)
+{
+    WorkerAgentManager::the().shared_worker_was_saved(m_agent_id, move(result), move(reply));
+}
+
+Messages::WebWorkerClient::DidLoadSavedSharedWorkerResponse WebWorkerClient::did_load_saved_shared_worker()
+{
+    auto outside_ports = WorkerAgentManager::the().take_ports_of_loaded_worker(m_agent_id);
+    if (!outside_ports.has_value())
+        return { false, Vector<Web::OutsidePort> {} };
+    return { true, outside_ports.release_value() };
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
@@ -264,6 +278,8 @@ Messages::WebWorkerClient::DidRequestFileSystemOperationResponse WebWorkerClient
     auto storage_key = obtain_a_storage_key(*environment);
     if (!storage_key.has_value())
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+    if (PageKeeper::writes_to_private_files(request))
+        PageKeeper::worker_went_on(*this, "a worker of it wrote to its private files"sv);
     return session->file_system_store->handle_request(storage_key->to_string(), bit_cast<FlatPtr>(this), environment_id, request);
 }
 
@@ -487,6 +503,7 @@ void WebWorkerClient::did_post_message_to_service_worker(Web::ServiceWorker::Ser
         return;
     }
 
+    PageKeeper::worker_went_on(*this, "a worker of it sent a service worker a message"sv);
     // This process knows which kind of worker the client is.
     source.type = m_agent_type == Web::HTML::AgentType::SharedWorker ? Web::Bindings::ClientType::Sharedworker : Web::Bindings::ClientType::Worker;
     ServiceWorkerClientEnvironment client_environment {
@@ -519,6 +536,8 @@ void WebWorkerClient::did_request_cache_storage_operation(Web::HTML::Environment
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
     };
+    if (PageKeeper::writes_to_caches(request))
+        PageKeeper::worker_went_on(*this, "a worker of it wrote to its caches"sv);
     session->service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 

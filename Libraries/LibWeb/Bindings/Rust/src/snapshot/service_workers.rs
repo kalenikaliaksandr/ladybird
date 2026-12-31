@@ -16,7 +16,8 @@ use libjs_rust::api::{DeferGc, MarkedVec, Realm, Trace, Vm};
 
 use super::is_page;
 use super::prelude::*;
-use super::window::{WindowPart, window_of};
+use super::window::WindowPart;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::StoredPromise;
@@ -70,9 +71,15 @@ impl SavedServiceWorkers {
             .service_worker_container
             .get()
             .is_some_and(|container| container.has_event_listeners());
-        // NB: A frame comes back as another client, so what its service worker sends it meanwhile would be lost.
-        if hears_of_service_workers && !is_page(writer, &window_of(writer.realm()).associated_document()) {
-            writer.refuse("a frame that listens to service workers");
+        // NB: Frames and workers come back as other clients, so what a service worker sends them meanwhile would be lost.
+        if hears_of_service_workers {
+            match window_from_global_object(writer.realm().global_object()) {
+                None => writer.refuse("a worker that listens to service workers"),
+                Some(window) if !is_page(writer, &window.associated_document()) => {
+                    writer.refuse("a frame that listens to service workers");
+                }
+                Some(_) => {}
+            }
         }
         Self {
             service_worker_objects: data.service_worker_objects.borrow().clone(),

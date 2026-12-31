@@ -10,7 +10,7 @@ struct Web::SavedPageBuild {
 }
 
 [ExistingCpp]
-struct Web::EventsThatPageListensTo::BroadcastChannel {
+struct Web::OpenBroadcastChannel {
     String storage_key;
     Utf16String name;
 }
@@ -19,7 +19,41 @@ struct Web::EventsThatPageListensTo::BroadcastChannel {
 struct Web::EventsThatPageListensTo {
     bool storage_events;
     bool cookie_changes;
-    Vector<Web::EventsThatPageListensTo::BroadcastChannel> broadcast_channels;
+    Vector<Web::OpenBroadcastChannel> broadcast_channels;
+    Vector<Web::OpenBroadcastChannel> broadcast_channels_of_workers;
+}
+
+[ExistingCpp]
+struct Web::OutsidePort {
+    u64 number;
+    u64 link;
+    Vector<Web::HTML::TransferDataEncoder> messages;
+    Optional<IPC::TransportHandle> transport;
+}
+
+[ExistingCpp]
+struct Web::SavedWorkerEnvironment {
+    URL::URL url;
+    u16 response_status;
+    Vector<HTTP::Header> response_headers;
+    double time_origin;
+}
+
+[ExistingCpp]
+struct Web::WorkerSavingResult {
+    bool is_saved;
+    String report;
+    Optional<Web::SavedWorkerEnvironment> environment;
+    Vector<Web::OpenBroadcastChannel> broadcast_channels;
+    Vector<Web::OutsidePort> outside_ports;
+}
+
+[ExistingCpp]
+struct Web::SavedWorkerToLoad {
+    IPC::File file;
+    Web::SavedPageKey key;
+    Web::SavedWorkerEnvironment environment;
+    Vector<u64> numbers_of_outside_ports;
 }
 
 [ExistingCpp]
@@ -28,6 +62,7 @@ struct Web::PageSavingResult {
     bool may_be_saved_later;
     String report;
     double pause_in_milliseconds;
+    Vector<Web::OutsidePort> outside_ports;
 }
 
 [ExistingCpp]
@@ -51,4 +86,5 @@ struct Web::SavedPageToLoad {
     bool was_visible;
     bool had_system_focus;
     Vector<Web::RestrictedFrameToLoad> restricted_frames;
+    Vector<Web::OutsidePort> outside_ports;
 }

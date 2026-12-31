@@ -179,6 +179,8 @@ pub struct FfiPageRecord {
     observes_cookies: bool,
     open_broadcast_channels: *const FfiOfSite,
     open_broadcast_channel_count: usize,
+    open_broadcast_channels_of_workers: *const FfiOfSite,
+    open_broadcast_channel_of_workers_count: usize,
     open_databases: *const FfiOfSite,
     open_database_count: usize,
     missed_events: *const FfiMissedEvent,
@@ -248,6 +250,10 @@ impl FfiPageRecord {
                     self.open_broadcast_channels,
                     self.open_broadcast_channel_count,
                 ),
+                open_broadcast_channels_of_workers: to_things_of_sites(
+                    self.open_broadcast_channels_of_workers,
+                    self.open_broadcast_channel_of_workers_count,
+                ),
                 open_databases: to_things_of_sites(self.open_databases, self.open_database_count),
                 missed_events: missed_events.iter().map(|event| event.to_event()).collect(),
                 was_visible: self.was_visible,
@@ -316,6 +322,8 @@ impl FfiPageRecord {
         let blob_urls = lend_texts(&blob_url_texts);
         let keys_of_channels = storage_keys_of(&record.open_broadcast_channels);
         let channels = lend_things(&record.open_broadcast_channels, &keys_of_channels);
+        let keys_of_channels_of_workers = storage_keys_of(&record.open_broadcast_channels_of_workers);
+        let channels_of_workers = lend_things(&record.open_broadcast_channels_of_workers, &keys_of_channels_of_workers);
         let keys_of_databases = storage_keys_of(&record.open_databases);
         let databases = lend_things(&record.open_databases, &keys_of_databases);
         let texts_of_events: Vec<_> = record.missed_events.iter().map(storage_key_and_url_of).collect();
@@ -350,6 +358,8 @@ impl FfiPageRecord {
             observes_cookies: record.observes_cookies,
             open_broadcast_channels: channels.as_ptr(),
             open_broadcast_channel_count: channels.len(),
+            open_broadcast_channels_of_workers: channels_of_workers.as_ptr(),
+            open_broadcast_channel_of_workers_count: channels_of_workers.len(),
             open_databases: databases.as_ptr(),
             open_database_count: databases.len(),
             missed_events: events.as_ptr(),

@@ -10,10 +10,10 @@
 use core::cell::RefCell;
 use core::ffi::c_void;
 use libipc_rust::cpp_connection::RawAttachment;
-use libipc_rust::{Attachment, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, TransportHandle};
+use libipc_rust::{Attachment, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
 use std::collections::VecDeque;
 
-use crate::html::port_channel::{PortChannelEnd, claim_parked_end, park_end};
+use crate::html::port_channel::{PortChannelEnd, PortLink, claim_parked_end, park_end};
 use crate::html::structured_serialize::transfer_record::PortMessage;
 
 type ReceivePayload = unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, *const RawAttachment, usize);
@@ -42,7 +42,7 @@ pub(crate) enum CarriedChannelEnd {
     Held(PortChannelEnd),
     /// Parked in this process, under the token, for the data holder to go through the browser process. The transport is
     /// for a data holder that may arrive in another process.
-    Parked(u64, Option<TransportHandle>),
+    Parked(u64, Option<PortLink>),
 }
 
 impl CarriedChannelEnd {
@@ -87,6 +87,41 @@ impl CarriedChannelEnd {
     }
 }
 
+/// Makes a data holder for C++, for which it is opaque.
+pub(crate) fn into_cpp_holder(bytes: &[u8], attachments: Vec<Attachment>) -> *mut c_void {
+    let attachments: Vec<_> = attachments.into_iter().map(RawAttachment::from_attachment).collect();
+    // SAFETY: C++ copies the lent bytes and takes all attachments.
+    unsafe {
+        web_structured_serialize_transfer_data_holder_create(
+            ak::Span::new(bytes),
+            attachments.as_ptr(),
+            attachments.len(),
+        )
+    }
+}
+
+/// # Safety
+///
+/// C++ must hand over the holder and its attachments.
+pub(crate) unsafe fn from_cpp_holder(holder: *mut c_void) -> (Vec<u8>, Vec<Attachment>) {
+    unsafe extern "C" fn receive(
+        context: *mut c_void,
+        bytes: ak::Span<'_, u8>,
+        attachments: *const RawAttachment,
+        count: usize,
+    ) {
+        // SAFETY: The caller lends this result slot and bytes, and transfers every raw attachment.
+        unsafe {
+            let attachments = RawAttachment::take_all(ak::slice_from_raw_parts(attachments, count));
+            *context.cast::<Option<(Vec<u8>, Vec<Attachment>)>>() = Some((bytes.as_slice().to_vec(), attachments));
+        }
+    }
+    let mut payload = None;
+    // SAFETY: The holder is handed over, and the callback fills the lent result slot.
+    unsafe { web_structured_serialize_transfer_data_holder_take(holder, (&raw mut payload).cast(), receive) };
+    payload.expect("C++ hands over the payload")
+}
+
 pub(crate) struct TransferPayload {
     pub(crate) bytes: Vec<u8>,
     pub(crate) attachments: Vec<Attachment>,
@@ -122,43 +157,20 @@ impl TransferPayload {
         let mut encoder = Encoder::new();
         self.encode_owned(&mut encoder).expect("a data holder encodes");
         let (bytes, attachments) = encoder.finish();
-        let attachments: Vec<_> = attachments.into_iter().map(RawAttachment::from_attachment).collect();
-        // SAFETY: C++ copies the lent bytes and takes all attachments.
-        unsafe {
-            web_structured_serialize_transfer_data_holder_create(
-                ak::Span::new(&bytes),
-                attachments.as_ptr(),
-                attachments.len(),
-            )
-        }
+        into_cpp_holder(&bytes, attachments)
     }
 
     /// # Safety
     ///
     /// C++ must hand over the holder and its attachments.
     pub(crate) unsafe fn from_cpp(holder: *mut c_void) -> Self {
-        let mut payload = None;
-        // SAFETY: The holder is handed over, and the callback fills the lent result slot.
-        unsafe { web_structured_serialize_transfer_data_holder_take(holder, (&raw mut payload).cast(), Self::receive) };
-        let payload: Self = payload.expect("C++ hands over the payload");
+        // SAFETY: Guaranteed by the caller.
+        let (bytes, attachments) = unsafe { from_cpp_holder(holder) };
         // NB: What cannot be decoded holds nothing, which is what reading from it reports.
-        let mut decoder = Decoder::new(&payload.bytes, payload.attachments);
+        let mut decoder = Decoder::new(&bytes, attachments);
         decoder
             .decode::<Self>()
             .unwrap_or_else(|_| Self::new(Vec::new(), Vec::new()))
-    }
-
-    unsafe extern "C" fn receive(
-        context: *mut c_void,
-        bytes: ak::Span<'_, u8>,
-        attachments: *const RawAttachment,
-        count: usize,
-    ) {
-        // SAFETY: The caller lends this result slot and bytes, and transfers every raw attachment.
-        let attachments = unsafe { RawAttachment::take_all(ak::slice_from_raw_parts(attachments, count)) };
-        unsafe {
-            *context.cast::<Option<Self>>() = Some(Self::new(bytes.as_slice().to_vec(), attachments));
-        };
     }
 }
 

@@ -84,6 +84,7 @@ use crate::bindings::world::on_main_thread;
 use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_window};
 use crate::bindings::wrapper_world::{extension_world, forget_extension_world};
 use crate::dom::document::CppDocument;
+use crate::html::message_port::HandedOverPort;
 use libweb_rust::animation_snapshot::{
     SavedCssAnimations, finish_restoring_css_animations, restore_css_animations, sample_scroll_driven_animations,
 };
@@ -188,6 +189,8 @@ pub(crate) struct PageLoader<'a> {
     event_targets: HashMap<Gc<CellHeader>, CppEventTarget>,
     /// What can only be done once the nodes are in the document, in the order in which the records asked for it.
     after_insertion: Vec<AfterInsertion>,
+    /// What the browser process has to know of the page before it hears that the page is back.
+    before_page_is_back: Vec<StepsOnceLoaded>,
     /// What starts something, which nothing does while a page is loaded.
     once_loaded: Vec<StepsOnceLoaded>,
     /// Layout knows an element by what it gets with its first style, and needs its size for the first layout.
@@ -271,6 +274,12 @@ pub(crate) fn after_insertion(
     page_loader(loader)
         .after_insertion
         .push((stage, realm, Box::new(steps)));
+}
+
+/// Runs `steps` once the page is loaded, but before the browser process hears of it, which only believes some things of a
+/// page that it waits for. The page may still be refused afterwards.
+pub(crate) fn before_page_is_back(loader: &mut Loader<'_>, steps: impl FnOnce(&Vm, &DeferGc<'_>) + 'static) {
+    page_loader(loader).before_page_is_back.push(Box::new(steps));
 }
 
 /// Runs `steps` once the page is loaded, when tasks can be queued and things fetched again. They must not run script.
@@ -686,6 +695,7 @@ static EMBEDDER: Embedder = Embedder {
             nodes: nodes::NodeLoader::default(),
             event_targets: HashMap::new(),
             after_insertion: Vec::new(),
+            before_page_is_back: Vec::new(),
             once_loaded: Vec::new(),
             remembered_sizes: Vec::new(),
             elements_relevant_to_the_user: Vec::new(),
@@ -859,7 +869,7 @@ fn name_of_cell(cell: Gc<CellHeader>) -> String {
 }
 
 /// Writes the page of a window's document. No script may be running.
-pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<WrittenPage, Vec<Refusal>> {
+pub(crate) fn write_page(vm: &Vm, document: &CppDocument, stays_frozen: bool) -> Result<WrittenPage, Vec<Refusal>> {
     snapshot::set_embedder(&EMBEDDER);
     let settings_object = document.relevant_settings_object();
     let realm = settings_object.realm();
@@ -905,7 +915,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<WrittenPage,
         )
     };
     let ask_browser_process = || Navigations::of_page(document).map_err(|reason| vec![Refusal::new(reason)]);
-    let bytes = workers::while_workers_rest(vm, realm, ask_browser_process, |navigations| {
+    let bytes = workers::while_workers_rest(vm, realm, stays_frozen, ask_browser_process, |navigations| {
         let new_realm = make_realm_to_compare_with(vm, realm);
         // NB: Getters of the new realm say what is found by which way.
         with_temporary_execution_context(new_realm, || write(new_realm, navigations))
@@ -955,14 +965,28 @@ fn forget_realms_to_compare_with(writer: &mut Writer<'_>) {
     forget_extension_world(vm, &world_to_compare_with());
 }
 
-/// Loads a page into the document, which is empty and has a realm in which no script ran.
-pub(crate) fn load_page(vm: &Vm, document: &CppDocument, file: &[u8]) -> Result<(), Vec<Refusal>> {
+/// Loads a page into the document, which is empty and has a realm in which no script ran. Nothing of the page or its
+/// workers runs until `on_loaded` returns.
+pub(crate) fn load_page(
+    vm: &Vm,
+    document: &CppDocument,
+    file: &[u8],
+    ends_that_lead_out: HashMap<u64, HandedOverPort>,
+    on_loaded: impl FnOnce(),
+) -> Result<(), Vec<Refusal>> {
     snapshot::set_embedder(&EMBEDDER);
     let realm = document.relevant_settings_object().realm();
     DOCUMENT_TO_LOAD_INTO.set(Some(document.clone()));
     // NB: The steps can have cells that nothing else keeps alive, so the deferral lasts until they ran.
     DeferGc::scope_that_a_failure_never_ends(vm, |defer_gc| {
-        let state = workers::load_page_with_workers(|| load_agent(vm, defer_gc, realm, file))?;
+        let load = || {
+            let mut state = load_agent(vm, defer_gc, realm, file)?;
+            run_steps(vm, realm, &mut state, |loader| {
+                core::mem::take(&mut loader.before_page_is_back)
+            });
+            Ok(state)
+        };
+        let state = workers::load_page_with_workers(ends_that_lead_out, load, on_loaded)?;
         run_steps_once_loaded(vm, realm, state);
         Ok(())
     })
@@ -982,9 +1006,21 @@ fn load_agent<'a>(
 
 /// Runs what records of the agent asked once_loaded() for.
 fn run_steps_once_loaded(vm: &Vm, realm: Gc<Realm>, mut state: Kept<'_>) {
+    run_steps(vm, realm, &mut state, |loader| {
+        assert!(loader.before_page_is_back.is_empty(), "only a page runs these, before");
+        core::mem::take(&mut loader.once_loaded)
+    });
+}
+
+fn run_steps(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    state: &mut Kept<'_>,
+    take_steps: impl FnOnce(&mut PageLoader<'_>) -> Vec<StepsOnceLoaded>,
+) {
     let state = state.get_mut::<PageLoader<'static>>().expect("an agent was loaded");
     with_temporary_execution_context(realm, || {
-        for steps in core::mem::take(&mut state.once_loaded) {
+        for steps in take_steps(state) {
             steps(vm, state.defer_gc);
         }
     });
@@ -1081,6 +1117,7 @@ fn response_of(document: &CppDocument) -> Option<String> {
 const IS_BUSY: &[&str] = &[
     fetch::STEPS_ARE_WAITING,
     leftovers::ARE_ONLY_ALIVE,
+    messages::MESSAGE_IS_MORE_THAN_BYTES,
     workers::SOMETHING_IS_ON_ITS_WAY,
     workers::WORKER_IS_BUSY,
     " under way",

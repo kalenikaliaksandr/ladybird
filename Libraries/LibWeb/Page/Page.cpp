@@ -437,6 +437,16 @@ void Page::thaw_documents()
     client().request_frame();
 }
 
+void Page::destroy_frozen_documents()
+{
+    // NB: The documents of a document's child navigables come after it.
+    for (auto& document : m_frozen_documents.in_reverse()) {
+        if (!document->has_been_destroyed())
+            document->destroy();
+    }
+    m_frozen_documents.clear();
+}
+
 void Page::tell_of_change_of_system_focus_since(bool had_system_focus)
 {
     if (had_system_focus != client().has_focus())

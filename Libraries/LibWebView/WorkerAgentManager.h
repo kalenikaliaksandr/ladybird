@@ -20,6 +20,7 @@
 #include <LibCore/Forward.h>
 #include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Forward.h>
+#include <LibIPC/Reply.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
@@ -34,6 +35,9 @@
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/IndexedDBRegistry.h>
+#include <LibWebView/ParkedPorts.h>
+#include <LibWebView/SavedPageReceiver.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/SharedWorkerScriptFetch.h>
 
 class WebWorkerClientEndpoint;
@@ -102,8 +106,10 @@ public:
         Web::HTML::WorkerAgentId agent_id { 0 };
         Optional<IPC::ChannelEnd<WebWorkerServerEndpoint>> worker_end;
         bool is_hosted_in_owner_process { false };
+        // What that thread goes on from instead of running the script, for a worker that was away.
+        Optional<Web::SavedWorkerToLoad> saved_worker {};
     };
-    StartedWorkerAgent start_worker_agent(WebContentClient&, Web::PageId page_id, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest);
+    StartedWorkerAgent start_worker_agent(WebContentClient&, Web::PageId page_id, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, Optional<Web::HTML::WorkerAgentId> id_of_worker_to_replace = {});
 
     void register_dedicated_worker(WebContentPage&, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
     void register_dedicated_worker(WebWorkerClient&, CanonicalWorkerEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
@@ -127,6 +133,21 @@ public:
     // Whether nothing but the page keeps the worker, so that the worker ends with it.
     bool is_page_the_only_owner_of_shared_worker(WebContentClient const&, Web::PageId, Web::HTML::WorkerAgentId) const;
 
+    // A page that is away and is going to come back keeps its shared workers. If one of them ends meanwhile, the page is
+    // forgotten, as it would have heard of that.
+    bool owns_shared_worker(WebContentPage const&) const;
+    void keep_as_owner_while_away(WebContentPage const&, SavedPage const&);
+    void forget_owner_that_is_away(SavedPage const&);
+    u64 size_of_files_of_shared_workers() const;
+
+    // Whether a shared worker that was asked to save itself, as all of its owners are away, goes on nevertheless. It stands
+    // still until it knows.
+    using AnswerToSavedWorker = IPC::Reply<bool, Vector<Web::OutsidePort>>;
+    void shared_worker_was_saved(Web::HTML::WorkerAgentId, Web::WorkerSavingResult, AnswerToSavedWorker);
+
+    // As PageKeeper::database_was_replaced(), for the workers that are away.
+    void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
+
     void close_worker_agent(WebContentClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
 
     void remove_web_content_owner(WebContentClient&);
@@ -135,6 +156,8 @@ public:
     // The agent behind the source connection has delivered the message to its own channels. Every other agent gets it
     // over its own connection, wherever it runs.
     void post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage, CanonicalEnvironmentSettingsObject const& source_settings, IPC::ConnectionBase const& source_connection, IsPrivate);
+    // Of the workers in the process of the client, and of those in them.
+    Vector<String> storage_keys_that_workers_share_with_others(WebContentClient const&) const;
     void for_each_request_server_site_bindings(Function<IterationDecision(RequestServerSiteBindings&)> const&);
     WebContentClient* host_of_request_server_client(int client_id) const;
     ErrorOr<void> simulate_request_server_connection_loss_for_testing(WebContentClient&, Web::PageId page_id);
@@ -166,6 +189,8 @@ private:
         WeakPtr<WebContentClient> client;
         Web::PageId page_id { 0 };
         Web::HTML::WorkerAgentOwnerToken token { 0 };
+        // Whether its page came from a file, and knows the worker from before.
+        bool is_page_that_came_back { false };
     };
 
     struct DedicatedWorkerOwner {
@@ -183,7 +208,7 @@ private:
     ErrorOr<NonnullRefPtr<WebWorkerClient>> create_worker_client(IPC::ChannelEnd<WebWorkerClientEndpoint> const&, Web::HTML::WorkerAgentId, Web::HTML::AgentType, WebContentClient& host, Function<void(RequestServerSiteBindings&)> const& bind_sites);
     static NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject> set_up_a_worker_environment_settings_object(Web::HTML::WorkerAgentStartRequest const&, CanonicalEnvironmentSettingsObject const& outside_settings);
     static void set_up_worker(WebWorkerClient&, Web::HTML::WorkerAgentStartRequest&, CanonicalEnvironmentSettingsObject const& outside_settings, bool owner_may_read_local_files);
-    static void start_worker(WebWorkerClient&, Web::HTML::WorkerAgentStartRequest, Web::HTML::SerializedEnvironmentSettingsObject const& outside_settings, bool has_process_to_itself, Web::HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<Web::HTML::WorkerScriptResponse>);
+    static void start_worker(WebWorkerClient&, Web::HTML::WorkerAgentStartRequest const&, Web::HTML::TransferDataEncoder outside_port, Web::HTML::SerializedEnvironmentSettingsObject const& outside_settings, bool has_process_to_itself, Web::HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<Web::HTML::WorkerScriptResponse>);
 
     void notify_worker_script_load_failure(Owner const&);
     void notify_worker_content_security_policy_violation(Owner const&, u64 policy_index, String const& effective_directive, URL::URL const& resource);
@@ -194,6 +219,8 @@ private:
     void run_a_shared_worker(BrowsingSession&, WorkerAgent&, Web::HTML::WorkerAgentStartRequest, Web::HTML::SerializedEnvironmentSettingsObject outside_settings, bool has_process_to_itself);
     void process_shared_worker_script_response(Web::HTML::WorkerAgentId, NonnullRefPtr<Web::Fetch::Infrastructure::Response const>, Optional<Web::HTML::WorkerScriptBody> body_bytes);
     void run_a_shared_worker_from_a_main_script_response(WorkerAgent&, Web::HTML::WorkerScriptResponse);
+    // None if the worker that was loaded from its file is not to go on. Nothing of it has run yet.
+    Optional<Vector<Web::OutsidePort>> take_ports_of_loaded_worker(Web::HTML::WorkerAgentId);
     void worker_did_finish_loading_script(Web::HTML::WorkerAgentId);
     void worker_did_fail_loading_script(Web::HTML::WorkerAgentId);
     void worker_did_report_outside_settings_content_security_policy_violation(Web::HTML::WorkerAgentId, u64 policy_index, String effective_directive, URL::URL resource);
@@ -223,6 +250,45 @@ private:
         Vector<SharedWorkerConnection> waiting_connections {};
     };
 
+    struct WorkerBeingSaved {
+        SavedFile file;
+        NonnullOwnPtr<SavedPageReceiver> receiver;
+        // Whether something happened to the worker that its file may not have.
+        bool is_outdated { false };
+        Vector<SavedPage::OfSite> channels_with_messages {};
+        // The file is whole once the worker says so, and once all that it wrote is on the disk.
+        Optional<Web::WorkerSavingResult> result {};
+        Optional<ErrorOr<u64>> size_of_file {};
+        Optional<AnswerToSavedWorker> answer {};
+    };
+
+    // A shared worker that is in a file, as all of its owners are away.
+    struct WorkerThatIsAway : public RefCounted<WorkerThatIsAway> {
+        WorkerThatIsAway(SharedWorkerKey key, SavedSharedWorker saved)
+            : key(move(key))
+            , saved(move(saved))
+        {
+        }
+
+        SharedWorkerKey key;
+        SavedSharedWorker saved {};
+        Vector<NonnullRefPtr<SavedPage const>> owners;
+        OwnPtr<ParkedPorts> ports {};
+        // Whether something happened while it was loaded that a worker in a file can't be told of.
+        bool missed_something { false };
+        // Whether a process that loaded it ended before it could go on. The next one has nothing else in it, and there is no
+        // third one.
+        bool has_ended_a_process { false };
+    };
+
+    // A page that asked for a worker that is not loaded yet.
+    struct OwnerThatWaits {
+        Owner owner;
+        Web::HTML::WorkerAgentStartRequest request;
+        Web::HTML::SerializedEnvironmentSettingsObject outside_settings;
+        BlobURLHandle script_blob_url;
+    };
+
     struct WorkerAgent {
         Web::HTML::WorkerAgentId id { 0 };
         NonnullRefPtr<WebWorkerClient> client;
@@ -233,13 +299,43 @@ private:
         bool closing { false };
         SharedWorkerKey shared_worker_key;
         Vector<Owner> owners;
+        Vector<NonnullRefPtr<SavedPage const>> owners_that_are_away {};
         RefPtr<SharedWorkerScriptFetch> script_fetch;
         Optional<PendingStart> pending_start;
         // The owner that started the worker, whose outside settings are the client of the worker's script fetch, until
         // that fetch completes or the owner goes away.
         Optional<Owner> outside_settings_owner;
+        // Whether the worker was away since it was started, so that its owner set lacks those owners that still are.
+        bool was_away { false };
+        bool is_loading_its_state { false };
+        // What is loaded, for as long as the worker could still be put back.
+        RefPtr<WorkerThatIsAway> worker_in_file {};
+        Vector<OwnerThatWaits> owners_that_wait {};
+        RefPtr<Core::Timer> timer_to_save {};
+        AK::Duration time_until_next_try_to_save {};
+        Optional<WorkerBeingSaved> being_saved {};
     };
 
+    // Saves the worker in a while if none but pages that are away own it.
+    void save_in_a_while(WorkerAgent&);
+    bool may_go_away(WorkerAgent const&) const;
+    static bool has_what_no_file_has(WorkerAgent const&);
+    void save_shared_worker(WorkerAgent&);
+    void answer_saved_worker_once_complete(Web::HTML::WorkerAgentId);
+    void note_broadcast_message_for_workers_that_are_away(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
+    RefPtr<WorkerThatIsAway> find_worker_that_is_away(SharedWorkerKey const&);
+    void forget_worker_that_is_away(WorkerThatIsAway const&, StringView why);
+    ErrorOr<Web::SavedWorkerToLoad> bring_back(WorkerThatIsAway&);
+    void remove_file_of(WorkerThatIsAway const&);
+
+    static bool has_no_owner(WorkerAgent const&);
+    static PageKeeper* page_keeper_of(Owner const&);
+    static void forget_pages_that_are_away(WorkerAgent const&, StringView why);
+    static void wait_until_state_is_loaded(WorkerAgent&, Owner, Web::HTML::WorkerAgentStartRequest, Web::HTML::SerializedEnvironmentSettingsObject outside_settings);
+    // Returns false if the worker is not to be loaded once more.
+    bool put_back_worker_whose_process_ended(WorkerAgent&);
+    void state_of_worker_was_not_loaded(WorkerAgent&);
+    void start_worker_again_for_owners_that_wait(Web::HTML::WorkerAgentId);
     static bool is_same_owner(Owner const&, Owner const& identity);
     static void forget_removed_outside_settings_owner(WorkerAgent&);
 
@@ -252,6 +348,7 @@ private:
     Web::HTML::WorkerAgentId m_next_agent_id { 0 };
     HashMap<Web::HTML::WorkerAgentId, WorkerAgent> m_agents;
     HashMap<SharedWorkerKey, Web::HTML::WorkerAgentId> m_shared_workers;
+    Vector<NonnullRefPtr<WorkerThatIsAway>> m_shared_workers_that_are_away;
 
     // https://html.spec.whatwg.org/multipage/workers.html#extended-lifetime-shared-worker-timeout
     AK::Duration m_extended_lifetime_shared_worker_timeout { AK::Duration::from_seconds(30) };

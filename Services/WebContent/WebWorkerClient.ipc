@@ -8,6 +8,7 @@
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/FileSystem/FileSystemRequest.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
+#include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/WebLocks/Messages.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
@@ -24,6 +25,8 @@ endpoint WebWorkerClient {
 
     did_close_worker() =|
     did_close_shared_worker() => ()
+    did_save_shared_worker(Web::WorkerSavingResult saving_result) => deferred (bool goes_on, Vector<Web::OutsidePort> outside_ports)
+    did_load_saved_shared_worker() => (bool goes_on, Vector<Web::OutsidePort> outside_ports)
     did_set_execution_ready_flag(Optional<URL::URL> creation_url) =|
     did_finish_loading_worker_script() =|
     did_fail_loading_worker_script() =|

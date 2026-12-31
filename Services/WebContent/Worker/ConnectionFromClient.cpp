@@ -29,6 +29,7 @@
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MediaClient/Client.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
@@ -718,13 +719,33 @@ Web::HTML::DedicatedWorkerGlobalScope* ConnectionFromClient::dedicated_worker_gl
     return as_if<Web::HTML::DedicatedWorkerGlobalScope>(m_worker_host->global_scope().ptr());
 }
 
+void ConnectionFromClient::save_shared_worker(IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build)
+{
+    auto global_scope = m_worker_host ? m_worker_host->global_scope() : nullptr;
+    auto result = [&] -> Web::WorkerSavingResult {
+        // NB: Until its script has run, or its state is loaded, the connections of its owners wait for it outside of its realm.
+        if (!global_scope || !m_worker_host->script_has_run() || m_was_told_to_close)
+            return { .report = "it is not running\n"_string };
+        return Web::save_shared_worker(*global_scope, move(file), key, build);
+    }();
+    auto is_saved = result.is_saved;
+    // NB: The worker stands still until this returns.
+    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::DidSaveSharedWorker>(move(result));
+    if (!is_saved)
+        return;
+    if (response && response->goes_on())
+        return Web::let_saved_shared_worker_go_on(response->take_outside_ports());
+    Web::end_saved_shared_worker();
+    close_worker();
+}
+
 void ConnectionFromClient::rest_while_page_is_saved(Web::HTML::PageSnapshotMeeting const& meeting)
 {
     auto global_scope = m_worker_host ? m_worker_host->global_scope() : nullptr;
     if (!global_scope || !m_worker_host->script_has_run())
         meeting.say_that_worker_is_busy();
-    else
-        meeting.rest_while_page_is_saved(*global_scope);
+    else if (!meeting.rest_while_page_is_saved(*global_scope))
+        close_worker();
 }
 
 void ConnectionFromClient::display_ticked()

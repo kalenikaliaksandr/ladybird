@@ -57,6 +57,7 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
+#include <LibWeb/Page/PageSnapshot.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
@@ -2214,6 +2215,8 @@ void PageClient::page_did_close()
     // NB: The pointer lock state of a closed page would keep its pointer-lock target alive for as long as the process.
     Web::PointerLock::release_pointer_lock(page());
 
+    Web::close_saved_page(page());
+
     if (page().has_local_traversable() && page().local_traversable()->has_compositor_context())
         page().local_traversable()->compositor_context().stop_presenting_to_client();
 
@@ -2827,6 +2830,7 @@ void PageClient::pump_gamepad_events()
 
 Web::PageClient::StartedWorkerAgent PageClient::start_worker_agent(Web::HTML::WorkerAgentStartRequest&& request, Web::HTML::PageSnapshotMeeting saved_worker)
 {
+    auto is_of_saved_page = request.of_saved_page != Web::HTML::SharedWorkerOfSavedPage::No;
     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::StartWorkerAgent>(m_id, move(request));
     if (!response) {
         dbgln("WebContent client disconnected during StartWorkerAgent. Exiting peacefully.");
@@ -2835,8 +2839,17 @@ Web::PageClient::StartedWorkerAgent PageClient::start_worker_agent(Web::HTML::Wo
 
     // NB: The UI process notices a transport that nobody takes up, and tells the owners that their worker is gone.
     if (auto worker_end = response->take_worker_end(); worker_end.has_value()) {
-        if (auto result = WebWorker::start_shared_worker_thread(worker_end.release_value(), response->agent_id(), move(saved_worker)); result.is_error())
+        auto worker_with_own_file = response->take_saved_worker();
+        auto has_own_file = worker_with_own_file.has_value();
+        auto result = has_own_file
+            ? WebWorker::start_thread_of_saved_shared_worker(worker_end.release_value(), response->agent_id(), worker_with_own_file.release_value())
+            : WebWorker::start_shared_worker_thread(worker_end.release_value(), response->agent_id(), move(saved_worker));
+        if (result.is_error()) {
             dbgln("Unable to start a thread for a worker: {}", result.error());
+            // NB: The page can't come back without it. For a new page, the browser process starts another worker.
+            if (has_own_file && is_of_saved_page)
+                return {};
+        }
     }
 
     return { response->agent_id(), response->is_hosted_in_caller_process() };

@@ -54,6 +54,8 @@ public:
 
     // Every dedicated worker has the agent ID 0.
     Web::HTML::WorkerAgentId agent_id() const { return m_agent_id; }
+    // For a worker that another one takes the place of.
+    void forget_agent() { m_agent_id = 0; }
     Web::HTML::AgentType agent_type() const { return m_agent_type; }
 
     // The sites this worker asked for the permissions of: at most its top-level site.
@@ -85,6 +87,8 @@ public:
 
     virtual void did_close_worker() override;
     virtual void did_close_shared_worker() override;
+    virtual void did_save_shared_worker(Web::WorkerSavingResult, IPC::Reply<bool, Vector<Web::OutsidePort>>) override;
+    virtual Messages::WebWorkerClient::DidLoadSavedSharedWorkerResponse did_load_saved_shared_worker() override;
     virtual void finish_earlier_messages() override { }
     virtual void did_set_execution_ready_flag(Optional<URL::URL> creation_url) override;
     virtual void did_finish_loading_worker_script() override;

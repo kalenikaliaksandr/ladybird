@@ -21,7 +21,7 @@ use ak::Utf16String;
 use libcore_rust::core_event_loop::CoreEventLoop;
 use libcore_rust::event_loop_handle::LoopBoundWeak;
 use libipc_rust::transport::Transport;
-use libipc_rust::{Decoder, Encoder, TransportHandle};
+use libipc_rust::{Attachment, DecodeError, Decoder, Encoder, TransportHandle};
 use libjs_rust::api::{
     CellRoot, DeferGc, EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Realm, RecordedCell, Trace, Value, Vm,
     is_host_instance_of,
@@ -39,13 +39,14 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
-use crate::html::port_channel::{PeerLooksLike, PeerState, PortChannelEnd, Wake};
+use crate::html::port_channel::{PeerLooksLike, PeerState, PortChannelEnd, PortLink, Wake};
 use crate::html::structured_serialize::transfer_record::{PortMessage, TransferRecord, TransferRecordRef};
 use crate::html::structured_serialize::{
     TransferListEntry, structured_deserialize_with_transfer, structured_serialize_with_transfer,
 };
 use crate::snapshot::messages::SavedMessage;
 use crate::snapshot::prelude::*;
+use crate::snapshot::workers;
 
 /// The dictionary StructuredSerializeOptions of HTML/MessagePort.idl, whose members the bindings convert.
 pub(crate) struct StructuredSerializeOptions<'vm> {
@@ -771,7 +772,7 @@ impl Transferable for MessagePort {
 }
 
 pub(crate) enum TransferredTransport {
-    Socket(TransportHandle),
+    Socket(PortLink),
     Channel(PortChannelEnd),
 }
 
@@ -783,7 +784,7 @@ impl TransferredTransport {
         });
         let wake = read_hook.make_wake();
         let connection = match self {
-            Self::Socket(handle) => Connection::socket(handle, wake),
+            Self::Socket(link) => Connection::socket(link, wake),
             Self::Channel(end) => {
                 end.set_wake(Some(wake));
                 Connection::Channel(end)
@@ -851,16 +852,17 @@ impl ReadHook {
 }
 
 enum Connection {
-    Socket(Transport),
+    /// With the number of the link that it is an end of.
+    Socket(Transport, u64),
     Channel(PortChannelEnd),
     Released,
 }
 
 impl Connection {
-    fn socket(handle: TransportHandle, wake: Wake) -> Self {
-        let socket = Transport::from_handle(handle.0).expect("a transport can take over its handle");
+    fn socket(link: PortLink, wake: Wake) -> Self {
+        let socket = Transport::from_handle(link.handle.0).expect("a transport can take over its handle");
         socket.set_arrival_listener(Box::new(move |_, _| wake()));
-        Self::Socket(socket)
+        Self::Socket(socket, link.id)
     }
 }
 
@@ -936,7 +938,7 @@ impl MessagePortTransport {
 
     fn leads_to_other_process(&self) -> bool {
         match &*self.connection.borrow() {
-            Connection::Socket(socket) => !self.is_closed.get() && socket.is_open(),
+            Connection::Socket(socket, _) => !self.is_closed.get() && socket.is_open(),
             Connection::Channel(end) => end.look(|_, peer| matches!(peer, PeerLooksLike::InOtherProcess)),
             Connection::Released => false,
         }
@@ -947,10 +949,13 @@ impl MessagePortTransport {
             return None;
         }
         let mut connection = self.connection.borrow_mut();
-        if let Connection::Socket(socket) = &*connection {
+        if let Connection::Socket(socket, id) = &*connection {
             // NB: Keep the stopped transport to drain messages it already received.
             let handle = socket.release_for_transfer().expect("a transport is released once");
-            return Some(TransferredTransport::Socket(TransportHandle(handle)));
+            return Some(TransferredTransport::Socket(PortLink {
+                handle: TransportHandle(handle),
+                id: *id,
+            }));
         }
         let Connection::Channel(end) = core::mem::replace(&mut *connection, Connection::Released) else {
             unreachable!("a transport is released once");
@@ -959,9 +964,9 @@ impl MessagePortTransport {
         Some(TransferredTransport::Channel(end))
     }
 
-    fn change_over_to_socket(&self, handle: TransportHandle, messages: VecDeque<PortMessage>) {
+    fn change_over_to_socket(&self, link: PortLink, messages: VecDeque<PortMessage>) {
         let wake = self.read_hook.make_wake();
-        *self.connection.borrow_mut() = Connection::socket(handle, wake.clone());
+        *self.connection.borrow_mut() = Connection::socket(link, wake.clone());
         if !messages.is_empty() {
             self.channel_leftovers.borrow_mut().extend(messages);
             wake();
@@ -973,7 +978,7 @@ impl MessagePortTransport {
             return false;
         }
         match &*self.connection.borrow() {
-            Connection::Socket(socket) => socket.is_open(),
+            Connection::Socket(socket, _) => socket.is_open(),
             Connection::Channel(end) => end.is_open(),
             Connection::Released => false,
         }
@@ -981,13 +986,13 @@ impl MessagePortTransport {
 
     fn close(&self) {
         self.is_closed.set(true);
-        if let Connection::Socket(socket) = &*self.connection.borrow() {
+        if let Connection::Socket(socket, _) = &*self.connection.borrow() {
             socket.close();
         }
     }
 
     fn close_after_sending_all_pending_messages(&self) {
-        if let Connection::Socket(socket) = &*self.connection.borrow() {
+        if let Connection::Socket(socket, _) = &*self.connection.borrow() {
             socket.close_after_sending_all_pending_messages();
         }
     }
@@ -1005,10 +1010,10 @@ impl MessagePortTransport {
             Connection::Channel(end) => Some(end.read()),
             _ => None,
         };
-        if let Some((messages, PeerState::Transport(handle))) = change_over {
-            self.change_over_to_socket(handle, messages);
+        if let Some((messages, PeerState::Transport(link))) = change_over {
+            self.change_over_to_socket(link, messages);
         }
-        let Connection::Socket(socket) = &*self.connection.borrow() else {
+        let Connection::Socket(socket, _) = &*self.connection.borrow() else {
             return false;
         };
         let mut encoder = Encoder::new();
@@ -1032,7 +1037,7 @@ impl MessagePortTransport {
         }
         let channel_read = match &*self.connection.borrow() {
             Connection::Channel(end) => Some(end.read()),
-            Connection::Socket(_) | Connection::Released => None,
+            Connection::Socket(..) | Connection::Released => None,
         };
         if let Some((messages, state)) = channel_read {
             for message in messages {
@@ -1041,10 +1046,10 @@ impl MessagePortTransport {
             match state {
                 PeerState::Connected => return false,
                 PeerState::Gone => return true,
-                PeerState::Transport(handle) => self.change_over_to_socket(handle, VecDeque::new()),
+                PeerState::Transport(link) => self.change_over_to_socket(link, VecDeque::new()),
             }
         }
-        let Connection::Socket(socket) = &*self.connection.borrow() else {
+        let Connection::Socket(socket, _) = &*self.connection.borrow() else {
             return false;
         };
         let (messages, peer_eof) = socket.take_incoming();
@@ -1106,7 +1111,95 @@ pub(crate) struct SavedMessagePort {
     port_message_queue: Vec<SavedMessage>,
 }
 
+/// What waits for a port whose agent stands still, and its way to the port at the other end. Any thread or process can have
+/// it meanwhile.
+pub(crate) struct HandedOverPort {
+    /// Each message as it goes over a transport.
+    pub(crate) messages: Vec<(Vec<u8>, Vec<Attachment>)>,
+    /// None if the other end is gone.
+    pub(crate) transport: Option<PortLink>,
+}
+
+impl HandedOverPort {
+    pub(crate) fn into_end(self) -> Result<PortChannelEnd, DecodeError> {
+        let (messages, transport) = self.into_messages_and_transport()?;
+        Ok(PortChannelEnd::from_elsewhere(messages, transport))
+    }
+
+    pub(crate) fn into_messages_and_transport(self) -> Result<(Vec<PortMessage>, Option<PortLink>), DecodeError> {
+        let messages = self.messages.into_iter();
+        let messages = messages.map(|(bytes, attachments)| PortMessage::decode(&mut Decoder::new(&bytes, attachments)));
+        Ok((messages.collect::<Result<_, _>>()?, self.transport))
+    }
+}
+
 impl MessagePort {
+    /// Hands over all messages that wait for the port, besides those that were written to a file, which stay with it.
+    pub(crate) fn hand_over(this: Ref<Self>, vm: &Vm, count_of_written_messages: usize) -> HandedOverPort {
+        let released = this
+            .transport
+            .borrow()
+            .as_ref()
+            .and_then(MessagePortTransport::release_for_transfer);
+        // NB: Whoever gets the transport finds out by itself that the other end is gone.
+        let should_shutdown_on_enable = this.should_shutdown_on_enable.get();
+        let received = this.drain_transport(vm);
+        this.should_shutdown_on_enable.set(should_shutdown_on_enable);
+        for record in received.values().iter() {
+            Self::add_message_task(this, vm, *record);
+        }
+        *this.transport.borrow_mut() = None;
+        let transport = match released {
+            None => None,
+            Some(TransferredTransport::Socket(link)) => Some(link),
+            Some(TransferredTransport::Channel(end)) => {
+                let (waiting_in_channel, transport) = end.leave_process();
+                // NB: Some of these can be in the file.
+                for message in waiting_in_channel {
+                    Self::add_message_task(this, vm, TransferRecord::from_port_message(vm, message));
+                }
+                transport
+            }
+        };
+        let waiting = MarkedVec::new(vm);
+        for record in this
+            .port_message_queue
+            .borrow_mut(vm)
+            .drain(count_of_written_messages..)
+        {
+            waiting.push(record);
+        }
+        let waiting = waiting.values();
+        let messages = waiting.iter().map(|record| {
+            let message = TransferRecord::into_port_message(*record, vm);
+            let mut encoder = Encoder::new();
+            message
+                .encode_into(&mut encoder)
+                .expect("a message that arrived can be sent on");
+            encoder.finish()
+        });
+        HandedOverPort {
+            messages: messages.collect(),
+            transport,
+        }
+    }
+
+    /// Takes back what hand_over() gave away, with what came since.
+    pub(crate) fn take_back(this: Ref<Self>, vm: &Vm, port: HandedOverPort) -> Result<(), DecodeError> {
+        let transport = TransferredTransport::Channel(port.into_end()?).create_transport(vm, this);
+        *this.transport.borrow_mut() = Some(transport);
+        Self::update_keep_alive(this);
+        Ok(())
+    }
+
+    /// The port of this agent that is the one at the address.
+    pub(crate) fn at_address(address: usize) -> Option<Ref<Self>> {
+        MESSAGE_PORTS.with_borrow(|message_ports| {
+            let mut ports = message_ports.ports.iter().filter_map(GcWeak::get);
+            ports.find(|port| core::ptr::from_ref::<Self>(port).addr() == address)
+        })
+    }
+
     fn saved_message_event_target(&self, writer: &mut Writer<'_>) -> SavedMessageEventTarget {
         let target = self.message_event_target.borrow();
         if core::ptr::eq(target.cell(), self.event_target.cell()) {
@@ -1117,51 +1210,46 @@ impl MessagePort {
         {
             return SavedMessageEventTarget::GlobalObject;
         }
-        if !crate::snapshot::workers::is_event_target_of_worker(writer.vm(), target.cell()) {
+        if !workers::is_event_target_of_worker(writer.vm(), target.cell()) {
             writer.refuse("MessagePort: one whose messages are heard by something else");
         }
         SavedMessageEventTarget::Worker
     }
 
-    /// The channel to the port at the other end, if that one is there and of another agent of the page, and the messages
-    /// that wait in it.
-    fn saved_channel(&self, writer: &mut Writer<'_>) -> (Option<u64>, Vec<Option<Vec<u8>>>) {
+    /// The channel to the port at the other end, if that one is of another agent. Adds the messages that wait in it to those
+    /// that the file gets. If the other end is nowhere in the file, hand_over() gives what is not in there.
+    fn saved_channel(&self, writer: &mut Writer<'_>, messages: &mut Vec<Option<Vec<u8>>>) -> Option<u64> {
         let transport = self.transport.borrow();
-        let Some(transport) = &*transport else {
-            return (None, Vec::new());
-        };
+        let transport = transport.as_ref()?;
         if transport.is_closed.get() {
-            return (None, Vec::new());
+            return None;
         }
+        let address = core::ptr::from_ref(self).addr();
+        let mut number_of_outside_port = |messages: &mut Vec<_>, why| {
+            // NB: A message can have something that no file has, such as another port.
+            messages.clear();
+            let number = workers::number_of_outside_port(address);
+            if number.is_none() {
+                writer.refuse(why);
+            }
+            number
+        };
         let connection = transport.connection.borrow();
         let Connection::Channel(end) = &*connection else {
-            writer.refuse("MessagePort: its other end is in another process");
-            return (None, Vec::new());
+            return number_of_outside_port(messages, "MessagePort: its other end is in another process");
         };
-        if !transport.channel_leftovers.borrow().is_empty() {
-            writer.refuse("MessagePort: a message on its way from another process");
-        }
-        end.look(|messages, peer| {
-            let messages = messages
-                .iter()
-                .map(|message| message.only_bytes().map(<[u8]>::to_vec))
-                .collect();
-            match peer {
-                PeerLooksLike::Connected => {
-                    let has_number = crate::snapshot::workers::number_of_channel(end);
-                    if has_number.is_none() {
-                        writer.refuse("MessagePort: its other end is not in the page");
-                    }
-                    (has_number, messages)
-                }
-                PeerLooksLike::Gone => {
-                    writer.refuse("MessagePort: that its other end went away is still to be delivered");
-                    (None, messages)
-                }
-                PeerLooksLike::InOtherProcess => {
-                    writer.refuse("MessagePort: its other end is in another process");
-                    (None, messages)
-                }
+        end.look(|waiting, peer| match peer {
+            PeerLooksLike::Connected => {
+                let waiting = waiting.iter();
+                messages.extend(waiting.map(|message| message.only_bytes().map(<[u8]>::to_vec)));
+                workers::number_of_channel(end, address, messages.len())
+            }
+            PeerLooksLike::Gone => number_of_outside_port(
+                messages,
+                "MessagePort: that its other end went away is still to be delivered",
+            ),
+            PeerLooksLike::InOtherProcess => {
+                number_of_outside_port(messages, "MessagePort: its other end is in another process")
             }
         })
     }
@@ -1199,8 +1287,7 @@ impl SavedInterface for MessagePort {
         if enabled.get() && !messages.is_empty() {
             writer.refuse("a task that is still to run");
         }
-        let (channel, waiting) = self.saved_channel(writer);
-        messages.extend(waiting);
+        let channel = self.saved_channel(writer, &mut messages);
         SavedMessagePort {
             event_target: event_target.clone(),
             message_event_target: self.saved_message_event_target(writer),
@@ -1240,10 +1327,9 @@ impl SavedInterface for MessagePort {
         this.enabled.set(saved.enabled);
         this.detached.set(saved.detached);
         if let Some(number) = saved.channel {
-            let end = crate::snapshot::workers::take_end_of_channel(number)
-                .ok_or_else(|| Refusal::damaged("a channel has more than two ends"))?;
+            let end = workers::take_end_of_channel(number)?;
             // NB: The port reads them from there once it has its transport and the page is loaded.
-            end.set_queue(messages);
+            end.add_first(messages);
             *this.transport.borrow_mut() = Some(MessagePortTransport::without_port(end));
         } else {
             if saved.enabled && !messages.is_empty() {

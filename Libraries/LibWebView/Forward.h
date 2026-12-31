@@ -68,6 +68,7 @@ class HistoryStore;
 class HSTSStore;
 class ImageDecoderControlClient;
 class ImageDecoderManager;
+class IndexedDBClientOwner;
 class IndexedDBStore;
 class NavigationLoader;
 class NavigationParamsCreation;

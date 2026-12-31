@@ -1351,6 +1351,8 @@ void ViewImplementation::defer_first_load(URL::URL const& url, String const& tit
 
 void ViewImplementation::load_if_deferred()
 {
+    if (m_is_being_left_to_next_run)
+        return;
     if (m_deferred_first_load.has_value()) {
         load_for_extension(*m_deferred_first_load);
         return;
@@ -6088,6 +6090,7 @@ void ViewImplementation::discard_document()
 {
     auto& tab = traversable();
     auto& old_page = page();
+    m_page_keeper->page_goes_away();
     // Remove the children while the document hosting their containers can still be found.
     tab.remove_child_navigables_of(tab, tab.active_document());
     tab.set_page_standing_in_for_lost_document({}, old_page);
@@ -6142,6 +6145,12 @@ void ViewImplementation::discard_saved_page(DiscardBlockers blockers_to_ignore)
     m_documents_to_discard = traversable().active_document_ids();
     // NB: The page can have changed its history when it heard that it is to be saved.
     run_after_queued_history_steps_of_discard([this, blockers_to_ignore] {
+        // NB: The page still stands there, and only has to go on if its file is no longer right.
+        if (!m_page_keeper->has_page_to_return_to()) {
+            end_discard_request();
+            TabDiscarder::did_hide_a_tab();
+            return;
+        }
         discard_page_unless_changed(blockers_to_ignore);
     });
 }
@@ -6177,6 +6186,24 @@ void ViewImplementation::close_page_to_discard()
 void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
 {
     end_discard_request();
+    if (is_discarded() && !m_page_keeper->returning_page()) {
+        if (!is_loading() || !m_page_keeper->has_page_to_return_to()) {
+            m_is_being_left_to_next_run = true;
+            return on_done();
+        }
+        // NB: The tab is about to take the page out of its file, or waits for another page that somebody sent it to.
+        return traversable().append_history_queue_steps([weak_this = make_weak_ptr(), on_done = move(on_done)](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
+            Core::deferred_invoke([weak_this = move(weak_this), on_done = move(on_done)] mutable {
+                if (!weak_this)
+                    return;
+                if (!weak_this->is_discarded() || weak_this->m_page_keeper->returning_page())
+                    return weak_this->leave_page_to_next_run(move(on_done));
+                weak_this->m_is_being_left_to_next_run = true;
+                on_done();
+            });
+            promise->resolve({});
+        });
+    }
     if (m_page_keeper->take_back_returning_page() || !m_page_keeper->later_run_may_have_page())
         return on_done();
     m_is_being_left_to_next_run = true;

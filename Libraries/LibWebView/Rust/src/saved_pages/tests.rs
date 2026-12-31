@@ -105,6 +105,10 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
             storage_key: text("https://example.com"),
             name: Utf16String::from_utf16(&[0x20AC, 0xDC00]),
         }],
+        open_broadcast_channels_of_workers: vec![OfSite {
+            storage_key: text("https://example.com"),
+            name: text("a channel"),
+        }],
         open_databases: vec![OfSite {
             storage_key: text("https://frame.example"),
             name: text(""),

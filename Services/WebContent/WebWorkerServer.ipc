@@ -3,6 +3,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
+#include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/WebLocks/Messages.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
@@ -45,6 +46,8 @@ endpoint WebWorkerServer {
                           Web::HTML::SerializedEnvironmentSettingsObject outside_settings) =|
 
     add_owner_of_saved_shared_worker(Web::HTML::SerializedEnvironmentSettingsObject outside_settings) =|
+
+    save_shared_worker(IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build) =|
 
     close_worker() =|
 

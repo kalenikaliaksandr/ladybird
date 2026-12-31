@@ -66,14 +66,35 @@ bool SavedPage::hears_of(EventsWhileAway::Event const& event) const
         },
         [&](EventsWhileAway::CookiesChanged const&) { return observes_cookies; },
         [&](EventsWhileAway::BroadcastMessagePosted const& message) {
-            return open_broadcast_channels.contains_slow(OfSite { message.storage_key.to_string(), Utf16String::from_utf16(message.channel_name.view()) });
+            return contains_thing_of_site(open_broadcast_channels, message.storage_key.to_string(), Utf16String::from_utf16(message.channel_name.view()));
         },
         [&](EventsWhileAway::ServiceWorkerMessagePosted const& message) { return message.client_id == environment_id; });
 }
 
+bool SavedPage::has_worker_that_hears_of(EventsWhileAway::Event const& event) const
+{
+    auto const* message = event.get_pointer<EventsWhileAway::BroadcastMessagePosted>();
+    return message && contains_thing_of_site(open_broadcast_channels_of_workers, message->storage_key.to_string(), Utf16String::from_utf16(message->channel_name.view()));
+}
+
 bool SavedPage::has_open(String const& storage_key, Optional<Utf16String> const& database) const
 {
-    return any_of(open_databases, [&](auto const& open) { return open.storage_key == storage_key && (!database.has_value() || open.name == *database); });
+    return contains_thing_of_site(open_databases, storage_key, database);
+}
+
+bool contains_thing_of_site(ReadonlySpan<SavedPage::OfSite> things, String const& storage_key, Optional<Utf16String> const& name)
+{
+    return any_of(things, [&](auto const& thing) { return thing.storage_key == storage_key && (!name.has_value() || thing.name == *name); });
+}
+
+ErrorOr<Vector<SavedPage::OfSite>> open_databases_of(IndexedDBClientOwner const& owner)
+{
+    Vector<SavedPage::OfSite> databases;
+    for (auto const& client : TRY(IndexedDBRegistry::the().clients_of(owner))) {
+        for (auto const& connection : client.connections)
+            databases.append({ client.storage_key, Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(connection.name.data()), connection.name.size() }) });
+    }
+    return databases;
 }
 
 void append_storage_key_shared_with_others(Vector<String>& storage_keys, CanonicalEnvironmentSettingsObject const& environment)
@@ -272,6 +293,7 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
                 page->usable_blob_urls.append(Utf16String::from_utf8(string_view(url)));
             page->observes_cookies = record->observes_cookies;
             page->open_broadcast_channels = things_of_sites({ record->open_broadcast_channels, record->open_broadcast_channel_count });
+            page->open_broadcast_channels_of_workers = things_of_sites({ record->open_broadcast_channels_of_workers, record->open_broadcast_channel_of_workers_count });
             page->open_databases = things_of_sites({ record->open_databases, record->open_database_count });
             for (auto const& lent : ReadonlySpan<FFI::FfiMissedEvent> { record->missed_events, record->missed_event_count }) {
                 auto event = missed_event(lent);
@@ -313,23 +335,46 @@ SavedPageStore::~SavedPageStore()
         warnln("Unable to remove the saved pages in {}: {}", m_directory, result.error());
 }
 
-ByteString SavedPageStore::path_of(SavedPage const& page) const
+ByteString SavedPageStore::path_of(ByteString const& name) const
 {
-    return LexicalPath::join(m_directory, ByteString::formatted("{}.page", page.name)).string();
+    return LexicalPath::join(m_directory, ByteString::formatted("{}.page", name)).string();
+}
+
+ErrorOr<SavedPageStore::NewFile> SavedPageStore::create_file()
+{
+    SavedFile saved {
+        .name = encode_hex(get_random<Array<u8, 16>>().span()),
+        .key = get_random<Web::SavedPageKey>(),
+    };
+    auto file = TRY(Core::File::open(path_of(saved.name), Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew, 0600));
+    return NewFile { move(saved), move(file) };
+}
+
+ErrorOr<IPC::File> SavedPageStore::open_file(ByteString const& name) const
+{
+    return IPC::File::adopt_file(TRY(Core::File::open(path_of(name), Core::File::OpenMode::Read)));
+}
+
+void SavedPageStore::remove_file(ByteString const& name)
+{
+    if (m_store)
+        return FFI::saved_pages_remove(m_store, ffi_bytes(name));
+    if (auto result = FileSystem::remove(path_of(name), FileSystem::RecursionMode::Disallowed); result.is_error() && result.error().code() != ENOENT)
+        warnln("Unable to remove a saved page: {}", result.error());
 }
 
 ErrorOr<SavedPageStore::NewPage> SavedPageStore::create_page()
 {
+    auto new_file = TRY(create_file());
     auto page = adopt_ref(*new SavedPage);
-    page->name = encode_hex(get_random<Array<u8, 16>>().span());
-    page->key = get_random<Web::SavedPageKey>();
-    auto file = TRY(Core::File::open(path_of(*page), Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew, 0600));
-    return NewPage { move(page), move(file) };
+    page->name = move(new_file.saved.name);
+    page->key = new_file.saved.key;
+    return NewPage { move(page), move(new_file.file) };
 }
 
 ErrorOr<IPC::File> SavedPageStore::open_page(SavedPage const& page) const
 {
-    return IPC::File::adopt_file(TRY(Core::File::open(path_of(page), Core::File::OpenMode::Read)));
+    return open_file(page.name);
 }
 
 void SavedPageStore::remove_page(SavedPage& page)
@@ -340,10 +385,7 @@ void SavedPageStore::remove_page(SavedPage& page)
     }
     if (m_is_left_to_the_next_run && page.has_record)
         return;
-    if (m_store)
-        return FFI::saved_pages_remove(m_store, ffi_bytes(page.name));
-    if (auto result = FileSystem::remove(path_of(page), FileSystem::RecursionMode::Disallowed); result.is_error() && result.error().code() != ENOENT)
-        warnln("Unable to remove a saved page: {}", result.error());
+    remove_file(page.name);
 }
 
 Optional<SavedPageStore::Limits> SavedPageStore::limits() const
@@ -409,6 +451,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     for (auto const& url : blob_urls)
         lent_blob_urls.append(ffi_bytes(url));
     auto channels = lend_things_of_sites(page->open_broadcast_channels);
+    auto channels_of_workers = lend_things_of_sites(page->open_broadcast_channels_of_workers);
     auto databases = lend_things_of_sites(page->open_databases);
     auto url = page->url.serialize();
     auto creation_url = page->creation_url.serialize();
@@ -445,6 +488,8 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .observes_cookies = page->observes_cookies,
         .open_broadcast_channels = channels.data(),
         .open_broadcast_channel_count = channels.size(),
+        .open_broadcast_channels_of_workers = channels_of_workers.data(),
+        .open_broadcast_channel_of_workers_count = channels_of_workers.size(),
         .open_databases = databases.data(),
         .open_database_count = databases.size(),
         .missed_events = missed_events.value().data(),
@@ -552,6 +597,12 @@ void SavedPageStore::remove_pages_with_session_cookies()
 void SavedPageStore::note_event_for_pages_of_earlier_runs(EventsWhileAway::Event const& event)
 {
     m_pages_of_earlier_runs.remove_all_matching([&](auto, auto& page) {
+        if (page->has_worker_that_hears_of(event)) {
+            dbgln("A saved page of an earlier run is gone: a worker of it would have heard of something");
+            outdate_record(page);
+            remove_page(page);
+            return true;
+        }
         return page->hears_of(event) && !add_missed_event(page, event);
     });
 }

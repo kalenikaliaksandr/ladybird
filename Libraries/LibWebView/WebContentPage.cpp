@@ -5289,11 +5289,11 @@ Messages::WebContentClient::StartWorkerAgentResponse WebContentPage::start_worke
     // A page hosting an isolated iframe's document belongs to its tab's view as much as the view's own page does.
     auto outside_settings = hosted_environment(request.outside_settings.id);
     if (!outside_settings.has_value())
-        return { 0, {}, false };
+        return { 0, {}, false, {} };
     if (auto navigable = navigable_of_hosted_environment(request.outside_settings.id); FrameReport::is_on() && navigable.has_value())
         FrameReport::note_port(navigable->active_document(), "shared worker"sv);
     auto started_agent = WorkerAgentManager::the().start_worker_agent(client(), m_id, *outside_settings, move(request));
-    return { started_agent.agent_id, move(started_agent.worker_end), started_agent.is_hosted_in_owner_process };
+    return { started_agent.agent_id, move(started_agent.worker_end), started_agent.is_hosted_in_owner_process, move(started_agent.saved_worker) };
 }
 
 void WebContentPage::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
@@ -5452,11 +5452,7 @@ void WebContentPage::did_request_cache_storage_operation(Web::HTML::EnvironmentI
         .connection = ServiceWorkerClientConnection { client() },
         .settings = *settings,
     };
-    auto may_write = request.operation.visit(
-        [](Web::ServiceWorker::CacheStorageNameRequest const& name_request) { return first_is_one_of(name_request.operation, Web::ServiceWorker::CacheStorageNameOperation::Open, Web::ServiceWorker::CacheStorageNameOperation::Delete); },
-        [](Web::ServiceWorker::CacheBatchRequest const&) { return true; },
-        [](auto const&) { return false; });
-    if (auto* view = view_if_exists(); view && may_write)
+    if (auto* view = view_if_exists(); view && PageKeeper::writes_to_caches(request))
         view->page_keeper().page_went_on("it wrote to its caches"sv);
     client().session().service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
@@ -5728,9 +5724,7 @@ Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentPage
     auto* store = client().session().file_system_store.ptr();
     if (!canonical_key.has_value() || !store)
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
-    auto only_reads = first_is_one_of(request.operation, Web::FileSystem::Operation::NextChild, Web::FileSystem::Operation::OpenForReading, Web::FileSystem::Operation::ReleaseEnvironment)
-        || (request.operation == Web::FileSystem::Operation::GetChild && !request.flag);
-    if (auto* view = view_if_exists(); view && !only_reads)
+    if (auto* view = view_if_exists(); view && PageKeeper::writes_to_private_files(request))
         view->page_keeper().page_went_on("it wrote to its private files"sv);
     return store->handle_request(*canonical_key, bit_cast<FlatPtr>(&client()), environment_id, request);
 }

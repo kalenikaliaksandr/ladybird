@@ -95,6 +95,8 @@ public:
     virtual bool wait_for_display_tick() override;
     void did_set_execution_ready_flag(Optional<URL::URL> creation_url);
     void did_finish_loading_worker_script();
+    // The ports of the worker, or nothing if it is not to go on.
+    Optional<Vector<Web::OutsidePort>> did_load_saved_shared_worker();
     void did_fail_loading_worker_script();
     void did_change_service_worker_pending_events(bool has_pending_events);
 

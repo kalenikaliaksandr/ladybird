@@ -55,6 +55,7 @@ public:
     // are gone.
     void shut_down_agent();
 
+    virtual void save_shared_worker(IPC::File, Web::SavedPageKey, Web::SavedPageBuild) override;
     virtual void close_worker() override;
 
     void request_file(Web::FileRequest);
