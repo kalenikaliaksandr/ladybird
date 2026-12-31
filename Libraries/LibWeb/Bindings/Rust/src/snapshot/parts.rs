@@ -947,16 +947,12 @@ impl FocusState {
     }
 }
 
-fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
-    let of_window = document_for(writer, realm_of_document(document));
-    of_window.is_some_and(|of_window| core::ptr::eq(of_window.cell(), document.cell()))
+fn is_same_document(node: NodeRef, document: Option<&CppDocument>) -> bool {
+    document.is_some_and(|document| core::ptr::eq(node.cell(), document.cell()))
 }
 
-fn is_document_of_page(writer: &mut Writer<'_>, node: NodeRef) -> bool {
-    page_writer(writer).windows[0]
-        .document
-        .as_ref()
-        .is_some_and(|document| core::ptr::eq(node.cell(), document.cell()))
+fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
+    is_same_document(document, document_for(writer, realm_of_document(document)).as_ref())
 }
 
 fn has_name_and_opaque_origin(document: &CppDocument) -> bool {
@@ -987,13 +983,6 @@ fn load_moments(info: &mut DocumentLoadTimingInfo) -> [&mut f64; 7] {
     ]
 }
 
-fn is_document_that_the_browser_navigated_to(loader: &mut Loader<'_>, node: NodeRef) -> bool {
-    page_loader(loader).windows[0]
-        .document
-        .as_ref()
-        .is_some_and(|document| core::ptr::eq(node.cell(), document.cell()))
-}
-
 /// The origin, the storage and the history of the page are those of the URL that the browser navigated to.
 fn refuse_page_of_another_url(saved: &Url, navigated_to: &Url) -> Result<(), Refusal> {
     if saved.serialize(ExcludeFragment::No) == navigated_to.serialize(ExcludeFragment::No) {
@@ -1018,7 +1007,7 @@ impl NodePart for DocumentState {
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
         // NB: Where the browser loads the page again, it has a new opaque origin, for which its window loses the name.
-        let is_of_page = is_document_of_page(writer, node);
+        let is_of_page = is_same_document(node, page_writer(writer).windows[0].document.as_ref());
         if is_of_page && has_name_and_opaque_origin(&as_document(node)) {
             writer.refuse("a window with a name, whose origin is opaque");
         }
@@ -1086,7 +1075,8 @@ impl NodePart for DocumentState {
         }
         dom_bindings::set_document_referrer(cx, node.cell(), self.referrer);
         let url = self.url.0;
-        if is_document_that_the_browser_navigated_to(loader, node) {
+        let is_what_the_browser_navigated_to = is_same_document(node, page_loader(loader).windows[0].document.as_ref());
+        if is_what_the_browser_navigated_to {
             refuse_page_of_another_url(&url, &dom_bindings::document_url(cx, node.cell()))?;
         } else {
             // NB: An about: URL says nothing of the origin.
