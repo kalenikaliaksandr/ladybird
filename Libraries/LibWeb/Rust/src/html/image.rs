@@ -1972,21 +1972,22 @@ pub fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) 
     }
 }
 
+// https://w3c.github.io/webappsec-referrer-policy/#referrer-policies
+pub(crate) const REFERRER_POLICIES: [&str; 8] = [
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "same-origin",
+    "origin",
+    "strict-origin",
+    "origin-when-cross-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+];
+
 /// The state of the referrerpolicy attribute whose value is `value`, or none for an absent attribute, as the index of
 /// its keyword, where the empty string and invalid values are the empty string state.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
 pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
-    // https://w3c.github.io/webappsec-referrer-policy/#referrer-policies
-    const REFERRER_POLICIES: [&str; 8] = [
-        "no-referrer",
-        "no-referrer-when-downgrade",
-        "same-origin",
-        "origin",
-        "strict-origin",
-        "origin-when-cross-origin",
-        "strict-origin-when-cross-origin",
-        "unsafe-url",
-    ];
     value
         .and_then(|value| {
             REFERRER_POLICIES

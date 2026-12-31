@@ -16,7 +16,9 @@ use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::element::CustomElementState;
 use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
 use libweb_rust::dom::node_ref::NodeRef;
-use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedEventTarget, SavedScript, SavedTextControl};
+use libweb_rust::dom::page_snapshot::{
+    self as dom_snapshot, LazyLoadResumptionSteps, SavedEventTarget, SavedScript, SavedTextControl,
+};
 
 use super::fields::SavedNodeRef;
 use super::fields::SavedUrl;
@@ -85,6 +87,7 @@ pub(super) const PARTS: &[Part] = &[
     part::<EventTargetState>(),
     part::<FileOfUseElement>(),
     part::<KeptWrapper>(),
+    part::<LazyFrame>(),
     part::<OptionState>(),
     part::<OtherDocumentState>(),
     part::<RegisteredObservers>(),
@@ -447,6 +450,68 @@ impl NodePart for TextControlState {
         // NB: The shadow tree of the control is made from its value as it is inserted, which can move the selection.
         self.clone().put_into(loader, node)?;
         after_insertion(loader, Stage::Elements, move |loader| self.put_into(loader, node));
+        Ok(())
+    }
+}
+
+/// What an iframe element that was not seen yet does once it is.
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
+#[derive(Snapshot)]
+enum LazyFrame {
+    #[snapshot("navigate to the srcdoc resource")]
+    Srcdoc,
+    #[snapshot("navigate")]
+    Url {
+        url: SavedUrl,
+        #[snapshot("referrerPolicy")]
+        referrer_policy: u8,
+        #[snapshot("initialInsertion")]
+        is_initial_insertion: bool,
+    },
+}
+
+impl NodePart for LazyFrame {
+    const NAME: &'static str = "lazy load resumption steps";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        match dom_snapshot::lazy_load_resumption_steps(on_main_thread(writer.vm()), node.cell())? {
+            LazyLoadResumptionSteps::NavigateToTheSrcdocResource => Some(Self::Srcdoc),
+            LazyLoadResumptionSteps::Navigate {
+                url,
+                referrer_policy,
+                is_initial_insertion,
+            } => {
+                // NB: The URL has the object that it stood for when it was parsed, even if it is revoked since.
+                if url.scheme() == "blob" {
+                    writer.refuse("a frame that waits to load an object URL lazily");
+                }
+                Some(Self::Url {
+                    url: SavedUrl(url),
+                    referrer_policy: referrer_policy as u8,
+                    is_initial_insertion,
+                })
+            }
+        }
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Elements, move |loader| {
+            let steps = match self {
+                Self::Srcdoc => LazyLoadResumptionSteps::NavigateToTheSrcdocResource,
+                Self::Url {
+                    url,
+                    referrer_policy,
+                    is_initial_insertion,
+                } => LazyLoadResumptionSteps::Navigate {
+                    url: url.0,
+                    referrer_policy: referrer_policy.into(),
+                    is_initial_insertion,
+                },
+            };
+            dom_snapshot::restore_lazy_load_resumption_steps(on_main_thread(loader.vm()), node.cell(), steps)
+                .then_some(())
+                .ok_or_else(|| Refusal::damaged("something that is no frame loads lazily"))
+        });
         Ok(())
     }
 }

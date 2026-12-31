@@ -53,9 +53,56 @@ unsafe extern "C" {
     fn web_html_iframe_element_mark_resource_timing(iframe: RawNodeRef, start_time: f64, url: *const c_void);
 }
 
-/// NB: An IFrameCore traces nothing, so these must not capture a cell. They take the iframe element instead.
+/// The rest of "process the iframe attributes".
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
-type LazyLoadResumptionSteps = Box<dyn FnOnce(&mut MainThread<'_>, NodeRef)>;
+#[derive(Clone)]
+pub enum LazyLoadResumptionSteps {
+    NavigateToTheSrcdocResource,
+    Navigate {
+        url: Url,
+        /// As its index in the list of referrer_policy_attribute_state().
+        referrer_policy: usize,
+        is_initial_insertion: bool,
+    },
+}
+
+impl LazyLoadResumptionSteps {
+    /// Can run script.
+    fn run(self, main_thread: &mut MainThread<'_>, iframe: NodeRef) {
+        match self {
+            Self::NavigateToTheSrcdocResource => {
+                // 3. Navigate to the srcdoc resource: Navigate an iframe or frame given element, about:srcdoc, the
+                //    empty string, and the value of element's srcdoc attribute.
+                let srcdoc = attribute_in_no_namespace(as_element(main_thread, iframe), ak::fly_string_raw!("srcdoc"))
+                    .map(|srcdoc| srcdoc.to_utf16_string());
+                navigate_an_iframe_or_frame(
+                    main_thread,
+                    iframe,
+                    &basic_parse("about:srcdoc", BasicParseOptions::new()).expect("about:srcdoc is a valid URL"),
+                    referrer_policy_attribute_state(None),
+                    srcdoc.as_ref(),
+                    InitialInsertion::No,
+                );
+
+                // FIXME: The resulting Document must be considered an iframe srcdoc document.
+            }
+            Self::Navigate {
+                url,
+                referrer_policy,
+                is_initial_insertion,
+            } => {
+                // 7. Navigate: Navigate an iframe or frame given element, url, referrerPolicy, null, and
+                //    initialInsertion.
+                let initial_insertion = if is_initial_insertion {
+                    InitialInsertion::Yes
+                } else {
+                    InitialInsertion::No
+                };
+                navigate_an_iframe_or_frame(main_thread, iframe, &url, referrer_policy, None, initial_insertion);
+            }
+        }
+    }
+}
 
 /// The state of an iframe element.
 #[derive(Default)]
@@ -281,22 +328,7 @@ fn process_the_iframe_attributes(
 
     // 1. If element's srcdoc attribute is specified:
     if attribute_in_no_namespace(as_element(main_thread, iframe), ak::fly_string_raw!("srcdoc")).is_some() {
-        let navigate_to_the_srcdoc_resource = |main_thread: &mut MainThread<'_>, iframe: NodeRef| {
-            // 3. Navigate to the srcdoc resource: Navigate an iframe or frame given element, about:srcdoc, the empty
-            //    string, and the value of element's srcdoc attribute.
-            let srcdoc = attribute_in_no_namespace(as_element(main_thread, iframe), ak::fly_string_raw!("srcdoc"))
-                .map(|srcdoc| srcdoc.to_utf16_string());
-            navigate_an_iframe_or_frame(
-                main_thread,
-                iframe,
-                &basic_parse("about:srcdoc", BasicParseOptions::new()).expect("about:srcdoc is a valid URL"),
-                referrer_policy_attribute_state(None),
-                srcdoc.as_ref(),
-                InitialInsertion::No,
-            );
-
-            // FIXME: The resulting Document must be considered an iframe srcdoc document.
-        };
+        let navigate_to_the_srcdoc_resource = LazyLoadResumptionSteps::NavigateToTheSrcdocResource;
 
         // 1. Set element's current navigation was lazy loaded boolean to false.
         set_current_navigation_was_lazy_loaded(main_thread, iframe, false);
@@ -305,7 +337,7 @@ fn process_the_iframe_attributes(
         if will_lazy_load_element(main_thread, iframe) {
             // 1. Set element's lazy load resumption steps to the rest of this algorithm starting with the step labeled
             //    navigate to the srcdoc resource.
-            set_lazy_load_resumption_steps(iframe, Box::new(navigate_to_the_srcdoc_resource));
+            set_lazy_load_resumption_steps(iframe, navigate_to_the_srcdoc_resource);
 
             // 2. Set element's current navigation was lazy loaded boolean to true.
             set_current_navigation_was_lazy_loaded(main_thread, iframe, true);
@@ -317,7 +349,7 @@ fn process_the_iframe_attributes(
             return;
         }
 
-        navigate_to_the_srcdoc_resource(main_thread, iframe);
+        navigate_to_the_srcdoc_resource.run(main_thread, iframe);
     }
     // 2. Otherwise:
     else {
@@ -345,9 +377,10 @@ fn process_the_iframe_attributes(
                 .map(|value| value.units()),
         );
 
-        let navigate = move |main_thread: &mut MainThread<'_>, iframe: NodeRef| {
-            // 7. Navigate: Navigate an iframe or frame given element, url, referrerPolicy, null, and initialInsertion.
-            navigate_an_iframe_or_frame(main_thread, iframe, &url, referrer_policy, None, initial_insertion);
+        let navigate = LazyLoadResumptionSteps::Navigate {
+            url,
+            referrer_policy,
+            is_initial_insertion: initial_insertion == InitialInsertion::Yes,
         };
 
         // 5. Set element's current navigation was lazy loaded boolean to false.
@@ -357,7 +390,7 @@ fn process_the_iframe_attributes(
         if will_lazy_load_element(main_thread, iframe) {
             // 1. Set element's lazy load resumption steps to the rest of this algorithm starting with the step labeled
             //    navigate.
-            set_lazy_load_resumption_steps(iframe, Box::new(navigate));
+            set_lazy_load_resumption_steps(iframe, navigate);
 
             // 2. Set element's current navigation was lazy loaded boolean to true.
             set_current_navigation_was_lazy_loaded(main_thread, iframe, true);
@@ -369,7 +402,7 @@ fn process_the_iframe_attributes(
             return;
         }
 
-        navigate(main_thread, iframe);
+        navigate.run(main_thread, iframe);
     }
 }
 
@@ -381,6 +414,21 @@ fn set_current_navigation_was_lazy_loaded(main_thread: &mut MainThread<'_>, ifra
 
 fn set_lazy_load_resumption_steps(iframe: NodeRef, steps: LazyLoadResumptionSteps) {
     iframe_core(&iframe).lazy_load_resumption_steps.replace(Some(steps));
+}
+
+pub(crate) fn lazy_load_resumption_steps(iframe: NodeRef) -> Option<LazyLoadResumptionSteps> {
+    iframe_core(&iframe).lazy_load_resumption_steps.borrow().clone()
+}
+
+/// Has an iframe element of a loaded page wait for being seen, as it did when the page was saved.
+pub(crate) fn wait_again_for_lazy_loading(
+    main_thread: &mut MainThread<'_>,
+    iframe: NodeRef,
+    steps: LazyLoadResumptionSteps,
+) {
+    set_lazy_load_resumption_steps(iframe, steps);
+    set_current_navigation_was_lazy_loaded(main_thread, iframe, true);
+    start_intersection_observing_a_lazy_loading_element(main_thread, iframe);
 }
 
 pub(super) fn has_lazy_load_resumption_steps(iframe: NodeRef) -> bool {
@@ -407,13 +455,13 @@ pub(crate) fn stop_lazy_loading(main_thread: &mut MainThread<'_>, iframe: NodeRe
 /// Can run script.
 pub(super) fn invoke_lazy_load_resumption_steps(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
     if let Some(resumption_steps) = iframe_core(&iframe).lazy_load_resumption_steps.take() {
-        resumption_steps(main_thread, iframe);
+        resumption_steps.run(main_thread, iframe);
     }
 }
 
 fn resume_lazy_loading(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
     if let Some(resumption_steps) = take_lazy_load_resumption_steps(main_thread, iframe) {
-        resumption_steps(main_thread, iframe);
+        resumption_steps.run(main_thread, iframe);
     }
 }
 

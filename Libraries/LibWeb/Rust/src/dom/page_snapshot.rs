@@ -67,6 +67,8 @@ use crate::html::custom_element_registry::{
     look_up_a_custom_element_registry, set_custom_element_definition,
 };
 use crate::html::focus;
+pub use crate::html::iframe::LazyLoadResumptionSteps;
+use crate::html::image::REFERRER_POLICIES;
 use crate::html::link::LinkFlags;
 pub use crate::html::navigable_container::FrameOfSavedPage;
 use crate::html::presentational_hints::attribute_in_no_namespace;
@@ -153,6 +155,34 @@ pub fn is_frame_of_another_process(cx: impl OnMainThread, element: &NodeCell) ->
     element.class_id() == NodeClassId::HTMLIFrameElement
         && crate::html::navigable_container::content_navigable(element)
             .is_some_and(|navigable| navigable.as_local().is_none() || url_of_frame_that_loads_again(element).is_some())
+}
+
+/// What an iframe element does once it is seen, as it loads lazily. None for other elements.
+pub fn lazy_load_resumption_steps(cx: impl OnMainThread, element: &NodeCell) -> Option<LazyLoadResumptionSteps> {
+    let element = node(cx, element);
+    (element.class_id() == NodeClassId::HTMLIFrameElement)
+        .then(|| crate::html::iframe::lazy_load_resumption_steps(element))
+        .flatten()
+}
+
+/// Has an iframe element of a loaded page load lazily. Returns whether the element and the steps are such that can be.
+pub fn restore_lazy_load_resumption_steps(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+    steps: LazyLoadResumptionSteps,
+) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let has_referrer_policy = match steps {
+        LazyLoadResumptionSteps::NavigateToTheSrcdocResource => true,
+        LazyLoadResumptionSteps::Navigate { referrer_policy, .. } => referrer_policy <= REFERRER_POLICIES.len(),
+    };
+    let can_navigate = has_referrer_policy
+        && element.class_id() == NodeClassId::HTMLIFrameElement
+        && crate::html::navigable_container::content_navigable(element).is_some();
+    if can_navigate {
+        crate::html::iframe::wait_again_for_lazy_loading(&mut main_thread, element, steps);
+    }
+    can_navigate
 }
 
 /// The URL of the file that a use element refers to, if it has asked for one. None for other elements.
