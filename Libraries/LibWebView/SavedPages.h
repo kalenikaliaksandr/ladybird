@@ -73,9 +73,6 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool may_outlive_the_run { false };
     // Whether a later run finds it.
     bool has_record { false };
-    bool record_is_being_written { false };
-    bool record_is_outdated_once_it_is_written { false };
-    bool goes_once_its_record_is_written { false };
     // Whether the page has something to hear that the record does not have, which a later run would only not tell it.
     bool record_lacks_something { false };
     u64 file_size { 0 };
@@ -330,8 +327,15 @@ private:
         Function<void(bool is_kept)> on_done {};
         // There if the page is to be kept again, as it is another one by now.
         Function<void(bool is_kept)> on_done_again {};
-        bool file_goes_once_it_is_written { false };
+        enum class OnceWritten : u8 {
+            RecordIsValid,
+            RecordIsOutdated,
+            FileGoes,
+        };
+        OnceWritten once_written { OnceWritten::RecordIsValid };
     };
+    // NB: Two threads would write to one file if there were two of one name.
+    RecordBeingWritten* record_being_written(ByteString const& name);
     HashMap<u64, RecordBeingWritten> m_records_being_written;
     u64 m_number_of_last_record { 0 };
     Function<void()> m_on_last_record_written;

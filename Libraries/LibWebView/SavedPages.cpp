@@ -538,13 +538,20 @@ ErrorOr<IPC::File> SavedPageStore::open_file(ByteString const& name) const
     return IPC::File::adopt_file(TRY(Core::File::open(path_of(name), Core::File::OpenMode::Read)));
 }
 
-void SavedPageStore::remove_file(ByteString const& name)
+SavedPageStore::RecordBeingWritten* SavedPageStore::record_being_written(ByteString const& name)
 {
     for (auto& [number, record] : m_records_being_written) {
-        if (record.name == name) {
-            record.file_goes_once_it_is_written = true;
-            return;
-        }
+        if (record.name == name)
+            return &record;
+    }
+    return nullptr;
+}
+
+void SavedPageStore::remove_file(ByteString const& name)
+{
+    if (auto* record = record_being_written(name)) {
+        record->once_written = RecordBeingWritten::OnceWritten::FileGoes;
+        return;
     }
     if (m_store) {
         FFI::saved_pages_remove(m_store, ffi_bytes(name));
@@ -570,11 +577,7 @@ ErrorOr<IPC::File> SavedPageStore::open_page(SavedPage const& page) const
 
 void SavedPageStore::remove_page(SavedPage& page)
 {
-    if (page.record_is_being_written) {
-        page.goes_once_its_record_is_written = true;
-        return;
-    }
-    if (m_is_left_to_the_next_run && page.has_record)
+    if (m_is_left_to_the_next_run && page.has_record && !record_being_written(page.name))
         return;
     remove_file(page.name);
 }
@@ -610,19 +613,16 @@ bool SavedPageStore::may_outlive_the_run(SavedPage const& page) const
 
 void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool is_kept)> on_done)
 {
-    for (auto& [number, record] : m_records_being_written) {
-        if (record.page != page)
-            continue;
-        // NB: Two threads would write to one file otherwise.
+    if (auto* record = record_being_written(page->name)) {
         if (!page->had_user_edits)
             outdate_record(page);
-        if (auto replaced = exchange(record.on_done_again, move(on_done)))
+        if (auto replaced = exchange(record->on_done_again, move(on_done)))
             replaced(false);
         return;
     }
     // NB: The older record of a page with what the user typed stays until the newer one takes its place.
     page->has_record = page->has_record && page->had_user_edits;
-    if (page->goes_once_its_record_is_written || !outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete() || (page->may_get_answer_of_service_worker && !page->had_user_edits))
+    if (!outlives_the_run(page) || !page->shared_data.has_value() || !page->events.are_complete() || (page->may_get_answer_of_service_worker && !page->had_user_edits))
         return on_done(false);
     page->record_lacks_something = false;
     auto headers = headers_to_ffi(page->response_headers);
@@ -715,7 +715,6 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     if (!unwritten_record)
         return on_done(false);
 
-    page->record_is_being_written = true;
     auto name = page->name;
     write_record({ .page = move(page), .name = move(name), .on_done = move(on_done) }, unwritten_record);
 }
@@ -742,24 +741,25 @@ void SavedPageStore::did_write_record(u64 number, bool is_written)
     auto record = m_records_being_written.take(number).release_value();
     if (is_written)
         FFI::saved_pages_did_write_record(m_store, ffi_bytes(record.name));
+    auto file_goes = record.once_written == RecordBeingWritten::OnceWritten::FileGoes;
     if (record.page) {
         auto& page = *record.page;
-        page.record_is_being_written = false;
         page.has_record = page.has_record || is_written;
         if (!is_written)
             page.record_lacks_something = true;
-        if (exchange(page.record_is_outdated_once_it_is_written, false))
+        if (record.once_written == RecordBeingWritten::OnceWritten::RecordIsOutdated)
             outdate_record(page);
-        if (page.goes_once_its_record_is_written) {
+        if (file_goes)
             page.has_record = false;
-            remove_page(page);
-        }
-        record.on_done(page.has_record);
-        if (record.on_done_again)
-            keep_page(page, move(record.on_done_again));
-    } else if (record.file_goes_once_it_is_written) {
-        remove_file(record.name);
     }
+    if (file_goes)
+        remove_file(record.name);
+    if (record.on_done)
+        record.on_done(record.page->has_record);
+    if (record.on_done_again && file_goes)
+        record.on_done_again(false);
+    else if (record.on_done_again)
+        keep_page(*record.page, move(record.on_done_again));
     if (m_records_being_written.is_empty() && m_on_last_record_written)
         exchange(m_on_last_record_written, {})();
 }
@@ -804,9 +804,10 @@ void SavedPageStore::write_records_for_next_run(BrowsingSession& session)
 
 void SavedPageStore::outdate_record(SavedPage& page)
 {
-    if (page.record_is_being_written)
-        page.record_is_outdated_once_it_is_written = true;
-    else if (exchange(page.has_record, false) && m_store) {
+    if (auto* record = record_being_written(page.name)) {
+        if (record->once_written == RecordBeingWritten::OnceWritten::RecordIsValid)
+            record->once_written = RecordBeingWritten::OnceWritten::RecordIsOutdated;
+    } else if (exchange(page.has_record, false) && m_store) {
         FFI::saved_pages_outdate(m_store, ffi_bytes(page.name));
         invalidate_outdated_records();
     }
@@ -842,8 +843,7 @@ void SavedPageStore::invalidate_outdated_records()
 
 bool SavedPageStore::keep_shared_worker(SavedSharedWorker const& worker, ReadonlySpan<ByteString> names_of_pages, ReadonlySpan<StoredPort> stored_ports)
 {
-    // NB: Two threads would write to one file otherwise.
-    if (!m_store || any_of(m_records_being_written, [&](auto const& record) { return record.value.name == worker.file.name; }))
+    if (!m_store || record_being_written(worker.file.name))
         return false;
     auto channels = lend_things_of_sites(worker.open_broadcast_channels);
     auto databases = lend_things_of_sites(worker.open_databases);
