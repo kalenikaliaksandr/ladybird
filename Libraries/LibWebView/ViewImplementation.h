@@ -806,6 +806,7 @@ public:
     void force_close();
     void prepare_for_immediate_close();
     void close_tab_for_testing();
+    void unload_and_load_for_testing();
     bool needs_beforeunload_check() const;
     bool had_user_edits() const;
 
@@ -932,6 +933,13 @@ public:
     Function<void(Web::DragEvent const&)> on_finish_handling_drag_event;
     Function<void(String const&)> on_test_finish;
     Function<void(double milliseconds)> on_set_test_timeout;
+    enum class ReturnOfUnloadedPage {
+        // The process that the page returns in is there, and nothing of the page has run in it.
+        HasStarted,
+        HasReturned,
+        HasFailed,
+    };
+    Function<void(ReturnOfUnloadedPage, StringView report)> on_return_of_unloaded_page_for_testing;
     Function<void(JsonValue)> on_reference_test_metadata;
     Function<void(size_t current_match_index, Optional<size_t> const& total_match_count)> on_find_in_page;
     Function<void(Gfx::Color)> on_theme_color_change;
@@ -1060,6 +1068,8 @@ protected:
     void run_after_queued_history_steps_of_discard(Function<void()>);
     void finish_discard_request();
     void commit_discard();
+    void discard_saved_page(DiscardBlockers blockers_to_ignore);
+    void discard_page_unless_changed(DiscardBlockers blockers_to_ignore);
     void close_page_to_discard();
     void discard_document();
     void stop_counting_as_owned_view();

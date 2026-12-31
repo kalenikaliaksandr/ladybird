@@ -1,0 +1,18 @@
+afterLoad, clicks: 4
+afterLoad, text: "4"
+afterLoad, on: ""
+afterLoad, n: 4
+afterLoad, seen: 4
+afterLoad, mapKey: true
+afterLoad, scriptRuns: 1
+afterLoad, inlineRan: 2
+afterLoad, events: ["dcl","load","once"]
+afterLoad, expando: true
+afterLoad, detached: "<section><b>kept <i>alive</i></b></section>"
+afterLoad, mark: 7
+afterLoad, named: true
+afterLoad, values: ["typed Ã©",true,false,true,"second","b"]
+afterLoad, ticking: true
+afterLoad, framing: true
+afterLoad, proto: true
+afterLoad, keys: ["expando"]

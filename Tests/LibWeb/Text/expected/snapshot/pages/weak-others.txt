@@ -1,0 +1,42 @@
+afterLoad, a: "of a"
+afterLoad, b: true
+afterLoad, c: "of c"
+afterLoad, mark: 5
+afterLoad, extra: 6
+afterLoad, count: 71
+afterLoad, lostOfMap: ""
+afterLoad, lostOfSet: ""
+afterLoad, lostOfRefs: ""
+afterLoad, links: [0,1,2,3]
+afterLoad, literals: [1,2,2]
+afterLoad, numbers: [1,2]
+afterLoad, module: null
+later, a: "of a"
+later, b: true
+later, c: "of c"
+later, mark: 5
+later, extra: 6
+later, count: 71
+later, lostOfMap: ""
+later, lostOfSet: ""
+later, lostOfRefs: ""
+later, links: [0,1,2,3]
+later, literals: [1,2,2]
+later, numbers: [1,2]
+later, module: "module"
+evenLater, a: "of a"
+evenLater, b: true
+evenLater, c: "of c"
+evenLater, mark: 5
+evenLater, extra: 6
+evenLater, count: 71
+evenLater, lostOfMap: ""
+evenLater, lostOfSet: ""
+evenLater, lostOfRefs: ""
+evenLater, links: [0,1,2,3]
+evenLater, literals: [1,2,2]
+evenLater, numbers: [1,2]
+evenLater, module: "module"
+evenLater, dead: true
+evenLater, died: "garbage"
+evenLater, notRegistered: ""

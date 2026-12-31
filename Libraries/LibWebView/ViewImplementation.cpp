@@ -6121,19 +6121,30 @@ void ViewImplementation::commit_discard()
             TabDiscarder::did_hide_a_tab();
             return;
         }
-        auto close_page = [this] {
-            auto documents_changed = traversable().active_document_ids() != m_documents_to_discard;
-            if (documents_changed || discard_blockers(m_discard_reason, MonotonicTime::now()) != DiscardBlockers::None)
-                return end_discard_request();
-            close_page_to_discard();
-        };
-        if (!is_saved)
-            return close_page();
-        // NB: The page waited for the navigations of its frames, so what they loaded meanwhile is in its file.
-        m_documents_to_discard = traversable().active_document_ids();
-        // NB: The page can have changed its history when it heard that it is to be saved.
-        run_after_queued_history_steps_of_discard(move(close_page));
+        if (is_saved)
+            discard_saved_page(DiscardBlockers::None);
+        else
+            discard_page_unless_changed(DiscardBlockers::None);
     });
+}
+
+void ViewImplementation::discard_saved_page(DiscardBlockers blockers_to_ignore)
+{
+    // NB: The page waited for the navigations of its frames, so what they loaded meanwhile is in its file.
+    m_documents_to_discard = traversable().active_document_ids();
+    // NB: The page can have changed its history when it heard that it is to be saved.
+    run_after_queued_history_steps_of_discard([this, blockers_to_ignore] {
+        discard_page_unless_changed(blockers_to_ignore);
+    });
+}
+
+void ViewImplementation::discard_page_unless_changed(DiscardBlockers blockers_to_ignore)
+{
+    auto documents_changed = traversable().active_document_ids() != m_documents_to_discard;
+    auto blockers = discard_blockers(m_discard_reason, MonotonicTime::now()) & ~blockers_to_ignore;
+    if (documents_changed || blockers != DiscardBlockers::None)
+        return end_discard_request();
+    close_page_to_discard();
 }
 
 void ViewImplementation::close_page_to_discard()
@@ -6284,6 +6295,7 @@ void ViewImplementation::did_reset_state_for_testing(
     auto promise = move(m_pending_test_state_reset);
     traversable().reset_session_history_for_testing(move(active_entry));
     m_webdriver_navigation_observation.clear();
+    m_stopped_playing_audio_time = {};
     // The reset installed the process's own active entry as the canonical current entry.
     traversable().active_document().set_host(page());
     update_navigation_action_state();
@@ -7691,6 +7703,37 @@ void ViewImplementation::prepare_for_immediate_close()
     }
 
     page().set_detached_close_pending(true);
+}
+
+void ViewImplementation::unload_and_load_for_testing()
+{
+    auto tell_test = [this](ReturnOfUnloadedPage state, StringView report) {
+        if (on_return_of_unloaded_page_for_testing)
+            on_return_of_unloaded_page_for_testing(state, report);
+    };
+    // NB: The view of a test is a window of its own with one tab, which is shown so that the test sees what a user would.
+    static constexpr auto blockers_of_every_test = DiscardBlockers::Visible | DiscardBlockers::CurrentTabOfWindow;
+    end_discard_request();
+    m_discard_requested = true;
+    m_discard_reason = DiscardReason::UserRequest;
+    m_documents_to_discard = traversable().active_document_ids();
+    m_on_discard_complete = [this, tell_test] {
+        if (!has_discarded_document()) {
+            auto blockers = discard_blockers(DiscardReason::UserRequest, MonotonicTime::now()) & ~blockers_of_every_test;
+            return tell_test(ReturnOfUnloadedPage::HasFailed, ByteString::formatted("the tab changed while its page was being saved, DiscardBlockers: {:#x}", to_underlying(blockers)));
+        }
+        load_if_deferred();
+        tell_test(ReturnOfUnloadedPage::HasStarted, {});
+    };
+    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, tell_test, generation = m_discard_generation](PageKeeper::SavingOutcome outcome, StringView why_not_saved) {
+        if (!m_discard_requested || generation != m_discard_generation)
+            return;
+        if (outcome == PageKeeper::SavingOutcome::IsSaved)
+            return discard_saved_page(blockers_of_every_test);
+        m_on_discard_complete = nullptr;
+        end_discard_request();
+        tell_test(ReturnOfUnloadedPage::HasFailed, why_not_saved);
+    });
 }
 
 // The way a frontend closes a tab with no beforeunload check to run: the view goes without waiting for its page.

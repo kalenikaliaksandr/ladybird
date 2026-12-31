@@ -1,0 +1,8 @@
+afterLoad, blocked: "width: 50px|true|20px"
+afterLoad, looked: "width: 51px|true|20px"
+afterLoad, kept: "width: 52px|true|20px"
+afterLoad, empty: "|true|20px"
+afterLoad, invalid: "nonsense: 1|true|20px"
+afterLoad, changed: "height: 20px;|true|20px"
+afterLoad, emptied: "|true|20px"
+later: [true,0,["blocked: |0","looked: |0","kept: |0","empty: |0","invalid: |0","changed: height: 20px;|1","emptied: |0"],{"blocked":"width: 50px|true|20px","looked":"width: 51px|true|20px","kept":"width: 52px|true|20px","empty":"|true|20px","invalid":"nonsense: 1|true|20px","changed":"height: 20px;|true|20px","emptied":"|true|20px"}]

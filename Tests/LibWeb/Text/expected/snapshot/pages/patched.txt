@@ -1,0 +1,3 @@
+afterLoad, during: []
+afterLoad, now: "call push,get classList,call push,get navigator,call push,get language,call push"
+afterLoad, same: [true,true,true,true,true]

@@ -308,6 +308,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_copy_selection_for_testing(Web::PageId page_id) =|
     did_request_cut_selection_for_testing(Web::PageId page_id) =|
     did_request_paste_from_clipboard_for_testing(Web::PageId page_id) =|
+    did_request_unload_and_load_for_testing(Web::PageId page_id) =|
     did_set_disk_cache_enabled_for_navigations_for_testing(Web::PageId page_id, bool enabled) =|
     did_set_site_compatibility_data_for_testing(Web::PageId page_id, JsonValue data) =|
     did_request_spell_check(Web::PageId page_id, Utf16String text) => async (Vector<Web::SpellingError> errors)

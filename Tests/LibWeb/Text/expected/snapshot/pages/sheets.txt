@@ -1,0 +1,15 @@
+afterLoad, module: [1,2,2,"module.js"]
+afterLoad, runs: {"script":1,"start":3,"end":1,"transition":0,"navigate":1,"performance":[]}
+afterLoad, sheets: [1,true,true,true,4]
+afterLoad, styles: ["rgb(1, 1, 1)","italic","40px","20px"]
+afterLoad, state: "{\"page\":7,\"list\":[1,2]}"
+afterLoad, html: "ABC<B>X</B>"
+afterLoad, decoded: "A"
+afterLoad, url: "https://example.org/a?b=9&c=2"
+afterLoad, marks: [["begin",1]]
+afterLoad, time: [true,true,true]
+afterLoad, animations: [[["finished","slide"]],[["paused","slide"]]]
+later, importedAgain: [2,1,true]
+later, settled: "yes"
+later, received: {"hello":[1]}
+later, runs: {"script":1,"start":3,"end":1,"transition":0,"navigate":1,"performance":["since"]}

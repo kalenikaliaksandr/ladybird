@@ -1,0 +1,20 @@
+afterLoad, arrays: ["Int8Array2,0","Uint8Array2,1","Uint8ClampedArray2,2","Int16Array2,3","Uint16Array2,4","Int32Array2,5","Uint32Array2,6","Float16Array2,7","Float32Array2,8","Float64Array2,9","BigInt64Array2,10","BigUint64Array2,11"]
+afterLoad, errors: [["EvalError","a EvalError",true],["RangeError","a RangeError",true],["ReferenceError","a ReferenceError",true],["SyntaxError","a SyntaxError",true],["URIError","a URIError",true]]
+afterLoad, suppressed: [true,true]
+afterLoad, temporal: ["P1DT2H","2026-12-30T00:00:00Z","2026-12-30","10:20:00","2026-12-30T10:20:00","12-30","2026-12","2026-12-30T10:20:00+01:00[Europe/Berlin]"]
+afterLoad, later: "2026-12-31"
+afterLoad, intl: ["Germany","2 hours","a, b, and c","de-Latn-DE","two","3 days ago"]
+afterLoad, segments: ["two"," "]
+afterLoad, functions: ["a,z,ö","1.234,5","1/1/1970"]
+afterLoad, order: [5,"deferred",6]
+afterLoad, unregistered: true
+afterLoad, iterators: ["ñ","2",[2,3],7]
+afterLoad, raw: "{\"raw\":1e1000}"
+afterLoad, encoded: [195,169]
+afterLoad, rect: [4,6]
+afterLoad, measure: ["m",5]
+afterLoad, space: ["address,count,increment","Module"]
+afterLoad, big: ["12345678901234567890",false,true,true]
+later, later: ["finally","race resolved","resolved","resolved,timed"]
+later, order: [5,"deferred",6,"async"]
+evenLater: ["finally","race resolved","resolved","resolved,timed"]

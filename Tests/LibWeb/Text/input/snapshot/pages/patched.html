@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>A page that patches everything</title>
+    </head>
+    <body>
+        <p id="text">text</p>
+        <div id="box"></div>
+        <iframe id="frame" width="50" height="30"></iframe>
+        <script>
+            window.calls = [];
+            const note = name => calls.push(name);
+            for (const [object, key] of [
+                [Navigator.prototype, "language"],
+                [Navigator.prototype, "permissions"],
+                [Document.prototype, "body"],
+                [Window.prototype, "constructor"],
+                [Node.prototype, "childNodes"],
+                [Element.prototype, "classList"],
+                [Document.prototype, "defaultView"],
+                [HTMLElement.prototype, "style"],
+                [HTMLElement.prototype, "dataset"],
+            ]) {
+                const old = Object.getOwnPropertyDescriptor(object, key);
+                if (!old || !old.get) continue;
+                Object.defineProperty(object, key, {
+                    ...old,
+                    get() {
+                        note("get " + key);
+                        return old.get.call(this);
+                    },
+                });
+            }
+            for (const [object, key] of [
+                [EventTarget.prototype, "addEventListener"],
+                [Array.prototype, "push"],
+                [Array.prototype, Symbol.iterator],
+                [Map.prototype, "set"],
+                [Set.prototype, "add"],
+                [Element.prototype, "setAttribute"],
+                [Node.prototype, "appendChild"],
+                [IntersectionObserver.prototype, "observe"],
+                [Promise.prototype, "then"],
+                [Element.prototype, "attachShadow"],
+                [CSSStyleSheet.prototype, "replaceSync"],
+            ]) {
+                const old = object[key];
+                object[key] = function (...a) {
+                    calls[calls.length] = "call " + String(key);
+                    return Reflect.apply(old, this, a);
+                };
+            }
+            const old = {
+                navigator: Object.getOwnPropertyDescriptor(window, "navigator"),
+                performance: Object.getOwnPropertyDescriptor(window, "performance"),
+            };
+            Object.defineProperty(window, "navigator", {
+                configurable: true,
+                get() {
+                    note("get navigator");
+                    return old.navigator.get.call(window);
+                },
+            });
+            const kept = {
+                classes: box.classList,
+                style: box.style,
+                permissions: navigator.permissions,
+                data: box.dataset,
+                kids: document.body.childNodes,
+            };
+            visualViewport.addEventListener("resize", () => note("viewport"));
+            navigation.addEventListener("navigate", () => note("navigate"));
+            new IntersectionObserver(() => {}).observe(box);
+            box.attachShadow({ mode: "open" }).innerHTML = "<b>in</b>";
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync("b { color: rgb(1, 2, 3) }");
+            box.shadowRoot.adoptedStyleSheets = [sheet];
+            class Mine extends HTMLElement {
+                connectedCallback() {
+                    note("connected");
+                }
+            }
+            customElements.define("my-own", Mine);
+            document.body.append(new Mine());
+            const map = new Map([[1, 2]]);
+            window.beforeSave = () => {
+                window.callsBefore = calls.length;
+            };
+            window.afterLoad = () => {
+                const n = calls.length,
+                    during = Array.prototype.slice
+                        .call(calls, callsBefore)
+                        .filter(c => !["call push", "get childNodes", "get defaultView"].includes(c));
+                calls.length = 0;
+                box.classList;
+                navigator.language;
+                [].push(1);
+                return {
+                    during,
+                    now: calls.join(),
+                    same: [
+                        kept.classes === box.classList,
+                        kept.style === box.style,
+                        kept.permissions === navigator.permissions,
+                        kept.data === box.dataset,
+                        kept.kids === document.body.childNodes,
+                    ],
+                };
+            };
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

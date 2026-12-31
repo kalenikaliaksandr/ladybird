@@ -1,0 +1,9 @@
+afterLoad, visibilityState: "hidden"
+afterLoad, visibilityChanges: ["hidden"]
+afterLoad, framesDrawn: 0
+later, visibilityState: "hidden"
+later, visibilityChanges: ["hidden"]
+later, framesDrawn: 0
+evenLater, visibilityState: "visible"
+evenLater, visibilityChanges: ["hidden","visible"]
+evenLater, framesDrawn: 1

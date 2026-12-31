@@ -1731,6 +1731,8 @@ String PageClient::page_did_make_request_for_testing(StringView action, Readonly
         client().async_did_request_cut_selection_for_testing(m_id);
     } else if (action == "paste-from-clipboard"sv) {
         client().async_did_request_paste_from_clipboard_for_testing(m_id);
+    } else if (action == "unload-and-load"sv) {
+        client().async_did_request_unload_and_load_for_testing(m_id);
     } else if (action == "set-disk-cache-enabled-for-navigations"sv) {
         client().async_did_set_disk_cache_enabled_for_navigations_for_testing(m_id, arguments[0] == "true"sv);
     } else if (action == "set-system-focus"sv) {

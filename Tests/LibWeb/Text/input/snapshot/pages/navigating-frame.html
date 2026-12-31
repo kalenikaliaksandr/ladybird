@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Navigating frame</title>
+    </head>
+    <body>
+        <iframe id="frame" src="../../../data/snapshot/inner.html?first"></iframe>
+        <script>
+            // The page is saved once the navigation of its frame is over, with the document that the frame has then.
+            const frame = document.getElementById("frame");
+            let frameHasLoadedNextDocument = false;
+            let windowOfFrame;
+
+            function rightBeforeSave() {
+                windowOfFrame = frame.contentWindow;
+                frame.onload = () => (frameHasLoadedNextDocument = true);
+                // NB: An entry of its own in the session history would keep the page from being saved.
+                windowOfFrame.location.replace(new URL("?next", windowOfFrame.location));
+            }
+            function isReadyFor(step) {
+                return step !== "later" || frameHasLoadedNextDocument;
+            }
+            function later() {
+                return {
+                    search: frame.contentWindow.location.search,
+                    keepsWindow: frame.contentWindow === windowOfFrame,
+                    readyState: frame.contentDocument.readyState,
+                };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

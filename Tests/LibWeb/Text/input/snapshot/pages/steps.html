@@ -1,0 +1,104 @@
+<!doctype html><meta charset="utf-8" /><title>Steps with captures</title>
+<style>
+    body {
+        margin: 8px;
+        font: 16px sans-serif;
+    }
+    @media (min-width: 1px) {
+        p {
+            color: rgb(1, 2, 3);
+        }
+    }
+</style>
+<p id="p">text</p>
+<button id="b">b</button>
+<script>
+    // What waits inside the engine: reactions of promises and abort steps, with what they capture.
+    const log = [],
+        heard = { window: 0, node: 0, list: 0, signal: 0, once: 0 };
+    const removes = new AbortController(),
+        aborts = new AbortController();
+    const list = matchMedia("(max-width: 99999px)");
+    let open, fail;
+    const gate = new Promise(r => (open = r)),
+        failing = new Promise((_, r) => (fail = r));
+    let timed,
+        timedReason = null,
+        any;
+    gate.finally(() => log.push("finally")).then(v => log.push("then " + v));
+    failing.finally(() => log.push("finally of a failure")).catch(e => log.push("caught " + e.message));
+    Promise.all([gate, 1, Promise.resolve(2)]).then(v => log.push("all " + v.join()));
+    Promise.allSettled([gate, failing]).then(v => log.push("allSettled " + v.map(x => x.status).join()));
+    Promise.any([failing, gate]).then(v => log.push("any " + v));
+    (async () => {
+        try {
+            for await (const v of [gate, 7]) log.push("for await " + v);
+        } catch (e) {
+            log.push("threw " + e);
+        }
+    })();
+    (async () => {
+        await using x = {
+            [Symbol.asyncDispose]() {
+                log.push("disposed");
+                return gate;
+            },
+        };
+        await gate;
+        log.push("scope ends");
+    })();
+    function* g() {
+        try {
+            yield 1;
+        } finally {
+            log.push("generator closed");
+        }
+    }
+    const { proxy, revoke } = Proxy.revocable({ x: 5 }, {});
+    window.beforeSave = () => {
+        if (window.saved) return;
+        window.saved = true;
+        addEventListener("ping", () => ++heard.window, { signal: removes.signal });
+        b.addEventListener("ping", () => ++heard.node, { signal: removes.signal });
+        list.addEventListener("ping", () => ++heard.list, { signal: removes.signal });
+        any = AbortSignal.any([aborts.signal, removes.signal]);
+        any.addEventListener("abort", () => ++heard.signal);
+        timed = AbortSignal.timeout(300);
+        timed.onabort = () => {
+            timedReason = timed.reason.name;
+        };
+    };
+    const ping = () => {
+        dispatchEvent(new Event("ping"));
+        b.dispatchEvent(new Event("ping"));
+        list.dispatchEvent(new Event("ping"));
+    };
+    window.afterLoad = () => {
+        ping();
+        const before = { ...heard };
+        removes.abort("enough");
+        ping();
+        open("opened");
+        fail(new Error("broken"));
+        const was = proxy.x;
+        revoke();
+        let revoked = false;
+        try {
+            proxy.x;
+        } catch {
+            revoked = true;
+        }
+        return {
+            before,
+            after: { ...heard },
+            any: [any.aborted, String(any.reason)],
+            proxy: [was, revoked],
+            same: matchMedia("print") !== list && list.matches,
+        };
+    };
+    window.later = () => ({ log });
+    window.isReadyFor = step => step !== "evenLater" || timed.aborted;
+    window.evenLater = () => ({ timed: timed.aborted, timedReason, heard });
+</script>
+<script src="../../include.js"></script>
+<script src="saved-page.js"></script>

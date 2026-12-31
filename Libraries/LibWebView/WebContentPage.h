@@ -472,6 +472,7 @@ private:
     virtual void did_request_copy_selection_for_testing() override;
     virtual void did_request_cut_selection_for_testing() override;
     virtual void did_request_paste_from_clipboard_for_testing() override;
+    virtual void did_request_unload_and_load_for_testing() override;
     virtual void did_set_disk_cache_enabled_for_navigations_for_testing(bool enabled) override;
     virtual void did_set_site_compatibility_data_for_testing(JsonValue data) override;
     virtual void did_request_spell_check(Utf16String text, IPC::Reply<Vector<Web::SpellingError>>) override;

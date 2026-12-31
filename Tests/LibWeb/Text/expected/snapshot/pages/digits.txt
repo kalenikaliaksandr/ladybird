@@ -1,0 +1,10 @@
+afterLoad, inline: 563332.875
+afterLoad, ruled: 563332.875
+afterLoad, animated: 563332.875
+afterLoad, tile: 0.875
+afterLoad, eased: "0.12345678"
+afterLoad, spacing: "12345.75"
+afterLoad, number: ["0.30000000000000004","563332.875","142857142857142860000","-0"]
+afterLoad, same: true
+later, clone: 563332.875
+later, inserted: 563332.875

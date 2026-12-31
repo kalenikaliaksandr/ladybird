@@ -1,0 +1,222 @@
+<!doctype html><title>weak-others</title
+><style id="sheet">
+    p {
+        color: green;
+    }
+    @media print {
+        p {
+            color: black;
+        }
+    }
+</style>
+<p id="a">a</p>
+<p id="b">b</p>
+<p id="c">c</p>
+<p id="d">d</p>
+<p id="e" class="one two" style="margin: 0" data-x="1">e</p>
+<form id="f">
+    <input name="g" /><select id="s">
+        <option>1</option>
+    </select>
+</form>
+<template id="t"><i>t</i></template>
+<div id="h"></div>
+<iframe src="../../../data/snapshot/inner.html"></iframe>
+<script type="module">
+    window.namespace = () => import("../../../data/snapshot/module.js");
+</script>
+<script>
+    // What script remembers of objects that it does not hold: only the document, the window or another object leads to them.
+    const byId = id => document.getElementById(id),
+        frame = () => frames[0];
+    const known = new WeakMap(),
+        literal = strings => {
+            if (!known.has(strings)) known.set(strings, (known.name = (known.name ?? 0) + 1));
+            return known.get(strings);
+        };
+    const page = () => literal`one ${1} literal`,
+        other = () => literal`another ${1} literal`;
+    window.numbers = [page(), other()];
+    byId("h").attachShadow({ mode: "open" }).innerHTML = "<b part=x>shadow</b>";
+    window.detached = document.createElement("section");
+    detached.innerHTML = "<u class=z><s></s></u>";
+    window.parsed = new DOMParser().parseFromString("<p id=q>parsed", "text/html");
+    window.held = {
+        computed: getComputedStyle(byId("e")),
+        found: document.querySelectorAll("p"),
+        live: document.getElementsByClassName("one"),
+        range: new Range(),
+    };
+    class Hidden {
+        #inside = {};
+        inside() {
+            return this.#inside;
+        }
+    }
+    window.hidden = new Hidden();
+    const target = function () {},
+        bound = target.bind(null);
+    window.closure = () => bound;
+    window.others = {
+        element: () => byId("a"),
+        text: () => byId("a").firstChild,
+        head: () => document.head,
+        document: () => document,
+        window: () => window,
+        inShadow: () => byId("h").shadowRoot.firstChild,
+        shadow: () => byId("h").shadowRoot,
+        template: () => byId("t").content,
+        inTemplate: () => byId("t").content.firstChild,
+        sheet: () => document.styleSheets[0],
+        sheets: () => document.styleSheets,
+        rule: () => document.styleSheets[0].cssRules[0],
+        rules: () => document.styleSheets[0].cssRules,
+        innerRule: () => document.styleSheets[0].cssRules[1].cssRules[0],
+        innerRules: () => document.styleSheets[0].cssRules[1].cssRules,
+        styleOfRule: () => document.styleSheets[0].cssRules[0].style,
+        media: () => document.styleSheets[0].cssRules[1].media,
+        mediaOfSheet: () => document.styleSheets[0].media,
+        classList: () => byId("e").classList,
+        style: () => byId("e").style,
+        computed: () => held.computed,
+        dataset: () => byId("e").dataset,
+        attributes: () => byId("e").attributes,
+        attribute: () => byId("e").getAttributeNode("id"),
+        part: () => byId("h").shadowRoot.firstChild.part,
+        children: () => byId("f").children,
+        childNodes: () => byId("f").childNodes,
+        elements: () => byId("f").elements,
+        options: () => byId("s").options,
+        images: () => document.images,
+        all: () => document.all,
+        found: () => held.found,
+        live: () => held.live,
+        range: () => held.range,
+        navigator: () => navigator,
+        history: () => history,
+        location: () => location,
+        screen: () => screen,
+        orientation: () => screen.orientation,
+        performance: () => performance,
+        timing: () => performance.timing,
+        storage: () => localStorage,
+        sessionStorage: () => sessionStorage,
+        fonts: () => document.fonts,
+        implementation: () => document.implementation,
+        timeline: () => document.timeline,
+        customElements: () => customElements,
+        crypto: () => crypto,
+        subtle: () => crypto.subtle,
+        visualViewport: () => visualViewport,
+        selection: () => getSelection(),
+        indexedDB: () => indexedDB,
+        frameWindow: () => frame(),
+        frameDocument: () => frame().document,
+        frameBody: () => frame().document.body,
+        frameClassList: () => frame().document.body.classList,
+        frameNavigator: () => frame().navigator,
+        frameHistory: () => frame().history,
+        frameArray: () => frame().Array,
+        framePrototype: () => frame().Array.prototype,
+        frameStyle: () => frame().document.body.style,
+        detachedChild: () => detached.firstChild,
+        detachedClassList: () => detached.firstChild.classList,
+        detachedDeep: () => detached.firstChild.firstChild,
+        parsedBody: () => parsed.body,
+        parsedStyle: () => parsed.body.style,
+        hidden: () => hidden.inside(),
+        closure: () => closure(),
+        array: () => Array,
+        prototype: () => Element.prototype,
+        symbol: () => Symbol.iterator,
+    };
+    window.ofOthers = new WeakMap();
+    window.setOfOthers = new WeakSet();
+    window.refs = {};
+    window.died = [];
+    window.registry = new FinalizationRegistry(name => died.push(name));
+    const unusual = new Set(["all"]);
+    const remember = () => {
+        for (const name in others) {
+            const other = others[name]();
+            if (unusual.has(name)) continue;
+            ofOthers.set(other, name);
+            setOfOthers.add(other);
+            refs[name] = new WeakRef(other);
+            registry.register(other, name, other);
+        }
+    };
+    // A chain of three: only the value of each entry leads to the key of the next.
+    window.chain = [new WeakMap(), new WeakMap(), new WeakMap(), new WeakMap()];
+    {
+        let key = byId("b").classList;
+        chain.forEach((map, i) => {
+            const next = { i };
+            map.set(key, next);
+            key = next;
+        });
+    }
+    // One that dies only with the process: the page hears of it, before it is saved or after.
+    {
+        registry.register({}, "garbage");
+        window.dead = new WeakRef({});
+        ofOthers.set({}, "garbage");
+    }
+    window.ofElements = new WeakMap();
+    window.seen = new WeakSet();
+    ofElements.set(byId("a"), "of a");
+    seen.add(byId("b"));
+    byId("c").mark = 5;
+    ofElements.set(byId("c"), "of c");
+    Object.setPrototypeOf(byId("d"), Object.create(HTMLParagraphElement.prototype, { extra: { value: 6 } }));
+    addEventListener("load", async () => {
+        remember();
+        const module = await namespace();
+        ofOthers.set(module, "module");
+        window.moduleIsKnown = async () => {
+            window.module = ofOthers.get(await namespace()) ?? null;
+        };
+    });
+    window.collect = () => {
+        if (window.internals) for (let i = 0; i < 3; ++i) internals.gc();
+    };
+    window.beforeSave = collect;
+    const lost = is =>
+        Object.keys(others)
+            .filter(name => !unusual.has(name) && !is(name, others[name]()))
+            .join(" ");
+    window.afterLoad = () => {
+        collect();
+        window.moduleIsKnown?.();
+        let last = byId("b").classList;
+        const links = chain.map(map => {
+            last = last && map.get(last);
+            return last?.i ?? null;
+        });
+        return {
+            a: ofElements.get(byId("a")) ?? null,
+            b: seen.has(byId("b")),
+            c: ofElements.get(byId("c")) ?? null,
+            mark: byId("c").mark ?? null,
+            extra: byId("d").extra ?? null,
+            count: Object.keys(others).length,
+            lostOfMap: lost((name, other) => ofOthers.get(other) === name),
+            lostOfSet: lost((_, other) => setOfOthers.has(other)),
+            lostOfRefs: lost((name, other) => refs[name].deref() === other),
+            links,
+            literals: [page(), other(), known.name],
+            numbers,
+            module: window.module ?? null,
+        };
+    };
+    window.isReadyFor = step => (step === "save" ? window.moduleIsKnown : step !== "later" || window.module);
+    window.later = afterLoad;
+    window.evenLater = () => ({
+        ...afterLoad(),
+        dead: dead.deref() === undefined,
+        died: died.slice().sort().join(" "),
+        notRegistered: lost((_, other) => registry.unregister(other)),
+    });
+</script>
+<script src="../../include.js"></script>
+<script src="saved-page.js"></script>

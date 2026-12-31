@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Inner</title>
+        <style>
+            h2 {
+                color: rgb(20, 40, 60);
+            }
+            body {
+                margin: 3px;
+            }
+        </style>
+    </head>
+    <body>
+        <h2 id="title">from the server</h2>
+        <input id="field" />
+        <div style="height: 900px">tall</div>
+        <iframe
+            name="innermost"
+            srcdoc="<b id=deep>deep</b><script>window.deepRuns = 1; top.deepWindow = window; let depth = 3; window.getDepth = () => depth++;</script>"
+            width="120"
+            height="40"
+        ></iframe>
+        <script>
+            const kept = document.getElementById("title");
+            window.sameTitle = () => [
+                kept.isConnected,
+                kept.ownerDocument === document,
+                kept.isSameNode(document.getElementById("title")),
+                document.querySelectorAll("h2").length,
+                kept === document.getElementById("title"),
+                kept.expando,
+                Object.keys(kept),
+                Object.getPrototypeOf(kept) === HTMLHeadingElement.prototype,
+            ];
+            window.runs = (window.runs || 0) + 1;
+            let count = 10;
+            class Thing {
+                #x = 1;
+                bump() {
+                    return ++this.#x;
+                }
+            }
+            window.thing = new Thing();
+            window.makeList = () => [1, 2, new Date(0)];
+            title.addEventListener("click", () => {
+                ++count;
+                parent.clicksInside.push(count);
+            });
+            window.getCount = () => count;
+            parent.innerWindow = window;
+            window.fromParent = parent.shared;
+            window.ticks = 0;
+            setInterval(() => ++ticks, 10);
+            addEventListener("message", e => {
+                window.got = [e.data, e.source === parent, e.origin === location.origin];
+                e.source.postMessage("reply", "*");
+            });
+            document.body.expando = { a: 1 };
+            title.expando = 2;
+            document.body.addEventListener("click", () => 1);
+        </script>
+    </body>
+</html>

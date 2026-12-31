@@ -1,0 +1,9 @@
+afterLoad, before: {"window":1,"node":1,"list":1,"signal":0,"once":0}
+afterLoad, after: {"window":1,"node":1,"list":1,"signal":1,"once":0}
+afterLoad, any: [true,"enough"]
+afterLoad, proxy: [5,true]
+afterLoad, same: true
+later, log: ["finally","scope ends","disposed","finally of a failure","all opened,1,2","any opened","for await opened","allSettled fulfilled,rejected","then opened","for await 7","caught broken"]
+evenLater, timed: true
+evenLater, timedReason: "TimeoutError"
+evenLater, heard: {"window":1,"node":1,"list":1,"signal":1,"once":0}

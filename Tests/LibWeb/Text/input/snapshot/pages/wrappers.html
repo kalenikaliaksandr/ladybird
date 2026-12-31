@@ -1,0 +1,45 @@
+<!doctype html><title>wrappers</title
+><style id="sheet">
+    p {
+        color: green;
+    }
+    @media print {
+        p {
+            color: black;
+        }
+    }
+</style>
+<p id="a">a</p>
+<p id="b">b</p>
+<p id="c">c</p>
+<p id="d">d</p>
+<p id="e" class="one two" style="margin: 0" data-x="1">e</p>
+<form id="f"><input name="g" /></form>
+<script>
+    // What script remembers of elements that it does not hold: only the document leads to them.
+    const byId = id => document.getElementById(id);
+    window.ofElements = new WeakMap();
+    window.seen = new WeakSet();
+    ofElements.set(byId("a"), "of a");
+    seen.add(byId("b"));
+    byId("c").mark = 5;
+    ofElements.set(byId("c"), "of c");
+    Object.setPrototypeOf(byId("d"), Object.create(HTMLParagraphElement.prototype, { extra: { value: 6 } }));
+    window.collect = () => {
+        if (window.internals) for (let i = 0; i < 3; ++i) internals.gc();
+    };
+    window.beforeSave = collect;
+    window.afterLoad = () => {
+        collect();
+        return {
+            a: ofElements.get(byId("a")) ?? null,
+            b: seen.has(byId("b")),
+            c: ofElements.get(byId("c")) ?? null,
+            mark: byId("c").mark ?? null,
+            extra: byId("d").extra ?? null,
+        };
+    };
+    window.later = afterLoad;
+</script>
+<script src="../../include.js"></script>
+<script src="saved-page.js"></script>

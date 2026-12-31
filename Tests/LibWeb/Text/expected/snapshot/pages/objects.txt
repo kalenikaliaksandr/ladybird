@@ -1,0 +1,28 @@
+afterLoad, day: "1971-01-01T00:00:00.000Z"
+afterLoad, pattern: ["a(?<n>b+)","gy",2,"bbb"]
+afterLoad, map: ["one",true,1]
+afterLoad, set: [true,true,1]
+afterLoad, weak: ["of day",true,true]
+afterLoad, bytes: [2,2,63,192]
+afterLoad, float: 1.5
+afterLoad, sameBuffer: true
+afterLoad, error: ["broken",true,true,true,"string"]
+afterLoad, frozen: ["1180591620717411303424",true,false,3,true,"mine"]
+afterLoad, sparse: [100001,"5,100000,name"]
+afterLoad, accessor: [10,0,1]
+afterLoad, proxied: [1,"no b"]
+afterLoad, boxed: ["number","string","boolean","symbol","bigint"]
+afterLoad, intl: ["1.234,50 €","January 1, 1971","z,ö"]
+afterLoad, url: ["https://example.com/a?b=1#c","1",true]
+afterLoad, inNull: [true,true]
+afterLoad, listener: 14
+afterLoad, once: ["own"]
+afterLoad, views: [true,true,true,"red",true,5]
+afterLoad, range: ""
+afterLoad, walker: true
+afterLoad, expando: true
+afterLoad, shadow: "<b>in shadow</b>"
+afterLoad, prototype: [2,5,true]
+afterLoad, template: "inside"
+afterLoad, form: ["typed","2"]
+later, seen: 1

@@ -2233,6 +2233,11 @@ impl Internals {
         Ok(())
     }
 
+    pub(crate) fn unload_and_load_through_ui_process(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        request(cx, "unload-and-load", []);
+        Ok(())
+    }
+
     pub(crate) fn stop_loading_through_ui_process(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         request(cx, "stop-loading", []);
         Ok(())

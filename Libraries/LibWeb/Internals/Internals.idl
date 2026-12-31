@@ -395,6 +395,10 @@ interface Internals {
     boolean isInRealmOfDestroyedDocument(object _object);
     // Closes this tab as the browser's close button does when it has no beforeunload check to run.
     undefined closeTabThroughUIProcess();
+    // Saves the page of this tab, unloads it as the browser unloads a tab that is not used, and loads it again from its file.
+    // The page goes on in another process, where its document gets the event "resume". Unlike the browser, this also unloads
+    // a tab that is shown, and leaves a page open that can't be saved. The test fails if the page can't be saved or loaded.
+    undefined unloadAndLoadThroughUIProcess();
     // Stops loading and reloads as the browser's Stop and Reload buttons do.
     undefined stopLoadingThroughUIProcess();
     undefined reloadThroughUIProcess();

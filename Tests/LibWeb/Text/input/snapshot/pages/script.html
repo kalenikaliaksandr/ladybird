@@ -1,0 +1,139 @@
+<!doctype html>
+<html>
+    <head>
+        <title>Script</title>
+        <style>
+            .on {
+                background: lime;
+            }
+            #late {
+                height: 30px;
+            }
+        </style>
+    </head>
+    <body>
+        <button id="count">0</button>
+        <div id="host" class="x"></div>
+        <p
+            id="p"
+            onclick="
+                this.dataset.clicked = 'yes';
+                window.inlineRan = (window.inlineRan || 0) + 1;
+            "
+        >
+            inline handler
+        </p>
+        <input id="text" value="initial" /><input id="check" type="checkbox" /><input
+            type="radio"
+            name="r"
+            id="r1"
+            checked
+        /><input type="radio" name="r" id="r2" />
+        <textarea id="area">first</textarea>
+        <select id="sel">
+            <option>a</option>
+            <option>b</option>
+            <option selected>c</option>
+        </select>
+        <div id="log"></div>
+        <script>
+            window.scriptRuns = (window.scriptRuns || 0) + 1;
+            window.events = [];
+            let clicks = 0;
+            const seen = new Map();
+            class Counter {
+                #n = 0;
+                bump() {
+                    return ++this.#n;
+                }
+                get n() {
+                    return this.#n;
+                }
+            }
+            const counter = new Counter();
+            const button = document.getElementById("count");
+            button.addEventListener("click", () => {
+                button.textContent = String(++clicks);
+                button.classList.toggle("on");
+                counter.bump();
+                seen.set(button, clicks);
+            });
+            button.addEventListener(
+                "click",
+                function once() {
+                    events.push("once");
+                },
+                { once: true }
+            );
+            document.getElementById("host").expando = { back: document.getElementById("host"), list: [1, 2, button] };
+            document.getElementById("host").title = "set by script";
+            document.addEventListener("DOMContentLoaded", () => events.push("dcl"));
+            addEventListener("load", () => events.push("load"));
+            document.body.onkeydown = e => events.push("key " + e.key);
+            let ticks = 0;
+            window.interval = setInterval(() => {
+                ++ticks;
+            }, 50);
+            window.isReadyFor = step => step !== "save" || (ticks > 0 && frames > 0);
+            setTimeout(
+                value => {
+                    events.push("timeout " + value);
+                },
+                1500,
+                "arg"
+            );
+            let frames = 0;
+            (function frame() {
+                ++frames;
+                requestAnimationFrame(frame);
+            })();
+            const detached = document.createElement("section");
+            detached.innerHTML = "<b>kept <i>alive</i></b>";
+            detached.firstChild.mark = 7;
+            window.getDetached = () => detached;
+            window.beforeSave = () => {
+                button.click();
+                button.click();
+                button.click();
+                document.getElementById("p").click();
+                document.getElementById("text").value = "typed é";
+                document.getElementById("check").checked = true;
+                document.getElementById("r2").checked = true;
+                document.getElementById("area").value = "second";
+                document.getElementById("sel").selectedIndex = 1;
+                const late = document.createElement("div");
+                late.id = "late";
+                late.style.color = "blue";
+                late.append("made by script", document.createComment("c"));
+                document.body.append(late);
+            };
+            window.afterLoad = () => {
+                button.click();
+                document.getElementById("p").click();
+                const host = document.getElementById("host");
+                return {
+                    clicks,
+                    text: button.textContent,
+                    on: button.className,
+                    n: counter.n,
+                    seen: seen.get(button),
+                    mapKey: [...seen.keys()][0] === button,
+                    scriptRuns,
+                    inlineRan,
+                    events: events.filter(e => !e.startsWith("timeout")),
+                    expando: host.expando.back === host && host.expando.list[2] === button,
+                    detached: getDetached().outerHTML,
+                    mark: getDetached().firstChild.mark,
+                    named: window.host === host,
+                    values: [text.value, check.checked, r1.checked, r2.checked, area.value, sel.value],
+                    ticking: ticks > 0,
+                    framing: frames > 0,
+                    proto: Object.getPrototypeOf(host) === HTMLDivElement.prototype,
+                    keys: Object.keys(host),
+                };
+            };
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

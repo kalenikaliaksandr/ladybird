@@ -1,0 +1,85 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Digits</title>
+        <style>
+            body {
+                margin: 0;
+            }
+            div {
+                height: 10px;
+            }
+            #far {
+                position: absolute;
+                left: 0;
+                top: 0;
+                transform: translateX(-563332px);
+            }
+            #tile {
+                width: 5px;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="inline"></div>
+        <div id="ruled"></div>
+        <div id="animated"></div>
+        <div id="far"><div id="tile"></div></div>
+        <canvas id="canvas" width="10" height="10"></canvas>
+        <script>
+            // Numbers with more digits than the text of a CSS value has. What script reads as text is rounded, so layout and time show them.
+            const wide = "563332.875px",
+                $ = id => document.getElementById(id),
+                width = id => $(id).getBoundingClientRect().width;
+            $("inline").style.width = wide;
+            $("tile").style.transform = "translate3d(563332.875px, 0px, 0px)";
+            const sheet = new CSSStyleSheet();
+            sheet.insertRule(`#ruled { width: ${wide} }`);
+            document.adoptedStyleSheets = [sheet];
+            const sized = $("animated").animate({ width: [wide, wide] }, { duration: 1000, fill: "both" });
+            sized.pause();
+            sized.currentTime = 500;
+            const eased = $("animated").animate(
+                { opacity: [0, 1] },
+                { duration: 1000, fill: "both", easing: "linear(0, 0.12345678 50%, 1)" }
+            );
+            eased.pause();
+            eased.currentTime = 500;
+            const context = $("canvas").getContext("2d");
+            context.letterSpacing = "12345.75px";
+            const spacing = () => {
+                const spaced = context.measureText("aaaa").width;
+                context.save();
+                context.letterSpacing = "0px";
+                const plain = context.measureText("aaaa").width;
+                context.restore();
+                return ((spaced - plain) / 4).toFixed(2);
+            };
+            const read = () => ({
+                inline: width("inline"),
+                ruled: width("ruled"),
+                animated: width("animated"),
+                tile: $("tile").getBoundingClientRect().x,
+                eased: eased.effect.getComputedTiming().progress.toFixed(8),
+                spacing: spacing(),
+                number: [0.1 + 0.2, 563332.875, 1e21 / 7, -0].map(n => (Object.is(n, -0) ? "-0" : String(n))),
+            });
+            window.afterLoad = () => ({ ...read(), same: JSON.stringify(read()) === JSON.stringify(window.before) });
+            window.beforeSave = () => {
+                window.before = read();
+            };
+            window.later = () => {
+                $("inline").style.height = "11px";
+                const clone = $("inline").cloneNode();
+                document.body.append(clone);
+                return {
+                    clone: clone.getBoundingClientRect().width,
+                    inserted: (sheet.insertRule("#ruled { height: 12px }", 1), width("ruled")),
+                };
+            };
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

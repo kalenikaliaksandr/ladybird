@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Slots that have nodes</title>
+    </head>
+    <body>
+        <div id="host"><b slot="named">named</b>text</div>
+        <script>
+            const host = document.getElementById("host");
+            const root = host.attachShadow({ mode: "open" });
+            const changedSlots = [];
+            root.addEventListener("slotchange", event => changedSlots.push(event.target.name || "default"));
+            root.innerHTML = `<slot name="named"></slot><slot></slot>`;
+
+            function later() {
+                const withoutChange = [...changedSlots];
+                host.append("more");
+                return withoutChange;
+            }
+            function evenLater() {
+                return changedSlots;
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

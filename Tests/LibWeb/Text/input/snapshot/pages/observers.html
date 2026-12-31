@@ -1,0 +1,207 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Observers and components</title>
+        <style>
+            #box {
+                width: 100px;
+                height: 50px;
+                background: silver;
+            }
+            my-counter:not(:defined) {
+                color: red;
+            }
+            my-counter {
+                display: block;
+            }
+            #tall {
+                height: 3000px;
+            }
+            .seen {
+                outline: 2px solid green;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="box"></div>
+        <my-counter start="5"></my-counter>
+        <not-defined>later</not-defined>
+        <div id="closed"></div>
+        <div id="scroller" style="height: 60px; overflow: auto"><div style="height: 500px">inside</div></div>
+        <input id="field" value="focus me" />
+        <details>
+            <summary>more</summary>
+            hidden
+        </details>
+        <template id="tpl"
+            ><p class="in">in a template <b>x</b></p></template
+        ><img id="img" src="../../../data/snapshot/dot.png" alt="a dot" />
+        <form id="f"></form>
+        <form>
+            <table>
+                <tr>
+                    <td><input name="lost" /></td>
+                </tr>
+            </table>
+        </form>
+        <div id="tall"></div>
+        <script>
+            window.runs = {
+                script: 0,
+                constructed: 0,
+                connected: 0,
+                mutations: 0,
+                resizes: 0,
+                intersections: 0,
+                media: 0,
+                clicks: 0,
+                slotchange: 0,
+                attribute: 0,
+                load: 0,
+                pageshow: 0,
+                visibility: 0,
+                scrolls: 0,
+                focus: 0,
+            };
+            ++runs.script;
+            addEventListener("load", () => ++runs.load);
+            addEventListener("pageshow", () => ++runs.pageshow);
+            document.addEventListener("visibilitychange", () => ++runs.visibility);
+            class MyCounter extends HTMLElement {
+                static observedAttributes = ["start"];
+                #count = 0;
+                #root;
+                constructor() {
+                    super();
+                    ++runs.constructed;
+                    this.#root = this.attachShadow({ mode: "open" });
+                    this.#root.innerHTML = "<style>b { color: purple }</style><b></b><slot></slot>";
+                    this.#root.querySelector("slot").addEventListener("slotchange", () => ++runs.slotchange);
+                }
+                connectedCallback() {
+                    ++runs.connected;
+                    this.render();
+                }
+                attributeChangedCallback(name, old, value) {
+                    ++runs.attribute;
+                    this.#count = Number(value);
+                    this.render();
+                }
+                increment() {
+                    ++this.#count;
+                    this.render();
+                    return this.#count;
+                }
+                render() {
+                    this.#root.querySelector("b").textContent = `count ${this.#count}`;
+                }
+            }
+            customElements.define("my-counter", MyCounter);
+            const internals2 = document.createElement("x-internals");
+            customElements.define(
+                "x-internals",
+                class extends HTMLElement {
+                    constructor() {
+                        super();
+                        this.i = this.attachInternals();
+                    }
+                }
+            );
+            customElements.upgrade(internals2);
+            const internals3 = document.createElement("x-internals").attachInternals;
+            const internalsHolder = internals2.i;
+            const closedRoot = document.getElementById("closed").attachShadow({ mode: "closed" });
+            closedRoot.innerHTML = "<i>in a closed root</i>";
+            const records = [];
+            const mutation = new MutationObserver(list => {
+                runs.mutations += list.length;
+                records.push(...list.map(r => r.type));
+            });
+            mutation.observe(box, { attributes: true, childList: true, subtree: true, attributeFilter: ["title"] });
+            new ResizeObserver(entries => {
+                runs.resizes += entries.length;
+            }).observe(box);
+            new IntersectionObserver(
+                entries => {
+                    runs.intersections += entries.length;
+                    entries.forEach(e => e.target.classList.toggle("seen", e.isIntersecting));
+                },
+                { threshold: [0, 0.5], rootMargin: "10px" }
+            ).observe(box);
+            const media = matchMedia("(min-width: 200px)");
+            media.addEventListener("change", () => ++runs.media);
+            const controller = new AbortController();
+            box.addEventListener("click", () => ++runs.clicks, { signal: controller.signal });
+            const list = document.querySelectorAll("div");
+            const range = document.createRange();
+            range.setStart(box, 0);
+            range.setEnd(tall, 0);
+            document.querySelector("details").addEventListener("toggle", () => {
+                runs.toggles = (runs.toggles || 0) + 1;
+            });
+            img.addEventListener("load", () => {
+                runs.images = (runs.images || 0) + 1;
+            });
+            addEventListener("scroll", () => ++runs.scrolls);
+            window.isReadyFor = step => step !== "save" || runs.scrolls > 0;
+            field.addEventListener("focus", () => ++runs.focus);
+            const classes = box.classList,
+                style = box.style,
+                nav = navigator,
+                kids = document.body.children;
+            window.beforeSave = () => {
+                box.title = "changed";
+                box.append("text");
+                document.querySelector("my-counter").increment();
+                scroller.scrollTop = 120;
+                scrollTo(0, 200);
+                field.focus();
+                field.setSelectionRange(2, 5);
+                document.querySelector("details").open = true;
+                internalsHolder.states.size;
+                runs.toggle = runs.toggle || 0;
+            };
+            window.afterLoad = () => {
+                const before = JSON.stringify(runs);
+                const counter = document.querySelector("my-counter");
+                const clicked = (box.click(), runs.clicks);
+                controller.abort();
+                box.click();
+                return {
+                    before,
+                    clicked,
+                    aborted: runs.clicks,
+                    count: counter.increment(),
+                    isCounter: counter instanceof MyCounter,
+                    shadow: counter.shadowRoot.innerHTML,
+                    closed: closedRoot.innerHTML,
+                    closedHost: closedRoot.host === document.getElementById("closed"),
+                    defined: counter.matches(":defined"),
+                    undefined: document.querySelector("not-defined").matches(":defined"),
+                    media: media.matches,
+                    list: list.length,
+                    range: [range.startContainer === box, range.endContainer === tall],
+                    same: [
+                        classes === box.classList,
+                        style === box.style,
+                        nav === navigator,
+                        kids === document.body.children,
+                        customElements.get("my-counter") === MyCounter,
+                    ],
+                    scroll: [scroller.scrollTop, scrollY],
+                    active: document.activeElement.id,
+                    template: tpl.content.querySelector(".in").innerHTML,
+                    ownDocument: tpl.content.ownerDocument !== document,
+                    image: [img.complete, img.naturalWidth],
+                    host: internalsHolder.shadowRoot === null && internals2.i === internalsHolder,
+                    open: document.querySelector("details").open,
+                    selection: [field.selectionStart, field.selectionEnd],
+                    records,
+                };
+            };
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

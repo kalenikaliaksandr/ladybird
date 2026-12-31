@@ -1446,7 +1446,14 @@ void WebContentPage::did_take_page_snapshot()
 
 bool WebContentPage::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report)
 {
-    return has_traversable() && displays_tab() && view().page_keeper().did_load_saved_page(document_id, is_loaded, report);
+    if (!has_traversable() || !displays_tab())
+        return false;
+    auto may_go_on = view().page_keeper().did_load_saved_page(document_id, is_loaded, report);
+    if (view().on_return_of_unloaded_page_for_testing) {
+        using enum ViewImplementation::ReturnOfUnloadedPage;
+        view().on_return_of_unloaded_page_for_testing(may_go_on ? HasReturned : HasFailed, report);
+    }
+    return may_go_on;
 }
 
 void WebContentPage::did_edit_saved_page()
@@ -3816,6 +3823,16 @@ void WebContentPage::did_run_clipboard_command()
         return;
     if (auto view = m_traversable->view(); view.has_value())
         view->did_run_clipboard_command({}, *this);
+}
+
+void WebContentPage::did_request_unload_and_load_for_testing()
+{
+    if (!WebContentClient::renderers_may_synthesize_input_for_testing()) {
+        client().did_misbehave("did_request_unload_and_load_for_testing"sv, "not a test"sv);
+        return;
+    }
+    if (displays_tab())
+        view().unload_and_load_for_testing();
 }
 
 void WebContentPage::did_request_copy_selection_for_testing()

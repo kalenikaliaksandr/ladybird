@@ -1,0 +1,149 @@
+<!doctype html><title>weak-all</title
+><style>
+    p {
+        color: green;
+    }
+    @media print {
+        p {
+            color: black;
+        }
+    }
+    @keyframes k {
+        from {
+            opacity: 0;
+        }
+    }
+    @font-face {
+        font-family: f;
+        src: local(x);
+    }
+    @supports (color: red) {
+        p {
+            margin: 0;
+        }
+    }
+    @layer l {
+        p {
+            top: 0;
+        }
+    }
+    @property --p {
+        syntax: "*";
+        inherits: false;
+    }
+</style>
+<p id="e" class="one two" style="margin: 0" data-x="1">e</p>
+<form>
+    <input /><input list="l" /><select>
+        <option>1</option></select
+    ><textarea></textarea><output></output>
+    <fieldset></fieldset>
+    <button></button><label></label>
+</form>
+<datalist id="l"><option>1</option></datalist>
+<table>
+    <thead>
+        <tr>
+            <th></th>
+        </tr>
+    </thead>
+</table>
+<a href="#x">a</a><img src="../../../data/snapshot/dot.png" alt="" /><map><area /></map><canvas></canvas><video></video
+><audio></audio>
+<details><summary></summary></details>
+<dialog></dialog>
+<template><i></i></template><slot></slot><meter></meter><progress></progress><link rel="x" />
+
+<script>
+    // Every object that an attribute gives twice the same is a key that script does not hold. As marks-all.html, script gives each a property instead.
+    const MARK = Symbol("mark"),
+        marks = location.pathname.includes("marks"),
+        knownByWay = marks
+            ? {
+                  has: o => Object.hasOwn(o, MARK),
+                  get: o => o[MARK],
+                  set(o, way) {
+                      o[MARK] = way;
+                  },
+              }
+            : new WeakMap();
+    window.ways = [];
+    window.notMarked = [];
+    // NB: Pages with those of the second line are refused, by the names of their interfaces.
+    const SKIP = new Set([
+        "event",
+        "opener",
+        "parent",
+        "top",
+        "frameElement",
+        "self",
+        "frames",
+        "ways",
+        "notMarked",
+        "follow",
+        "collect",
+        "beforeSave",
+        "afterLoad",
+        "later",
+        "attributeStyleMap",
+        "currentEntry",
+        "activation",
+        "ownerDocument",
+        "languages",
+    ]);
+    window.follow = way => {
+        let object = way[0] === "window" ? window : document.querySelectorAll("*")[way[0]];
+        for (const step of way.slice(1)) object = object[step];
+        return object;
+    };
+    function crawl(object, way, depth) {
+        const names = new Set();
+        for (let at = object; at && at !== Object.prototype; at = Object.getPrototypeOf(at))
+            for (const [name, { get }] of Object.entries(Object.getOwnPropertyDescriptors(at)))
+                if (get || /^\d$/.test(name)) names.add(name);
+        for (const name of names) {
+            if (SKIP.has(name) || name.startsWith("on")) continue;
+            let value;
+            try {
+                value = object[name];
+                if (typeof value !== "object" || value === null || value !== object[name]) continue;
+            } catch {
+                continue;
+            }
+            if (value instanceof Promise || value === window || knownByWay.has(value)) continue;
+            const next = [...way, name];
+            knownByWay.set(value, next.join(" "));
+            if (knownByWay.get(value) !== next.join(" ")) {
+                notMarked.push(next.join(" "));
+                continue;
+            }
+            ways.push(next);
+            if (depth && !(value instanceof Attr)) crawl(value, next, depth - 1);
+        }
+    }
+    window.start = () => {
+        crawl(window, ["window"], 3);
+        document.querySelectorAll("*").forEach((_, i) => crawl(follow([i]), [i], 2));
+    };
+    window.collect = () => {
+        if (window.internals) for (let i = 0; i < 3; ++i) internals.gc();
+    };
+    window.beforeSave = () => {
+        start();
+        collect();
+    };
+    window.afterLoad = () => {
+        collect();
+        const lost = ways.filter(way => {
+            try {
+                return knownByWay.get(follow(way)) !== way.join(" ");
+            } catch (e) {
+                return true;
+            }
+        });
+        return { many: ways.length > 400, lost: lost.map(way => way.join(" ")) };
+    };
+    window.later = afterLoad;
+</script>
+<script src="../../include.js"></script>
+<script src="saved-page.js"></script>

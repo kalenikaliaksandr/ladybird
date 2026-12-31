@@ -1,0 +1,2 @@
+afterLoad: ["on the own location"]
+later: ["SecurityError",true]

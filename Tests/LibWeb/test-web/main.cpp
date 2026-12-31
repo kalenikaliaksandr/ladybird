@@ -1224,6 +1224,42 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
     view.on_web_content_process_change_for_cross_site_navigation = [&view, &test_run_capture]() {
         test_run_capture.rebind_test_output_capture(view);
     };
+
+    view.on_return_of_unloaded_page_for_testing = [&view, &context, &test_run_capture](auto state, StringView report) {
+        using enum WebView::ViewImplementation::ReturnOfUnloadedPage;
+        auto index = s_current_test_index_by_view.get(&view);
+        if (!index.has_value())
+            return;
+        auto& test = context.tests[*index];
+        // NB: The page of the test before can go on until its document is cleared.
+        if (!test.did_start_test)
+            return;
+        auto fail = [&](StringView why) {
+            Display::the().clear_live_display();
+            warnln("The page of {} was not unloaded and loaded again: {}", test.relative_path, why);
+            // NB: The test has crashed already if the process of the page ended with it.
+            Core::deferred_invoke([&view, index = *index] {
+                if (s_current_test_index_by_view.get(&view) == index)
+                    view.on_test_complete({ index, TestResult::Fail });
+            });
+        };
+        switch (state) {
+        case HasStarted:
+            test_run_capture.rebind_test_output_capture(view);
+            // NB: A page whose file is of no use any more is loaded from its URL, and its test starts over.
+            if (exchange(test.waits_for_unloaded_page, true))
+                fail("it was loaded from its URL"sv);
+            break;
+        case HasReturned:
+            test.waits_for_unloaded_page = false;
+            test.did_finish_loading = true;
+            test.timeout_timer->restart();
+            break;
+        case HasFailed:
+            fail(report.trim_whitespace());
+            break;
+        }
+    };
 }
 
 static bool test_run_was_stopped()

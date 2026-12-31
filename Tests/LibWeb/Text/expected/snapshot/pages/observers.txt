@@ -1,0 +1,23 @@
+afterLoad, before: "{\"script\":1,\"constructed\":1,\"connected\":1,\"mutations\":2,\"resizes\":1,\"intersections\":1,\"media\":0,\"clicks\":0,\"slotchange\":0,\"attribute\":1,\"load\":1,\"pageshow\":1,\"visibility\":0,\"scrolls\":1,\"focus\":1,\"images\":1,\"toggle\":0,\"toggles\":1}"
+afterLoad, clicked: 1
+afterLoad, aborted: 1
+afterLoad, count: 7
+afterLoad, isCounter: true
+afterLoad, shadow: "<style>b { color: purple }</style><b>count 7</b><slot></slot>"
+afterLoad, closed: "<i>in a closed root</i>"
+afterLoad, closedHost: true
+afterLoad, defined: true
+afterLoad, undefined: false
+afterLoad, media: true
+afterLoad, list: 5
+afterLoad, range: [true,true]
+afterLoad, same: [true,true,true,true,true]
+afterLoad, scroll: [120,0]
+afterLoad, active: "field"
+afterLoad, template: "in a template <b>x</b>"
+afterLoad, ownDocument: true
+afterLoad, image: [true,24]
+afterLoad, host: true
+afterLoad, open: true
+afterLoad, selection: [2,5]
+afterLoad, records: ["attributes","childList"]

@@ -1,0 +1,10 @@
+afterLoad, a: "of a"
+afterLoad, b: true
+afterLoad, c: "of c"
+afterLoad, mark: 5
+afterLoad, extra: 6
+later, a: "of a"
+later, b: true
+later, c: "of c"
+later, mark: 5
+later, extra: 6

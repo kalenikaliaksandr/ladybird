@@ -1,0 +1,120 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Frames</title>
+    </head>
+    <body>
+        <iframe id="blank" width="200" height="60"></iframe
+        ><iframe id="served" name="served" src="../../../data/snapshot/inner.html" width="300" height="120"></iframe>
+        <script>
+            const servedFrame = document.getElementById("served");
+            window.runs = { script: 1, load: 0 };
+            window.clicksInside = [];
+            window.shared = {
+                list: [1],
+                fn() {
+                    return this.list.length;
+                },
+            };
+            window.replies = [];
+            servedFrame.addEventListener("load", () => ++runs.load);
+            addEventListener("message", e => replies.push(e.data, e.source === innerWindow));
+            const d = blank.contentDocument;
+            d.body.innerHTML = "<p id=p>filled by script</p><style>p { color: rgb(200, 0, 0) }</style>";
+            const p = d.getElementById("p");
+            p.onclick = () => {
+                p.dataset.clicked = "yes";
+            };
+            blank.contentWindow.eval(
+                "var own = 5; let hidden = 6; function add(n) { return own += n; } globalThis.readHidden = () => hidden++; Array.prototype.patched = 1;"
+            );
+            const add = blank.contentWindow.add;
+            const gone = document.createElement("iframe");
+            document.body.append(gone);
+            const w = gone.contentWindow;
+            const pristine = {
+                slice: w.Array.prototype.slice,
+                Map: w.Map,
+                bind: w.Function.prototype.bind,
+                object: new w.Object(),
+                assign: w.Object.assign,
+            };
+            w.Array.prototype.fromGone = 7;
+            const listOfGone = new w.Array(1, 2);
+            gone.remove();
+            const mapOfGone = new pristine.Map([["k", shared]]);
+            window.beforeSave = () => {
+                innerWindow.scrollTo(0, 100);
+                innerWindow.document.getElementById("field").value = "typed inside";
+                window.runsBefore = [runs.script, runs.load, innerWindow.runs, deepWindow.deepRuns].join();
+            };
+            window.afterLoad = () => {
+                const inner = servedFrame.contentWindow;
+                const t = inner.document.getElementById("title");
+                t.click();
+                p.click();
+                inner.postMessage("hello", "*");
+                return {
+                    runs: runsBefore === [runs.script, runs.load, innerWindow.eval("runs"), deepWindow.deepRuns].join(),
+                    stillSame: innerWindow.sameTitle(),
+                    same: [
+                        inner === innerWindow,
+                        frames[0] === blank.contentWindow,
+                        frames.served === inner,
+                        inner.parent === window,
+                        inner.document.defaultView === inner,
+                        inner.frames.innermost === deepWindow,
+                        deepWindow.top === window,
+                        inner.fromParent === shared,
+                        inner.frameElement === servedFrame,
+                    ],
+                    blank: [
+                        p.dataset.clicked,
+                        add(1),
+                        blank.contentWindow.own,
+                        blank.contentWindow.readHidden(),
+                        blank.contentWindow.Array.prototype.patched,
+                        [].patched,
+                        blank.contentDocument.URL,
+                        blank.contentWindow.getComputedStyle(p).color,
+                    ],
+                    inner: [
+                        clicksInside.join(),
+                        inner.getCount(),
+                        inner.thing.bump(),
+                        inner.makeList() instanceof inner.Array,
+                        inner.makeList() instanceof Array,
+                        inner.scrollY,
+                        inner.document.getElementById("field").value,
+                        inner.document.title,
+                        inner.document.body.expando.a,
+                        inner.location.pathname,
+                        inner.getComputedStyle(t).color,
+                    ],
+                    deep: [
+                        deepWindow.getDepth(),
+                        deepWindow.document.body.textContent.slice(0, 4),
+                        deepWindow.document.URL,
+                    ],
+                    gone: [
+                        pristine.slice.call([1, 2, 3], 1).length,
+                        mapOfGone.get("k") === shared,
+                        mapOfGone instanceof Map,
+                        mapOfGone instanceof pristine.Map,
+                        listOfGone.fromGone,
+                        listOfGone.length,
+                        Object.getPrototypeOf(pristine.object) === Object.prototype,
+                        pristine.bind.call(shared.fn, shared)(),
+                        Object.keys(pristine.assign({}, { z: 1 })).join(),
+                    ],
+                };
+            };
+            let ticksToCome;
+            window.isReadyFor = step => step !== "later" || innerWindow.ticks > (ticksToCome ??= innerWindow.ticks + 5);
+            window.later = () => ({ got: innerWindow.got, replies, ticking: innerWindow.ticks > 5, load: runs.load });
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

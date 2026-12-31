@@ -1,0 +1,127 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Language</title>
+    </head>
+    <body>
+        <p id="p">text</p>
+        <script>
+            // The kinds of the language that objects.html has none of.
+            const arrays = [
+                Int8Array,
+                Uint8Array,
+                Uint8ClampedArray,
+                Int16Array,
+                Uint16Array,
+                Int32Array,
+                Uint32Array,
+                Float16Array,
+                Float32Array,
+                Float64Array,
+                BigInt64Array,
+                BigUint64Array,
+            ].map((A, i) => new A(A.name.startsWith("Big") ? [1n, BigInt(i)] : [1, i]));
+            const errors = [EvalError, RangeError, ReferenceError, SyntaxError, URIError].map(
+                    E => new E("a " + E.name)
+                ),
+                suppressed = new SuppressedError(errors[0], errors[1], "both");
+            const t = {
+                duration: Temporal.Duration.from("P1DT2H"),
+                instant: Temporal.Instant.from("2026-12-30T00:00Z"),
+                date: Temporal.PlainDate.from("2026-12-30"),
+                time: Temporal.PlainTime.from("10:20"),
+                both: Temporal.PlainDateTime.from("2026-12-30T10:20"),
+                monthDay: Temporal.PlainMonthDay.from("12-30"),
+                yearMonth: Temporal.PlainYearMonth.from("2026-12"),
+                zoned: Temporal.ZonedDateTime.from("2026-12-30T10:20[Europe/Berlin]"),
+            };
+            const intl = {
+                names: new Intl.DisplayNames("en", { type: "region" }),
+                length: new Intl.DurationFormat("en", { style: "long" }),
+                list: new Intl.ListFormat("en"),
+                locale: new Intl.Locale("de-DE"),
+                plural: new Intl.PluralRules("en", { type: "ordinal" }),
+                relative: new Intl.RelativeTimeFormat("en"),
+                segmenter: new Intl.Segmenter("en", { granularity: "word" }),
+            };
+            const segments = intl.segmenter.segment("one two"),
+                segmentIterator = segments[Symbol.iterator]();
+            segmentIterator.next();
+            const compare = new Intl.Collator("sv").compare,
+                format = new Intl.NumberFormat("de").format,
+                formatDate = new Intl.DateTimeFormat("en", { timeZone: "UTC" }).format;
+            const stack = new DisposableStack(),
+                order = [];
+            stack.defer(() => order.push("deferred"));
+            stack.adopt(5, v => order.push(v));
+            const asyncStack = new AsyncDisposableStack();
+            asyncStack.adopt(6, v => order.push(v));
+            const registry = new FinalizationRegistry(() => {});
+            registry.register(p, "p", p);
+            const inString = "añb"[Symbol.iterator]();
+            inString.next();
+            const matches = "a1b2c3".matchAll(/[a-z](\d)/g);
+            matches.next();
+            const flat = [[1, 2], [3]].values().flatMap(x => x);
+            flat.next();
+            const chain = Iterator.from({ next: () => ({ value: 7, done: false }) });
+            const deferred = Promise.withResolvers(),
+                heard = [],
+                chained = deferred.promise.finally(() => heard.push("finally")).then(v => heard.push(v));
+            const all = Promise.all([deferred.promise, new Promise(r => setTimeout(r, 200, "timed"))]).then(v =>
+                heard.push(v.join())
+            );
+            const race = Promise.race([deferred.promise, new Promise(() => {})]).then(v => heard.push("race " + v));
+            const raw = JSON.rawJSON ? JSON.rawJSON("1e1000") : null,
+                encoder = new TextEncoder(),
+                rect = new DOMRect(1, 2, 3, 4),
+                measure = performance.measure("m", { start: 0, end: 5 });
+            let space;
+            const loaded = import("../../../data/snapshot/module.js").then(m => (space = m));
+            const big = { huge: 12345678901234567890n, symbols: [Symbol.iterator, Symbol.for("x")] };
+            window.afterLoad = () => {
+                deferred.resolve("resolved");
+                stack.dispose();
+                asyncStack.disposeAsync().then(() => order.push("async"));
+                arrays.forEach(a => a[0]++ ?? 0);
+                return {
+                    arrays: arrays.map(a => a.constructor.name + a.join()),
+                    errors: errors.map(e => [e.name, e.message, e instanceof Error]),
+                    suppressed: [suppressed.error === errors[0], suppressed.suppressed === errors[1]],
+                    temporal: Object.values(t).map(String),
+                    later: String(t.date.add(t.duration)),
+                    intl: [
+                        intl.names.of("DE"),
+                        intl.length.format({ hours: 2 }),
+                        intl.list.format(["a", "b", "c"]),
+                        intl.locale.maximize().toString(),
+                        intl.plural.select(2),
+                        intl.relative.format(-3, "day"),
+                    ],
+                    segments: [segments.containing(5).segment, segmentIterator.next().value.segment],
+                    functions: [["ö", "z", "a"].sort(compare).join(), format(1234.5), formatDate(new Date(0))],
+                    order: [...order],
+                    unregistered: registry.unregister(p),
+                    iterators: [inString.next().value, matches.next().value[1], [...flat], chain.next().value],
+                    raw: raw && JSON.stringify({ raw }),
+                    encoded: [...encoder.encode("é")],
+                    rect: [rect.right, rect.bottom],
+                    measure: [measure.name, measure.duration],
+                    space: space && [Object.keys(space).join(), space[Symbol.toStringTag]],
+                    big: [
+                        String(big.huge),
+                        "x" in Iterator.prototype,
+                        big.symbols[0] === Symbol.iterator,
+                        big.symbols[1] === Symbol.for("x"),
+                    ],
+                };
+            };
+            window.isReadyFor = step => step !== "later" || heard.length === 4;
+            window.later = () => ({ later: heard.toSorted(), order });
+            window.evenLater = () => heard.toSorted();
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>
