@@ -57,9 +57,7 @@ public:
 };
 
 struct ParkedConnection {
-    u64 id;
     Vector<u16> name;
-    u64 version;
 };
 
 class WEBCOMMON_API Backend {

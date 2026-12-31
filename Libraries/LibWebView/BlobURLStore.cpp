@@ -115,7 +115,7 @@ Vector<ParkedBlobURL> BlobURLStore::entries_added_by(BlobURLEntryOwner const& ow
         return entries;
     for (auto const& [url, entry] : m_entries) {
         if (owner_pointer(entry.added_by) == owner_pointer(owner))
-            entries.append({ url, entry.entry, entry.added_by_local_file_content, entry.content_script_precursor, entry.revoked });
+            entries.append({ url, entry.revoked });
     }
     quick_sort(entries, [](auto const& a, auto const& b) { return a.url < b.url; });
     return entries;

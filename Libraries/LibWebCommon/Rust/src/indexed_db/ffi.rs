@@ -323,13 +323,6 @@ pub unsafe extern "C" fn rust_indexed_db_backend_connect_client(
     });
 }
 
-#[repr(C)]
-pub struct IndexedDbConnection<'a> {
-    pub id: u64,
-    pub name: ak::Span<'a, u16>,
-    pub version: u64,
-}
-
 /// # Safety
 ///
 /// The caller lends a live backend and sink. The sink copies each name during the call.
@@ -338,26 +331,17 @@ pub unsafe extern "C" fn rust_indexed_db_backend_connections_of(
     backend: *const IndexedDbBackend,
     client: ClientId,
     sink: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, IndexedDbConnection<'_>),
+    append: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u16>),
 ) -> IndexedDbRestoreError {
     abort_on_panic(|| {
         // SAFETY: The caller lends the backend.
-        let connections = match unsafe { &*backend }.0.connections_of(client) {
-            Ok(connections) => connections,
+        let names = match unsafe { &*backend }.0.connections_of(client) {
+            Ok(names) => names,
             Err(error) => return error,
         };
-        for saved in connections {
+        for name in names {
             // SAFETY: The sink copies the borrowed name immediately.
-            unsafe {
-                append(
-                    sink,
-                    IndexedDbConnection {
-                        id: saved.id,
-                        name: ak::Span::new(&saved.name.0),
-                        version: saved.version,
-                    },
-                );
-            };
+            unsafe { append(sink, ak::Span::new(&name.0)) };
         }
         IndexedDbRestoreError::None
     })

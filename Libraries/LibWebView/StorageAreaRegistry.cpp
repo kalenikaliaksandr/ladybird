@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/QuickSort.h>
 #include <LibWebView/PageKeeper.h>
 #include <LibWebView/StorageAreaRegistry.h>
 
@@ -44,9 +43,8 @@ Vector<ParkedStorageArea> StorageAreaRegistry::areas_of(StorageAreaListener cons
     Vector<ParkedStorageArea> areas;
     for (auto const& [id, connection] : m_live_connections) {
         if (connection.listener == &listener)
-            areas.append({ id, connection.location });
+            areas.append(ParkedStorageArea { .location = connection.location });
     }
-    quick_sort(areas, [](auto const& a, auto const& b) { return a.id < b.id; });
     return areas;
 }
 

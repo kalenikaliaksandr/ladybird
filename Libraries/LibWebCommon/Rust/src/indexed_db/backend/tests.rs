@@ -2899,15 +2899,8 @@ fn the_connections_of_a_client_are_told_once_nothing_is_going_on_with_it() {
         harness.backend.connections_of(client + 1),
         Err(IndexedDbRestoreError::InvalidClient)
     );
-    let connection = harness.database_with_records(client, &[]);
-    assert_eq!(
-        harness.backend.connections_of(client),
-        Ok(vec![ParkedConnection {
-            id: connection,
-            name: name("db"),
-            version: 1,
-        }])
-    );
+    harness.database_with_records(client, &[]);
+    assert_eq!(harness.backend.connections_of(client), Ok(vec![name("db")]));
 
     harness.backend.clear_storage_key(STORAGE_KEY);
     assert_eq!(

@@ -102,8 +102,8 @@ static ErrorOr<void> check_restore_result(FFI::IndexedDbRestoreError error)
 ErrorOr<Vector<ParkedConnection>> Backend::connections_of(u64 client_id) const
 {
     Vector<ParkedConnection> connections;
-    TRY(check_restore_result(FFI::rust_indexed_db_backend_connections_of(m_backend, client_id, &connections, [](void* sink, FFI::IndexedDbConnection connection) {
-        static_cast<Vector<ParkedConnection>*>(sink)->append({ connection.id, Vector<u16>(connection.name), connection.version });
+    TRY(check_restore_result(FFI::rust_indexed_db_backend_connections_of(m_backend, client_id, &connections, [](void* sink, ReadonlySpan<u16> name) {
+        static_cast<Vector<ParkedConnection>*>(sink)->append(ParkedConnection { .name = Vector<u16>(name) });
     })));
     return connections;
 }

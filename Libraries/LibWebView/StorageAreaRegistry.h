@@ -40,7 +40,6 @@ public:
 };
 
 struct ParkedStorageArea {
-    Web::StorageAPI::StorageAreaId id;
     StorageBottleLocation location;
 };
 

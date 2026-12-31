@@ -31,9 +31,6 @@ enum class AddedByLocalFileContent : u8 {
 
 struct ParkedBlobURL {
     Utf16String url;
-    Web::FileAPI::SerializedBlobURLEntry entry;
-    AddedByLocalFileContent added_by_local_file_content;
-    String content_script_precursor;
     bool revoked;
 };
 

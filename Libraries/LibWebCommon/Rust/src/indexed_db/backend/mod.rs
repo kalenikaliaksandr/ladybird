@@ -39,13 +39,6 @@ pub type RequestId = u64;
 /// A connection to a database, https://w3c.github.io/IndexedDB/#connection, as the backend numbers them.
 pub type ConnectionId = u64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParkedConnection {
-    pub id: ConnectionId,
-    pub name: Name,
-    pub version: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum IndexedDbRestoreError {
@@ -794,7 +787,8 @@ impl Backend {
         self.clients.insert(client, storage_key);
     }
 
-    pub fn connections_of(&self, client: ClientId) -> Result<Vec<ParkedConnection>, IndexedDbRestoreError> {
+    /// The name of the database of each connection that the client has, if nothing is going on with any of them.
+    pub fn connections_of(&self, client: ClientId) -> Result<Vec<Name>, IndexedDbRestoreError> {
         let key = self.clients.get(&client).ok_or(IndexedDbRestoreError::InvalidClient)?;
         if self.transactions.keys().any(|(owner, _)| *owner == client)
             || self.events.iter().any(|(owner, _)| *owner == client)
@@ -805,8 +799,8 @@ impl Backend {
             return Err(IndexedDbRestoreError::ClientBusy);
         }
 
-        let mut connections = Vec::new();
-        for (&id, connection) in &self.connections {
+        let mut names = Vec::new();
+        for connection in self.connections.values() {
             if connection.client != client {
                 continue;
             }
@@ -820,14 +814,9 @@ impl Backend {
             let database = self
                 .database(key, &connection.database)
                 .ok_or(IndexedDbRestoreError::InvalidConnection)?;
-            connections.push(ParkedConnection {
-                id,
-                name: database.name.clone(),
-                version: database.version,
-            });
+            names.push(database.name.clone());
         }
-        connections.sort_unstable_by_key(|connection| connection.id);
-        Ok(connections)
+        Ok(names)
     }
 
     /// The bytes that a storage key's databases hold, which is what counts against its quota.

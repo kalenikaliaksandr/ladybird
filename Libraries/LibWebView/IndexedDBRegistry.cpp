@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/QuickSort.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
@@ -52,9 +51,8 @@ ErrorOr<Vector<ParkedIndexedDBClient>> IndexedDBRegistry::clients_of(IndexedDBCl
         auto backend = m_backends.get(client.session_id);
         if (!backend.has_value())
             return Error::from_string_literal("IndexedDBSessionGone");
-        clients.append({ id, client.storage_key, TRY((*backend)->connections_of(id)) });
+        clients.append({ client.storage_key, TRY((*backend)->connections_of(id)) });
     }
-    quick_sort(clients, [](auto const& a, auto const& b) { return a.id < b.id; });
     return clients;
 }
 

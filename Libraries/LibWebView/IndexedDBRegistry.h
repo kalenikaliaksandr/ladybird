@@ -28,7 +28,6 @@ public:
 };
 
 struct ParkedIndexedDBClient {
-    u64 id;
     String storage_key;
     Vector<Web::IndexedDB::ParkedConnection> connections;
 };
