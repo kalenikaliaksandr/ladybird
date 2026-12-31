@@ -193,7 +193,9 @@ PAGE = """<!doctype html>
     onload = () => {
         change();
         change();
-        history.pushState({ number: 7 }, "", "#pushed");
+        // A page that is loaded again has its entry already.
+        if (!location.hash)
+            history.pushState({ number: 7 }, "", "#pushed");
         sessionStorage.setItem("key", "value");
         field.focus();
         TYPE_TEXT
@@ -599,7 +601,8 @@ def test_page_whose_frame_made_a_history_entry_is_loaded_again(binary):
         const frame = document.createElement("iframe");
         frame.src = "/frame";
         // The browser counts the entry of a frame a little later than the frame has its document.
-        const tell_once_counted = () => history.length < 3 ? setTimeout(tell_once_counted) : tell("framed");
+        const entries = sessionStorage.getItem("navigated") ? 2 : 3;
+        const tell_once_counted = () => history.length < entries ? setTimeout(tell_once_counted) : tell("framed");
         frame.onload = () => {
             if (sessionStorage.getItem("navigated"))
                 return tell_once_counted();
@@ -622,8 +625,8 @@ def test_page_whose_frame_made_a_history_entry_is_loaded_again(binary):
         assert browser.files() == []
         server.run("show", "/page#pushed")
         loaded = server.report("/page", "framed")
-        # The page adds an entry each time that it loads.
-        assert (loaded["frame"], loaded["history"]) == (1, 3), loaded
+        # The entry of the frame went with the document that the frame had.
+        assert (loaded["frame"], loaded["history"]) == (1, 2), loaded
         server.run("go_back", "/page#pushed", steps=1)
         after = server.report("/page", "went back")
         assert (after["life"], after["frame"]) == (loaded["life"], 2), after
@@ -930,7 +933,7 @@ def test_page_hears_of_what_happens_while_it_comes_back(binary):
             for delay_in_milliseconds in range(0, 200, 10):
                 assert server.run("unload", "/page#pushed") is True
                 server.run("open", "/other")
-                server.report("/other", "loaded")
+                server.wait_for_report("/other", "loaded")
                 server.run("show", "/page#pushed")
                 time.sleep(delay_in_milliseconds / 1000)
                 server.permissions_to_act.put(None)
@@ -1133,16 +1136,17 @@ def test_file_of_a_page_goes_once_the_page_cannot_be_saved_any_more(binary):
         """
         pages = {"/page": {"more": changes_when_saved_again, "types_text": False}, "/other": {"types_text": False}}
         with running_browser(binary, "/page", pages=pages) as (browser, server):
-            server.report("/page", "loaded")
+            life_before = server.report("/page", "loaded")["life"]
             server.run("open", "/other")
             server.report("/other", "loaded")
             browser.wait_for_record()
             (page,) = browser.files()
             leave(browser, server, page)
             server.run("show", "/page#pushed")
-            while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/page":
+            # NB: A tab that is shown while its page loads says so before the page has loaded.
+            while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/page" or report["life"] == life_before:
                 pass
-            assert (report["why"], report["turn"]) == ("loaded", 1), (steps, leave.__name__, report)
+            assert report["turn"] == 1, (steps, leave.__name__, report)
 
 
 def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(binary):
