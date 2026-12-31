@@ -15,10 +15,7 @@
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/Page/PageSnapshot.h>
-#include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/WebIDL/CallbackType.h>
-#include <LibWebCommon/HTML/DocumentLoading.h>
-#include <LibWebCommon/HTML/PolicyContainers.h>
+#include <LibWeb/WebExtensions/ContentScripts.h>
 
 namespace Web {
 
@@ -62,6 +59,7 @@ GC::Ref<HTML::PendingDocument> load_document_of_saved_page(GC::Ref<HTML::Navigat
 {
     auto holder = adopt_ref(*new SavedPageHolder(move(saved_page)));
     return HTML::PendingDocument::create(navigation_params, HTML::DocumentLoadingAlgorithm::HTML, "text/html"_utf16_fly_string, GC::create_function(GC::Heap::the(), GC::captures(move(holder)), [](auto& holder, GC::Ref<DOM::Document> document, HTML::NavigationParams const& navigation_params) {
+        WebExtensions::forget_content_scripts(document);
         web_dom_load_document_of_saved_page(document, navigation_params);
         load_saved_page(document, move(holder->page));
     }));

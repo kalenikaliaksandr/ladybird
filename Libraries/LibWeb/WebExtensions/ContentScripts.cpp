@@ -134,6 +134,11 @@ void document_has_content_scripts(DOM::Document& document, Vector<ContentScripts
     documents().set(document.id(), { document, move(scripts), Ran::Nothing });
 }
 
+void forget_content_scripts(DOM::Document& document)
+{
+    documents().remove(document.id());
+}
+
 // The realm that the document's Window has in the world of the user script with the number of its registration.
 // NB: Each user script has a world of its own, so that it shares no object with the content scripts of its extension,
 //     which have the API of the extension, or with another user script.
