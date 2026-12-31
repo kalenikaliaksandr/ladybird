@@ -198,15 +198,19 @@ impl WindowProxyCore {
         field.set(Some(entries));
     }
 
-    /// The live WindowProxies of the wrapper worlds other than the main one.
+    /// The live WindowProxies of the wrapper worlds other than the main one that `is_wanted` says yes to.
     ///
     /// # Safety
     ///
     /// The call must be made on the main thread.
-    pub unsafe fn other_world_window_proxies(&self) -> Vec<ForeignCellRoot> {
+    pub unsafe fn other_world_window_proxies(
+        &self,
+        is_wanted: impl Fn(NonNull<c_void>) -> bool,
+    ) -> Vec<ForeignCellRoot> {
         self.other_world_window_proxies.with_entries(|entries| {
             entries
                 .iter()
+                .filter(|entry| entry.wrapper_world.cell().is_some_and(&is_wanted))
                 .filter_map(|entry| entry.window_proxy.cell())
                 // SAFETY: The WindowProxy is live, and the rest is guaranteed by the caller.
                 .map(|window_proxy| unsafe { ForeignCellRoot::new(window_proxy) })

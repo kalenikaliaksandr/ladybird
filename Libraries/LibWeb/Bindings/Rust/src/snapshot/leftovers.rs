@@ -77,6 +77,9 @@ pub(super) fn describe_what_holds_the_refused_cells() -> String {
     state.1
 }
 
+/// What is refused as the file has no word of it. Work on another thread, such as compiling code, may hold it for a while.
+pub(super) const ARE_ONLY_ALIVE: &str = "are alive, and nothing in the page's file would tell";
+
 pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     let global_object = new_realm_for(writer, writer.realm()).global_object();
     let opener = global_object.get(writer.vm(), &PropertyKey::from_utf8("opener")).ok();
@@ -134,9 +137,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     for (name, (_, unmet)) in &alive {
         // NB: Nodes that nothing refers to are of the user agent, which check_nodes() looks at.
         if *unmet != 0 && !is_made_again(name) && !nodes_of_user_agent.contains_key(name) {
-            writer.refuse(format!(
-                "{name}: {unmet} are alive, and nothing in the page's file would tell"
-            ));
+            writer.refuse(format!("{name}: {unmet} {ARE_ONLY_ALIVE}"));
             REFUSED.with_borrow_mut(|refused| refused.push((name.clone(), examples[name])));
         }
     }

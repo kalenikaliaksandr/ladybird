@@ -636,6 +636,11 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec
     if window_from_global_object(realm.global_object()).is_none() {
         return Err(vec![Refusal::new("a document without a window of its own")]);
     }
+    if !document.is_fully_active() {
+        return Err(vec![Refusal::new(
+            "a page that went to another document before it was saved",
+        )]);
+    }
     let new_realm = make_realm_to_compare_with(vm, realm);
     // NB: Getters of the new realm say what is found by which way.
     let write = || {
@@ -760,7 +765,7 @@ pub unsafe extern "C" fn web_page_snapshot_save(
     let result = write_page(vm, &document);
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
     let report = match &result {
-        Err(refusals) if !is_last_try && refusals.iter().any(is_busy) => return false,
+        Err(refusals) if !is_last_try && refusals.iter().all(is_busy) => return false,
         Err(refusals) => format!(
             "refused in {elapsed:.1} ms\n{}{}",
             list_of(refusals),
@@ -858,27 +863,31 @@ fn response_of(document: &CppDocument) -> Option<String> {
     RESPONSES.with_borrow(|responses| responses.get(&(document.as_ptr() as usize)).cloned())
 }
 
-/// What a refusal says that another try a little later may not.
+/// What a refusal says that another try a little later may not. A page with any other refusal is refused at once.
 const IS_BUSY: &[&str] = &[
+    fetch::STEPS_ARE_WAITING,
+    leftovers::ARE_ONLY_ALIVE,
     workers::BROADCAST_IS_ON_ITS_WAY,
     workers::EVENT_IS_WAITING,
     workers::WORKER_IS_BUSY,
-    service_workers::REQUEST_IS_UNDER_WAY,
-    ": is under way",
+    " under way",
+    " on its way",
+    " still to be delivered",
+    " still to be entangled",
+    " still to come",
+    " still to run",
+    " still arriving",
+    " that nothing else refers to",
+    " that the engine is reading",
+    " that wait for the next frame",
+    " whose task is queued",
     "DocumentLoads",
     "ElementResourceLoads",
     "EventIsQueued",
     "FetchController",
     "StepRuns",
-    "a CSS transition that is under way",
-    "a task that is still to run",
-    "is still arriving",
-    "is still under way",
-    "that the engine is reading",
-    "are still to be delivered",
-    "is still to be delivered",
-    "of IndexedDB that is under way",
-    "of a service worker on its way",
+    "a body that is read into a Blob or FormData",
+    "a module script that did not run yet",
     "is about to load",
 ];
 

@@ -338,8 +338,10 @@ pub unsafe extern "C" fn web_html_window_proxy_set_window(
         }
     }
 
+    // SAFETY: The cell is that of a live world.
+    let is_in_use = |world| !unsafe { WrapperWorld::from_cell(world) }.is_forgotten();
     // SAFETY: The bindings run on the main thread.
-    for other_world_window_proxy in unsafe { core.other_world_window_proxies() } {
+    for other_world_window_proxy in unsafe { core.other_world_window_proxies(is_in_use) } {
         // SAFETY: The root keeps the WindowProxy alive, and the rest is guaranteed by the caller.
         unsafe { web_html_window_proxy_set_window(other_world_window_proxy.cell(), window, remote_window) };
     }

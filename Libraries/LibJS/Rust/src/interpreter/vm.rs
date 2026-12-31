@@ -1480,12 +1480,14 @@ impl Vm {
     }
 
     /// Collects garbage without scanning the stack, and without the cells that are alive only because JIT code that no
-    /// frame runs embeds them, which script can no longer reach. Such code is dropped, and other code stays.
+    /// frame runs embeds them, or is being compiled, which script can no longer reach. Such code is dropped, and other code
+    /// stays.
     ///
     /// # Safety
     ///
     /// As for Heap::collect_garbage_without_scanning_the_stack().
     pub unsafe fn collect_garbage_that_only_jit_code_holds(&self) {
+        crate::jit::tier_up::wait_for_compile_jobs(self);
         self.jit.set_idle_code_holds_no_cells(true);
         // SAFETY: Guaranteed by the caller.
         unsafe { self.heap().collect_garbage_without_scanning_the_stack() };

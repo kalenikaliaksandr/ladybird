@@ -85,6 +85,9 @@ impl<'a> FetchWriter<'a> {
     }
 }
 
+/// What a promise waits for that an operation in the background settles, such as a digest or a decoded image.
+pub(super) const STEPS_ARE_WAITING: &str = "PendingSteps: steps of a standard that wait";
+
 pub(super) const GROUP: Group = Group {
     kinds: &[
         interface::<crate::dom::abort_controller::AbortController>("AbortController"),
@@ -277,8 +280,7 @@ pub(super) const GROUP: Group = Group {
             // SAFETY: The name is that of the class of the cell.
             let steps: Gc<EmbedderCell<PendingSteps>> = unsafe { cell.cast_unchecked() };
             // NB: The timers of the window have the timeouts of signals.
-            (steps.are_of() == StepsAreOf::SomethingElse && !steps.have_run())
-                .then(|| "PendingSteps: steps of a standard that wait".to_string())
+            (steps.are_of() == StepsAreOf::SomethingElse && !steps.have_run()).then(|| STEPS_ARE_WAITING.to_string())
         }),
         ("ReadableStream", |cell| {
             match object::<ReadableStream>(cell).next_chunk_is_for() {

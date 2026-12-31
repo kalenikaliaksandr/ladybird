@@ -44,6 +44,9 @@ pub(crate) struct WrapperWorldData {
     allows_eval: Cell<bool>,
     #[gc(untraced)]
     allows_wasm: Cell<bool>,
+
+    #[gc(untraced)]
+    is_forgotten: Cell<bool>,
 }
 
 static WRAPPER_WORLD_CLASS: EmbedderClass<WrapperWorldData> = EmbedderClass::new("WrapperWorld");
@@ -67,6 +70,7 @@ impl WrapperWorld {
             origin: OnceCell::new(),
             allows_eval: Cell::new(true),
             allows_wasm: Cell::new(true),
+            is_forgotten: Cell::new(false),
         }))
     }
 
@@ -81,6 +85,11 @@ impl WrapperWorld {
     /// The cell of the world, as C++ keeps it.
     pub(crate) fn cell(self) -> NonNull<c_void> {
         self.0.as_non_null().cast()
+    }
+
+    /// Whether nothing asks for the world again, so that no other Window needs a realm in it.
+    pub(crate) fn is_forgotten(self) -> bool {
+        self.0.is_forgotten.get()
     }
 
     pub(crate) fn is_main_world(self) -> bool {
@@ -146,7 +155,9 @@ pub(crate) fn extension_world(vm: &Vm, name: &Utf16String) -> WrapperWorld {
 
 /// Has the next extension_world() with the name make another world.
 pub(crate) fn forget_extension_world(vm: &Vm, name: &Utf16String) {
-    agent_data(vm).extension_worlds.borrow_mut(vm).remove(name);
+    if let Some(world) = agent_data(vm).extension_worlds.borrow_mut(vm).remove(name) {
+        world.0.is_forgotten.set(true);
+    }
 }
 
 /// extension_world(), for C++.
