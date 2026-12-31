@@ -648,8 +648,8 @@ impl ContextState {
                 .canvas
                 .parse_font(&font)
                 .and_then(|parsed| self.canvas.resolve_font(&parsed, selection))
-            .filter(|resolved| font_text_without_loss(&resolved.value) == font)
-            .ok_or_else(|| Refusal::new(format!("this build reads another font in \"{}\"", font.to_utf8())))?;
+                .filter(|resolved| font_text_without_loss(&resolved.value) == font)
+                .ok_or_else(|| Refusal::new(format!("this build reads another font in \"{}\"", font.to_utf8())))?;
             self.states.borrow_mut(loader.vm())[index].font = Some(resolved);
         }
         Ok(())
