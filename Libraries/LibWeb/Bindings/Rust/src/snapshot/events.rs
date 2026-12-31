@@ -40,7 +40,7 @@ pub(super) const GROUP: Group = Group {
 
 /// Interfaces whose objects are what is in their fields: nothing else knows of a new one.
 macro_rules! interfaces_by_fields {
-    ($kinds:ident, $read:expr; $($type:path => $name:literal $(with meaning $meaning:literal)?,)+) => {
+    ($kinds:ident, $read:expr; $($type:path => $name:literal,)+) => {
         $(
             impl SnapshotField for Wrapped<$type> {
                 fn wire() -> Wire {
@@ -58,8 +58,7 @@ macro_rules! interfaces_by_fields {
             }
         )+
 
-        const $kinds: &[InterfaceKind] =
-            &[$(interface_by_fields::<$type>($name)$(.with_meaning($meaning))?),+];
+        const $kinds: &[InterfaceKind] = &[$(interface_by_fields::<$type>($name)),+];
     };
 }
 
