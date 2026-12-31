@@ -1283,6 +1283,7 @@ Messages::WebContentClient::DidRequestNavigationsOfPageResponse WebContentClient
                 .active_document_url = entry->url,
                 .is_navigating = navigable.is_navigating(),
                 .active_document_was_requested_by_post = entry->document_state->resource.has<Web::HTML::POSTResource>(),
+                .navigation_api_id = navigable.active_document().host() == page ? entry->navigation_api_id : Utf16String {},
             });
         }
         return IterationDecision::Continue;

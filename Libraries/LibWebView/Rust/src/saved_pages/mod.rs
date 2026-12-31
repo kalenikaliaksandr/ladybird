@@ -13,7 +13,7 @@ mod ffi;
 mod record;
 mod store;
 
-pub use record::{PageRecord, ResponseHeader, SessionStorageItem};
+pub use record::{EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem};
 pub use store::{Build, Store, StoredPage};
 
 #[cfg(test)]

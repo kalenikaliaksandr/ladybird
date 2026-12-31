@@ -444,6 +444,14 @@ fn history_entry_of_frame(writer: &mut Writer<'_>, frame: NodeRef) -> Option<His
     let saved = dom_snapshot::history_entry_of_frame(on_main_thread(writer.vm()), frame.cell())?
         .inspect_err(|what| writer.refuse(*what))
         .ok()?;
+    let navigable = dom_snapshot::content_navigable_id(frame)?;
+    if !page_writer(writer)
+        .navigations
+        .has_active_entry(navigable, &saved.navigation_api_id)
+    {
+        writer.refuse("a frame whose session history entry is another one in the browser process");
+        return None;
+    }
     Some(HistoryEntryOfFrame {
         navigation_api_key: saved.navigation_api_key,
         navigation_api_id: saved.navigation_api_id,

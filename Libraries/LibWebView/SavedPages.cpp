@@ -16,11 +16,14 @@
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/BuildInformation.h>
 #include <LibWebView/SavedPages.h>
 #include <LibWebView/StringFFI.h>
 
 namespace WebView {
+
+using Web::Fetch::Infrastructure::RequestReferrer;
 
 Vector<HTTP::Header> SavedPage::headers_to_keep(HTTP::HeaderList const& headers)
 {
@@ -60,6 +63,58 @@ Web::SavedPageBuild const& SavedPageStore::build()
     return *build;
 }
 
+// Those of an entry in the form in which the record has them. The referrer is as the referrer attribute of a request has it.
+struct TextsOfEntry {
+    Utf16String request_referrer;
+    Utf16String request_referrer_policy;
+    Optional<Utf16String> initiator_origin;
+    Optional<Utf16String> about_base_url;
+};
+
+static TextsOfEntry texts_of(SavedPage::EntryOfFrame const& entry)
+{
+    auto text = [](auto const& value) { return Utf16String::from_utf8(value.serialize()); };
+    return {
+        .request_referrer = entry.request_referrer.visit(
+            [&](URL::URL const& url) { return text(url); },
+            [](RequestReferrer referrer) { return referrer == RequestReferrer::Client ? "about:client"_utf16 : ""_utf16; }),
+        .request_referrer_policy = Utf16String::from_utf8(Web::ReferrerPolicy::to_string(entry.request_referrer_policy)),
+        .initiator_origin = entry.initiator_origin.map(text),
+        .about_base_url = entry.about_base_url.map(text),
+    };
+}
+
+static ErrorOr<SavedPage::EntryOfFrame> entry_of_frame(FFI::FfiEntryOfFrame const& lent)
+{
+    auto url_of = [](Utf16String const& text) -> ErrorOr<URL::URL> {
+        auto url = URL::Parser::basic_parse(text.utf16_view());
+        if (!url.has_value())
+            return Error::from_string_literal("The history entry of a frame has a URL that is none");
+        return url.release_value();
+    };
+    auto referrer_policy = Web::ReferrerPolicy::from_string(*lent.request_referrer_policy);
+    if (!referrer_policy.has_value())
+        return Error::from_string_literal("The history entry of a frame has an unknown referrer policy");
+    SavedPage::EntryOfFrame entry {
+        .id = *lent.id,
+        .request_referrer = RequestReferrer::NoReferrer,
+        .request_referrer_policy = *referrer_policy,
+        .initiator_origin = {},
+        .about_base_url = {},
+        .has_policy_container = lent.has_policy_container,
+        .ever_populated = lent.ever_populated,
+    };
+    if (*lent.request_referrer == "about:client"sv)
+        entry.request_referrer = RequestReferrer::Client;
+    else if (!lent.request_referrer->is_empty())
+        entry.request_referrer = TRY(url_of(*lent.request_referrer));
+    if (lent.initiator_origin)
+        entry.initiator_origin = *lent.initiator_origin == "null"sv ? URL::Origin::create_opaque() : TRY(url_of(*lent.initiator_origin)).origin();
+    if (lent.about_base_url)
+        entry.about_base_url = TRY(url_of(*lent.about_base_url));
+    return entry;
+}
+
 ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory, ByteString const& path_of_secret)
 {
     HashMap<i64, NonnullRefPtr<SavedPage>> pages;
@@ -88,6 +143,14 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
             };
             for (auto const& item : ReadonlySpan<FFI::FfiSessionStorageItem> { record->session_storage, record->session_storage_count })
                 page->session_storage.append({ *item.key, *item.value });
+            for (auto const& lent : ReadonlySpan<FFI::FfiEntryOfFrame> { record->entries_of_frames, record->entry_of_frame_count }) {
+                auto entry = entry_of_frame(lent);
+                if (entry.is_error()) {
+                    dbgln("A saved page of an earlier run is not used: {}", entry.error());
+                    return;
+                }
+                page->entries_of_frames.append(entry.release_value());
+            }
             page->was_visible = record->was_visible;
             page->had_system_focus = record->had_system_focus;
             page->had_user_edits = record->had_user_edits;
@@ -188,6 +251,24 @@ bool SavedPageStore::keep_page(SavedPage& page)
     Vector<FFI::FfiSessionStorageItem> session_storage;
     for (auto const& item : page.session_storage)
         session_storage.append({ &item.key, &item.value });
+    Vector<TextsOfEntry> texts_of_entries;
+    for (auto const& entry : page.entries_of_frames)
+        texts_of_entries.append(texts_of(entry));
+    Vector<FFI::FfiEntryOfFrame> entries_of_frames;
+    auto lend = [](Optional<Utf16String> const& text) -> Utf16String const* { return text.has_value() ? &*text : nullptr; };
+    for (size_t i = 0; i < texts_of_entries.size(); ++i) {
+        auto const& entry = page.entries_of_frames[i];
+        auto const& texts = texts_of_entries[i];
+        entries_of_frames.append({
+            .id = &entry.id,
+            .request_referrer = &texts.request_referrer,
+            .request_referrer_policy = &texts.request_referrer_policy,
+            .initiator_origin = lend(texts.initiator_origin),
+            .about_base_url = lend(texts.about_base_url),
+            .has_policy_container = entry.has_policy_container,
+            .ever_populated = entry.ever_populated,
+        });
+    }
     FFI::FfiPageRecord record {
         .tab = *page.session_tab_id,
         .history_entry = &page.history_entry_id,
@@ -202,6 +283,8 @@ bool SavedPageStore::keep_page(SavedPage& page)
         .local_storage = ffi_bytes(page.shared_data->local_storage),
         .session_storage = session_storage.data(),
         .session_storage_count = session_storage.size(),
+        .entries_of_frames = entries_of_frames.data(),
+        .entry_of_frame_count = entries_of_frames.size(),
         .was_visible = page.was_visible,
         .had_system_focus = page.had_system_focus,
         .had_user_edits = page.had_user_edits,

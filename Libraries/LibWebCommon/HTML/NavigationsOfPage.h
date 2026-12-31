@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -17,6 +18,8 @@ struct NavigableOfPage {
     URL::URL active_document_url;
     bool is_navigating { false };
     bool active_document_was_requested_by_post { false };
+    // Of the active session history entry. Empty if the active document is in another process than the one that asks.
+    Utf16String navigation_api_id;
 };
 
 // What the browser process knows of the navigations of a page after everything that the process asking for it asked for

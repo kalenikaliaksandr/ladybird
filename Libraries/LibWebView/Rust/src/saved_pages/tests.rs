@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use ak::Utf16String;
 
 use super::record::Bytes;
-use super::{Build, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage};
+use super::{Build, EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage};
 
 struct Directory(PathBuf);
 
@@ -82,6 +82,15 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
         session_storage: vec![SessionStorageItem {
             key: text("key"),
             value: Utf16String::from_utf16(&[0xD800, 0x20AC]),
+        }],
+        entries_of_frames: vec![EntryOfFrame {
+            id: text("an entry of a frame"),
+            request_referrer: text("https://example.com/page"),
+            request_referrer_policy: text("origin"),
+            initiator_origin: Some(text("https://example.com")),
+            about_base_url: None,
+            has_policy_container: false,
+            ever_populated: true,
         }],
         was_visible: false,
         had_system_focus: true,

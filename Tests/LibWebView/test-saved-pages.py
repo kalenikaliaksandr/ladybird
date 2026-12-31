@@ -233,6 +233,7 @@ class Server(webdriver.LocalHTTPServer):
         # The answer for a path that has an event here waits for it.
         self.held_paths = {}
         self.requests = queue.Queue()
+        self.headers_of_last_request = {}
         self.reports = queue.Queue()
         self.commands = queue.Queue()
         self.answers = queue.Queue()
@@ -311,6 +312,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path not in server.pages:
             return self.answer(204)
         server.requests.put(self.path)
+        server.headers_of_last_request[self.path] = self.headers
         page, headers = server.pages[self.path]
         if self.path in server.held_paths:
             server.held_paths[self.path].wait(timeout=TIMEOUT)
@@ -716,6 +718,71 @@ def test_frame_of_saved_page_navigates_and_goes_back(binary):
         server.run("go_back", "/page#pushed", steps=1)
         after = server.report("/page", "has /frame")
         assert (after["life"], after["frame"], after["history"]) == (before["life"], 1, 3), after
+
+
+def test_frames_of_saved_page_reload_as_they_loaded(binary):
+    # The page has another base URL and another policy by the time that it is saved.
+    reloads_frames_once_shown = """
+        const base = document.createElement("base");
+        base.href = "/deeper/";
+        const policy = document.createElement("meta");
+        policy.httpEquiv = "Content-Security-Policy";
+        policy.content = "connect-src 'none'";
+        document.head.append(base);
+
+        const script_of_written_frame = "fetch('/nothing').then(() => parent.wrote('it may connect'), parent.wrote)";
+        const elements = [
+            { src: "/frame" },
+            { src: "/private-frame", referrerPolicy: "no-referrer" },
+            { srcdoc: `<script>${script_of_written_frame}<\\/script>` },
+        ].map(attributes => Object.assign(document.createElement("iframe"), attributes));
+        let loads = 0;
+        const did_load = what => {
+            if (++loads === elements.length) {
+                base.remove();
+                document.head.append(policy);
+                tell("loaded");
+            } else if (loads === 2 * elements.length) {
+                tell(`${what}, base URL ${frames[2].document.baseURI}`);
+            }
+        };
+        let answer_of_written_frame;
+        window.wrote = answer => {
+            answer_of_written_frame = answer;
+            did_load(answer);
+        };
+        elements[0].onload = elements[1].onload = () => did_load(answer_of_written_frame);
+        document.body.append(...elements);
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState !== "visible")
+                return;
+            const reload = () => elements.forEach(element => element.contentWindow.location.reload());
+            next_frame(() => next_frame(() => next_frame(reload)));
+        });
+        return;
+    """
+    frames = ("/frame", "/private-frame")
+    pages = {"/page": {"more": reloads_frames_once_shown}, **{path: count_from(0) for path in frames}}
+    for is_loaded_in_the_next_run in (False, True):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            if is_loaded_in_the_next_run:
+                before = unload_for_next_run(browser, server)
+                browser.kill()
+                browser.forget_that_it_was_killed()
+                browser.start()
+            else:
+                before = server.report("/page", "loaded")
+                assert server.run("unload", "/page#pushed") is True
+            first_requests = {path: server.headers_of_last_request.pop(path) for path in frames}
+            origin = f"http://127.0.0.1:{server.server_port}"
+            assert [request["Referer"] for request in first_requests.values()] == [f"{origin}/page", None]
+            server.run("show", "/page#pushed")
+            check_that_page_went_on(before, server.report("/page", "shown"))
+            server.report("/page", f"it may connect, base URL {origin}/deeper/")
+            for path, first_request in first_requests.items():
+                request = server.headers_of_last_request[path]
+                for name in ("Referer", "Sec-Fetch-Site"):
+                    assert request[name] == first_request[name], (path, name, first_request[name], request[name])
 
 
 def test_page_whose_frame_made_a_history_entry_is_loaded_again(binary):

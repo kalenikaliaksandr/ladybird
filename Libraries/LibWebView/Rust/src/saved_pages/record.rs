@@ -52,6 +52,27 @@ pub struct SessionStorageItem {
     pub value: Utf16String,
 }
 
+/// What the history entry of a frame has from the navigation to its document.
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+pub struct EntryOfFrame {
+    /// The navigation API ID of the entry.
+    #[snapshot("ID")]
+    pub id: Utf16String,
+    /// As the referrer attribute of a request has it.
+    #[snapshot("request referrer")]
+    pub request_referrer: Utf16String,
+    #[snapshot("request referrer policy")]
+    pub request_referrer_policy: Utf16String,
+    #[snapshot("initiator origin")]
+    pub initiator_origin: Option<Utf16String>,
+    #[snapshot("about base URL")]
+    pub about_base_url: Option<Utf16String>,
+    #[snapshot("has a policy container")]
+    pub has_policy_container: bool,
+    #[snapshot("was ever populated")]
+    pub ever_populated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
 #[snapshot(kind = "saved page of a tab")]
 pub struct PageRecord {
@@ -79,6 +100,8 @@ pub struct PageRecord {
     pub local_storage: Utf16String,
     #[snapshot("session storage")]
     pub session_storage: Vec<SessionStorageItem>,
+    #[snapshot("history entries of frames")]
+    pub entries_of_frames: Vec<EntryOfFrame>,
     #[snapshot("tab was visible")]
     pub was_visible: bool,
     #[snapshot("window had focus")]

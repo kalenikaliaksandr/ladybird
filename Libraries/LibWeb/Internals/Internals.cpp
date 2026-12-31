@@ -1298,7 +1298,7 @@ enum class PlaceOfRemoteWindow : u8 {
 };
 PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow const&);
 HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document&, u8 const* origin, size_t origin_length);
-bool web_page_snapshot_ask_for_navigations(DOM::Document&, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post));
+bool web_page_snapshot_ask_for_navigations(DOM::Document&, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id));
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
 void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* context, GC::Cell const&), void (*callback)(void* context, GC::Cell const&, u8 const* way, size_t length));
 void web_page_snapshot_update_layout(DOM::Document&);
@@ -2222,7 +2222,7 @@ PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow 
 }
 
 // Asks the browser process, which hears of the navigations of all frames. Returns false if it does not answer in time.
-bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post))
+bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id))
 {
     // NB: Both processes would wait for ever if the browser process ever asked this one synchronously at the same time.
     constexpr auto limit = AK::Duration::from_seconds(2);
@@ -2235,7 +2235,7 @@ bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_a
         // NB: The word of a new document in another process may still be on its way to this one.
         auto remote_navigable = HTML::remote_navigable_with_id(document.page(), navigable.id);
         auto is_new_here = remote_navigable && remote_navigable->active_document_url() != navigable.active_document_url;
-        callback(context, navigable.id, navigable.is_navigating || is_new_here, navigable.active_document_was_requested_by_post);
+        callback(context, navigable.id, navigable.is_navigating || is_new_here, navigable.active_document_was_requested_by_post, navigable.navigation_api_id);
     }
     return true;
 }

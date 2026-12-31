@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use ak::{Utf16String, Utf16View};
 
 use super::record::Bytes;
-use super::{Build, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage};
+use super::{Build, EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage};
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
@@ -25,6 +25,18 @@ pub struct FfiResponseHeader {
 pub struct FfiSessionStorageItem {
     key: *const Utf16String,
     value: *const Utf16String,
+}
+
+#[repr(C)]
+pub struct FfiEntryOfFrame {
+    id: *const Utf16String,
+    request_referrer: *const Utf16String,
+    request_referrer_policy: *const Utf16String,
+    /// Null for none, as the URL.
+    initiator_origin: *const Utf16String,
+    about_base_url: *const Utf16String,
+    has_policy_container: bool,
+    ever_populated: bool,
 }
 
 #[repr(C)]
@@ -42,6 +54,8 @@ pub struct FfiPageRecord {
     local_storage: FfiBytes,
     session_storage: *const FfiSessionStorageItem,
     session_storage_count: usize,
+    entries_of_frames: *const FfiEntryOfFrame,
+    entry_of_frame_count: usize,
     was_visible: bool,
     had_system_focus: bool,
     had_user_edits: bool,
@@ -56,6 +70,7 @@ impl FfiPageRecord {
             let text = |bytes: FfiBytes| Utf16String::from_utf8(&bytes.to_string_lossy());
             let headers = ak::slice_from_raw_parts(self.response_headers, self.response_header_count);
             let items = ak::slice_from_raw_parts(self.session_storage, self.session_storage_count);
+            let entries_of_frames = ak::slice_from_raw_parts(self.entries_of_frames, self.entry_of_frame_count);
             PageRecord {
                 tab: self.tab,
                 history_entry: (*self.history_entry).clone(),
@@ -78,6 +93,18 @@ impl FfiPageRecord {
                     .map(|item| SessionStorageItem {
                         key: (*item.key).clone(),
                         value: (*item.value).clone(),
+                    })
+                    .collect(),
+                entries_of_frames: entries_of_frames
+                    .iter()
+                    .map(|entry| EntryOfFrame {
+                        id: (*entry.id).clone(),
+                        request_referrer: (*entry.request_referrer).clone(),
+                        request_referrer_policy: (*entry.request_referrer_policy).clone(),
+                        initiator_origin: entry.initiator_origin.as_ref().cloned(),
+                        about_base_url: entry.about_base_url.as_ref().cloned(),
+                        has_policy_container: entry.has_policy_container,
+                        ever_populated: entry.ever_populated,
                     })
                     .collect(),
                 was_visible: self.was_visible,
@@ -105,6 +132,20 @@ impl FfiPageRecord {
                 value: &raw const item.value,
             })
             .collect();
+        let lend = |text: &Option<Utf16String>| text.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+        let entries_of_frames: Vec<_> = record
+            .entries_of_frames
+            .iter()
+            .map(|entry| FfiEntryOfFrame {
+                id: &raw const entry.id,
+                request_referrer: &raw const entry.request_referrer,
+                request_referrer_policy: &raw const entry.request_referrer_policy,
+                initiator_origin: lend(&entry.initiator_origin),
+                about_base_url: lend(&entry.about_base_url),
+                has_policy_container: entry.has_policy_container,
+                ever_populated: entry.ever_populated,
+            })
+            .collect();
         let texts = [&record.storage_key, &record.indexed_db, &record.local_storage]
             .map(|text| Utf16View::from(text.as_units()).to_utf8());
         let [storage_key, indexed_db, local_storage] =
@@ -123,6 +164,8 @@ impl FfiPageRecord {
             local_storage,
             session_storage: items.as_ptr(),
             session_storage_count: items.len(),
+            entries_of_frames: entries_of_frames.as_ptr(),
+            entry_of_frame_count: entries_of_frames.len(),
             was_visible: record.was_visible,
             had_system_focus: record.had_system_focus,
             had_user_edits: record.had_user_edits,

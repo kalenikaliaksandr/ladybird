@@ -1098,6 +1098,16 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
     auto& document_state = *initial_entry.value()->document_state;
     document_state.initiator_origin = document->origin();
     document_state.origin = document->origin();
+    if (auto entry = displays_tab() ? view().page_keeper().entry_of_returning_frame(initial_entry.value()->navigation_api_id) : Optional<SavedPage::EntryOfFrame const&> {}; entry.has_value()) {
+        document_state.initiator_origin = entry->initiator_origin;
+        document_state.request_referrer = entry->request_referrer;
+        document_state.request_referrer_policy = entry->request_referrer_policy;
+        document_state.about_base_url = entry->about_base_url;
+        document_state.ever_populated = entry->ever_populated;
+        // NB: These are those that it had, since no page is saved whose frames have other policies than new ones would.
+        if (entry->has_policy_container)
+            document_state.history_policy_container = container.node_document_policy_container();
+    }
 
     traversable.insert(*this, *parent_navigable, frame_id, move(container), move(hosted_state), initial_entry.release_value(), move(document), operation_id);
 }
@@ -3515,6 +3525,10 @@ void WebContentPage::request_history_operation(Web::HTML::CrossProcessId operati
             }
             // NB: The tab can have given up on the page since, as when the browser quits.
             auto tab_waits_for_page = displays_tab() && view().page_keeper().shows_returning_page();
+            if (tab_waits_for_page && !view().page_keeper().may_have_returning_frame(same_document->target_entry.navigation_api_id)) {
+                view().page_keeper().fail_to_return("the browser process does not know the history entry of a frame"sv);
+                return;
+            }
             if (!tab_waits_for_page || !make_initial_about_blank_the_saved_document(*this, *navigable, *same_document))
                 navigable = {};
         }

@@ -299,6 +299,29 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
         });
 }
 
+// NB: A frame in another process loads again.
+static Vector<SavedPage::EntryOfFrame> entries_of_frames_in(WebContentPage const& page, CanonicalTraversable const& traversable)
+{
+    Vector<SavedPage::EntryOfFrame> entries;
+    traversable.for_each_in_subtree([&](CanonicalNavigable const& frame) {
+        auto const& entry = frame.active_session_history_entry();
+        if (!entry || frame.active_document().host() != &page)
+            return IterationDecision::Continue;
+        auto const& document_state = *entry->document_state;
+        entries.append({
+            .id = entry->navigation_api_id,
+            .request_referrer = document_state.request_referrer,
+            .request_referrer_policy = document_state.request_referrer_policy,
+            .initiator_origin = document_state.initiator_origin,
+            .about_base_url = document_state.about_base_url,
+            .has_policy_container = document_state.history_policy_container.has<Web::HTML::SerializedPolicyContainer>(),
+            .ever_populated = document_state.ever_populated,
+        });
+        return IterationDecision::Continue;
+    });
+    return entries;
+}
+
 // NB: The page stands still at this moment, and all that it did before has arrived.
 void PageKeeper::did_take_snapshot(WebContentPage const& page)
 {
@@ -572,6 +595,13 @@ bool PageKeeper::shows_returning_page() const
     return m_is_returning && m_view.traversable().active_document().is_of_saved_page();
 }
 
+Optional<SavedPage::EntryOfFrame const&> PageKeeper::entry_of_returning_frame(Utf16String const& navigation_api_id) const
+{
+    if (!m_saved_page || !shows_returning_page())
+        return {};
+    return m_saved_page->entries_of_frames.first_matching([&](auto const& entry) { return entry.id == navigation_api_id; });
+}
+
 void PageKeeper::did_change_active_document()
 {
     if (m_is_left_to_next_run)
@@ -660,11 +690,13 @@ void PageKeeper::did_change_document_of_frame()
 }
 
 // NB: The page saves itself only once it has handled all that came before the answer. So the file has the documents that
-//     its frames have now.
+//     its frames have now. It turns down a frame whose entry it does not find in the answer.
 void PageKeeper::will_tell_page_of_its_navigations()
 {
-    if (m_saving.has_value())
-        m_saving->has_frame_with_new_document = false;
+    if (!m_saving.has_value())
+        return;
+    m_saving->has_frame_with_new_document = false;
+    m_saving->page->entries_of_frames = entries_of_frames_in(m_view.page(), m_view.traversable());
 }
 
 void PageKeeper::broadcast_message_was_posted(String const& storage_key)

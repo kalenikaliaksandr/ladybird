@@ -20,7 +20,11 @@
 #include <LibHTTP/Header.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/File.h>
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
 #include <LibWebCommon/Page/SavedPage.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/StorageJar.h>
 
@@ -68,6 +72,19 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // Whose shared data the page uses.
     String storage_key;
     Optional<SharedDataState> shared_data;
+    // What the history entry of a frame has from the navigation to its document, and a reload of the frame goes by.
+    struct EntryOfFrame {
+        // The navigation API ID of the entry, which it has again from the file.
+        Utf16String id;
+        Web::Fetch::Infrastructure::RequestReferrerType request_referrer;
+        Web::ReferrerPolicy::ReferrerPolicy request_referrer_policy;
+        Optional<URL::Origin> initiator_origin;
+        Optional<URL::URL> about_base_url;
+        bool has_policy_container { false };
+        bool ever_populated { false };
+    };
+    Vector<EntryOfFrame> entries_of_frames;
+
     // What the tab keeps for the page in this run.
     Vector<StorageItem> session_storage;
 

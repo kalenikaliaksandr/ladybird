@@ -58,6 +58,7 @@ public:
     void did_change_active_document();
     // Nothing of the page has run until this returns, and nothing does if it returns false.
     bool did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report);
+    void fail_to_return(StringView why);
     // Returns whether the tab has to load the page now, since the lost process was to bring it back.
     bool did_lose_process();
 
@@ -81,6 +82,10 @@ public:
 
     // Whether the tab shows the document of a page that is on its way back.
     bool shows_returning_page() const;
+    // What the entry of a frame of that page had. None if no frame had the entry.
+    Optional<SavedPage::EntryOfFrame const&> entry_of_returning_frame(Utf16String const& navigation_api_id) const;
+    // NB: A page that a test loads from a file of its own comes without what the Hub knew of it.
+    bool may_have_returning_frame(Utf16String const& navigation_api_id) const { return !m_saved_page || entry_of_returning_frame(navigation_api_id).has_value(); }
     void forget_page(StringView why);
     // NB: Nobody hears any more whether a page that is being saved was. What waits for it has to go on once it lets go of
     //     the callback.
@@ -105,7 +110,6 @@ private:
     void forget_older_page();
     String page_for_log() const;
     void stop_returning();
-    void fail_to_return(StringView why);
     static bool make_room_for(SavedPage const&, Web::AfterSavingPage, u64 size_of_all_files);
     Optional<SharedDataState> shared_data_of(String const& storage_key) const;
     SavedPageStore& store() const;
