@@ -17,7 +17,7 @@ use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 
 use super::groups::{Group, NOTHING, object};
-use super::parts::{NodePart, is_document_of_window, part};
+use super::parts::{NodePart, part};
 use super::prelude::*;
 use super::{as_document, name_of_cell};
 use crate::css::font_face::{FaceOfRule, FontFace, FontFaceLoadStatus};
@@ -40,11 +40,9 @@ pub(super) fn is_face_of_rule(cell: Gc<CellHeader>) -> bool {
 impl NodePart for SavedFontFaceSet {
     const NAME: &'static str = "document.fonts";
     const CLASS: NodeClassId = NodeClassId::Document;
+    const IS_OF_WINDOWS: bool = true;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !is_document_of_window(writer, node) {
-            return None;
-        }
         as_document(node).font_computer().fonts().saved(writer.defer_gc())
     }
 
@@ -98,11 +96,9 @@ enum FontOfFace {
 impl NodePart for LoadedFonts {
     const NAME: &'static str = "loaded fonts of rules";
     const CLASS: NodeClassId = NodeClassId::Document;
+    const IS_OF_WINDOWS: bool = true;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !is_document_of_window(writer, node) {
-            return None;
-        }
         let mut saved = Self {
             fonts: Vec::new(),
             faces: Vec::new(),

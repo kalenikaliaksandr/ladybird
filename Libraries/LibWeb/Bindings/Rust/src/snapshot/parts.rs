@@ -58,6 +58,8 @@ pub(super) trait NodePart: SnapshotField + 'static {
     const NAME: &'static str;
     /// The class of the nodes that can have the part. Neither of() nor restore() sees another node.
     const CLASS: NodeClassId;
+    /// Whether only the documents of windows can have the part.
+    const IS_OF_WINDOWS: bool = false;
     /// Goes up when the part goes on to mean something else. Only pages that have the part are refused then.
     const MEANING: u32 = 1;
     /// Why nothing is lost in a file of a build that did not know the part, such as that it refused pages that needed it.
@@ -87,7 +89,9 @@ pub(super) const fn part<P: NodePart>() -> Part {
         absent_before: P::ABSENT_BEFORE,
         wire: P::wire,
         write_if_any: |writer, node, index| {
-            let Some(part) = node.class_id().is_a(P::CLASS).then(|| P::of(writer, node)).flatten() else {
+            let can_have_part =
+                node.class_id().is_a(P::CLASS) && (!P::IS_OF_WINDOWS || is_document_of_window(writer, node));
+            let Some(part) = can_have_part.then(|| P::of(writer, node)).flatten() else {
                 return false;
             };
             writer.write_unsigned(index);
@@ -95,7 +99,7 @@ pub(super) const fn part<P: NodePart>() -> Part {
             true
         },
         read: |loader, node, wire| {
-            if !node.class_id().is_a(P::CLASS) {
+            if !node.class_id().is_a(P::CLASS) || (P::IS_OF_WINDOWS && as_document(node).window().is_none()) {
                 return Err(Refusal::damaged(&format!("a node cannot have the part {}", P::NAME)));
             }
             P::read(loader, wire)?.restore(loader, node)
@@ -839,7 +843,7 @@ impl FocusState {
     }
 }
 
-pub(super) fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
+fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
     let of_window = document_for(writer, realm_of_document(document));
     of_window.is_some_and(|of_window| core::ptr::eq(of_window.cell(), document.cell()))
 }
@@ -905,11 +909,9 @@ fn refuse_page_of_another_url(saved: &Url, navigated_to: &Url) -> Result<(), Ref
 impl NodePart for DocumentState {
     const NAME: &'static str = "document";
     const CLASS: NodeClassId = NodeClassId::Document;
+    const IS_OF_WINDOWS: bool = true;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !is_document_of_window(writer, node) {
-            return None;
-        }
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
         // NB: Where the browser loads the page again, it has a new opaque origin, for which its window loses the name.
         let is_of_page = is_document_of_page(writer, node);

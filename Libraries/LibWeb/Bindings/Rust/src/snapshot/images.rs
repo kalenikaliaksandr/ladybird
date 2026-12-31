@@ -25,7 +25,7 @@ use libweb_rust::html::decoded_image::DecodedImageDataRef;
 use libweb_rust::html::image_provider::SharedResourceRequestRef;
 
 use super::groups::{Group, NOTHING};
-use super::parts::{NodePart, is_document_of_window, part};
+use super::parts::{NodePart, part};
 use super::prelude::*;
 use super::{as_document, once_loaded, realm_of_document};
 use crate::bindings::global_object::window_from_global_object;
@@ -365,14 +365,12 @@ struct ShownImages {
 impl NodePart for ShownImages {
     const NAME: &'static str = "shown images";
     const CLASS: NodeClassId = NodeClassId::Document;
+    const IS_OF_WINDOWS: bool = true;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         unsafe extern "C" fn append(requests: *mut c_void, request: NonNull<c_void>) {
             // SAFETY: The context is the list below, and C++ passes a live request.
             unsafe { (*requests.cast::<Vec<RequestRef>>()).push(request_from_cell(request)) };
-        }
-        if !is_document_of_window(writer, node) {
-            return None;
         }
         let mut images: Vec<RequestRef> = Vec::new();
         // SAFETY: The document is live, and the list is lent for the call.

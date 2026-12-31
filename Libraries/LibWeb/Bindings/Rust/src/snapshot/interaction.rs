@@ -16,7 +16,7 @@ use libweb_rust::dom::page_snapshot::{
 use libweb_rust::dom::visual_viewport::{DocumentVisualViewport, SavedVisualViewport};
 
 use super::groups::{Group, NOTHING};
-use super::parts::{NodePart, is_document_of_window, part};
+use super::parts::{NodePart, part};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
 use crate::bindings::interface::Ref;
@@ -209,11 +209,9 @@ struct PlaceInDocument {
 impl NodePart for PlaceInDocument {
     const NAME: &'static str = "place in the document";
     const CLASS: NodeClassId = NodeClassId::Document;
+    const IS_OF_WINDOWS: bool = true;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !is_document_of_window(writer, node) {
-            return None;
-        }
         if dom_snapshot::searches_for_text_of_fragment(node) {
             writer.refuse("a search for the text that the fragment of a URL names");
         }
@@ -328,11 +326,9 @@ struct LastSizes {
 impl NodePart for VisualViewport {
     const NAME: &'static str = "visual viewport";
     const CLASS: NodeClassId = NodeClassId::Document;
+    const IS_OF_WINDOWS: bool = true;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !is_document_of_window(writer, node) {
-            return None;
-        }
         let saved = DocumentVisualViewport::of(on_main_thread(writer.vm()), node.cell()).saved();
         Some(Self {
             offset: saved.offset,
