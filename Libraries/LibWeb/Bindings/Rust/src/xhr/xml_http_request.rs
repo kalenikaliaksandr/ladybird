@@ -2567,9 +2567,12 @@ impl SavedInterface for XMLHttpRequest {
             SavedXhrResponse::NetworkError { aborted: false } => Response::network_error("Failed to load"),
             SavedXhrResponse::Response { response } => {
                 // NB: Everything that is asked of the body is whether there is one, as it was read to its end.
-                let stream = allocate(vm, |_| ReadableStream::new(realm));
-                stream.set_state(ReadableStreamState::Closed);
-                let response = response.to_response(Some(CppBody::create(stream, None, None)))?;
+                let body = (!response.body_is_null()).then(|| {
+                    let stream = allocate(vm, |_| ReadableStream::new(realm));
+                    stream.set_state(ReadableStreamState::Closed);
+                    CppBody::create(stream, None, None)
+                });
+                let response = response.to_response(body)?;
                 Response::fetched_response(CppResponseView::materialize(&response))
             }
         };

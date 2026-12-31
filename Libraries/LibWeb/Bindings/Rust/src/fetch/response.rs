@@ -650,6 +650,10 @@ impl SavedResponseRecord {
     pub(crate) fn body(&self) -> Option<&SavedBody> {
         self.body.as_ref()
     }
+
+    pub(crate) fn body_is_null(&self) -> bool {
+        self.body_is_null
+    }
 }
 
 /// https://fetch.spec.whatwg.org/#response-class
