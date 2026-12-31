@@ -343,7 +343,7 @@ impl DecodedImageDataRef {
         FfiNaturalSize {
             width: Some(width).into(),
             height: Some(height).into(),
-            has_aspect_ratio: true,
+            has_aspect_ratio: facts.natural_width > 0 && facts.natural_height > 0,
             aspect_ratio_numerator: width,
             aspect_ratio_denominator: height,
         }

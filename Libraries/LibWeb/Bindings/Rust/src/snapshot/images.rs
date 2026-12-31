@@ -29,6 +29,7 @@ use super::prelude::*;
 use super::{as_document, once_loaded, realm_of_document};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::world::on_main_thread;
+use crate::dom::document::CppDocument;
 use crate::fetch::request::{ReferrerPolicy, RequestCredentials};
 use crate::html::decoded_image_data::{
     SavedImage, natural_size_in_pixels, placeholder_image, raster_image_from_snapshot, saved_image, size_of_raster_file,
@@ -142,6 +143,12 @@ fn realm_of_request(request: RequestRef) -> Gc<Realm> {
     request.document().relevant_settings_object().realm()
 }
 
+/// Not the document of the request if that was the first one of a frame, whose window has another document since.
+fn document_of_window_of(request: RequestRef) -> Option<CppDocument> {
+    let window = window_from_global_object(realm_of_request(request).global_object())?;
+    Some(window.associated_document())
+}
+
 /// The request of an image that the cell is, if it is one.
 fn as_request(cell: Gc<CellHeader>) -> Option<RequestRef> {
     cell.downcast::<EmbedderCell<SharedResourceRequest>>()
@@ -189,7 +196,8 @@ impl KindByHand for RequestKind {
                 referrer_policy: ReferrerPolicy::from_record(key.referrer_policy),
                 mime_type: request.image_mime_type().as_deref().map(Utf16String::from_utf8),
                 is_cors_cross_origin: image_data.facts().is_cors_cross_origin.get(),
-                is_in_document: is_request_of_document(request.document(), request),
+                is_in_document: document_of_window_of(request)
+                    .is_some_and(|document| is_request_of_document(&document, request)),
                 image: saved_image(image_data)?,
                 svg_file: request
                     .svg_file()
@@ -400,7 +408,8 @@ impl NodePart for ImageOfElement {
                     saved.shared_resource_request = Some(request);
                 }
                 ShownImage::LoadsAgain { natural_size } => {
-                    if natural_size.0 <= 0 || natural_size.1 <= 0 {
+                    // NB: An SVG image can have a width or height of zero.
+                    if natural_size.0 < 0 || natural_size.1 < 0 {
                         return Err(Refusal::damaged("an img element shows an image without a size"));
                     }
                     saved.image_data = Some(placeholder_image(loader.vm(), natural_size));

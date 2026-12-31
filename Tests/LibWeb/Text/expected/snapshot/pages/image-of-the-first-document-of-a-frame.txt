@@ -1,0 +1,3 @@
+afterLoad, images: [120,120]
+afterLoad, are of one document: false
+afterLoad, window: "on the window of both"
