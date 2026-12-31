@@ -15,6 +15,7 @@ use libjs_rust::api::{CellHeader, Gc};
 use libweb_rust::animation_snapshot;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_core::DocumentReadyState;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
     self as dom_snapshot, FrameOfSavedPage, SavedAttribute, SavedNode, SavedShadowRoot,
@@ -651,7 +652,9 @@ pub(super) fn insert_all(loader: &mut Loader<'_>) -> Result<(), Refusal> {
 pub(super) fn check_document(writer: &mut Writer<'_>, document: &CppDocument) {
     let cx = on_main_thread(writer.vm());
     writer.enter_field("the document");
-    if !dom_bindings::document_is_completely_loaded(cx, document.cell()) {
+    // NB: A document that document.open() emptied counts as loaded, though its parser waits for more.
+    let is_parsed = dom_bindings::document_ready_state(cx, document.cell()) == DocumentReadyState::Complete;
+    if !is_parsed || !dom_bindings::document_is_completely_loaded(cx, document.cell()) {
         writer.refuse("DocumentLoads");
     }
     // NB: A frame that was made after the load event shows an empty document until the one that it asked for is there.
