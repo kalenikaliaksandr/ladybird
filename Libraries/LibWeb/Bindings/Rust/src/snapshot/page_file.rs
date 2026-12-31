@@ -346,17 +346,6 @@ pub unsafe extern "C" fn web_page_snapshot_give_ports_to_worker(
     unsafe { workers::give_outside_ports(meeting, take_outside_ports(ports, count)) }
 }
 
-/// Lets go of what web_page_snapshot_write() made, for a page that is not to be written after all.
-///
-/// # Safety
-///
-/// `body` must come from web_page_snapshot_write() and is gone afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_page_snapshot_free_body(body: *mut Vec<u8>) {
-    // SAFETY: Guaranteed by the caller.
-    drop(unsafe { Box::from_raw(body) });
-}
-
 /// Gives C++ the ports of the page that web_page_snapshot_write() left frozen whose other ends are not in the file, with
 /// what waits for them and is not in the file either.
 ///

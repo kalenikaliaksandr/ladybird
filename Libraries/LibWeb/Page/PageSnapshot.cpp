@@ -93,7 +93,6 @@ void web_page_snapshot_collect_garbage();
 // Implemented in Bindings/Rust/src/snapshot/page_file.rs.
 WriteOutcome web_page_snapshot_write(DOM::Document&, bool is_last_try, bool stays_frozen, void** body, void* context, AppendToReport, void* frames, AddRestrictedFrame);
 bool web_page_snapshot_write_file(void* body, PageFileABI const&, void* context, AppendToReport);
-void web_page_snapshot_free_body(void* body);
 void web_page_snapshot_response(DOM::Document&, void* context, AppendToReport);
 void web_page_snapshot_list_kinds(FlatPtr file, u8 const* key, void* context, AppendToReport);
 LoadOutcome web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, OutsidePortABI const* ports, size_t port_count, bool goes_on_without_what_is_gone, void* context, AppendToReport, void (*on_loaded)(void* context));
