@@ -1335,10 +1335,18 @@ pub(super) fn run_insertion_steps(
         svg::svg_element::insertion_steps(main_thread, node);
     }
     if let Some(insertion_steps) = element_steps(node.class_id()).insertion_steps
-        && (!is_loading_a_page() || insertion_steps_only_keep_registries(node.class_id()))
+        && (!is_loading_a_page()
+            || insertion_steps_only_keep_registries(node.class_id())
+            || is_made_again_for_loaded_page(node))
     {
         insertion_steps(main_thread, node);
     }
+}
+
+/// The file of a page has no user agent shadow trees. Nothing happened yet to the nodes that the elements of the loaded
+/// page make for theirs.
+fn is_made_again_for_loaded_page(node: NodeRef) -> bool {
+    node.root().is_user_agent_internal_shadow_root()
 }
 
 /// Runs the removing steps with `node`: those of every node, those of every element, and those of its class.
