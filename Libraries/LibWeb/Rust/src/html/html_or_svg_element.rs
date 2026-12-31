@@ -104,7 +104,8 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 
     // 1. If insertedNode is an element that includes HTMLOrSVGOrMathMLElement and is browsing-context connected, then
     //    hide an element's nonce given insertedNode.
-    if is_browsing_context_connected(inserted_node) {
+    // NB: A nonce that shows in a page snapshot was set after the element was inserted.
+    if is_browsing_context_connected(inserted_node) && !crate::dom::page_snapshot::is_loading_a_page() {
         hide_an_elements_nonce(main_thread, inserted_node);
     }
 
