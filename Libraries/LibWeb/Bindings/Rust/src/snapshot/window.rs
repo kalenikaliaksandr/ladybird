@@ -17,7 +17,7 @@ use super::groups::GROUPS;
 use super::parts::EventTargetState;
 use super::wrappers::{cell_behind, follow};
 use super::{Field, JsLoader, JsWriter, KindByHand, SnapshotField, Stage, Wire, Writer, after_insertion};
-use super::{Loader, Refusal, Snapshot, new_realm_for, page_writer, views};
+use super::{Loader, Refusal, Snapshot, new_realm_for, once_loaded, page_writer, views};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
@@ -31,7 +31,7 @@ use crate::html::module_map::{SavedModule, restore_module_map, saved_module_map}
 use crate::html::timers::{GlobalTimers, SavedTimers, timers_of};
 use crate::html::window::Window;
 use crate::html::window_or_worker_global_scope::{global_scope_objects, global_scope_objects_if_any, trusted_types};
-use crate::request_idle_callback::idle_callbacks::idle_callbacks_of;
+use crate::request_idle_callback::idle_callbacks::{SavedIdleCallbacks, WindowIdleCallbacks, idle_callbacks_of};
 use crate::trusted_types::trusted_type_policy_factory::SavedTrustedTypePolicyFactory;
 use ak::Utf16String;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
@@ -55,13 +55,6 @@ pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
     let world_to_compare_with = extension_world(writer.vm(), &super::world_to_compare_with());
     if has_realm_of_world_other_than(writer.vm(), writer.realm(), world_to_compare_with) {
         writer.refuse("a script of a browser extension, which has a world of its own in the page");
-    }
-    if data
-        .idle_callbacks
-        .get()
-        .is_some_and(|callbacks| callbacks.has_callbacks())
-    {
-        writer.refuse("a callback of requestIdleCallback()");
     }
     if !data.about_to_be_notified_rejected_promises.borrow().is_empty() {
         writer.refuse("a rejected promise whose event is still to come");
@@ -250,6 +243,30 @@ pub(super) const PARTS: &[WindowPart] = &[
                     with_call_context(loader.vm(), loader.realm(), |cx| history.restore_state(cx, state))
                         .then_some(())
                         .ok_or_else(|| Refusal::new("history.state cannot be set"))
+                });
+            }
+            Ok(())
+        },
+    },
+    WindowPart {
+        name: "idle callbacks",
+        wire: || Wire::optional(SavedIdleCallbacks::wire()),
+        write: |writer, data| {
+            let idle_callbacks = data.idle_callbacks.get();
+            idle_callbacks
+                .filter(|callbacks| callbacks.has_callbacks())
+                .map(|callbacks| callbacks.saved(writer.defer_gc(), data.timers.get()))
+                .write(writer);
+        },
+        read: |loader, wire| {
+            if let Some(saved) = Option::<SavedIdleCallbacks>::read(loader, wire)? {
+                let (window, timeouts) = (window_of(loader.realm()), saved.timeouts());
+                after_insertion(loader, Stage::Observers, move |loader| {
+                    WindowIdleCallbacks::restore(loader.vm(), loader.defer_gc(), &window_of(loader.realm()), saved);
+                    Ok(())
+                });
+                once_loaded(loader, move |vm, _| {
+                    timeouts.count_the_time_since_the_page_was_saved(vm, &window);
                 });
             }
             Ok(())

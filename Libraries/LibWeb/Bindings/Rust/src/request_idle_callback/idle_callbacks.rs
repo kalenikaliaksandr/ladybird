@@ -9,7 +9,7 @@
 use core::cell::Cell;
 
 use ak::time::MonotonicTime;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
+use libjs_rust::api::{DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
 use libsnapshot_rust::SnapshotInParts;
 
 use crate::bindings::callback::CallbackFunction;
@@ -19,8 +19,10 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::promise::{TaskPriority, TaskSource, queue_a_global_task, queue_a_global_task_with_priority};
 use crate::bindings::realm_data::realm_data;
 use crate::html::callback_map::CallbackMap;
+use crate::html::timers::{GlobalTimers, GlobalTimersRef, timers_of};
 use crate::html::visibility_state::VisibilityState;
 use crate::html::window_or_worker_global_scope::CppWindowOrWorkerGlobalScope;
+use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use crate::request_idle_callback::idle_deadline::IdleDeadline;
 use crate::snapshot::prelude::*;
 
@@ -42,10 +44,10 @@ struct IdleCallback {
 #[derive(Default, SnapshotInParts, Trace)]
 pub(crate) struct WindowIdleCallbacks {
     /// https://w3c.github.io/requestidlecallback/#dfn-list-of-idle-request-callbacks
-    #[snapshot(refused = "a callback of requestIdleCallback()")]
+    #[snapshot(in_part = "SavedIdleCallbacks: list of idle request callbacks")]
     idle_request_callbacks: GcRefCell<CallbackMap<IdleCallback>>,
     /// https://w3c.github.io/requestidlecallback/#dfn-list-of-runnable-idle-callbacks
-    #[snapshot(refused = "a callback of requestIdleCallback()")]
+    #[snapshot(in_part = "SavedIdleCallbacks: list of runnable idle callbacks")]
     runnable_idle_callbacks: GcRefCell<CallbackMap<IdleCallback>>,
     /// https://w3c.github.io/requestidlecallback/#dfn-idle-callback-identifier
     #[snapshot(in_part = "GivenHandles: idle callback identifier")]
@@ -286,10 +288,7 @@ fn invoke_idle_callback_timeout(vm: &Vm, window: &CppWindow, handle: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_window_has_idle_callbacks(window: &LentCppCell<cpp_class::Window>) -> bool {
     let vm = window.vm();
-    idle_callbacks_if_any(vm, &CppWindow::from_lent(window)).is_some_and(|idle_callbacks| {
-        !idle_callbacks.idle_request_callbacks.borrow().is_empty()
-            || !idle_callbacks.runnable_idle_callbacks.borrow().is_empty()
-    })
+    idle_callbacks_if_any(vm, &CppWindow::from_lent(window)).is_some_and(|callbacks| callbacks.has_callbacks())
 }
 
 /// Performs the start an idle period algorithm for the Window, as the event loop processing model does for each of the
@@ -327,5 +326,119 @@ impl libjs_rust::api::native_steps::OnceSteps for IdleCallbackTimeout {
             (window, handle),
             |vm, (window, handle)| invoke_idle_callback_timeout(vm, &window, handle),
         );
+    }
+}
+
+/// The callbacks of requestIdleCallback() in a page snapshot, each list in the order in which they run.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedIdleCallbacks {
+    #[snapshot("list of idle request callbacks")]
+    requested: Vec<SavedIdleCallback>,
+    #[snapshot("list of runnable idle callbacks")]
+    runnable: Vec<SavedIdleCallback>,
+}
+
+#[derive(Snapshot, Trace)]
+struct SavedIdleCallback {
+    #[snapshot("handle")]
+    handle: u32,
+    #[snapshot("callback")]
+    callback: CallbackFunction,
+    #[snapshot("timeout")]
+    timeout: Option<SavedTimeoutOfIdleCallback>,
+}
+
+#[derive(Clone, Copy, Snapshot, Trace)]
+struct SavedTimeoutOfIdleCallback {
+    /// Of the timer, which the window has with its other ones.
+    #[snapshot("timerKey")]
+    timer_key: i32,
+    /// In milliseconds since the Unix epoch, as the time in which the page is not loaded counts.
+    #[snapshot("deadline")]
+    deadline: f64,
+}
+
+impl WindowIdleCallbacks {
+    pub(crate) fn saved(&self, _: &DeferGc<'_>, timers: Option<GlobalTimersRef>) -> SavedIdleCallbacks {
+        let saved = |callbacks: &GcRefCell<CallbackMap<IdleCallback>>| {
+            let callbacks = callbacks.borrow();
+            let handles = callbacks.keys().into_iter();
+            handles
+                .filter_map(|handle| {
+                    let IdleCallback {
+                        callback,
+                        timeout_timer_id,
+                    } = callbacks.get(handle)?;
+                    let timeout = timeout_timer_id.and_then(|timer_key| {
+                        // NB: A window whose document is gone has no timer for it, and never comes to its timeout.
+                        let deadline = timers?.deadline_of_timeout(timer_key)?;
+                        Some(SavedTimeoutOfIdleCallback {
+                            timer_key,
+                            deadline: deadline - estimated_monotonic_time_of_the_unix_epoch(),
+                        })
+                    });
+                    Some(SavedIdleCallback {
+                        handle,
+                        callback: callback.clone(),
+                        timeout,
+                    })
+                })
+                .collect()
+        };
+        SavedIdleCallbacks {
+            requested: saved(&self.idle_request_callbacks),
+            runnable: saved(&self.runnable_idle_callbacks),
+        }
+    }
+
+    pub(crate) fn restore(vm: &Vm, _: &DeferGc<'_>, window: &CppWindow, saved: SavedIdleCallbacks) {
+        let idle_callbacks = idle_callbacks_of(vm, window);
+        let lists = [
+            (&idle_callbacks.idle_request_callbacks, saved.requested),
+            (&idle_callbacks.runnable_idle_callbacks, saved.runnable),
+        ];
+        for (list, saved) in lists {
+            let mut list = list.borrow_mut(vm);
+            for SavedIdleCallback {
+                handle,
+                callback,
+                timeout,
+            } in saved
+            {
+                let timeout_timer_id = timeout.map(|timeout| timeout.timer_key);
+                list.push(
+                    handle,
+                    IdleCallback {
+                        callback,
+                        timeout_timer_id,
+                    },
+                );
+            }
+        }
+        // SAFETY: This runs on the main thread, whose event loop is live.
+        unsafe { web_html_event_loop_did_request_idle_callback() };
+    }
+}
+
+impl SavedIdleCallbacks {
+    pub(crate) fn timeouts(&self) -> TimeoutsOfIdleCallbacks {
+        let callbacks = self.requested.iter().chain(&self.runnable);
+        let mut timeouts: Vec<_> = callbacks.filter_map(|callback| callback.timeout).collect();
+        timeouts.sort_by(|timeout, other| timeout.deadline.total_cmp(&other.deadline));
+        TimeoutsOfIdleCallbacks(timeouts)
+    }
+}
+
+/// The timeouts of the idle callbacks of a page that is loaded, in the order in which they come.
+pub(crate) struct TimeoutsOfIdleCallbacks(Vec<SavedTimeoutOfIdleCallback>);
+
+impl TimeoutsOfIdleCallbacks {
+    /// Has each come when it would have in a page that was never saved, or now if that time has passed.
+    pub(crate) fn count_the_time_since_the_page_was_saved(self, vm: &Vm, window: &CppWindow) {
+        let timers = timers_of(vm, window.realm().global_object());
+        for SavedTimeoutOfIdleCallback { timer_key, deadline } in self.0 {
+            let deadline = deadline + estimated_monotonic_time_of_the_unix_epoch();
+            GlobalTimers::move_timeout_to(timers, vm, timer_key, deadline);
+        }
     }
 }

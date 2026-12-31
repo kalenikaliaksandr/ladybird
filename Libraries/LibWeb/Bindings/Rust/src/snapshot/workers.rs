@@ -848,6 +848,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "geolocation",
     "handles given last",
     "history.state",
+    "idle callbacks",
     "import map",
     "media devices",
     "media session",

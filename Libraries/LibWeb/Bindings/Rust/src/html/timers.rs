@@ -706,6 +706,34 @@ impl GlobalTimers {
         self.internal_timer_ids.borrow_mut().remove(&timer_key);
     }
 
+    /// The steps of run_steps_after_a_timeout() with the key, if they did not run yet, and when they are due.
+    fn waiting_timeout(&self, timer_key: i32) -> Option<(OnceSteps, f64)> {
+        let timer = *self.timers.borrow().get(&timer_key)?;
+        match &*timer.completion_step.borrow() {
+            CompletionStep::WaitPart { remaining, steps } => Some((*steps, timer.deadline.get() + *remaining as f64)),
+            CompletionStep::QueueTimerTask { .. } => None,
+        }
+    }
+
+    pub(crate) fn deadline_of_timeout(&self, timer_key: i32) -> Option<f64> {
+        self.waiting_timeout(timer_key).map(|(_, deadline)| deadline)
+    }
+
+    /// Has the steps of run_steps_after_a_timeout() with the key run at the deadline, or now if it has passed.
+    pub(crate) fn move_timeout_to(this: GlobalTimersRef, vm: &Vm, timer_key: i32, deadline: f64) {
+        let Some((steps, _)) = this.waiting_timeout(timer_key) else {
+            return;
+        };
+        this.cancel_timeout_steps(vm, timer_key);
+        let milliseconds_left = deadline - unsafe_shared_current_time();
+        if milliseconds_left > 0.0 {
+            this.internal_timer_ids.borrow_mut().insert(timer_key);
+            this.run_internal_timer(vm, timer_key, milliseconds_left.ceil() as u64, steps);
+        } else {
+            steps.run(vm);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-cleartimeout
     pub(crate) fn clear_timeout(&self, vm: &Vm, id: i32) {
         // The clearTimeout(id) and clearInterval(id) method steps are to remove this's map of setTimeout and
