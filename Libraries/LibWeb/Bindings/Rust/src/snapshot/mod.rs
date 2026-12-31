@@ -1071,6 +1071,7 @@ const IS_BUSY: &[&str] = &[
     " on its way",
     " still to be delivered",
     " still to be entangled",
+    " still to be settled",
     " still to come",
     " still to run",
     " still arriving",

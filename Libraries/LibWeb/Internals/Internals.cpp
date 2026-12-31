@@ -1303,6 +1303,8 @@ HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document&, u8 const
 bool web_page_snapshot_ask_for_navigations(DOM::Document&, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id), void (*on_restrictions)(void* context, HTML::CrossProcessId const& navigable, DOM::Document const&, HTML::DocumentRestrictions const&));
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
 void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* context, GC::Cell const&), void (*callback)(void* context, GC::Cell const&, u8 const* way, size_t length));
+void web_page_snapshot_for_each_edge_of(GC::Cell&, void* context, void (*callback)(void* context, GC::Cell&));
+void web_page_snapshot_for_each_explicit_root(void* context, void (*callback)(void* context, GC::Cell&, u8 const* root, size_t length));
 void web_page_snapshot_update_layout(DOM::Document&);
 void web_page_snapshot_update_style(DOM::Document&);
 bool web_page_snapshot_has_tasks();
@@ -2327,6 +2329,40 @@ void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* co
             way.appendff(" → {}", step.class_name);
         callback(context, *path.steps.last().cell, way.string_view().bytes().data(), way.length());
     }
+}
+
+void web_page_snapshot_for_each_edge_of(GC::Cell& cell, void* context, void (*callback)(void* context, GC::Cell&))
+{
+    class EdgeVisitor final : public GC::Cell::Visitor {
+    public:
+        EdgeVisitor(void* context, void (*callback)(void* context, GC::Cell&))
+            : m_context(context)
+            , m_callback(callback)
+        {
+        }
+
+        virtual void visit_impl(GC::Cell& cell) override { m_callback(m_context, cell); }
+
+        virtual void visit_impl(ReadonlySpan<GC::NanBoxedValue> values) override
+        {
+            for (auto const& value : values)
+                visit(value);
+        }
+
+    private:
+        void* m_context { nullptr };
+        void (*m_callback)(void* context, GC::Cell&) { nullptr };
+    };
+    EdgeVisitor visitor { context, callback };
+    cell.type_info().visit_edges(&cell, &visitor);
+}
+
+void web_page_snapshot_for_each_explicit_root(void* context, void (*callback)(void* context, GC::Cell&, u8 const* root, size_t length))
+{
+    GC::Heap::the().for_each_explicit_root([&](GC::Cell& cell, GC::HeapRoot const& root) {
+        auto description = GC::Heap::describe_root(root);
+        callback(context, cell, description.bytes().data(), description.bytes().size());
+    });
 }
 
 u32 web_internals_worker_agent_count()

@@ -2076,6 +2076,29 @@ void Heap::register_before_timer_collection_callback(AK::Function<void()> callba
     m_before_timer_collection_callbacks.append(move(callback));
 }
 
+void Heap::gather_explicit_roots(HashMap<Cell*, HeapRoot>& roots)
+{
+    for (auto& root : m_roots)
+        roots.set(root.cell(), HeapRoot { .type = HeapRoot::Type::Root, .location = &root.source_location() });
+
+    for (auto& vector : m_root_vectors)
+        vector.gather_roots(roots);
+
+    for (auto& hash_map : m_root_hash_maps)
+        hash_map.gather_roots(roots);
+
+    for (auto& hash_table : m_root_hash_tables)
+        hash_table.gather_roots(roots);
+}
+
+void Heap::for_each_explicit_root(AK::Function<void(Cell&, HeapRoot const&)> const& callback)
+{
+    HashMap<Cell*, HeapRoot> roots;
+    gather_explicit_roots(roots);
+    for (auto const& [cell, root] : roots)
+        callback(*cell, root);
+}
+
 void Heap::gather_roots(ConservativeScanOrigin const& origin, HashMap<Cell*, HeapRoot>& roots, Vector<StackFrameInfo>* out_stack_frames, IncludeIncomingCrossHeapMembers include_incoming_cross_heap_members)
 {
     VERIFY(has_given_back_local_free_lists());
@@ -2099,18 +2122,8 @@ void Heap::gather_roots(ConservativeScanOrigin const& origin, HashMap<Cell*, Hea
 
     {
         ScopedPhaseTimer timer { g_recording_phase_timings, g_phase_timings.gather_explicit_roots_us };
-        for (auto& root : m_roots)
-            roots.set(root.cell(), HeapRoot { .type = HeapRoot::Type::Root, .location = &root.source_location() });
-
-        for (auto& vector : m_root_vectors)
-            vector.gather_roots(roots);
-
-        for (auto& hash_map : m_root_hash_maps)
-            hash_map.gather_roots(roots);
+        gather_explicit_roots(roots);
     }
-
-    for (auto& hash_table : m_root_hash_tables)
-        hash_table.gather_roots(roots);
 
     if constexpr (HEAP_DEBUG) {
         dbgln("gather_roots:");

@@ -146,6 +146,9 @@ public:
     // The shortest path from a root to each reachable cell that is_target accepts, for at most max_paths of them.
     NEVER_INLINE Vector<RetainingPath> find_retaining_paths(AK::Function<bool(Cell&)> const& is_target, size_t max_paths);
     static String describe_root(HeapRoot const&);
+    // Calls back with each cell that a Root, or a container of roots, keeps alive. What the embedder, the stack or the
+    // registers keep alive is left out.
+    void for_each_explicit_root(AK::Function<void(Cell&, HeapRoot const&)> const&);
 
     // A heap belongs to the thread that created it: the collector only scans that thread's stack, and nothing in the heap
     // is synchronized. That thread has to destroy it as well. Collections and destruction verify this, allocation and
@@ -373,6 +376,7 @@ private:
     NEVER_INLINE AK::JsonObject build_graph(ReadonlySpan<FlatPtr> callee_saved_registers);
     NEVER_INLINE Vector<RetainingPath> build_retaining_paths(ReadonlySpan<FlatPtr> callee_saved_registers, AK::Function<bool(Cell&)> const& is_target, size_t max_paths);
 
+    void gather_explicit_roots(HashMap<Cell*, HeapRoot>&);
     void gather_roots(ConservativeScanOrigin const&, HashMap<Cell*, HeapRoot>&, Vector<StackFrameInfo>* out_stack_frames = nullptr, IncludeIncomingCrossHeapMembers = IncludeIncomingCrossHeapMembers::Yes);
     bool should_move_cells(CollectionType, bool scan_stack) const;
     void begin_evacuation();

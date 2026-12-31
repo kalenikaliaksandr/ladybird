@@ -6,17 +6,18 @@
 
 //! What is alive but was not met by the walk. State that nobody wrote an encoder for would otherwise be lost in silence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use libjs_rust::api::{CellHeader, Gc, Object, PropertyKey};
+use libjs_rust::api::{CellHeader, Gc, Object, Promise, PromiseState, PropertyKey};
 use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
 use libjs_rust::api::snapshot::{ClassId, class_of};
 
 use super::groups::{GROUPS, object};
+use super::interfaces::interface_of;
 use super::prelude::*;
 use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, page_writer, views, wrappers};
 use crate::bindings::world::on_main_thread;
@@ -29,6 +30,15 @@ unsafe extern "C" {
     fn web_page_snapshot_for_each_way_to(
         context: *mut c_void,
         is_target: unsafe extern "C" fn(*mut c_void, NonNull<c_void>) -> bool,
+        callback: unsafe extern "C" fn(*mut c_void, NonNull<c_void>, *const u8, usize),
+    );
+    fn web_page_snapshot_for_each_edge_of(
+        cell: NonNull<c_void>,
+        context: *mut c_void,
+        callback: unsafe extern "C" fn(*mut c_void, NonNull<c_void>),
+    );
+    fn web_page_snapshot_for_each_explicit_root(
+        context: *mut c_void,
         callback: unsafe extern "C" fn(*mut c_void, NonNull<c_void>, *const u8, usize),
     );
 }
@@ -87,6 +97,150 @@ fn emulated_coordinates_of_page(writer: &mut Writer<'_>) -> Option<usize> {
     PageState::of_document(&document).address_of_emulated_coordinates()
 }
 
+fn is_made_again(name: &str) -> bool {
+    // NB: The rules are written as text.
+    views::is_css_rule(name) || GROUPS.iter().any(|group| group.made_again.contains(&name))
+}
+
+/// Whether the file has a record of the cell. Nodes, and what is met on the way to script's changes of it, are met without
+/// one that says what they hold.
+fn has_record(writer: &Writer<'_>, cell: Gc<CellHeader>) -> bool {
+    writer.met(cell).is_some() && (interface_of(cell).is_some() || !is_made_again(&name_of_cell(cell)))
+}
+
+fn is_cell_of_language(cell: Gc<CellHeader>) -> bool {
+    !super::is_cpp_cell(cell) && nodes::as_node(cell).is_none() && class_of(cell).id != ClassId::EmbedderCell
+}
+
+fn for_each_edge_of(cell: Gc<CellHeader>, callback: &mut dyn FnMut(Gc<CellHeader>)) {
+    unsafe extern "C" fn on_edge(context: *mut c_void, cell: NonNull<c_void>) {
+        // SAFETY: The context is the callback below, and LibGC passes a live cell.
+        unsafe { (*context.cast::<&mut dyn FnMut(Gc<CellHeader>)>())(Gc::from_non_null(cell.cast())) };
+    }
+    let mut callback = callback;
+    // SAFETY: The callback runs only during the call.
+    unsafe { web_page_snapshot_for_each_edge_of(cell.as_non_null().cast(), (&raw mut callback).cast(), on_edge) };
+}
+
+fn for_each_explicit_root(callback: &mut dyn FnMut(Gc<CellHeader>, &str)) {
+    unsafe extern "C" fn on_root(context: *mut c_void, cell: NonNull<c_void>, root: *const u8, length: usize) {
+        // SAFETY: The context is the callback below, LibGC passes a live cell, and the text is lent for the call.
+        let (callback, cell, root) = unsafe {
+            (
+                &mut *context.cast::<&mut dyn FnMut(Gc<CellHeader>, &str)>(),
+                Gc::from_non_null(cell.cast()),
+                ak::slice_from_raw_parts(root, length),
+            )
+        };
+        callback(cell, &String::from_utf8_lossy(root));
+    }
+    let mut callback = callback;
+    // SAFETY: The callback runs only during the call.
+    unsafe { web_page_snapshot_for_each_explicit_root((&raw mut callback).cast(), on_root) };
+}
+
+/// The cells that hold the promises of the pulls that a response body waits for, those promises, and what else is held
+/// beside them. The body comes from the network into a stream of the engine, and from there into the one that script has.
+/// Only the streams wait for these promises, and the record of a stream says how the connection ended.
+fn what_pulls_of_response_bodies_hold() -> HashSet<*mut CellHeader> {
+    fn hold(cell: Gc<CellHeader>, held: &mut HashSet<*mut CellHeader>) {
+        for_each_edge_of(cell, &mut |edge| {
+            held.insert(edge.as_ptr());
+            if is_cell_of_language(edge) && class_of(edge).id == ClassId::PromiseCapability {
+                for_each_edge_of(edge, &mut |edge| {
+                    held.insert(edge.as_ptr());
+                });
+            }
+        });
+    }
+
+    let mut held = HashSet::new();
+    cells::for_each_cell(&mut |cell: Gc<CellHeader>| {
+        if is_cell_of_language(cell) {
+            return;
+        }
+        match name_of_cell(cell).as_str() {
+            "BodyStreamPullSource" => hold(cell, &mut held),
+            "FetchResponseBodyForwarding" => for_each_edge_of(cell, &mut |edge| {
+                if !is_cell_of_language(edge) && name_of_cell(edge) == "ReadableStreamDefaultReader" {
+                    hold(edge, &mut held);
+                }
+            }),
+            _ => {}
+        }
+    });
+    held
+}
+
+/// A promise that something waits for would be pending forever in the loaded page if the file does not have whoever is to
+/// settle it. Whoever that is keeps the capability or a resolving function of the promise alive, or the promise itself. A
+/// record has what its cell holds, so one of these that is alive and in no record belongs to work that would be lost.
+fn refuse_promises_to_settle(writer: &mut Writer<'_>) {
+    let mut awaited_promises = HashSet::new();
+    let mut lost = HashSet::new();
+    let mut unmet_ways_to_settle = Vec::new();
+    cells::for_each_cell(&mut |cell: Gc<CellHeader>| {
+        if !is_cell_of_language(cell) {
+            return;
+        }
+        let is_unmet = writer.met(cell).is_none();
+        if let Some(promise) = cell.downcast::<Promise>() {
+            if promise.state() == PromiseState::Pending && (!is_unmet || promise.has_reactions()) {
+                awaited_promises.insert(cell.as_ptr());
+                if is_unmet {
+                    lost.insert(cell.as_ptr());
+                }
+            }
+        } else if is_unmet
+            && matches!(
+                class_of(cell).id,
+                ClassId::PromiseCapability | ClassId::PromiseResolvingFunction
+            )
+        {
+            unmet_ways_to_settle.push(cell);
+        }
+    });
+    if awaited_promises.is_empty() {
+        return;
+    }
+    let of_pulls = what_pulls_of_response_bodies_hold();
+    unmet_ways_to_settle.retain(|way| !of_pulls.contains(&way.as_ptr()));
+    awaited_promises.retain(|promise| !of_pulls.contains(promise));
+    lost.retain(|promise| !of_pulls.contains(promise));
+    for way in unmet_ways_to_settle {
+        for_each_edge_of(way, &mut |held| {
+            if awaited_promises.contains(&held.as_ptr()) {
+                lost.insert(way.as_ptr());
+            }
+        });
+    }
+
+    let is_lost_with_its_holder =
+        |held: Gc<CellHeader>| lost.contains(&held.as_ptr()) || awaited_promises.contains(&held.as_ptr());
+    let mut holders = BTreeSet::new();
+    cells::for_each_cell(&mut |cell: Gc<CellHeader>| {
+        if is_cell_of_language(cell) || has_record(writer, cell) {
+            return;
+        }
+        let mut holds_any = false;
+        for_each_edge_of(cell, &mut |held| holds_any |= is_lost_with_its_holder(held));
+        if holds_any {
+            holders.insert(name_of_cell(cell));
+        }
+    });
+    for_each_explicit_root(&mut |cell, root| {
+        if is_lost_with_its_holder(cell) {
+            holders.insert(root.to_string());
+        }
+    });
+    if holders.is_empty() && !lost.is_empty() {
+        holders.insert("something that the engine keeps".to_string());
+    }
+    for holder in holders {
+        writer.refuse(format!("a promise that is still to be settled: {holder}"));
+    }
+}
+
 pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     let global_object = new_realm_for(writer, writer.realm()).global_object();
     let opener = global_object.get(writer.vm(), &PropertyKey::from_utf8("opener")).ok();
@@ -138,15 +292,12 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     cells::for_each_cell(&mut count);
     wrappers::refuse_changed_objects_that_were_not_met(writer);
     wrappers::refuse_changed_functions_of_other_origins(writer);
+    refuse_promises_to_settle(writer);
     for &cell in writer.js().alive_for_unknown_reasons.iter() {
         REFUSED.with_borrow_mut(|refused| refused.push((name_of_cell(cell), cell.as_ptr() as usize)));
     }
     lost.sort();
     lost.into_iter().for_each(|what| writer.refuse(what));
-    let is_made_again = |name: &str| {
-        // NB: The rules are written as text.
-        views::is_css_rule(name) || GROUPS.iter().any(|group| group.made_again.contains(&name))
-    };
     for (name, (_, unmet)) in &alive {
         // NB: Nodes that nothing refers to are of the user agent, which check_nodes() looks at.
         if *unmet != 0 && !is_made_again(name) && !nodes_of_user_agent.contains_key(name) {

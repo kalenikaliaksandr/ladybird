@@ -416,6 +416,11 @@ impl Promise {
         self.result.get()
     }
 
+    /// Whether something waits for the promise to settle.
+    pub fn has_reactions(&self) -> bool {
+        self.reactions.get().is_some()
+    }
+
     pub fn is_handled(&self) -> bool {
         self.is_handled.get()
     }
