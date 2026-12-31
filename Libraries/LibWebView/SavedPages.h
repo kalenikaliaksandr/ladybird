@@ -292,6 +292,8 @@ public:
 
 private:
     void have_ports_tell_of_their_page(SavedPage const&);
+    // Until that is done, a power failure can bring a record back that is outdated or gone.
+    void invalidate_outdated_records();
     bool add_missed_event(i64 session_tab_id, SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(ByteString const& name) const;

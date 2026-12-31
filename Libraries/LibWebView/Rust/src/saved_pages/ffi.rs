@@ -13,8 +13,8 @@ use ak::{Utf16String, Utf16View};
 use super::record::Bytes;
 use super::store::RecordOfFile;
 use super::{
-    Build, EntryOfFrame, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage,
-    StoredPort, UnwrittenRecord, WorkerRecord,
+    Build, EntryOfFrame, MissedEvent, OfSite, OutdatedRecords, PageRecord, ResponseHeader, SessionStorageItem, Store,
+    StoredPage, StoredPort, UnwrittenRecord, WorkerRecord,
 };
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
@@ -712,6 +712,27 @@ pub unsafe extern "C" fn saved_pages_write_record(record: *mut UnwrittenRecord, 
     })
 }
 
+/// Lends the records that are outdated to another thread, for `saved_pages_invalidate_and_remove()`. Null if there are
+/// none, or if a thread is at it already, which takes the new ones too.
+#[unsafe(no_mangle)]
+pub extern "C" fn saved_pages_outdated_records_for_thread(store: &Store) -> *mut OutdatedRecords {
+    abort_on_panic(|| {
+        store
+            .outdated_records_for_thread()
+            .map_or(core::ptr::null_mut(), |records| Box::into_raw(Box::new(records)))
+    })
+}
+
+/// Has no later run believe the records, also after a power failure, and frees them, on any thread.
+///
+/// # Safety
+/// `records` must come from `saved_pages_outdated_records_for_thread()`, and not be used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saved_pages_invalidate_and_remove(records: *mut OutdatedRecords) {
+    // SAFETY: Guaranteed by the caller.
+    abort_on_panic(|| unsafe { Box::from_raw(records) }.invalidate_and_remove());
+}
+
 /// # Safety
 /// The bytes must be lent for the call.
 #[unsafe(no_mangle)]
@@ -734,6 +755,14 @@ pub unsafe extern "C" fn saved_pages_did_start_to_return(store: &Store, name: Ff
 pub unsafe extern "C" fn saved_pages_did_return(store: &Store, name: FfiBytes) -> bool {
     // SAFETY: Guaranteed by the caller.
     abort_on_panic(|| store.did_return(&unsafe { name.to_string_lossy() }).is_ok())
+}
+
+/// # Safety
+/// The bytes must be lent for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saved_pages_outdate(store: &mut Store, name: FfiBytes) {
+    // SAFETY: Guaranteed by the caller.
+    abort_on_panic(|| store.outdate(&unsafe { name.to_string_lossy() }));
 }
 
 /// # Safety

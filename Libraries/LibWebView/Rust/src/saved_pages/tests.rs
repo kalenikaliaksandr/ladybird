@@ -53,7 +53,9 @@ impl Directory {
             commit: commit.to_string(),
             committed_at: 5,
         };
-        Store::open(&self.pages(), &self.0.join("secret"), build).unwrap()
+        let (store, pages, workers) = Store::open(&self.pages(), &self.0.join("secret"), build).unwrap();
+        invalidate_outdated_records(&store);
+        (store, pages, workers)
     }
 
     fn files(&self) -> Vec<String> {
@@ -63,6 +65,12 @@ impl Directory {
             .collect();
         names.sort();
         names
+    }
+}
+
+fn invalidate_outdated_records(store: &Store) {
+    if let Some(records) = store.outdated_records_for_thread() {
+        records.invalidate_and_remove();
     }
 }
 
@@ -298,6 +306,31 @@ fn a_page_that_did_not_get_back_is_not_tried_again() {
         directory.files(),
         [format!("{}.page", name(2)), format!("{}.record", name(2))]
     );
+}
+
+#[test]
+fn an_outdated_record_is_not_believed_if_its_old_name_comes_back() {
+    let directory = Directory::new();
+    let (mut store, _) = directory.open();
+    keep(&directory, &mut store, 1, 10);
+    keep(&directory, &mut store, 2, 20);
+    let files = directory.files();
+    for file in &files {
+        std::fs::hard_link(directory.pages().join(file), directory.0.join(file)).unwrap();
+    }
+    store.outdate(&name(1));
+    store.did_start_to_return(&name(2)).unwrap();
+    store.remove(&name(2));
+    assert_eq!(directory.files().len(), 3);
+    invalidate_outdated_records(&store);
+    assert_eq!(directory.files(), [format!("{}.page", name(1))]);
+    drop(store);
+
+    for file in &files {
+        std::fs::rename(directory.0.join(file), directory.pages().join(file)).unwrap();
+    }
+    assert_eq!(directory.open().1.len(), 0);
+    assert_eq!(directory.files(), Vec::<String>::new());
 }
 
 #[test]

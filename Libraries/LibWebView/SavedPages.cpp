@@ -460,6 +460,7 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
         pages_store->have_ports_tell_of_their_page(page);
     pages_store->m_pages_of_earlier_runs = move(left.pages);
     pages_store->m_shared_workers_of_earlier_runs = move(left.shared_workers);
+    pages_store->invalidate_outdated_records();
     return pages_store;
 }
 
@@ -524,8 +525,10 @@ void SavedPageStore::remove_file(ByteString const& name)
             return;
         }
     }
-    if (m_store)
-        return FFI::saved_pages_remove(m_store, ffi_bytes(name));
+    if (m_store) {
+        FFI::saved_pages_remove(m_store, ffi_bytes(name));
+        return invalidate_outdated_records();
+    }
     if (auto result = FileSystem::remove(path_of(name), FileSystem::RecursionMode::Disallowed); result.is_error() && result.error().code() != ENOENT)
         warnln("Unable to remove a saved page: {}", result.error());
 }
@@ -769,8 +772,17 @@ void SavedPageStore::outdate_record(SavedPage& page)
 {
     if (page.record_is_being_written)
         page.record_is_outdated_once_it_is_written = true;
-    else if (exchange(page.has_record, false))
-        did_start_to_return(page);
+    else if (exchange(page.has_record, false) && m_store) {
+        FFI::saved_pages_outdate(m_store, ffi_bytes(page.name));
+        invalidate_outdated_records();
+    }
+}
+
+void SavedPageStore::invalidate_outdated_records()
+{
+    // NB: The thread does not say when it is done, as the process may be about to end by then.
+    if (auto* records = FFI::saved_pages_outdated_records_for_thread(m_store))
+        Threading::ThreadPool::the().submit([records] { FFI::saved_pages_invalidate_and_remove(records); });
 }
 
 bool SavedPageStore::keep_shared_worker(SavedSharedWorker const& worker, ReadonlySpan<ByteString> names_of_pages, ReadonlySpan<StoredPort> stored_ports)

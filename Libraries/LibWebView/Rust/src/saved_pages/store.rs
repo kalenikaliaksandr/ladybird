@@ -12,6 +12,7 @@
 //! | `NAME.record` | the record of the page. It appears whole, by a rename, once the page is on the disk |
 //! | `NAME.returning` | the same record while the page is on its way back. If the browser ends meanwhile, the page may be why, so it is not tried again |
 //! | `NAME.worker` | the record of a shared worker, whose own file is a `NAME.page` as well |
+//! | `NAME.outdated` | a record of any page that is about to go, under a name of its own |
 //!
 //! There is no index: a start reads every record. A name is never used twice.
 
@@ -19,6 +20,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libcrypto_rust::{ShaHashKind, hkdf_derive_key};
@@ -79,6 +81,7 @@ pub struct Store {
     secret: [u8; SECRET_SIZE],
     /// The pages and the workers that have a record.
     kept: HashSet<String>,
+    outdated: OutdatedRecords,
 }
 
 fn now() -> u64 {
@@ -172,6 +175,51 @@ impl UnwrittenRecord {
     }
 }
 
+#[derive(Default)]
+struct Outdated {
+    paths: Vec<PathBuf>,
+    a_thread_is_at_it: bool,
+}
+
+/// Records that no later run may believe, for which any thread will do.
+#[derive(Clone, Default)]
+pub struct OutdatedRecords(Arc<Mutex<Outdated>>);
+
+impl OutdatedRecords {
+    fn add(&self, path: PathBuf) {
+        self.0.lock().unwrap().paths.push(path);
+    }
+
+    /// Makes them invalid, and those that come meanwhile. A power failure can bring back the name that a file had, but not
+    /// what was in it. This can take the disk a while.
+    pub fn invalidate_and_remove(&self) {
+        loop {
+            let paths = {
+                let mut outdated = self.0.lock().unwrap();
+                outdated.a_thread_is_at_it = !outdated.paths.is_empty();
+                std::mem::take(&mut outdated.paths)
+            };
+            if paths.is_empty() {
+                return;
+            }
+            for path in &paths {
+                // NB: Some file systems do not write a file out that is removed already.
+                for result in [invalidate_record(path), remove_file(path)] {
+                    if let Err(error) = result {
+                        ak::dbgln!("Unable to remove the record of a saved page: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn invalidate_record(path: &Path) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.write_all(b"outdated")?;
+    file.sync_data()
+}
+
 fn failed(error: &container::Error) -> io::Error {
     io::Error::other(format!("{error:?}"))
 }
@@ -195,12 +243,26 @@ impl Store {
             build,
             secret: secret_of_profile(secret)?,
             kept: HashSet::new(),
+            outdated: OutdatedRecords::default(),
         };
         let mut pages = store.read_records::<PageRecord>()?;
         let mut workers = store.read_records::<WorkerRecord>()?;
-        for extension in ["record", "returning", "worker", "page", "partial"] {
+        for name in store.names_with("outdated")? {
+            store.outdated.add(store.path(&name, "outdated"));
+        }
+        for name in store.names_with("returning")? {
+            store.outdate_file(&name, "returning")?;
+        }
+        for extension in ["record", "worker"] {
             for name in store.names_with(extension)? {
-                if !store.kept.contains(&name) || matches!(extension, "returning" | "partial") {
+                if !store.kept.contains(&name) {
+                    store.outdate_file(&name, extension)?;
+                }
+            }
+        }
+        for extension in ["page", "partial"] {
+            for name in store.names_with(extension)? {
+                if !store.kept.contains(&name) || extension == "partial" {
                     remove_file(&store.path(&name, extension))?;
                 }
             }
@@ -344,13 +406,43 @@ impl Store {
         std::fs::rename(self.path(name, "returning"), self.path(name, "record"))
     }
 
-    pub fn remove(&mut self, name: &str) {
+    /// Has no later run believe the record of the page or the worker. The file stays, for a record that is right again.
+    pub fn outdate(&mut self, name: &str) {
         self.kept.remove(name);
-        // NB: The record goes first, as a page without one is nothing.
-        for extension in ["record", "returning", "worker", "page"] {
-            if let Err(error) = remove_file(&self.path(name, extension)) {
-                ak::dbgln!("Unable to remove a saved page: {error}");
+        for extension in ["record", "returning", "worker"] {
+            if let Err(error) = self.outdate_file(name, extension) {
+                ak::dbgln!("Unable to outdate the record of a saved page: {error}");
             }
+        }
+    }
+
+    // NB: The next record of the page may have the old name before the disk is done with this one.
+    fn outdate_file(&self, name: &str, extension: &str) -> io::Result<()> {
+        let name_of_its_own = format!("{:032x}", u128::from_ne_bytes(random()));
+        let outdated = self.path(&name_of_its_own, "outdated");
+        match std::fs::rename(self.path(name, extension), &outdated) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            Err(_) => {}
+            Ok(()) => self.outdated.add(outdated),
+        }
+        Ok(())
+    }
+
+    /// None if there are none, or if a thread is at it already.
+    pub fn outdated_records_for_thread(&self) -> Option<OutdatedRecords> {
+        let mut outdated = self.outdated.0.lock().unwrap();
+        if outdated.paths.is_empty() || outdated.a_thread_is_at_it {
+            return None;
+        }
+        outdated.a_thread_is_at_it = true;
+        Some(self.outdated.clone())
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        // NB: The record goes first, as a page without one is nothing.
+        self.outdate(name);
+        if let Err(error) = remove_file(&self.path(name, "page")) {
+            ak::dbgln!("Unable to remove a saved page: {error}");
         }
     }
 }

@@ -2645,6 +2645,27 @@ def test_blob_url_that_was_revoked_while_its_page_was_away_stays_revoked(binary)
             assert server.wait_for_report("/uses", "loaded")["heard"] == ["TypeError"]
 
 
+def test_blob_url_that_was_revoked_before_the_user_came_back_stays_revoked_after_a_kill(binary):
+    revokes = 'URL.revokeObjectURL(localStorage.getItem("url")); await cookieStore.getAll();'
+    pages = {"/page": {"more": MAKES_BLOB_URL}, "/revokes": {"more": revokes, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "blob")
+        server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files("record")) == 1
+        pin_unloaded_page(browser, server)
+        server.run("open", "/revokes")
+        server.wait_for_report("/revokes", "loaded")
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "blob")
+        assert (after["life"], after["heard"][-1]) == (before["life"], "TypeError"), after
+        assert browser.files("record") == [], "the file says that the URL is still there"
+        browser.kill()
+        browser.start()
+        after = server.wait_for_report("/page", "blob")
+        assert after["life"] != before["life"], after
+
+
 def unload_and_tell(browser, server):
     before = server.report("/page", "loaded")
     assert server.run("unload", "/page#pushed") is True
@@ -3721,6 +3742,30 @@ def test_page_goes_on_after_a_kill(binary):
             # The page keeps its file, since the browser may be cut off again.
             assert len(browser.files("record")) == 1
         assert server.requests_for_pages() == []
+
+
+def test_older_page_stays_gone_if_a_power_failure_brings_its_files_back(binary):
+    sends_message = """
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden)
+                new BroadcastChannel("news").postMessage("back");
+        });
+    """
+    with running_browser(binary, "/page", pages={"/page": {"more": sends_message}}) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        # A power failure can undo that a file was removed or renamed, but not what was written to it before.
+        links = [(file, browser.saved_pages.parent / file.name) for file in browser.files("*")]
+        for file, link in links:
+            os.link(file, link)
+        server.run("show", "/page#pushed")
+        check_that_page_went_on(before, server.report("/page", "shown"))
+        wait_until(lambda: not browser.files("*"), "the files are gone")
+        browser.kill()
+        for file, link in links:
+            link.replace(file)
+        browser.start()
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "loaded")["life"] != before["life"]
 
 
 def test_page_that_cannot_come_back_after_a_kill_is_loaded_again(binary):
