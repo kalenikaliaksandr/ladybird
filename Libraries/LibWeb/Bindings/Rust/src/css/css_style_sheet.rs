@@ -516,7 +516,7 @@ struct StyleSheetHead {
     owner: Option<SavedNodeRef>,
     /// Of a constructed sheet. The rules are parsed as the mode of the document says.
     #[snapshot("constructor document")]
-    constructor_document: Option<SavedNodeRef>,
+    constructor_document: Option<SavedDocumentRef>,
     #[snapshot("location")]
     location: Option<Utf16String>,
     #[snapshot("constructor base URL")]
@@ -565,8 +565,8 @@ impl KindByHand for StyleSheetKind {
         }
         refer_to_wrapper(&**sheet, writer);
         let constructor_document = is_constructed.then(|| {
-            // SAFETY: The realm keeps the document alive.
-            SavedNodeRef::of_node(unsafe { &*realm_window_associated_document(writer.realm()).cast() })
+            let document = realm_window_associated_document(writer.realm());
+            SavedDocumentRef::from(SavedNodeRef::of_node(document.cell()))
         });
         if writer.is_searching() {
             let document = constructor_document.as_ref().map(|document| document.0);

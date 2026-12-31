@@ -144,19 +144,19 @@ named_values!(ScrollAxis {
 #[derive(Snapshot)]
 pub(crate) struct SavedScrollTimeline {
     #[snapshot("source")]
-    source: Option<SavedNodeRef>,
+    source: Option<SavedElementRef>,
     #[snapshot("axis")]
     axis: ScrollAxis,
 }
 
 /// The element that the host names in a timeline.
-pub(super) fn saved_element(element: NonNull<core::ffi::c_void>) -> SavedNodeRef {
+pub(super) fn saved_element(element: NonNull<core::ffi::c_void>) -> SavedElementRef {
     // SAFETY: The timeline keeps the element alive.
     let cell = unsafe { crate::snapshot::cell_of(element.cast::<NodeCell>().as_ref()) };
-    SavedNodeRef(crate::snapshot::as_node(cell).expect("an element is a node"))
+    crate::snapshot::as_node(cell).expect("an element is a node").into()
 }
 
-pub(super) fn host_pointer_of(element: SavedNodeRef) -> NonNull<core::ffi::c_void> {
+pub(super) fn host_pointer_of(element: SavedElementRef) -> NonNull<core::ffi::c_void> {
     NonNull::from(element.0.cell()).cast()
 }
 

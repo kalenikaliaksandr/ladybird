@@ -526,7 +526,7 @@ fn node_document(node: &CppCell, cx: impl OnMainThread) -> *mut c_void {
 #[derive(Snapshot, Trace)]
 struct SavedObservationTarget {
     #[snapshot("target")]
-    target: SavedNodeRef,
+    target: SavedElementRef,
     #[snapshot("previousThresholdIndex")]
     previous_threshold_index: Option<usize>,
     #[snapshot("previousIsIntersecting")]
@@ -603,7 +603,7 @@ impl SavedInterface for IntersectionObserver {
                 .filter_map(|target| {
                     Some(SavedObservationTarget {
                         // SAFETY: Targets are elements.
-                        target: unsafe { SavedNodeRef::of_cell(&target.target.get()?) },
+                        target: unsafe { SavedNodeRef::of_cell(&target.target.get()?) }.into(),
                         previous_threshold_index: target.previous_threshold_index,
                         previous_is_intersecting: target.previous_is_intersecting,
                     })

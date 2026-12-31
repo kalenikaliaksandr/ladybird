@@ -808,10 +808,6 @@ pub fn restore_text_beside_value(cx: impl OnMainThread, input: &NodeCell, text: 
     }
 }
 
-pub fn is_option(node: NodeRef) -> bool {
-    option::is_option(node)
-}
-
 /// The flags of an option, and a number that orders options by when they were last selected.
 pub fn saved_option(option: NodeRef) -> (OptionFlags, u64) {
     let selectedness = if option::selectedness(option) {
@@ -1000,6 +996,11 @@ pub fn make_sheet(
         native.set_flag(flag, saved.flags.word & flag as u8 != 0);
     }
     Some(sheet)
+}
+
+pub fn can_own_a_sheet(node: NodeRef) -> bool {
+    let class = node.class_id();
+    class.is_a(NodeClassId::HTMLLinkElement) || style_element::is_style_element_class(class)
 }
 
 /// Gives a link or style element what it knows of its sheet, and the sheet, once it is in its document. Fetches nothing.
@@ -1764,7 +1765,7 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
     lacks
 }
 
-pub fn is_dialog(node: NodeRef) -> bool {
+fn is_dialog(node: NodeRef) -> bool {
     node.class_id() == NodeClassId::HTMLDialogElement
 }
 
@@ -1774,7 +1775,7 @@ pub fn saved_dialog(element: NodeRef) -> Option<SavedDialog> {
     saved.filter(|saved| *saved != SavedDialog::default())
 }
 
-/// The element has to be a dialog element, see is_dialog().
+/// The element has to be a dialog element.
 pub fn restore_dialog(element: NodeRef, saved: SavedDialog) {
     crate::html::dialog::restore_dialog(element, saved);
 }
@@ -1991,10 +1992,6 @@ pub fn restore_document_url(cx: impl OnMainThread, document: &NodeCell, url: lib
 
 pub fn is_svg_animation_element(element: NodeRef) -> bool {
     element.class_id().is_a(NodeClassId::SVGAnimationElement)
-}
-
-pub fn is_svg_element_with_timeline(element: NodeRef) -> bool {
-    element.class_id() == NodeClassId::SVGSVGElement
 }
 
 /// The shadow root of an element, unless the user agent made it for itself.

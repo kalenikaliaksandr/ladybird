@@ -8,6 +8,7 @@
 //! dialogs that are open, and what closes them.
 
 use libjs_rust::api::{DeferGc, Trace};
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
     self as dom_snapshot, SavedCloseWatchers, SavedCommandOverrides, SavedDialog, SavedPlaceInDocument,
@@ -46,7 +47,6 @@ pub(super) const GROUP: Group = Group {
             },
             read: |loader, wire| {
                 let saved = CloseWatchers::read(loader, wire)?;
-                expect_dialogs(saved.groups.iter().flatten())?;
                 after_insertion(loader, Stage::Interaction, move |loader| {
                     let window = window_of(loader.realm());
                     let saved = saved.into_saved(loader.defer_gc());
@@ -77,7 +77,7 @@ pub(super) const GROUP: Group = Group {
 struct CloseWatchers {
     /// The dialogs that the close watchers are of.
     #[snapshot("groups")]
-    groups: Vec<Vec<SavedNodeRef>>,
+    groups: Vec<Vec<SavedDialogRef>>,
     #[snapshot("allowed number of groups")]
     allowed_number_of_groups: u32,
     #[snapshot("next user interaction allows a new group")]
@@ -89,7 +89,7 @@ impl CloseWatchers {
         let groups = saved.groups.into_iter();
         Self {
             groups: groups
-                .map(|group| group.into_iter().map(SavedNodeRef).collect())
+                .map(|group| group.into_iter().map(Into::into).collect())
                 .collect(),
             allowed_number_of_groups: saved.allowed_number_of_groups,
             next_user_interaction_allows_a_new_group: saved.next_user_interaction_allows_a_new_group,
@@ -108,13 +108,6 @@ impl CloseWatchers {
     }
 }
 
-fn expect_dialogs<'a>(nodes: impl IntoIterator<Item = &'a SavedNodeRef>) -> Result<(), Refusal> {
-    match nodes.into_iter().all(|node| dom_snapshot::is_dialog(node.0)) {
-        true => Ok(()),
-        false => Err(Refusal::damaged("another element is a dialog")),
-    }
-}
-
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element
 #[derive(Snapshot)]
 struct DialogState {
@@ -123,7 +116,7 @@ struct DialogState {
     #[snapshot("request close return value")]
     request_close_return_value: Option<ak::Utf16String>,
     #[snapshot("request close source element")]
-    request_close_source_element: Option<SavedNodeRef>,
+    request_close_source_element: Option<SavedElementRef>,
     #[snapshot("previously focused element")]
     previously_focused_element: Option<SavedNodeRef>,
     #[snapshot("has a close watcher")]
@@ -132,6 +125,7 @@ struct DialogState {
 
 impl NodePart for DialogState {
     const NAME: &'static str = "dialog";
+    const CLASS: NodeClassId = NodeClassId::HTMLDialogElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let saved = dom_snapshot::saved_dialog(node)?;
@@ -142,14 +136,13 @@ impl NodePart for DialogState {
         Some(Self {
             return_value: saved.return_value,
             request_close_return_value: saved.request_close_return_value,
-            request_close_source_element: saved.request_close_source_element.map(SavedNodeRef),
+            request_close_source_element: saved.request_close_source_element.map(Into::into),
             previously_focused_element: previously_focused_element.map(SavedNodeRef),
             has_close_watcher: saved.has_close_watcher,
         })
     }
 
     fn restore(self, _: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        expect_dialogs([&SavedNodeRef(node)])?;
         let saved = SavedDialog {
             return_value: self.return_value,
             request_close_return_value: self.request_close_return_value,
@@ -166,25 +159,25 @@ impl NodePart for DialogState {
 struct OpenDialogs {
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#open-dialogs-list
     #[snapshot("open dialogs list")]
-    open_dialogs: Vec<SavedNodeRef>,
+    open_dialogs: Vec<SavedDialogRef>,
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-pointerdown-target
     #[snapshot("dialog pointerdown target")]
-    pointerdown_target: Option<SavedNodeRef>,
+    pointerdown_target: Option<SavedDialogRef>,
 }
 
 impl NodePart for OpenDialogs {
     const NAME: &'static str = "open dialogs of a document";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        let (open_dialogs, pointerdown_target) = node.is_document().then(|| dom_snapshot::saved_open_dialogs(node))?;
+        let (open_dialogs, pointerdown_target) = dom_snapshot::saved_open_dialogs(node);
         (!open_dialogs.is_empty()).then(|| Self {
-            open_dialogs: open_dialogs.into_iter().map(SavedNodeRef).collect(),
-            pointerdown_target: pointerdown_target.map(SavedNodeRef),
+            open_dialogs: open_dialogs.into_iter().map(Into::into).collect(),
+            pointerdown_target: pointerdown_target.map(Into::into),
         })
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        expect_dialogs(self.open_dialogs.iter().chain(&self.pointerdown_target))?;
         let open_dialogs: Vec<_> = self.open_dialogs.iter().map(|dialog| dialog.0).collect();
         let pointerdown_target = self.pointerdown_target.map(|dialog| dialog.0);
         dom_snapshot::restore_open_dialogs(
@@ -204,7 +197,7 @@ struct PlaceInDocument {
     is_visible: bool,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
     #[snapshot("target element")]
-    target_element: Option<SavedNodeRef>,
+    target_element: Option<SavedElementRef>,
     /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
     #[snapshot("sequential focus navigation starting point")]
     sequential_focus_navigation_starting_point: Option<SavedNodeRef>,
@@ -215,9 +208,10 @@ struct PlaceInDocument {
 
 impl NodePart for PlaceInDocument {
     const NAME: &'static str = "place in the document";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() || !is_document_of_window(writer, node) {
+        if !is_document_of_window(writer, node) {
             return None;
         }
         if dom_snapshot::searches_for_text_of_fragment(node) {
@@ -226,7 +220,7 @@ impl NodePart for PlaceInDocument {
         let saved = dom_snapshot::saved_place_in_document(node);
         Some(Self {
             is_visible: saved.is_visible,
-            target_element: saved.target_element.map(SavedNodeRef),
+            target_element: saved.target_element.map(Into::into),
             sequential_focus_navigation_starting_point: saved
                 .sequential_focus_navigation_starting_point
                 .map(SavedNodeRef),
@@ -272,11 +266,9 @@ struct EditingState {
 
 impl NodePart for EditingState {
     const NAME: &'static str = "editing";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() {
-            return None;
-        }
         if dom_snapshot::has_undo_history(node) {
             note_loss("what the user could undo and redo in the text of a document");
         }
@@ -335,9 +327,10 @@ struct LastSizes {
 
 impl NodePart for VisualViewport {
     const NAME: &'static str = "visual viewport";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() || !is_document_of_window(writer, node) {
+        if !is_document_of_window(writer, node) {
             return None;
         }
         let saved = DocumentVisualViewport::of(on_main_thread(writer.vm()), node.cell()).saved();

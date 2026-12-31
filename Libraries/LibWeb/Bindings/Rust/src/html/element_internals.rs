@@ -332,11 +332,11 @@ impl ElementInternals {
 
 impl SavedInterface for ElementInternals {
     /// The target element.
-    type Saved = SavedNodeRef;
+    type Saved = SavedHTMLElementRef;
 
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         // SAFETY: The target is an element.
-        unsafe { SavedNodeRef::of_cell(&CppCell::of_node(self.target_element.cell())) }
+        unsafe { SavedNodeRef::of_cell(&CppCell::of_node(self.target_element.cell())) }.into()
     }
 
     fn from_saved(target: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {

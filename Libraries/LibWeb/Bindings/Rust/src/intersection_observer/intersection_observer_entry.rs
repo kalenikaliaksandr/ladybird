@@ -118,7 +118,7 @@ pub(crate) struct SavedIntersectionObserverEntry {
     #[snapshot("intersectionRatio")]
     intersection_ratio: f64,
     #[snapshot("target")]
-    target: SavedNodeRef,
+    target: SavedElementRef,
 }
 
 impl SavedInterface for IntersectionObserverEntry {
@@ -142,7 +142,7 @@ impl SavedInterface for IntersectionObserverEntry {
             is_intersecting: *is_intersecting,
             intersection_ratio: *intersection_ratio,
             // SAFETY: The target is an element.
-            target: unsafe { SavedNodeRef::of_cell(target) },
+            target: unsafe { SavedNodeRef::of_cell(target) }.into(),
         }
     }
 

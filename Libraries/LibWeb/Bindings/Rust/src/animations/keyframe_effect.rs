@@ -1608,7 +1608,7 @@ struct SavedKeyframe {
 #[derive(Snapshot)]
 pub(crate) struct SavedKeyframeEffect {
     #[snapshot("target element")]
-    target: Option<SavedNodeRef>,
+    target: Option<SavedElementRef>,
     #[snapshot("target pseudo-selector")]
     pseudo_element: Option<Utf16String>,
     #[snapshot("specified start delay")]

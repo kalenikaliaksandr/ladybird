@@ -2384,7 +2384,7 @@ enum SavedResponseObject {
     #[snapshot("null")]
     Null,
     #[snapshot("Document")]
-    Document { document: SavedNodeRef },
+    Document { document: SavedDocumentRef },
     #[snapshot("Blob")]
     Blob { blob: Ref<Blob> },
     /// An ArrayBuffer, or what JSON was parsed to.
@@ -2525,7 +2525,7 @@ impl SavedInterface for XMLHttpRequest {
         let response_object = match (&*response_object.borrow(), cached) {
             // SAFETY: A document response is a document.
             (ResponseObject::Document(document), _) => SavedResponseObject::Document {
-                document: unsafe { SavedNodeRef::of_cell(document) },
+                document: unsafe { SavedNodeRef::of_cell(document) }.into(),
             },
             (ResponseObject::Blob(blob), _) => SavedResponseObject::Blob { blob: *blob },
             (ResponseObject::Null, Some(cached)) => SavedResponseObject::Value { value: cached.object },

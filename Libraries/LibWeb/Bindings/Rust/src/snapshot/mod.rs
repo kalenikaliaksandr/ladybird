@@ -100,7 +100,9 @@ pub(crate) mod prelude {
     pub(crate) use libsnapshot_rust::{in_part, lost, made_again, refused};
 
     pub(crate) use super::fields::{
-        CopyOfField, ObjectOfWindow, SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, name_in, named_values,
+        CopyOfField, ObjectOfWindow, SavedBytes, SavedDialogRef, SavedDocumentRef, SavedElementRef,
+        SavedEventTargetRef, SavedFormRef, SavedHTMLElementRef, SavedMediaElementRef, SavedNodeRef,
+        SavedSourceElementRef, SavedTemplateRef, SavedTrackElementRef, SavedUrl, name_in, named_values,
         object_of_one_of, refused_field, value_in,
     };
     pub(crate) use super::interfaces::{

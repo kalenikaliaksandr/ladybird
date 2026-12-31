@@ -9,6 +9,7 @@
 use ak::Utf16FlyString;
 use libjs_rust::api::Trace;
 use libweb_rust::dom::element_core::OptionFlags;
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedDateTimeFields, SelectFlags};
 
@@ -40,11 +41,9 @@ struct OptionState {
 
 impl NodePart for OptionState {
     const NAME: &'static str = "option";
+    const CLASS: NodeClassId = NodeClassId::HTMLOptionElement;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !dom_snapshot::is_option(node) {
-            return None;
-        }
         let (flags, selectedness_update_index) = dom_snapshot::saved_option(node);
         Some(Self {
             flags,
@@ -70,6 +69,7 @@ struct SelectState {
 
 impl NodePart for SelectState {
     const NAME: &'static str = "select";
+    const CLASS: NodeClassId = NodeClassId::HTMLSelectElement;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         dom_snapshot::saved_select_flags(node).map(|flags| Self { flags })
@@ -92,6 +92,7 @@ struct PastNamesMap {
 
 impl NodePart for PastNamesMap {
     const NAME: &'static str = "past names map";
+    const CLASS: NodeClassId = NodeClassId::HTMLFormElement;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let entries = dom_snapshot::saved_past_names(node);
@@ -134,6 +135,7 @@ const DATE_TIME_FIELDS: [&str; 8] = ["year", "month", "day", "week", "hour", "mi
 
 impl NodePart for DateTimeFields {
     const NAME: &'static str = "date and time fields";
+    const CLASS: NodeClassId = NodeClassId::HTMLInputElement;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let saved = dom_snapshot::saved_date_time_fields(node)?;
@@ -179,6 +181,7 @@ struct DisabledSelectedContent {
 
 impl NodePart for DisabledSelectedContent {
     const NAME: &'static str = "selectedcontent";
+    const CLASS: NodeClassId = NodeClassId::HTMLSelectedContentElement;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         dom_snapshot::is_disabled_selectedcontent(node).then_some(Self { is_disabled: true })

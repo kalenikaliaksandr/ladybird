@@ -10,6 +10,7 @@
 use ak::Utf16String;
 use libjs_rust::api::snapshot::GcCell;
 use libjs_rust::api::{EmbedderCell, Trace};
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedInlineStyle, SavedOverride, SavedSheetOwner};
 use libweb_rust::html::link::LinkFlags;
@@ -81,6 +82,7 @@ struct AdoptedStyleSheets {
 
 impl NodePart for AdoptedStyleSheets {
     const NAME: &'static str = "adopted style sheets";
+    const CLASS: NodeClassId = NodeClassId::ParentNode;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         if !node.is_document() && !node.is_shadow_root() {
@@ -91,6 +93,11 @@ impl NodePart for AdoptedStyleSheets {
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if !node.is_document() && !node.is_shadow_root() {
+            return Err(Refusal::damaged(
+                "something that is no DocumentOrShadowRoot adopted style sheets",
+            ));
+        }
         after_insertion(loader, Stage::StyleSheets, move |loader| {
             restore_adopted_style_sheets(loader.vm(), loader.realm(), node.cell(), &self.sheets)
         });
@@ -111,11 +118,10 @@ fn fonts_of_document(document: NodeRef) -> Ref<FontFaceSet> {
 
 impl NodePart for FontsAddedByScript {
     const NAME: &'static str = "fonts that script added";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        let faces = node
-            .is_document()
-            .then(|| fonts_of_document(node).faces_added_by_script(writer.defer_gc()))?;
+        let faces = fonts_of_document(node).faces_added_by_script(writer.defer_gc());
         (!faces.is_empty()).then_some(Self { faces })
     }
 
@@ -142,6 +148,7 @@ struct SheetOwnerState {
 
 impl NodePart for SheetOwnerState {
     const NAME: &'static str = "owner of a style sheet";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let cx = on_main_thread(writer.vm());
@@ -158,6 +165,10 @@ impl NodePart for SheetOwnerState {
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            dom_snapshot::can_own_a_sheet(node),
+            "a style sheet of an element that can have none",
+        )?;
         // NB: A sheet belongs to the document or shadow root that its element is in.
         after_insertion(loader, Stage::StyleSheets, move |loader| {
             let saved = SavedSheetOwner {
@@ -193,11 +204,9 @@ struct Override {
 
 impl NodePart for InlineStyle {
     const NAME: &'static str = "inline style";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_element() {
-            return None;
-        }
         let saved = dom_snapshot::inline_style_beyond_attribute(on_main_thread(writer.vm()), node.cell());
         let saved = saved.unwrap_or_else(|what| {
             writer.refuse(what);

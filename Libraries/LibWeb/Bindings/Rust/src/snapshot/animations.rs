@@ -10,6 +10,7 @@ use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::snapshot::GcCell;
 use libjs_rust::api::{EmbedderCell, Realm};
 use libweb_rust::animation_snapshot::{self, SavedCssAnimations};
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSvgAnimation, SavedSvgTimeline};
 
@@ -167,11 +168,9 @@ struct TransitionEventToCome {
 
 impl NodePart for CssAnimations {
     const NAME: &'static str = "CSS animations";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_element() {
-            return None;
-        }
         let saved = animation_snapshot::saved_css_animations(on_main_thread(writer.vm()), node.cell());
         let SavedCssAnimations {
             unfinished,
@@ -281,11 +280,9 @@ struct SvgTimeline {
 
 impl NodePart for SvgTimeline {
     const NAME: &'static str = "timeline of an SVG document fragment";
+    const CLASS: NodeClassId = NodeClassId::SVGSVGElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !dom_snapshot::is_svg_element_with_timeline(node) {
-            return None;
-        }
         let SavedSvgTimeline {
             has_begun,
             is_paused,
@@ -303,9 +300,6 @@ impl NodePart for SvgTimeline {
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        if !dom_snapshot::is_svg_element_with_timeline(node) {
-            return Err(Refusal::damaged("the timeline of something that is no svg element"));
-        }
         after_insertion(loader, Stage::Elements, move |loader| {
             let saved = SavedSvgTimeline {
                 has_begun: self.has_begun,
@@ -341,6 +335,7 @@ struct SvgAnimation {
 
 impl NodePart for SvgAnimation {
     const NAME: &'static str = "SVG animation element";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         if !dom_snapshot::is_svg_animation_element(node) {

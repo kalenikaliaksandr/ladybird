@@ -133,7 +133,7 @@ impl ResizeObservation {
 #[derive(Snapshot, Trace)]
 pub(crate) struct SavedResizeObservation {
     #[snapshot("target")]
-    pub(super) target: SavedNodeRef,
+    pub(super) target: SavedElementRef,
     #[gc(untraced)]
     #[snapshot("observedBox")]
     observed_box: ResizeObserverBoxOptions,
@@ -152,7 +152,7 @@ impl ResizeObservation {
         let size = last_reported_size.get();
         Some(SavedResizeObservation {
             // SAFETY: Targets are elements.
-            target: unsafe { SavedNodeRef::of_cell(&target.get()?) },
+            target: unsafe { SavedNodeRef::of_cell(&target.get()?) }.into(),
             observed_box: *observed_box,
             last_reported_size: (size.inline_size, size.block_size),
         })

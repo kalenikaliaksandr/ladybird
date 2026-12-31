@@ -7,6 +7,8 @@
 //! How the types of the bindings are written and read as parts of a record.
 
 use ak::Utf16FlyString;
+use core::marker::PhantomData;
+use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
@@ -16,6 +18,7 @@ use libjs_rust::api::{
     CellHeader, DeferGc, Gc, GcRefCell, Object, PromiseCapability, Realm, RecordedCell, Trace, Visitor,
 };
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::{NodeClass, node_classes};
 use libweb_rust::dom::node_ref::NodeRef;
 
 use super::parts::EventTargetState;
@@ -453,7 +456,83 @@ impl SnapshotField for SavedNodeRef {
     }
 }
 
-/// A cell of C++ of a kind that snapshots have.
+/// A node of a class that a record refers to. A file can name any node, and what the record is for does not ask.
+pub(crate) struct SavedNodeOf<Class> {
+    node: SavedNodeRef,
+    class: PhantomData<Class>,
+}
+
+pub(crate) type SavedDialogRef = SavedNodeOf<node_classes::HTMLDialogElement>;
+pub(crate) type SavedDocumentRef = SavedNodeOf<node_classes::Document>;
+pub(crate) type SavedElementRef = SavedNodeOf<node_classes::Element>;
+pub(crate) type SavedFormRef = SavedNodeOf<node_classes::HTMLFormElement>;
+pub(crate) type SavedHTMLElementRef = SavedNodeOf<node_classes::HTMLElement>;
+pub(crate) type SavedMediaElementRef = SavedNodeOf<node_classes::HTMLMediaElement>;
+pub(crate) type SavedSourceElementRef = SavedNodeOf<node_classes::HTMLSourceElement>;
+pub(crate) type SavedTemplateRef = SavedNodeOf<node_classes::HTMLTemplateElement>;
+pub(crate) type SavedTrackElementRef = SavedNodeOf<node_classes::HTMLTrackElement>;
+
+impl<Class> Clone for SavedNodeOf<Class> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Class> Copy for SavedNodeOf<Class> {}
+
+// SAFETY: Visits the node.
+unsafe impl<Class> Trace for SavedNodeOf<Class> {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.node.trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        SavedNodeRef::edge_stores()
+    }
+}
+
+impl<Class> Deref for SavedNodeOf<Class> {
+    type Target = SavedNodeRef;
+
+    fn deref(&self) -> &SavedNodeRef {
+        &self.node
+    }
+}
+
+impl<Class> From<SavedNodeRef> for SavedNodeOf<Class> {
+    fn from(node: SavedNodeRef) -> Self {
+        Self {
+            node,
+            class: PhantomData,
+        }
+    }
+}
+
+impl<Class> From<NodeRef> for SavedNodeOf<Class> {
+    fn from(node: NodeRef) -> Self {
+        SavedNodeRef(node).into()
+    }
+}
+
+impl<Class: NodeClass> SnapshotField for SavedNodeOf<Class> {
+    fn wire() -> Wire {
+        SavedNodeRef::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.node.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let node = SavedNodeRef::read(loader, wire)?;
+        match node.0.class_id().is_a(Class::ID) {
+            true => Ok(node.into()),
+            false => Err(Refusal::damaged("a field has a node of another class than it can have")),
+        }
+    }
+}
+
+/// A node that an object holds.
 impl SnapshotField for CppCell {
     fn wire() -> Wire {
         Wire::Reference
@@ -461,16 +540,14 @@ impl SnapshotField for CppCell {
 
     fn write(&self, writer: &mut Writer<'_>) {
         // SAFETY: A CppCell keeps its cell alive.
-        writer.write_cell(unsafe { Gc::from_non_null(self.non_null().cast()) });
+        match nodes::as_node(unsafe { Gc::from_non_null(self.non_null().cast()) }) {
+            Some(node) => SavedNodeRef(node).write(writer),
+            None => writer.refuse("a cell of C++ that is no node"),
+        }
     }
 
-    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
-        let cell = loader.read_cell()?;
-        if nodes::as_node(cell).is_none() && !is_cpp_cell(cell) {
-            return Err(Refusal::damaged("a cell of Rust in place of one of C++"));
-        }
-        // SAFETY: The cell is live.
-        Ok(unsafe { Self::from_raw(cell.as_ptr().cast()) })
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        SavedNodeRef::read(loader, wire).map(SavedNodeRef::to_cell)
     }
 }
 

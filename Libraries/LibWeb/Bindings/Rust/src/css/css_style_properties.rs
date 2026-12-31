@@ -340,7 +340,7 @@ impl NativeClosure for CSSPropertyGetter {
 #[derive(Snapshot)]
 struct SavedComputedStyle {
     #[snapshot("owner node")]
-    element: SavedNodeRef,
+    element: SavedElementRef,
     #[snapshot("pseudo-element")]
     pseudo_element: Utf16String,
 }
@@ -360,7 +360,7 @@ impl SnapshotField for CSSStyleProperties {
             let (element, declarations) = computed.parts_for_snapshot();
             let pseudo_element = declarations.pseudo_element_for_snapshot(on_main_thread(writer.vm()), element);
             SavedComputedStyle {
-                element: SavedNodeRef::of_node(element),
+                element: SavedNodeRef::of_node(element).into(),
                 pseudo_element: pseudo_element.unwrap_or_else(|| {
                     writer.refuse("a computed style of a pseudo-element without a name");
                     Utf16String::default()

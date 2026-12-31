@@ -18,6 +18,7 @@ use libjs_rust::api::snapshot::{GcCell, class_of};
 use libjs_rust::api::{EmbedderCell, Realm, Trace};
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, basic_parse};
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedImageElement, SavedImageRequest};
 use libweb_rust::html::decoded_image::DecodedImageDataRef;
@@ -363,13 +364,14 @@ struct ShownImages {
 
 impl NodePart for ShownImages {
     const NAME: &'static str = "shown images";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         unsafe extern "C" fn append(requests: *mut c_void, request: NonNull<c_void>) {
             // SAFETY: The context is the list below, and C++ passes a live request.
             unsafe { (*requests.cast::<Vec<RequestRef>>()).push(request_from_cell(request)) };
         }
-        if !node.is_document() || !is_document_of_window(writer, node) {
+        if !is_document_of_window(writer, node) {
             return None;
         }
         let mut images: Vec<RequestRef> = Vec::new();
@@ -433,6 +435,7 @@ enum ShownImage {
 
 impl NodePart for ImageOfElement {
     const NAME: &'static str = "img element";
+    const CLASS: NodeClassId = NodeClassId::HTMLImageElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let cx = on_main_thread(writer.vm());
@@ -503,6 +506,7 @@ struct ImageThatFailed {}
 
 impl NodePart for ImageThatFailed {
     const NAME: &'static str = "image that failed to load";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         dom_snapshot::image_failed(on_main_thread(writer.vm()), node.cell()).then_some(Self {})
@@ -527,6 +531,7 @@ struct StateOfImageElement {
 
 impl NodePart for StateOfImageElement {
     const NAME: &'static str = "state of an img element";
+    const CLASS: NodeClassId = NodeClassId::HTMLImageElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         dom_snapshot::saved_image_element(on_main_thread(writer.vm()), node.cell()).map(|state| Self { state })
@@ -551,6 +556,7 @@ struct SourceInPicture {}
 
 impl NodePart for SourceInPicture {
     const NAME: &'static str = "source in a picture";
+    const CLASS: NodeClassId = NodeClassId::HTMLSourceElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         dom_snapshot::is_source_in_picture(on_main_thread(writer.vm()), node.cell()).then_some(Self {})

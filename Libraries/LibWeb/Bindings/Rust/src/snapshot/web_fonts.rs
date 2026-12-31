@@ -13,6 +13,7 @@
 use ak::Utf16String;
 use libgfx_rust::font_data::FontData;
 use libjs_rust::api::{CellHeader, Gc};
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 
 use super::groups::{Group, NOTHING, object};
@@ -38,9 +39,10 @@ pub(super) fn is_face_of_rule(cell: Gc<CellHeader>) -> bool {
 
 impl NodePart for SavedFontFaceSet {
     const NAME: &'static str = "document.fonts";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() || !is_document_of_window(writer, node) {
+        if !is_document_of_window(writer, node) {
             return None;
         }
         as_document(node).font_computer().fonts().saved(writer.defer_gc())
@@ -95,9 +97,10 @@ enum FontOfFace {
 
 impl NodePart for LoadedFonts {
     const NAME: &'static str = "loaded fonts of rules";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() || !is_document_of_window(writer, node) {
+        if !is_document_of_window(writer, node) {
             return None;
         }
         let mut saved = Self {

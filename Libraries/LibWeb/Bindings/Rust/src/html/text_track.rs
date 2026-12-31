@@ -1015,7 +1015,7 @@ pub(crate) struct SavedTextTrack {
     #[snapshot("number of cues ever added")]
     next_cue_order_added: u64,
     #[snapshot("track element")]
-    track_element: Option<SavedNodeRef>,
+    track_element: Option<SavedTrackElementRef>,
     #[snapshot("track element has a default attribute")]
     track_element_has_default_attribute: bool,
     #[snapshot("list of text tracks")]
@@ -1078,7 +1078,7 @@ impl SavedInterface for TextTrack {
             // SAFETY: The track element is a live node.
             track_element: track_element
                 .as_ref()
-                .map(|element| unsafe { SavedNodeRef::of_cell(element) }),
+                .map(|element| unsafe { SavedNodeRef::of_cell(element) }.into()),
             track_element_has_default_attribute: track_element_has_default_attribute.get(),
             media_element_text_tracks: *media_element_text_tracks.borrow(),
             cues: *cues.borrow(),
@@ -1102,7 +1102,7 @@ impl SavedInterface for TextTrack {
             readiness_state: Cell::new(saved.readiness_state),
             list_of_cues: GcRefCell::new(saved.list_of_cues),
             next_cue_order_added: Cell::new(saved.next_cue_order_added),
-            track_element: saved.track_element.map(SavedNodeRef::to_cell),
+            track_element: saved.track_element.map(|element| element.to_cell()),
             track_element_has_default_attribute: Cell::new(saved.track_element_has_default_attribute),
             media_element_text_tracks: GcRefCell::new(saved.media_element_text_tracks),
             cues: GcRefCell::new(saved.cues),

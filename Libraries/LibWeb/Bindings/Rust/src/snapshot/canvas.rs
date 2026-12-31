@@ -16,6 +16,7 @@ use libgfx_rust::{AffineTransform, Color, FloatPoint};
 use libjs_rust::api::snapshot::HiddenObject;
 use libjs_rust::api::{Gc, Trace};
 use libweb_rust::dom::bindings::{self as dom_bindings, CanvasContextMode};
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
@@ -170,6 +171,7 @@ enum BoundContext {
 
 impl NodePart for BoundContext {
     const NAME: &'static str = "context of a canvas";
+    const CLASS: NodeClassId = NodeClassId::HTMLCanvasElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         if dom_snapshot::is_captured_canvas(node) {
@@ -195,11 +197,8 @@ impl NodePart for BoundContext {
             Self::WebGL { context } => (CanvasContextMode::WebGL, cell_into_abi(context)),
             Self::WebGL2 { context } => (CanvasContextMode::WebGL2, cell_into_abi(context)),
         };
-        if !dom_snapshot::is_canvas(node) || dom_bindings::canvas_context(cx, node.cell()).0 != CanvasContextMode::None
-        {
-            return Err(Refusal::damaged(
-                "a context for something that is no canvas without one",
-            ));
+        if dom_bindings::canvas_context(cx, node.cell()).0 != CanvasContextMode::None {
+            return Err(Refusal::damaged("a second context for a canvas"));
         }
         dom_bindings::set_canvas_context(cx, node.cell(), mode, NonNull::new(cell));
         after_insertion(loader, Stage::Elements, move |_| {

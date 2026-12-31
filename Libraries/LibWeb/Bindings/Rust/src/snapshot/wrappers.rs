@@ -22,7 +22,7 @@ use libweb_rust::dom::bindings::{self as dom_bindings, AttrNamePart, EventTarget
 use libweb_rust::dom::node_core::NodeType;
 use libweb_rust::dom::node_ref::NodeRef;
 
-use super::fields::{SavedCell, SavedNodeRef};
+use super::fields::{SavedCell, SavedElementRef, SavedNodeRef};
 use super::page_writer;
 use super::parts::EventTargetState;
 use super::views::WayFromSheet;
@@ -368,7 +368,7 @@ enum WrapperHead {
     /// The Attr node of an element for one of its attributes.
     #[snapshot("attribute of an element")]
     Attribute {
-        element: SavedNodeRef,
+        element: SavedElementRef,
         namespace: Option<Utf16String>,
         #[snapshot("local name")]
         local_name: Utf16String,
@@ -431,7 +431,7 @@ impl KindByHand for WrapperKind {
                     namespace,
                     local_name,
                 }) => WrapperHead::Attribute {
-                    element: SavedNodeRef(*element),
+                    element: (*element).into(),
                     namespace: namespace.clone(),
                     local_name: local_name.clone(),
                 },

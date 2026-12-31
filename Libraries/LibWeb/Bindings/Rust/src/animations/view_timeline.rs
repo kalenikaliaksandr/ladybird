@@ -237,7 +237,7 @@ impl ViewTimeline {
 #[derive(Snapshot)]
 pub(crate) struct SavedViewTimeline {
     #[snapshot("subject")]
-    subject: SavedNodeRef,
+    subject: SavedElementRef,
     #[snapshot("axis")]
     axis: ScrollAxis,
     /// In pixels and in percent of the scrollport, or none for auto.

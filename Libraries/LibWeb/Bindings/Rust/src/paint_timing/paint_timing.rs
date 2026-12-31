@@ -498,13 +498,13 @@ pub(crate) struct SavedPaintTiming {
     images: Vec<SavedFinishedImage>,
     /// https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
     #[snapshot("set of elements with rendered text")]
-    elements_with_rendered_text: Vec<SavedNodeRef>,
+    elements_with_rendered_text: Vec<SavedElementRef>,
 }
 
 #[derive(Snapshot, Trace)]
 struct SavedFinishedImage {
     #[snapshot("element")]
-    element: SavedNodeRef,
+    element: SavedElementRef,
     #[snapshot("URL")]
     url: Utf16String,
     /// https://w3c.github.io/paint-timing/#pending-image-record
@@ -543,7 +543,7 @@ impl SavedPaintTiming {
             elements_with_rendered_text: if may_report_images_and_text {
                 elements_with_rendered_text(on_main_thread(vm), element_node_cell(document.as_cell()))
                     .into_iter()
-                    .map(SavedNodeRef)
+                    .map(Into::into)
                     .collect()
             } else {
                 Vec::new()
@@ -652,7 +652,7 @@ fn saved_images(
         .into_iter()
         .map(|(element, url, pending)| SavedFinishedImage {
             // SAFETY: The cell is an element.
-            element: unsafe { SavedNodeRef::of_cell(&element) },
+            element: unsafe { SavedNodeRef::of_cell(&element) }.into(),
             url,
             pending,
         })

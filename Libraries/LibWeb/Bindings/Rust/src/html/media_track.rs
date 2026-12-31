@@ -158,7 +158,7 @@ impl MediaTrackBase {
 #[derive(Snapshot)]
 pub(crate) struct SavedMediaTrack {
     #[snapshot("media element")]
-    media_element: SavedNodeRef,
+    media_element: SavedMediaElementRef,
     #[snapshot("id")]
     id: Utf16String,
     #[snapshot("kind")]
@@ -185,7 +185,7 @@ impl MediaTrackBase {
         }
         SavedMediaTrack {
             // SAFETY: The media element is a live node.
-            media_element: unsafe { SavedNodeRef::of_cell(media_element) },
+            media_element: unsafe { SavedNodeRef::of_cell(media_element) }.into(),
             id: id.borrow().clone(),
             kind: self.kind(),
             label: label.clone(),

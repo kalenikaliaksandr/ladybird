@@ -112,7 +112,7 @@ impl SnapshotField for ValidityState {
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
-        let element = SavedNodeRef::read(loader, wire)?;
+        let element = SavedElementRef::read(loader, wire)?;
         Ok(Self {
             element: DomNode::from(element.0.cell()),
         })

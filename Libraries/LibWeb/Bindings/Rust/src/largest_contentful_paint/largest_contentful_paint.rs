@@ -163,7 +163,7 @@ pub(crate) struct LargestContentfulPaintCandidate {
 #[derive(Snapshot, Trace)]
 pub(crate) struct SavedLargestContentfulPaintCandidate {
     #[snapshot("element")]
-    element: Option<SavedNodeRef>,
+    element: Option<SavedElementRef>,
     #[snapshot("size")]
     size: f64,
     #[snapshot("width")]
@@ -185,7 +185,9 @@ impl LargestContentfulPaintCandidate {
         } = self;
         SavedLargestContentfulPaintCandidate {
             // SAFETY: The cell is an element.
-            element: element.get().map(|element| unsafe { SavedNodeRef::of_cell(&element) }),
+            element: element
+                .get()
+                .map(|element| unsafe { SavedNodeRef::of_cell(&element) }.into()),
             size: *size,
             width: *width,
             height: *height,
@@ -543,7 +545,7 @@ pub(crate) struct SavedLargestContentfulPaint {
     #[snapshot("url")]
     url: Utf16String,
     #[snapshot("element")]
-    element: Option<SavedNodeRef>,
+    element: Option<SavedElementRef>,
 }
 
 impl SavedInterface for LargestContentfulPaint {
@@ -567,7 +569,9 @@ impl SavedInterface for LargestContentfulPaint {
             id: id.clone(),
             url: url.clone(),
             // SAFETY: The cell is an element.
-            element: element.get().map(|element| unsafe { SavedNodeRef::of_cell(&element) }),
+            element: element
+                .get()
+                .map(|element| unsafe { SavedNodeRef::of_cell(&element) }.into()),
         }
     }
 

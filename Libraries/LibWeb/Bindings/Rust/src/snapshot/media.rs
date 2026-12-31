@@ -195,7 +195,7 @@ struct SourceSelection {
     #[snapshot("is waiting")]
     is_waiting: bool,
     #[snapshot("candidate")]
-    candidate: Option<SavedNodeRef>,
+    candidate: Option<SavedSourceElementRef>,
     #[snapshot("node before pointer")]
     node_before_pointer: Option<SavedNodeRef>,
 }
@@ -260,6 +260,7 @@ struct MediaState {
 
 impl NodePart for MediaState {
     const NAME: &'static str = "video or audio element";
+    const CLASS: NodeClassId = NodeClassId::HTMLMediaElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let SavedMedia {
@@ -318,7 +319,7 @@ impl NodePart for MediaState {
             video_dimensions,
             source_selection: source_selection.map(|selection| SourceSelection {
                 is_waiting: selection.is_waiting,
-                candidate: selection.candidate.map(SavedNodeRef),
+                candidate: selection.candidate.map(Into::into),
                 node_before_pointer: selection.node_before_pointer.map(SavedNodeRef),
             }),
             pending_play_promises: pending_play_promises.into_iter().map(StoredPromise::from).collect(),
@@ -329,11 +330,6 @@ impl NodePart for MediaState {
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        if !node.class_id().is_a(NodeClassId::HTMLMediaElement) {
-            return Err(Refusal::damaged(
-                "the state of a video or audio element is of something else",
-            ));
-        }
         let state_of = |name: &Utf16FlyString| {
             let name = fly_to_utf8(name);
             media_state_of_name(&name).ok_or_else(|| Refusal::unknown_choice("state of a media element", &name))
@@ -397,6 +393,7 @@ struct TextTrackOfElement {
 
 impl NodePart for TextTrackOfElement {
     const NAME: &'static str = "track element";
+    const CLASS: NodeClassId = NodeClassId::HTMLTrackElement;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let cell = dom_snapshot::text_track_of(node)?;
@@ -406,9 +403,6 @@ impl NodePart for TextTrackOfElement {
     }
 
     fn restore(self, _: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        if dom_snapshot::text_track_of(node).is_none() {
-            return Err(Refusal::damaged("the state of a track element is of something else"));
-        }
         dom_snapshot::restore_text_track(node, interface_object_ref(self.text_track));
         Ok(())
     }
@@ -420,10 +414,10 @@ struct LostWithDevice {
     /// Each with whether it was made fullscreen through the prefixed API.
     /// https://fullscreen.spec.whatwg.org/#fullscreen-element
     #[snapshot("elements in fullscreen")]
-    fullscreen_elements: Vec<(SavedNodeRef, bool)>,
+    fullscreen_elements: Vec<(SavedElementRef, bool)>,
     /// https://w3c.github.io/pointerlock/#dfn-pointer-lock-target
     #[snapshot("node document of the pointer-lock target")]
-    document_of_pointer_lock: Option<SavedNodeRef>,
+    document_of_pointer_lock: Option<SavedDocumentRef>,
 }
 
 impl LostWithDevice {
@@ -449,12 +443,12 @@ impl LostWithDevice {
             if !page_listens_for(writer, document, "pointerlockchange") {
                 writer.refuse("a locked pointer whose page does not listen for its end");
             }
-            Some(SavedNodeRef(document))
+            Some(document.into())
         });
         (!fullscreen_elements.is_empty() || document_of_pointer_lock.is_some()).then(|| Self {
             fullscreen_elements: fullscreen_elements
                 .into_iter()
-                .map(|(element, is_prefixed)| (SavedNodeRef(element), is_prefixed))
+                .map(|(element, is_prefixed)| (element.into(), is_prefixed))
                 .collect(),
             document_of_pointer_lock,
         })

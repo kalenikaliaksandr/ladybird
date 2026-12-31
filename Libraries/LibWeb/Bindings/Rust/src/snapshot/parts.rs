@@ -15,6 +15,7 @@ use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::element::CustomElementState;
 use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
     self as dom_snapshot, LastScrollDirection, LazyLoadResumptionSteps, SavedDocumentMetadata, SavedEventTarget,
@@ -22,7 +23,7 @@ use libweb_rust::dom::page_snapshot::{
 };
 
 use super::fields::SavedUrl;
-use super::fields::{SavedEventTargetRef, SavedNodeRef};
+use super::fields::{SavedElementRef, SavedEventTargetRef, SavedFormRef, SavedNodeRef};
 use super::groups::GROUPS;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
@@ -55,6 +56,8 @@ use libweb_rust::dom::page_snapshot::{
 /// A part of the state of nodes.
 pub(super) trait NodePart: SnapshotField + 'static {
     const NAME: &'static str;
+    /// The class of the nodes that can have the part. Neither of() nor restore() sees another node.
+    const CLASS: NodeClassId;
     /// Goes up when the part goes on to mean something else. Only pages that have the part are refused then.
     const MEANING: u32 = 1;
     /// Why nothing is lost in a file of a build that did not know the part, such as that it refused pages that needed it.
@@ -84,14 +87,19 @@ pub(super) const fn part<P: NodePart>() -> Part {
         absent_before: P::ABSENT_BEFORE,
         wire: P::wire,
         write_if_any: |writer, node, index| {
-            let Some(part) = P::of(writer, node) else {
+            let Some(part) = node.class_id().is_a(P::CLASS).then(|| P::of(writer, node)).flatten() else {
                 return false;
             };
             writer.write_unsigned(index);
             part.write(writer);
             true
         },
-        read: |loader, node, wire| P::read(loader, wire)?.restore(loader, node),
+        read: |loader, node, wire| {
+            if !node.class_id().is_a(P::CLASS) {
+                return Err(Refusal::damaged(&format!("a node cannot have the part {}", P::NAME)));
+            }
+            P::read(loader, wire)?.restore(loader, node)
+        },
     }
 }
 
@@ -144,6 +152,10 @@ pub(super) fn known_parts() -> Wire {
 }
 
 pub(super) fn write(writer: &mut Writer<'_>, node: NodeRef) {
+    writer.enter_field("state");
+    for what in dom_snapshot::what_a_snapshot_lacks(on_main_thread(writer.vm()), node.cell()) {
+        writer.refuse(what);
+    }
     let mut count = 0;
     let parts = writer.write_apart(|writer| {
         for (index, part) in all_parts().enumerate() {
@@ -313,6 +325,7 @@ fn event_target_of(node: &NodeRef) -> &EventTargetCell {
 
 impl NodePart for EventTargetState {
     const NAME: &'static str = "event target";
+    const CLASS: NodeClassId = NodeClassId::Node;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         Self::of_target(writer, event_target_of(&node))
@@ -337,6 +350,7 @@ struct KeptWrapper {
 
 impl NodePart for KeptWrapper {
     const NAME: &'static str = "object of script";
+    const CLASS: NodeClassId = NodeClassId::Node;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         // SAFETY: The node is live.
@@ -373,6 +387,7 @@ struct ScriptState {
 
 impl NodePart for ScriptState {
     const NAME: &'static str = "script";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let saved = match dom_snapshot::saved_script(on_main_thread(writer.vm()), node.cell())? {
@@ -463,6 +478,7 @@ impl TextControlState {
 
 impl NodePart for TextControlState {
     const NAME: &'static str = "input or textarea";
+    const CLASS: NodeClassId = NodeClassId::FormAssociatedTextControlElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let SavedTextControl {
@@ -516,6 +532,7 @@ enum LazyFrame {
 
 impl NodePart for LazyFrame {
     const NAME: &'static str = "lazy load resumption steps";
+    const CLASS: NodeClassId = NodeClassId::HTMLIFrameElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         match dom_snapshot::lazy_load_resumption_steps(on_main_thread(writer.vm()), node.cell())? {
@@ -571,6 +588,7 @@ struct FileOfUseElement {
 
 impl NodePart for FileOfUseElement {
     const NAME: &'static str = "file of a use element";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let url = dom_snapshot::url_of_file_of_use_element(node)?;
@@ -612,6 +630,7 @@ struct RegisteredObservers {
 
 impl NodePart for RegisteredObservers {
     const NAME: &'static str = "registered observer list";
+    const CLASS: NodeClassId = NodeClassId::Node;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let observers = match dom_snapshot::saved_registered_observers(on_main_thread(writer.vm()), node.cell()) {
@@ -683,11 +702,9 @@ struct CustomElement {
 
 impl NodePart for CustomElement {
     const NAME: &'static str = "custom element";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_element() {
-            return None;
-        }
         let cx = on_main_thread(writer.vm());
         let (state, uses_registry_of_document) = dom_snapshot::custom_element_state_of(cx, node.cell());
         if !uses_registry_of_document {
@@ -785,7 +802,7 @@ struct FocusState {
     #[snapshot("autofocus processed flag")]
     autofocus_is_processed: bool,
     #[snapshot("autofocus candidates")]
-    autofocus_candidates: Vec<SavedNodeRef>,
+    autofocus_candidates: Vec<SavedElementRef>,
 }
 
 impl FocusState {
@@ -804,7 +821,7 @@ impl FocusState {
             requested_focus_visibility: saved.requested_focus_visibility,
             focused_container_has_explicit_focus: saved.focused_container_has_explicit_focus,
             autofocus_is_processed: saved.autofocus_is_processed,
-            autofocus_candidates: saved.autofocus_candidates.into_iter().map(SavedNodeRef).collect(),
+            autofocus_candidates: saved.autofocus_candidates.into_iter().map(Into::into).collect(),
         }
     }
 
@@ -887,9 +904,10 @@ fn refuse_page_of_another_url(saved: &Url, navigated_to: &Url) -> Result<(), Ref
 
 impl NodePart for DocumentState {
     const NAME: &'static str = "document";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() || !is_document_of_window(writer, node) {
+        if !is_document_of_window(writer, node) {
             return None;
         }
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
@@ -997,11 +1015,10 @@ struct DocumentMetadata {
 
 impl NodePart for DocumentMetadata {
     const NAME: &'static str = "document metadata";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        let saved = node
-            .is_document()
-            .then(|| dom_snapshot::saved_document_metadata(node))?;
+        let saved = dom_snapshot::saved_document_metadata(node);
         Some(Self {
             content_type: saved.content_type,
             last_modified: saved.last_modified,
@@ -1041,9 +1058,10 @@ struct OtherDocumentState {
 
 impl NodePart for OtherDocumentState {
     const NAME: &'static str = "document without a window";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() || is_document_of_window(writer, node) {
+        if is_document_of_window(writer, node) {
             return None;
         }
         let cx = on_main_thread(writer.vm());
@@ -1071,11 +1089,9 @@ struct ScrollOffset {
 
 impl NodePart for ScrollOffset {
     const NAME: &'static str = "scrolled element";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_element() {
-            return None;
-        }
         let offset = dom_snapshot::element_scroll_offset(on_main_thread(writer.vm()), node.cell());
         (offset != (0, 0)).then_some(Self { offset })
     }
@@ -1098,9 +1114,10 @@ struct RememberedSize {
 
 impl NodePart for RememberedSize {
     const NAME: &'static str = "remembered size";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_element() || !node.is_connected() {
+        if !node.is_connected() {
             return None;
         }
         layout_memory_around(writer, node)
@@ -1139,11 +1156,9 @@ struct ContentVisibility {
 
 impl NodePart for ContentVisibility {
     const NAME: &'static str = "content visibility";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_element() {
-            return None;
-        }
         let this = Self {
             is_close_to_the_viewport: dom_snapshot::is_close_to_the_viewport(node),
             is_relevant_to_the_user: node.is_connected()
@@ -1172,6 +1187,7 @@ struct ScrollDirection {
 
 impl NodePart for ScrollDirection {
     const NAME: &'static str = "scroller with a direction";
+    const CLASS: NodeClassId = NodeClassId::ParentNode;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         if !node.is_element() && !node.is_document() {
@@ -1182,6 +1198,11 @@ impl NodePart for ScrollDirection {
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if !node.is_element() && !node.is_document() {
+            return Err(Refusal::damaged(
+                "a direction of scrolling of something that cannot scroll",
+            ));
+        }
         after_insertion(loader, Stage::Interaction, move |loader| {
             dom_snapshot::restore_last_scroll_direction(on_main_thread(loader.vm()), node.cell(), self.edges);
             Ok(())
@@ -1203,18 +1224,16 @@ struct SnappedScrollContainer {
     #[snapshot("scroll container")]
     scroll_container: SavedNodeRef,
     #[snapshot("snap areas in x")]
-    x: Vec<SavedNodeRef>,
+    x: Vec<SavedElementRef>,
     #[snapshot("snap areas in y")]
-    y: Vec<SavedNodeRef>,
+    y: Vec<SavedElementRef>,
 }
 
 impl NodePart for SnappedScrollContainers {
     const NAME: &'static str = "snapped scroll containers";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() {
-            return None;
-        }
         let saved = dom_snapshot::saved_snapped_areas(on_main_thread(writer.vm()), node.cell())
             .inspect_err(|what| writer.refuse(*what))
             .ok()?;
@@ -1223,8 +1242,8 @@ impl NodePart for SnappedScrollContainers {
             .filter(|container| container.scroll_container.is_connected())
             .map(|container| SnappedScrollContainer {
                 scroll_container: SavedNodeRef(container.scroll_container),
-                x: container.x.into_iter().map(SavedNodeRef).collect(),
-                y: container.y.into_iter().map(SavedNodeRef).collect(),
+                x: container.x.into_iter().map(Into::into).collect(),
+                y: container.y.into_iter().map(Into::into).collect(),
             })
             .collect();
         (!containers.is_empty()).then_some(Self { containers })
@@ -1263,11 +1282,9 @@ struct PendingScrollEvent {
 
 impl NodePart for PendingScrollEvents {
     const NAME: &'static str = "pending scroll events";
+    const CLASS: NodeClassId = NodeClassId::Document;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        if !node.is_document() {
-            return None;
-        }
         let Some(owed_scrollend_events) = owed_scrollend_events(writer.vm(), &as_document(node)) else {
             writer.refuse("a scroll that is still under way");
             return None;
@@ -1319,6 +1336,7 @@ struct TemplateContents {
 
 impl NodePart for TemplateContents {
     const NAME: &'static str = "template";
+    const CLASS: NodeClassId = NodeClassId::HTMLTemplateElement;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         if !dom_snapshot::is_template(node) {
@@ -1349,7 +1367,7 @@ struct SmallThings {
     image_has_had_its_event: Option<bool>,
     /// None inside is null.
     #[snapshot("form owner given by the parser")]
-    form_owner: Option<Option<SavedNodeRef>>,
+    form_owner: Option<Option<SavedFormRef>>,
     #[snapshot("states set")]
     custom_states: Vec<Utf16FlyString>,
     #[snapshot("attached internals")]
@@ -1366,15 +1384,10 @@ struct SmallThings {
 
 impl NodePart for SmallThings {
     const NAME: &'static str = "element";
+    const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let cx = on_main_thread(writer.vm());
-        for what in dom_snapshot::what_a_snapshot_lacks(cx, node.cell()) {
-            writer.refuse(what);
-        }
-        if !node.is_element() {
-            return None;
-        }
         if dom_snapshot::has_scrolled_pseudo_element(node) {
             note_loss("the scroll position of a pseudo-element");
         }
@@ -1390,7 +1403,7 @@ impl NodePart for SmallThings {
             nonce: dom_snapshot::nonce_to_save(cx, node.cell()),
             custom_validity_message: dom_snapshot::custom_validity_message(cx, node.cell()),
             image_has_had_its_event,
-            form_owner: dom_snapshot::form_owner_to_save(cx, node.cell()).map(|owner| owner.map(SavedNodeRef)),
+            form_owner: dom_snapshot::form_owner_to_save(cx, node.cell()).map(|owner| owner.map(Into::into)),
             custom_states: libweb_rust::html::custom_states::custom_states(cx, node.cell()),
             attached_internals: dom_snapshot::attached_internals(cx, node.cell())
                 // SAFETY: The element keeps its ElementInternals alive.

@@ -1893,6 +1893,9 @@ pub(crate) fn saved_script(main_thread: &mut MainThread<'_>, element: NodeRef) -
 }
 
 pub(crate) fn restore_script(main_thread: &mut MainThread<'_>, element: NodeRef, saved: SavedScript) -> bool {
+    if !is_script_element_class(element.class_id()) {
+        return false;
+    }
     let core = script_core(main_thread, element);
     saved.flags.put_into(&core.flags);
     core.had_duplicate_attribute_during_tokenization

@@ -22,7 +22,7 @@ use libweb_rust::dom::page_snapshot::{
 };
 use libweb_rust::dom::slots::ShadowRootFlags;
 
-use super::fields::{SavedName, SavedNodeRef, SavedUrl};
+use super::fields::{SavedDocumentRef, SavedElementRef, SavedName, SavedTemplateRef, SavedUrl};
 use super::parts::fly_to_utf8;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, NODE as NODE_KIND, Refusal, Snapshot, SnapshotField, Wire, Writer,
@@ -38,7 +38,7 @@ use crate::html::window;
 struct NodeHead {
     /// Of a root whose node document is not that of its window.
     #[snapshot("node document")]
-    document: Option<SavedNodeRef>,
+    document: Option<SavedDocumentRef>,
     #[snapshot("content navigable")]
     frame: Option<FrameHead>,
     #[snapshot("node")]
@@ -106,10 +106,10 @@ enum NodeToMake {
     DocumentFragment,
     #[snapshot("template contents")]
     TemplateContents {
-        template: SavedNodeRef,
+        template: SavedTemplateRef,
     },
     ShadowRoot {
-        host: SavedNodeRef,
+        host: SavedElementRef,
         state: ShadowRootState,
     },
 }
@@ -311,7 +311,7 @@ impl NodeHead {
             _ => None,
         };
         Some(Self {
-            document: says_its_document.then(|| SavedNodeRef(node.document())),
+            document: says_its_document.then(|| node.document().into()),
             frame,
             node: NodeToMake::of(writer, node, saved)?,
             child_count: if has_children {
@@ -399,12 +399,12 @@ impl NodeToMake {
             },
             SavedNode::DocumentFragment => match node.host() {
                 Some(template) => Self::TemplateContents {
-                    template: SavedNodeRef(template),
+                    template: template.into(),
                 },
                 None => Self::DocumentFragment,
             },
             SavedNode::ShadowRoot => Self::ShadowRoot {
-                host: SavedNodeRef(node.host().expect("a shadow root has a host")),
+                host: node.host().expect("a shadow root has a host").into(),
                 state: ShadowRootState::of(writer, node),
             },
             SavedNode::Attribute => {
@@ -481,11 +481,8 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
     };
     let wire = loader.head_wire();
     let head = NodeHead::read(loader, &wire)?;
-    if let Some(SavedNodeRef(document)) = head.document {
-        if !document.is_document() {
-            return Err(Refusal::damaged("the node document of a node is none"));
-        }
-        node_document = document;
+    if let Some(document) = head.document {
+        node_document = document.0;
     }
     let (frame, url_to_load_again) = match head.frame {
         None => (None, None),
@@ -529,19 +526,11 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         NodeToMake::Document { mode } => {
             with_mode(as_node(cell_of(document.cell())).expect("a document is a node"), &mode)?
         }
-        NodeToMake::TemplateContents {
-            template: SavedNodeRef(template),
-        } => {
-            if !dom_snapshot::is_template(template) {
-                return Err(Refusal::damaged("the contents of something that is no template"));
-            }
-            dom_snapshot::template_contents(cx, template.cell())
+        NodeToMake::TemplateContents { template } => dom_snapshot::template_contents(cx, template.0.cell()),
+        NodeToMake::ShadowRoot { host, state } => {
+            dom_snapshot::make_shadow_root(cx, host.0.cell(), &state.into_saved())
+                .ok_or_else(|| Refusal::new("this build cannot attach a shadow root to an element of the file"))?
         }
-        NodeToMake::ShadowRoot {
-            host: SavedNodeRef(host),
-            state,
-        } => dom_snapshot::make_shadow_root(cx, host.cell(), &state.into_saved())
-            .ok_or_else(|| Refusal::new("this build cannot attach a shadow root to an element of the file"))?,
         NodeToMake::Element { attributes, .. } if url_to_load_again.is_some() => {
             let attributes = attributes.into_iter().map(SavedAttribute::from).collect();
             let kind_of_frame = FrameOfSavedPage::OfAnotherProcess;
