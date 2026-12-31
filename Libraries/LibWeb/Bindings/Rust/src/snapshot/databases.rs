@@ -11,9 +11,9 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::Trace;
+use libsnapshot_rust::SavedBytes;
 use libwebcommon_rust::indexed_db::key::{Key, KeyType};
 
-use super::fields::SavedBytes;
 use super::groups::{Group, NOTHING, all_of};
 use super::interfaces::{interface, internal};
 use super::window::WindowPart;

@@ -731,24 +731,6 @@ impl SnapshotField for CppWindow {
     }
 }
 
-/// Bytes that are no list of numbers to a reader.
-#[derive(Clone)]
-pub(crate) struct SavedBytes(pub(crate) Vec<u8>);
-
-impl SnapshotField for SavedBytes {
-    fn wire() -> Wire {
-        Wire::Bytes
-    }
-
-    fn write(&self, writer: &mut Writer<'_>) {
-        writer.write_bytes(&self.0);
-    }
-
-    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
-        Ok(Self(loader.read_bytes()?.to_vec()))
-    }
-}
-
 impl SnapshotField for UsvString {
     fn wire() -> Wire {
         Wire::Text

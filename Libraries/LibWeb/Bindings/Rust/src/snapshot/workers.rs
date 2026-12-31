@@ -41,7 +41,6 @@ use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 use libweb_rust::html::environments::EnvironmentSettingsObjectAlgorithms;
 
-use super::fields::SavedBytes;
 use super::groups::{GROUPS, object};
 use super::navigations::Navigations;
 use super::parts::EventTargetState;

@@ -30,7 +30,7 @@ pub mod wire;
 pub mod writer;
 
 pub use context::{Context, Kept};
-pub use field::{SnapshotField, SnapshotInParts, StandsFor};
+pub use field::{SavedBytes, SnapshotField, SnapshotInParts, StandsFor};
 pub use kind::{AnyCell, Kind, Part, Refusal, Rule, Snapshot};
 pub use libsnapshot_rust_macros::{Snapshot, SnapshotInParts};
 pub use loader::Loader;

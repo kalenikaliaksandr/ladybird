@@ -204,6 +204,24 @@ impl SnapshotField for Utf16FlyString {
     }
 }
 
+/// Bytes that are no list of numbers to a reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedBytes(pub Vec<u8>);
+
+impl SnapshotField for SavedBytes {
+    fn wire() -> Wire {
+        Wire::Bytes
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_bytes(&self.0);
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        Ok(Self(loader.read_bytes()?.to_vec()))
+    }
+}
+
 impl<T: SnapshotField> SnapshotField for Option<T> {
     const ANSWERS: Answers = T::ANSWERS;
 
