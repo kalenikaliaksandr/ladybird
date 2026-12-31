@@ -425,6 +425,27 @@ pub unsafe extern "C" fn rust_indexed_db_backend_take_replaced_databases(
     });
 }
 
+/// Calls `callback` with each client that changed a database since the last call.
+///
+/// # Safety
+///
+/// `backend` must be live, and `callback` must not reenter the backend.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_indexed_db_backend_take_clients_that_wrote(
+    backend: *mut IndexedDbBackend,
+    context: *mut c_void,
+    callback: unsafe extern "C" fn(context: *mut c_void, client: ClientId),
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends a live backend.
+        let backend = unsafe { &mut *backend };
+        for client in backend.0.take_clients_that_wrote() {
+            // SAFETY: The caller's callback takes any client.
+            unsafe { callback(context, client) };
+        }
+    });
+}
+
 /// Calls `callback` with a text that is another one after each change of a database of the storage key.
 ///
 /// # Safety

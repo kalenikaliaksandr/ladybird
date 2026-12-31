@@ -146,6 +146,15 @@ void Backend::take_replaced_databases(Function<void(String const& storage_key, R
     });
 }
 
+Vector<u64> Backend::take_clients_that_wrote()
+{
+    Vector<u64> clients;
+    FFI::rust_indexed_db_backend_take_clients_that_wrote(m_backend, &clients, [](void* context, u64 client_id) {
+        static_cast<Vector<u64>*>(context)->append(client_id);
+    });
+    return clients;
+}
+
 Vector<String> Backend::storage_keys_written_since(UnixDateTime since) const
 {
     Vector<String> storage_keys;

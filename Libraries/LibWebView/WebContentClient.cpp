@@ -1681,6 +1681,13 @@ void WebContentClient::indexed_db_events(u64 client_id, ByteBuffer events)
     async_indexed_db_events(client_id, events.bytes());
 }
 
+void WebContentClient::indexed_db_client_wrote(Optional<Web::PageId> page_id)
+{
+    auto* page = page_id.has_value() ? this->page(*page_id) : nullptr;
+    if (auto* view = page ? page->view_if_exists() : nullptr)
+        view->page_keeper().page_acted("it wrote to a database"sv);
+}
+
 static void split_items(Vector<StorageItem> const& items, Vector<Utf16String>& keys, Vector<Utf16String>& values)
 {
     keys.ensure_capacity(items.size());

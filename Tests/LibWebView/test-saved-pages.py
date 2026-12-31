@@ -1639,6 +1639,10 @@ HOLDS_DATABASE_AND_CHANNEL = """
         };
     });
 """
+WRITES_TO_DATABASE = """
+    database.transaction("store of version 1", "readwrite")
+        .objectStore("store of version 1").put(Math.random(), "number");
+"""
 
 
 def damage(path):
@@ -4646,6 +4650,9 @@ def test_copy_with_typed_text_is_renewed_once_the_page_did_something(binary):
         ("", 'localStorage.setItem("number", number);'),
         ('addEventListener("storage", () => {});', 'localStorage.setItem("number", number);'),
         ("", 'fetch("/orders", { method: "POST", body: number });'),
+        ("", "document.cookie = `number=${number}`;"),
+        (HOLDS_DATABASE_AND_CHANNEL, WRITES_TO_DATABASE),
+        ('const worker = new Worker("/worker.js");', "worker.postMessage(number);"),
     ):
         # A page that came back from before it did so would do it once more.
         acts_once = f"""
@@ -4660,7 +4667,12 @@ def test_copy_with_typed_text_is_renewed_once_the_page_did_something(binary):
             }});
             {USER_TYPED["more"]}
         """
-        pages = {"/page": {"more": acts_once}, "/other": {"types_text": False}}
+        worker = f"onmessage = async ({{ data: number }}) => {{ {HOLDS_DATABASE_AND_CHANNEL} {WRITES_TO_DATABASE} }};"
+        pages = {
+            "/page": {"more": acts_once},
+            "/worker.js": {"contents": worker.replace("window.", "self."), "content_type": "text/javascript"},
+            "/other": {"types_text": False},
+        }
         with running_browser(binary, "/page", pages=pages) as (browser, server):
             before = hide_page_and_wait_for_its_copy(browser, server)
             (older,) = browser.files("record")
@@ -4673,6 +4685,25 @@ def test_copy_with_typed_text_is_renewed_once_the_page_did_something(binary):
             wait_until(is_renewed, "a newer copy takes the place of the older one")
             assert kill_and_get_page_back(browser, server, before)["number"] == 1
             assert server.orders == ([1] if "/orders" in acts else [])
+
+
+def test_copy_with_typed_text_is_not_renewed_while_the_page_only_reads(binary):
+    reads = """
+        document.addEventListener("resume", () => {
+            for (const mode of ["readonly", "readwrite"])
+                database.transaction("store of version 1", mode).objectStore("store of version 1").get("number");
+        });
+    """
+    pages = {
+        "/page": {"more": HOLDS_DATABASE_AND_CHANNEL + reads + USER_TYPED["more"]},
+        "/other": {"types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        hide_page_and_wait_for_its_copy(browser, server)
+        copy = browser.files("record")
+        # A page that did something has a newer one by then.
+        time.sleep(25)
+        assert set(copy) <= set(browser.files("record"))
 
 
 # The only file is that of the page beside it.
@@ -4780,6 +4811,8 @@ def test_copy_of_a_hidden_page_goes_for_what_it_can_not_be_told(binary):
         (registers, gets_port, True),
         # A page that has nothing to lose is loaded again.
         (hears_of_cookies, sets_cookie, False),
+        ("", sets_cookie, False),
+        (HOLDS_DATABASE_AND_CHANNEL, WRITES_TO_DATABASE, False),
     ):
         more = f"""
             {prepares}

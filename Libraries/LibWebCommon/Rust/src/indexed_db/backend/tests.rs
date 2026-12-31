@@ -2304,6 +2304,73 @@ fn a_transaction_that_only_reads_doesnt_mark_its_storage_key_as_written() {
 }
 
 #[test]
+fn a_client_wrote_once_its_own_changes_are_committed() {
+    let mut harness = Harness::new();
+    let clients_that_wrote = |harness: &mut Harness| Vec::from_iter(harness.backend.take_clients_that_wrote());
+    let first = harness.client();
+    let connection = harness.database_with_records(first, &[(1.0, b"one")]);
+    assert_eq!(clients_that_wrote(&mut harness), [first], "the upgrade");
+    let second = harness.client();
+    let (second_connection, _) = harness.open(second, "db", None);
+    let put = |harness: &mut Harness, client: ClientId| {
+        let request = harness.request();
+        harness.backend.handle(
+            client,
+            Request::Operation {
+                transaction: 1,
+                request,
+                operation: Operation::Put {
+                    store: name("store"),
+                    value: value(b"two"),
+                    key: Some(number(1.0)),
+                    index_keys: Vec::new(),
+                    no_overwrite: false,
+                },
+            },
+        );
+    };
+
+    // The one of the second client waits for that of the first one, which only reads.
+    harness.transaction(first, connection, 1, &["store"], Mode::ReadOnly);
+    harness.transaction(second, second_connection, 1, &["store"], Mode::ReadWrite);
+    put(&mut harness, second);
+    harness.commit(second, 1);
+    assert_eq!(clients_that_wrote(&mut harness), []);
+    harness.commit(first, 1);
+    assert_eq!(
+        clients_that_wrote(&mut harness),
+        [second],
+        "the first one asked for the end"
+    );
+
+    // A client that goes takes its changes with it, and the other one's are committed.
+    harness.transaction(first, connection, 1, &["store"], Mode::ReadWrite);
+    put(&mut harness, first);
+    harness.transaction(second, second_connection, 1, &["store"], Mode::ReadWrite);
+    put(&mut harness, second);
+    harness.commit(second, 1);
+    assert_eq!(clients_that_wrote(&mut harness), []);
+    harness.backend.disconnect_client(first);
+    assert_eq!(clients_that_wrote(&mut harness), [second], "the first one is gone");
+
+    harness.backend.handle(
+        second,
+        Request::Close {
+            connection: second_connection,
+        },
+    );
+    let request = harness.request();
+    harness.backend.handle(
+        second,
+        Request::DeleteDatabase {
+            request,
+            name: name("db"),
+        },
+    );
+    assert_eq!(clients_that_wrote(&mut harness), [second], "the deletion");
+}
+
+#[test]
 fn clearing_a_storage_key_starts_no_upgrade_against_a_database_it_deletes() {
     let mut harness = Harness::new();
     let first = harness.client();

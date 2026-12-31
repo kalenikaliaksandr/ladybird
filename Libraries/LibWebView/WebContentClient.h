@@ -377,6 +377,7 @@ private:
     virtual void disconnect_from_indexed_db(u64 client_id) override;
     virtual Messages::WebContentClient::IndexedDbInspectResponse indexed_db_inspect(u64 client_id, ByteBuffer inspection) override;
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
+    virtual void indexed_db_client_wrote(Optional<Web::PageId>) override;
 
     // StorageAreaListener: what the registry tells this process about the areas it mirrors.
     virtual void storage_area_changed(Web::StorageAPI::StorageAreaId, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url) override;

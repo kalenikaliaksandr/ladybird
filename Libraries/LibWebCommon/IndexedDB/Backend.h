@@ -91,6 +91,9 @@ public:
     // Hands over the databases that were upgraded or deleted since the last call.
     void take_replaced_databases(Function<void(String const& storage_key, ReadonlySpan<u16> name)> const&);
 
+    // Hands over the clients that changed a database since the last call.
+    Vector<u64> take_clients_that_wrote();
+
     Vector<String> storage_keys_written_since(UnixDateTime) const;
     // Another one after each change of a database of the storage key. It knows only the databases that were used in this
     // run, which are all if nothing persists them.

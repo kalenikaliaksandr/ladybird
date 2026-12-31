@@ -1408,7 +1408,7 @@ Optional<u64> WebContentPage::connect_to_indexed_db(Web::HTML::EnvironmentId con
     auto canonical_key = canonical_storage_key(environment_id);
     if (!canonical_key.has_value())
         return {};
-    return IndexedDBRegistry::the().connect(client().session(), *canonical_key, client());
+    return IndexedDBRegistry::the().connect(client().session(), *canonical_key, client(), id());
 }
 
 Messages::WebContentClient::ConnectToStorageAreaResponse WebContentPage::connect_to_storage_area(Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id)
@@ -5825,6 +5825,8 @@ void WebContentPage::did_set_cookie(Optional<Web::HTML::EnvironmentId> environme
     if (!partition_context.has_value())
         return;
 
+    if (auto* view = view_if_exists())
+        view->page_keeper().page_acted("it set a cookie"sv);
     client().session().cookie_jar->set_cookie(url, cookie, source, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
 }
 

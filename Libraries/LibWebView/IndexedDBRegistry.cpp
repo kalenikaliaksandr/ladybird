@@ -32,12 +32,12 @@ Web::IndexedDB::Backend& IndexedDBRegistry::backend_of_client(Client const& clie
     return *m_backends.get(client.session_id).value();
 }
 
-Optional<u64> IndexedDBRegistry::connect(BrowsingSession& session, String const& storage_key, IndexedDBClientOwner& owner)
+Optional<u64> IndexedDBRegistry::connect(BrowsingSession& session, String const& storage_key, IndexedDBClientOwner& owner, Optional<Web::PageId> page_id)
 {
     if (m_next_client_id == NumericLimits<u64>::max())
         return {};
     auto client_id = ++m_next_client_id;
-    m_clients.set(client_id, { session.id(), storage_key, &owner });
+    m_clients.set(client_id, { session.id(), storage_key, &owner, page_id });
     backend_for_session(session).connect_client(client_id, storage_key);
     return client_id;
 }
@@ -187,6 +187,11 @@ void IndexedDBRegistry::deliver_events(Web::IndexedDB::Backend& backend)
         //     wait for them forever.
         client->owner->indexed_db_events(client_id, MUST(ByteBuffer::copy(bytes)));
     });
+
+    for (auto client_id : backend.take_clients_that_wrote()) {
+        if (auto client = m_clients.get(client_id).copy(); client.has_value())
+            client->owner->indexed_db_client_wrote(client->page_id);
+    }
 }
 
 }

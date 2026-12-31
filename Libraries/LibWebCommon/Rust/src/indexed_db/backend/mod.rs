@@ -620,6 +620,8 @@ pub struct Backend {
     latest_write: u64,
     // The databases that got another version, or went, since these were last taken.
     replaced: Vec<(String, Name)>,
+    // The clients that changed a database since these were last taken.
+    clients_that_wrote: BTreeSet<ClientId>,
     clearing: Option<String>,
 }
 
@@ -894,6 +896,12 @@ impl Backend {
     /// them open, and heard nothing of it, no longer has the database it knew.
     pub fn take_replaced_databases(&mut self) -> Vec<(String, Name)> {
         core::mem::take(&mut self.replaced)
+    }
+
+    /// The clients whose transactions changed a database, or that deleted one, since the last call. A request can commit
+    /// the transaction of another client, which waited for the one that it ends.
+    pub fn take_clients_that_wrote(&mut self) -> BTreeSet<ClientId> {
+        core::mem::take(&mut self.clients_that_wrote)
     }
 
     pub fn handle(&mut self, client: ClientId, request: Request) {
@@ -1520,6 +1528,7 @@ impl Backend {
                 //     or an "UnknownError" DOMException).
                 // 12. Return version.
                 let event = if self.remove_database(&key.0, &key.1) {
+                    self.clients_that_wrote.insert(client);
                     Event::DeleteSucceeded { request, old_version }
                 } else {
                     Event::DeleteFailed {
@@ -1901,6 +1910,7 @@ impl Backend {
         if transaction.snapshot.is_some() || !transaction.undo.is_empty() {
             self.mark_written(&transaction.storage_key);
             self.note_write(&transaction.storage_key, &transaction.database, last_write);
+            self.clients_that_wrote.insert(client);
         }
         if transaction.mode == Mode::VersionChange {
             self.replaced

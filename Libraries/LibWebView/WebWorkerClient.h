@@ -116,6 +116,7 @@ public:
     virtual void disconnect_from_indexed_db(u64 client_id) override;
     virtual Messages::WebWorkerClient::IndexedDbInspectResponse indexed_db_inspect(u64 client_id, ByteBuffer inspection) override;
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
+    virtual void indexed_db_client_wrote(Optional<Web::PageId>) override;
     virtual void did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply) override;
     virtual void did_request_service_worker_registration(Web::HTML::EnvironmentId, URL::URL client_url, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply) override;
     virtual void did_request_service_worker_registrations(Web::HTML::EnvironmentId, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply) override;

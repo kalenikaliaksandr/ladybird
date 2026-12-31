@@ -15,6 +15,7 @@
 #include <AK/Time.h>
 #include <AK/kmalloc.h>
 #include <LibWebCommon/IndexedDB/Backend.h>
+#include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
@@ -25,6 +26,9 @@ public:
     virtual ~IndexedDBClientOwner() = default;
 
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) = 0;
+
+    // A client of the owner changed a database. The page is the one that the client was connected for.
+    virtual void indexed_db_client_wrote(Optional<Web::PageId>) { }
 };
 
 struct ParkedIndexedDBClient {
@@ -39,7 +43,7 @@ public:
 
     static IndexedDBRegistry& the();
 
-    Optional<u64> connect(BrowsingSession&, String const& storage_key, IndexedDBClientOwner&);
+    Optional<u64> connect(BrowsingSession&, String const& storage_key, IndexedDBClientOwner&, Optional<Web::PageId> = {});
 
     ErrorOr<Vector<ParkedIndexedDBClient>> clients_of(IndexedDBClientOwner const&) const;
 
@@ -70,6 +74,7 @@ private:
         u64 session_id { 0 };
         String storage_key;
         IndexedDBClientOwner* owner { nullptr };
+        Optional<Web::PageId> page_id;
     };
 
     Web::IndexedDB::Backend& backend_for_session(BrowsingSession&);

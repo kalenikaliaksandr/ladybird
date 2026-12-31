@@ -266,6 +266,7 @@ void WebWorkerClient::did_set_cookie(Web::HTML::EnvironmentId environment_id, UR
     if (!partition_context.has_value())
         return;
 
+    PageKeeper::worker_acted(*this, "a worker of it set a cookie"sv);
     session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::NonHttp, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
 }
 
@@ -707,6 +708,11 @@ Messages::WebWorkerClient::IndexedDbInspectResponse WebWorkerClient::indexed_db_
 void WebWorkerClient::indexed_db_events(u64 client_id, ByteBuffer events)
 {
     async_indexed_db_events(client_id, events.bytes());
+}
+
+void WebWorkerClient::indexed_db_client_wrote(Optional<Web::PageId>)
+{
+    PageKeeper::worker_acted(*this, "a worker of it wrote to a database"sv);
 }
 
 }
