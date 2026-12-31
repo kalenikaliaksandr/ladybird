@@ -786,6 +786,11 @@ pub(crate) fn url_that_loads_again_in_silence(iframe: NodeRef) -> Option<Url> {
         .map(|silent_load| silent_load.url.clone())
 }
 
+/// Whether the page has had the load event of the document that the frame waits for or shows.
+pub(crate) fn loads_again_in_silence(iframe: NodeRef) -> bool {
+    silent_load_stage(iframe).is_some()
+}
+
 /// Whether what the page sends to the frame has to wait. The document that the page knew had loaded and listened, so its
 /// successor gets the messages once it has loaded, or once it talks to the page.
 pub(crate) fn messages_for_frame_have_to_wait(iframe: NodeRef) -> bool {

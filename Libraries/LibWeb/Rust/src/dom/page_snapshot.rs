@@ -165,6 +165,14 @@ pub fn document_of_frame_talks(element: NodeRef) -> bool {
     element.class_id() == NodeClassId::HTMLIFrameElement && crate::html::iframe::document_of_frame_talks(element)
 }
 
+/// Whether the page is still to have the load event of the document that another process has for the frame of an iframe
+/// element.
+pub fn is_load_event_of_frame_of_another_process_to_come(element: NodeRef) -> bool {
+    crate::html::navigable_container::content_navigable(element)
+        .is_some_and(|navigable| navigable.waits_for_document_of_another_process_to_load())
+        && !crate::html::iframe::loads_again_in_silence(element)
+}
+
 /// The URL of the document that another process has for the frame of an iframe element.
 pub fn url_of_frame_of_another_process(element: NodeRef) -> Option<Url> {
     url_of_frame_that_loads_again(element)

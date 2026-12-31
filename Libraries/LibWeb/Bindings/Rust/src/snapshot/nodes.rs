@@ -324,6 +324,11 @@ impl FrameHead {
                 writer.refuse("a frame of another process with the answer to a form that was sent by POST");
                 return None;
             }
+            // NB: The page hears nothing of a frame that loads again, so it must have had the load event of this document.
+            if dom_snapshot::is_load_event_of_frame_of_another_process_to_come(node) {
+                writer.refuse("a frame of another process whose document is still arriving");
+                return None;
+            }
             if window::has_messages_for_frame_that_loads_again(node) {
                 writer.refuse("a message to a frame of another process that is still to arrive: is under way");
                 return None;

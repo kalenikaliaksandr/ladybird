@@ -394,6 +394,11 @@ void* web_html_remote_navigable_active_window_proxy(HTML::Navigable* navigable)
     return as<HTML::RemoteNavigable>(*navigable).active_window_proxy().ptr();
 }
 
+bool web_html_remote_navigable_active_document_is_completely_loaded(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_document_is_completely_loaded();
+}
+
 bool web_html_remote_navigable_delays_the_load_event_of_its_container(HTML::Navigable* navigable)
 {
     return as<HTML::RemoteNavigable>(*navigable).delays_the_load_event_of_its_container();

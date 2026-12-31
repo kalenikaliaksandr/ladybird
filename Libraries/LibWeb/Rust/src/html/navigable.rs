@@ -117,6 +117,8 @@ unsafe extern "C" {
     /// The active HTML::WindowProxy of `navigable`, which must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_window_proxy(navigable: RawNavigableRef) -> *mut c_void;
     /// `navigable` must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_document_is_completely_loaded(navigable: RawNavigableRef) -> bool;
+    /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_delays_the_load_event_of_its_container(navigable: RawNavigableRef) -> bool;
     /// Calls `receive` with the URL of the active document of `navigable`, which must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_url(
@@ -627,6 +629,12 @@ impl NavigableRef {
         // A top-level traversable is a traversable navigable with a null parent.
         // NB: Every navigable with a null parent is a traversable navigable.
         self.parent().is_none()
+    }
+
+    /// Whether another process has the active document, and that is not completely loaded.
+    pub(crate) fn waits_for_document_of_another_process_to_load(self) -> bool {
+        // SAFETY: The navigable is live, and another process hosts it.
+        self.as_local().is_none() && !unsafe { web_html_remote_navigable_active_document_is_completely_loaded(self) }
     }
 
     pub(crate) fn active_document_url(self) -> Option<Url> {
