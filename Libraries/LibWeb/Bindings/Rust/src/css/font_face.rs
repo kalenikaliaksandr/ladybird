@@ -535,9 +535,7 @@ impl FontFace {
                 // If the font face is not yet loaded when this period starts, it's marked as a failed load,
                 // causing normal font fallback.
                 // NB: This failure only affects rendering. The Font Loading API can still finish loading the font.
-                self.font_display_period.set(FontDisplayPeriod::Failure);
-                self.font_display_failed.set(true);
-                self.rendering_typeface.set(None);
+                self.enter_failure_period();
                 None
             } else if elapsed < block_period {
                 self.font_display_period.set(FontDisplayPeriod::Block);
@@ -1225,6 +1223,12 @@ impl FontFace {
         self.font_display_failed.get()
     }
 
+    fn enter_failure_period(&self) {
+        self.font_display_period.set(FontDisplayPeriod::Failure);
+        self.font_display_failed.set(true);
+        self.rendering_typeface.set(None);
+    }
+
     pub(crate) fn font_must_not_be_stored(&self) -> bool {
         self.font_must_not_be_stored.get()
     }
@@ -1237,8 +1241,7 @@ impl FontFace {
     /// Has the face of a rule represent the font that it had loaded when its page was saved, which no event says again.
     pub(crate) fn restore_loaded_font(&self, vm: &Vm, font: Arc<Typeface>, is_in_failure_period: bool) {
         if is_in_failure_period {
-            self.font_display_period.set(FontDisplayPeriod::Failure);
-            self.font_display_failed.set(true);
+            self.enter_failure_period();
         }
         self.font_download_completed.set(true);
         self.set_parsed_font(Some(font));
@@ -1392,6 +1395,8 @@ pub(crate) struct SavedFontFace {
     urls: Option<Utf16String>,
     #[snapshot("[[Data]]")]
     data: Option<SavedBytes>,
+    #[snapshot("is in its failure period")]
+    is_in_failure_period: bool,
     /// The font that the face represents, as an SFNT file.
     #[snapshot("font")]
     font: Option<SavedBytes>,
@@ -1421,7 +1426,7 @@ impl SavedInterface for FontFace {
             font_display_time_for_testing: lost!("the time that a test has set"),
             font_display_period:
                 made_again!("a load that is under way starts again, and with it the timeline of the font"),
-            font_display_failed: lost!("that the font of a FontFace of script came too late for its font-display"),
+            font_display_failed,
             font_download_completed:
                 made_again!("a load that is under way starts again, and with it the timeline of the font"),
             is_from_injected_style_sheet:
@@ -1449,6 +1454,7 @@ impl SavedInterface for FontFace {
                 descriptors: Vec::new(),
                 urls: None,
                 data: None,
+                is_in_failure_period: false,
                 font: None,
             };
         }
@@ -1476,6 +1482,7 @@ impl SavedInterface for FontFace {
             descriptors: texts_of_descriptors(&values),
             urls: (!urls.is_empty()).then(|| Utf16String::from_utf8(&texts_of_urls.join(", "))),
             data: (!data.is_empty()).then(|| SavedBytes(data.to_vec())),
+            is_in_failure_period: font_display_failed.get(),
             font: font.map(|font| SavedBytes(font.to_vec())),
         }
     }
@@ -1509,6 +1516,9 @@ impl SavedInterface for FontFace {
         }
         if let Some(data) = saved.data {
             face.data.replace(data.0.into());
+        }
+        if saved.is_in_failure_period {
+            face.enter_failure_period();
         }
         if let Some(font) = saved.font {
             let font = FontData::unpack(&font.0).and_then(|font| font.typeface(0, None));
