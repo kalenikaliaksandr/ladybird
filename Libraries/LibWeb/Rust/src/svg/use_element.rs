@@ -148,6 +148,9 @@ struct UseElementState {
     href: RefCell<Option<Url>>,
     reclone_pending: Cell<bool>,
     needs_parsing_complete_reclone: Cell<bool>,
+    /// Whether the use element asked for the document that its URL refers to, unless that is its own document. The fetch
+    /// may have failed.
+    has_asked_for_resource_document: Cell<bool>,
     /// What the use element waits for to have the document that its URL refers to, unless that is its own document.
     awaited_resource_document: WrappableMember,
     /// That document, once it is fetched.
@@ -372,7 +375,7 @@ fn note_element_instance(main_thread: &mut MainThread<'_>, instance: NodeRef, co
     instances.insert(instance.pointer(), WeakNode::new(instance));
 }
 
-fn is_use_element(node: NodeRef) -> bool {
+pub(crate) fn is_use_element(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::SVGUseElement)
 }
 
@@ -397,6 +400,7 @@ pub(crate) fn creation_steps(main_thread: &mut MainThread<'_>, use_element: Node
             href: RefCell::new(None),
             reclone_pending: Cell::new(false),
             needs_parsing_complete_reclone: Cell::new(false),
+            has_asked_for_resource_document: Cell::new(false),
             awaited_resource_document: WrappableMember::null(),
             resource_document: NodeMember::null(),
             load_event_delayer: RefCell::new(None),
@@ -752,6 +756,7 @@ fn stop_using_resource_document(main_thread: &mut MainThread<'_>, use_element: N
         // SAFETY: The member keeps the cell alive.
         unsafe { (resource_document_hooks(main_thread).stop_waiting)(awaited, use_element.cell()) };
     }
+    state.has_asked_for_resource_document.set(false);
     state.awaited_resource_document.clear();
     state.resource_document.set(None);
     state.load_event_delayer.replace(None);
@@ -782,8 +787,32 @@ fn fetch_the_document(main_thread: &mut MainThread<'_>, use_element: NodeRef, mu
     state
         .load_event_delayer
         .replace(Some(DocumentLoadEventDelayer::new(use_element.document())));
+    state.has_asked_for_resource_document.set(true);
     if let Some(awaited) = (resource_document_hooks(main_thread).fetch)(use_element.cell(), &url) {
         state.awaited_resource_document.set(awaited);
+    }
+}
+
+/// The URL of the file that `use_element` refers to, if it has asked for one.
+pub(crate) fn url_of_requested_file(use_element: NodeRef) -> Option<Url> {
+    let state = use_state(use_element);
+    state.has_asked_for_resource_document.get().then_some(())?;
+    state.href.borrow().clone()
+}
+
+/// Has the use element of a loaded page refer to the file that it referred to when the page was saved, although its
+/// attribute may resolve to another one by now.
+pub(crate) fn restore_url_of_requested_file(use_element: NodeRef, url: Url) {
+    use_state(use_element).href.replace(Some(url));
+}
+
+pub(crate) fn request_file_again(main_thread: &mut MainThread<'_>, use_element: NodeRef) {
+    let state = use_state(use_element);
+    let url = state.href.borrow().clone();
+    if let Some(url) = url
+        && !state.has_asked_for_resource_document.get()
+    {
+        fetch_the_document(main_thread, use_element, url);
     }
 }
 

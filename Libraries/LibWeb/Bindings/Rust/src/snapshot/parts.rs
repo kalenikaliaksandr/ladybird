@@ -24,7 +24,7 @@ use super::groups::GROUPS;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
-use super::{as_document, document_for, once_loaded, page_loader, page_writer, realm_of_document};
+use super::{as_document, document_for, note_loss, once_loaded, page_loader, page_writer, realm_of_document};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
@@ -83,6 +83,7 @@ pub(super) const PARTS: &[Part] = &[
     part::<CustomElement>(),
     part::<DocumentState>(),
     part::<EventTargetState>(),
+    part::<FileOfUseElement>(),
     part::<KeptWrapper>(),
     part::<OptionState>(),
     part::<OtherDocumentState>(),
@@ -446,6 +447,37 @@ impl NodePart for TextControlState {
         // NB: The shadow tree of the control is made from its value as it is inserted, which can move the selection.
         self.clone().put_into(loader, node)?;
         after_insertion(loader, Stage::Elements, move |loader| self.put_into(loader, node));
+        Ok(())
+    }
+}
+
+/// The file that the href attribute of a use element referred to when it was parsed.
+///
+/// NB: A reference to an element of the document itself is not such a file, and resolves to the same element again.
+#[derive(Snapshot)]
+struct FileOfUseElement {
+    #[snapshot("URL")]
+    url: SavedUrl,
+}
+
+impl NodePart for FileOfUseElement {
+    const NAME: &'static str = "file of a use element";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let url = dom_snapshot::url_of_file_of_use_element(node)?;
+        // NB: The URL has the object that it stood for when it was parsed, even if it is revoked since.
+        if url.scheme() == "blob" {
+            writer.refuse("a use element that refers to an object URL");
+        }
+        note_loss("the file of a use element, which loads again");
+        Some(Self { url: SavedUrl(url) })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if !dom_snapshot::restore_url_of_file_of_use_element(node, self.url.0) {
+            return Err(Refusal::damaged("something that is no use element refers to a file"));
+        }
+        once_loaded(loader, move |_, _| dom_snapshot::load_file_of_use_element_again(node));
         Ok(())
     }
 }

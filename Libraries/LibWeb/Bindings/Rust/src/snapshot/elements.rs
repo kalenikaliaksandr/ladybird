@@ -51,11 +51,16 @@ pub(super) const GROUP: Group = Group {
         // Of a script element whose import map is registered, which happens as it is executed.
         "HTMLImportMapParseResult",
         "HTMLOptionsCollection",
+        // Of an img element in a document that is not fully active, such as the contents of a template: setting its
+        // attributes has it wait again.
+        "ImageContinuation",
         "NamedNodeMap",
         "NodeList",
         "RustEventTarget",
         "SVGAnimatedLength",
         "SVGAnimatedString",
+        // A file that elements such as `use` refer to, which they load again.
+        "SVGResourceDocument",
         "Selection",
         "ValidityState",
     ],

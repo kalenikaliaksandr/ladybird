@@ -76,7 +76,7 @@ use crate::layout::layout_changes;
 use crate::namespace;
 use crate::selection::core::{SelectionCore, SelectionDirection};
 use crate::stage::MainThread;
-use crate::svg::svg_image_element;
+use crate::svg::{svg_image_element, use_element};
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
 use liburl_rust::{RustUrl, Url};
@@ -152,6 +152,27 @@ pub fn is_frame_of_another_process(cx: impl OnMainThread, element: &NodeCell) ->
     element.class_id() == NodeClassId::HTMLIFrameElement
         && crate::html::navigable_container::content_navigable(element)
             .is_some_and(|navigable| navigable.as_local().is_none() || url_of_frame_that_loads_again(element).is_some())
+}
+
+/// The URL of the file that a use element refers to, if it has asked for one. None for other elements.
+pub fn url_of_file_of_use_element(element: NodeRef) -> Option<Url> {
+    use_element::is_use_element(element)
+        .then(|| use_element::url_of_requested_file(element))
+        .flatten()
+}
+
+/// Has a use element that is not in its document yet refer to a file. Returns whether the element is one.
+pub fn restore_url_of_file_of_use_element(element: NodeRef, url: Url) -> bool {
+    let is_use_element = use_element::is_use_element(element);
+    if is_use_element {
+        use_element::restore_url_of_requested_file(element, url);
+    }
+    is_use_element
+}
+
+/// Has a use element of a loaded page fetch the file that it refers to.
+pub fn load_file_of_use_element_again(element: NodeRef) {
+    use_element::request_file_again(element);
 }
 
 /// The state of a video or audio element, or what of it a file has no place for. None for other elements.
