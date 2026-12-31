@@ -8,6 +8,7 @@
 
 #include <AK/Error.h>
 #include <AK/Function.h>
+#include <AK/IterationDecision.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
@@ -124,6 +125,7 @@ public:
     static void service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord const&);
     static void service_worker_has_no_more_to_answer();
     static void service_worker_ended_at_work();
+    static void service_worker_took_over_page(Web::HTML::EnvironmentId const& client_id);
     void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
     // A page that has the database open would have been asked to let go of it before it was upgraded or deleted. Without a
     // name, it is about every database of the storage key.
@@ -134,6 +136,8 @@ public:
     // The environment of a page that is in its file alone, or null if the tab has none. Service workers still find it among
     // their clients.
     CanonicalEnvironmentSettingsObject const* environment_of_sleeping_page() const;
+    // Those in their files alone that no environment stands for: the user has not come back to their tabs in this run.
+    static void for_each_sleeping_page_of_earlier_run(BrowsingSession const&, Function<IterationDecision(SavedPage const&)> const&);
     static void blob_url_was_revoked(BlobURLStore const&, Utf16String const& url, BlobURLEntryOwner const& revoked_by);
     bool returning_page_has_lost_blob_url(Utf16String const& url) const;
     // Before the renderer of the saved page goes.

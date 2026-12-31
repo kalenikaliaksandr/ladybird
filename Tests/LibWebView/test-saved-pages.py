@@ -2076,6 +2076,29 @@ def test_page_whose_question_crossed_a_report_of_its_service_worker_waits_for_th
             assert server.wait_for_report("/page", "answer")["life"] == before["life"]
 
 
+def test_page_hears_in_the_next_run_of_the_service_worker_that_took_over_before(binary):
+    listens = 'navigator.serviceWorker.addEventListener("controllerchange", () => tell("controllerchange"));'
+    pages = {
+        "/page": {"more": listens},
+        "/registers": {"more": USES_SERVICE_WORKER, "types_text": False},
+        "/worker.js": service_worker(1),
+    }
+    for takes_over_in_next_run in (False, True):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = server.report("/page", "loaded")
+            assert server.run("unload", "/page#pushed") is True
+            if takes_over_in_next_run:
+                browser.stop()
+                browser.start()
+            server.run("open", "/registers")
+            server.wait_for_report("/registers", "loaded")
+            if not takes_over_in_next_run:
+                browser.stop()
+                browser.start()
+            close_tabs_beside_unopened_page(server, "/registers#pushed")
+            assert server.wait_for_report("/page", "controllerchange")["life"] == before["life"]
+
+
 def test_page_with_a_frame_that_listens_to_service_workers_is_not_saved(binary):
     adds_frame = (
         USES_SERVICE_WORKER
@@ -3398,6 +3421,49 @@ def unload_and_act_meanwhile(browser, server, act):
     act()
     assert server.answers.get(timeout=TIMEOUT) is True
     assert len(browser.files()) == 1
+
+
+def test_older_copy_of_a_page_does_not_stand_in_the_way_of_a_newer_one(binary):
+    has_blob_url = """
+        const url = URL.createObjectURL(new Blob(["text"]));
+        localStorage.setItem("url", url);
+        document.addEventListener("resume", () => fetch(url).catch(() => tell("reacted")));
+    """
+    has_worker_that_claims = """
+        await navigator.serviceWorker.register("/worker.js");
+        const { active } = await navigator.serviceWorker.ready;
+    """
+    for reacts, prepares, acts in (
+        ('addEventListener("storage", () => tell("reacted"));', "", 'localStorage.setItem("key", "value");'),
+        (has_blob_url, "", 'URL.revokeObjectURL(localStorage.getItem("url")); await cookieStore.getAll();'),
+        (
+            'navigator.serviceWorker.addEventListener("controllerchange", () => tell("reacted"));',
+            has_worker_that_claims,
+            """
+                const is_claimed = new Promise(resolve => navigator.serviceWorker.oncontrollerchange = resolve);
+                active.postMessage("claim");
+                await is_claimed;
+            """,
+        ),
+    ):
+        acts_when_told = f'{prepares} fetch("/act").then(async () => {{ {acts} tell("acted"); }});'
+        pages = {
+            "/page": {"more": MANY_OBJECTS + reacts},
+            "/acts": {"more": acts_when_told, "types_text": False},
+            "/worker.js": {
+                "contents": "onmessage = event => event.waitUntil(clients.claim());",
+                "content_type": "text/javascript",
+            },
+        }
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = server.report("/page", "loaded")
+            server.run("open", "/acts")
+            server.wait_for_report("/acts", "loaded")
+            browser.wait_for_record()
+            unload_and_act_meanwhile(browser, server, lambda: server.permissions_to_act.put(None))
+            server.wait_for_report("/acts", "acted")
+            server.run("show", "/page#pushed")
+            assert server.wait_for_report("/page", "reacted")["life"] == before["life"], acts
 
 
 def test_hidden_page_is_saved_again_after_a_while(binary):

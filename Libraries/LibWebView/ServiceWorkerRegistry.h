@@ -42,6 +42,8 @@ class ServiceWorkerFetchClientEndpoint;
 
 namespace WebView {
 
+struct SavedPage;
+
 class WEBVIEW_API ServiceWorkerClientConnection {
 public:
     explicit ServiceWorkerClientConnection(WebContentClient&);
@@ -460,6 +462,7 @@ private:
     Optional<Web::ServiceWorker::ServiceWorkerDescriptor> descriptor_of(Optional<Web::ServiceWorker::ServiceWorkerId>) const;
 
     static Optional<Partition> partition_of(CanonicalEnvironmentSettingsObject const&);
+    static Optional<Partition> partition_of(SavedPage const&);
     static RegistrationKey registration_key(Partition const&, URL::URL const& scope_url);
 
     BrowsingSession& m_session;

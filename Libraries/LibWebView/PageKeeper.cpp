@@ -1264,6 +1264,32 @@ void PageKeeper::service_worker_ended_at_work()
     });
 }
 
+void PageKeeper::service_worker_took_over_page(Web::HTML::EnvironmentId const& client_id)
+{
+    if (!any_page_is_in_a_file())
+        return;
+    // NB: The page finds out who controls it once it is back, if its record says that somebody does.
+    auto is_controlled_from_now_on = [&](SavedPage& page) { return page.environment_id == client_id && !exchange(page.is_controlled_by_service_worker, true); };
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto& keeper = view.page_keeper();
+        if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken && is_controlled_from_now_on(keeper.m_saving->page))
+            keeper.store().outdate_record(keeper.m_saving->page);
+        if (!keeper.m_saved_page || !is_controlled_from_now_on(*keeper.m_saved_page))
+            return IterationDecision::Continue;
+        keeper.store().outdate_record(*keeper.m_saved_page);
+        if (!keeper.m_is_to_return)
+            keeper.forget_copy_of_living_page("a service worker took it over since"sv);
+        return IterationDecision::Continue;
+    });
+    auto* store = store_if_any();
+    if (!store)
+        return;
+    for (auto const& page : store->pages_of_earlier_runs()) {
+        if (is_controlled_from_now_on(*page.value))
+            store->outdate_record(*page.value);
+    }
+}
+
 void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16String const& url, BlobURLEntryOwner const& revoked_by)
 {
     if (!any_page_is_in_a_file())
@@ -1320,6 +1346,24 @@ CanonicalEnvironmentSettingsObject const* PageKeeper::environment_of_sleeping_pa
     // NB: The document of a tab of the last run, which the user has not come back to yet, is another one.
     auto const& settings = document.relevant_global_object().relevant_settings_object();
     return settings.id() == m_saved_page->environment_id ? &settings : nullptr;
+}
+
+void PageKeeper::for_each_sleeping_page_of_earlier_run(BrowsingSession const& session, Function<IterationDecision(SavedPage const&)> const& callback)
+{
+    auto decision = IterationDecision::Continue;
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto const& keeper = view.page_keeper();
+        if (&view.session() == &session && keeper.m_saved_page && keeper.m_is_to_return && !keeper.shows_returning_page() && !keeper.environment_of_sleeping_page())
+            decision = callback(*keeper.m_saved_page);
+        return decision;
+    });
+    auto const* store = store_if_any();
+    if (decision == IterationDecision::Break || !store || &Application::the().default_session() != &session)
+        return;
+    for (auto const& page : store->pages_of_earlier_runs()) {
+        if (callback(*page.value) == IterationDecision::Break)
+            return;
+    }
 }
 
 void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)

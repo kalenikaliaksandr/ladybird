@@ -801,6 +801,20 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(C
     };
 }
 
+Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(SavedPage const& page)
+{
+    auto origin = page.url.origin();
+    auto storage_key = Web::StorageAPI::obtain_a_storage_key(origin);
+    // NB: The document of a sandboxed page has another origin than its URL.
+    if (!storage_key.has_value() || storage_key->to_string() != page.storage_key)
+        return {};
+    return Partition {
+        .storage_key = storage_key.release_value(),
+        .top_level_site = URL::Site::serialize_for_partitioning(origin),
+        .has_cross_site_ancestor = false,
+    };
+}
+
 ServiceWorkerRegistry::RegistrationKey ServiceWorkerRegistry::registration_key(Partition const& partition, URL::URL const& scope_url)
 {
     return RegistrationKey {
@@ -2890,7 +2904,17 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
 
         // 3. Invoke Notify Controller Change algorithm with client as the argument.
         notify_controller_change(client, descriptor);
+        PageKeeper::service_worker_took_over_page(client);
     }
+    // NB: A page of an earlier run becomes a controlled client once it is back.
+    Vector<Web::HTML::EnvironmentId> pages_of_earlier_runs_to_claim;
+    PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
+        if (partition_of(page) == worker->partition && match_service_worker_registration(worker->partition, page.creation_url) == registration)
+            pages_of_earlier_runs_to_claim.append(page.environment_id);
+        return IterationDecision::Continue;
+    });
+    for (auto const& client : pages_of_earlier_runs_to_claim)
+        PageKeeper::service_worker_took_over_page(client);
 
     //    2. Queue a task on promise's relevant settings object's responsible event loop using the DOM manipulation task
     //       source to resolve promise with undefined.
