@@ -82,6 +82,13 @@ pub struct SessionHistoryEntry {
 
 const _: () = assert!(size_of::<SessionHistoryEntry>() == 80);
 
+/// What a page snapshot has of the session history entry of a frame. The rest follows from the document and its History.
+pub struct SavedHistoryEntry {
+    pub navigation_api_key: Utf16String,
+    pub navigation_api_id: Utf16String,
+    pub restores_scroll_position: bool,
+}
+
 impl Drop for SessionHistoryEntry {
     fn drop(&mut self) {
         // SAFETY: Nothing reads the strings of an entry that is being destroyed.
@@ -185,6 +192,12 @@ impl SessionHistoryEntry {
         self.navigation_api_id.to_utf16_string()
     }
 
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#she-navigation-api-id
+    pub fn set_navigation_api_id(&self, navigation_api_id: Utf16String) {
+        // SAFETY: The field holds a string, whose code units nothing borrows.
+        drop(unsafe { self.navigation_api_id.replace(navigation_api_id) });
+    }
+
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#she-scroll-restoration-mode
     pub fn scroll_restoration_mode(&self) -> ScrollRestorationMode {
         self.scroll_restoration_mode.get()
@@ -203,6 +216,27 @@ impl SessionHistoryEntry {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#she-scroll-position
     pub fn set_viewport_scroll_position(&self, viewport_scroll_position: Option<FfiCssPixelPoint>) {
         self.viewport_scroll_position.set(viewport_scroll_position);
+    }
+
+    /// Fails with what a file has no place for.
+    pub(crate) fn to_saved(&self) -> Result<SavedHistoryEntry, &'static str> {
+        if *self.navigation_api_state() != storage_serialization_record_for_undefined() {
+            return Err("a frame with a state of the navigation API");
+        }
+        Ok(SavedHistoryEntry {
+            navigation_api_key: self.navigation_api_key(),
+            navigation_api_id: self.navigation_api_id(),
+            restores_scroll_position: self.scroll_restoration_mode() == ScrollRestorationMode::Auto,
+        })
+    }
+
+    pub(crate) fn restore(&self, saved: SavedHistoryEntry) {
+        self.set_navigation_api_key(saved.navigation_api_key);
+        self.set_navigation_api_id(saved.navigation_api_id);
+        self.set_scroll_restoration_mode(match saved.restores_scroll_position {
+            true => ScrollRestorationMode::Auto,
+            false => ScrollRestorationMode::Manual,
+        });
     }
 
     /// https://wicg.github.io/scroll-to-text-fragment/#she-directive-state

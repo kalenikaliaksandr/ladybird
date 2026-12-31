@@ -37,6 +37,7 @@ use super::navigable::{
 use super::navigation_hooks;
 use super::presentational_hints::{attribute, attribute_in_no_namespace};
 use super::script::web_dom_document_schedule_html_parser_end_check;
+use super::session_history_entry::SavedHistoryEntry;
 use super::{embed, iframe, object};
 use crate::bindings_hooks::bindings_hooks;
 use crate::crypto::crypto::generate_random_uuid;
@@ -300,14 +301,11 @@ pub(crate) fn is_top_level_document(document: NodeRef) -> bool {
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
 pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    create_new_child_navigable_with_first_document(main_thread, element, |_, _| {});
+    create_new_child_navigable_for(main_thread, element, None);
 }
 
-fn create_new_child_navigable_with_first_document(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    change_first_document: impl FnOnce(&mut MainThread<'_>, NodeRef),
-) {
+/// Creates the child navigable of an iframe element, which is one of a loaded page if `frame` is given.
+fn create_new_child_navigable_for(main_thread: &mut MainThread<'_>, element: NodeRef, frame: Option<FrameOfSavedPage>) {
     // 1. Let parentNavigable be element's node navigable.
     let parent_navigable = node_navigable(element).expect("the element has a node navigable");
 
@@ -320,7 +318,13 @@ fn create_new_child_navigable_with_first_document(
     let document = (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
     // SAFETY: The bindings give a live document.
     let document = unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
-    change_first_document(main_thread, document);
+    if matches!(frame, Some(FrameOfSavedPage::OfAnotherProcess)) {
+        set_document_origin(
+            main_thread,
+            document,
+            Rc::new(Origin::new_opaque(OpaqueOriginKind::Standard)),
+        );
+    }
 
     // 4. Let targetName be null.
     let mut target_name = None;
@@ -361,6 +365,13 @@ fn create_new_child_navigable_with_first_document(
         .set(element.document_core().is_loading_for_a_history_traversal());
 
     // 10. Let historyEntry be navigable's active session history entry.
+    let history_entry = navigable
+        .as_local()
+        .and_then(LocalNavigableRef::active_session_history_entry);
+    if let (Some(history_entry), Some(FrameOfSavedPage::OfThisProcess(Some(saved)))) = (history_entry, frame) {
+        history_entry.restore(saved);
+    }
+
     // 11. Let traversable be parentNavigable's traversable navigable.
     // 12. Append the following session history traversal steps to traversable:
     // NB: The UI process appends them once it has the navigable.
@@ -369,11 +380,11 @@ fn create_new_child_navigable_with_first_document(
 }
 
 /// What an iframe element of a saved page had as its frame.
-#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum FrameOfSavedPage {
     /// Destroying its document took the browsing context of the document away.
     Removed,
-    OfThisProcess,
+    /// With its active session history entry, if the file has it.
+    OfThisProcess(Option<SavedHistoryEntry>),
     /// Until its document is loaded again, there is nothing in it that the page may see, as before.
     OfAnotherProcess,
 }
@@ -384,7 +395,7 @@ pub(crate) fn make_window_of_loaded_frame(
     element: NodeRef,
     frame: FrameOfSavedPage,
 ) -> NodeRef {
-    if frame == FrameOfSavedPage::Removed {
+    if matches!(frame, FrameOfSavedPage::Removed) {
         let document =
             (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
         // SAFETY: The bindings give a live document.
@@ -393,15 +404,7 @@ pub(crate) fn make_window_of_loaded_frame(
         return document;
     }
     super::iframe::parse_the_sandbox_attribute(main_thread, element);
-    create_new_child_navigable_with_first_document(main_thread, element, |main_thread, document| {
-        if frame == FrameOfSavedPage::OfAnotherProcess {
-            set_document_origin(
-                main_thread,
-                document,
-                Rc::new(Origin::new_opaque(OpaqueOriginKind::Standard)),
-            );
-        }
-    });
+    create_new_child_navigable_for(main_thread, element, Some(frame));
     let navigable = content_navigable(element).and_then(NavigableRef::as_local);
     navigable
         .and_then(LocalNavigableRef::active_document)

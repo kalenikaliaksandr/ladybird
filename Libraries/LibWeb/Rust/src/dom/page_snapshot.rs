@@ -1856,6 +1856,17 @@ pub fn attributes_of_frame(cx: impl OnMainThread, frame: &NodeCell) -> Vec<Saved
     attributes_of(frame.element_core().expect("a frame is of an element"))
 }
 
+pub use crate::html::session_history_entry::SavedHistoryEntry;
+
+/// The session history entry of a frame of this process, or what of it a file has no place for.
+pub fn history_entry_of_frame(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+) -> Option<Result<SavedHistoryEntry, &'static str>> {
+    let navigable = crate::html::navigable_container::content_navigable(node(cx, element))?;
+    Some(navigable.as_local()?.active_session_history_entry()?.to_saved())
+}
+
 /// Makes an iframe element with a window, and returns both. A frame that is gone only has a document with a window. The
 /// attributes restrict the document from the start, here and in the browser process.
 pub fn make_frame(

@@ -1829,7 +1829,10 @@ pub(crate) fn replace_the_history_entry_of_a_loaded_frame(
     entry.set_url(url.clone());
     entry.set_classic_history_api_state(entry_to_replace.classic_history_api_state().to_vec());
     entry.set_document_state(entry_to_replace.document_state());
+    // NB: The entry to replace was made with those of the file.
     entry.set_navigation_api_key(entry_to_replace.navigation_api_key());
+    entry.set_navigation_api_id(entry_to_replace.navigation_api_id());
+    entry.set_scroll_restoration_mode(entry_to_replace.scroll_restoration_mode());
     dom_bindings::set_document_latest_entry(on_main_thread(vm), document.cell(), entry.clone());
     navigable
         .as_local_navigable_ref()
@@ -1849,6 +1852,12 @@ pub(crate) fn replace_the_history_entry_of_a_loaded_frame(
         &entry_to_replace,
         SameDocumentNavigationKind::UrlAndHistoryUpdate,
     );
+    // NB: The browser process says the same, once it has heard of the frame.
+    if let Some(document_around_it) = navigable.container_document() {
+        let (history, history_around_it) = (document.history(), document_around_it.history());
+        history.set_index(history_around_it.index());
+        history.set_length(history_around_it.length_as_u64());
+    }
 }
 
 /// For LocalNavigable.cpp.

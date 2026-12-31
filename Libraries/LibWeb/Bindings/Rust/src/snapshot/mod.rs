@@ -72,7 +72,7 @@ pub(crate) use libjs_rust::api::snapshot::{
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, GcWeak, Object, Realm, Vm, wrappable_of};
 use libsnapshot_rust::container;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
-use libweb_rust::dom::page_snapshot::{self as dom_snapshot, FrameOfSavedPage};
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, FrameOfSavedPage, SavedHistoryEntry};
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::CppEventTarget;
@@ -424,6 +424,29 @@ struct WindowOfFrame {
     /// Of the element that shows it: they restrict the document from the start.
     #[snapshot("attributes")]
     attributes: Vec<nodes::AttributeHead>,
+    #[snapshot("session history entry")]
+    history_entry: Option<HistoryEntryOfFrame>,
+}
+
+#[derive(Snapshot)]
+struct HistoryEntryOfFrame {
+    #[snapshot("navigation API key")]
+    navigation_api_key: ak::Utf16String,
+    #[snapshot("navigation API ID")]
+    navigation_api_id: ak::Utf16String,
+    #[snapshot("restores the scroll position")]
+    restores_scroll_position: bool,
+}
+
+fn history_entry_of_frame(writer: &mut Writer<'_>, frame: NodeRef) -> Option<HistoryEntryOfFrame> {
+    let saved = dom_snapshot::history_entry_of_frame(on_main_thread(writer.vm()), frame.cell())?
+        .inspect_err(|what| writer.refuse(*what))
+        .ok()?;
+    Some(HistoryEntryOfFrame {
+        navigation_api_key: saved.navigation_api_key,
+        navigation_api_id: saved.navigation_api_id,
+        restores_scroll_position: saved.restores_scroll_position,
+    })
 }
 
 fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
@@ -439,6 +462,7 @@ fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
             .flatten()
             .map(nodes::AttributeHead::from)
             .collect(),
+        history_entry: frame.and_then(|frame| history_entry_of_frame(writer, frame)),
     };
     window.write(writer);
 }
@@ -448,7 +472,13 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
         parent,
         is_gone,
         attributes,
+        history_entry,
     } = WindowOfFrame::read(loader, wire)?;
+    let history_entry = history_entry.map(|entry| SavedHistoryEntry {
+        navigation_api_key: entry.navigation_api_key,
+        navigation_api_id: entry.navigation_api_id,
+        restores_scroll_position: entry.restores_scroll_position,
+    });
     let parent = page_loader(loader)
         .windows
         .get(parent as usize)
@@ -456,7 +486,7 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
     let parent = parent.ok_or_else(|| Refusal::damaged("a frame comes before the document that it is in"))?;
     let kind_of_frame = match is_gone {
         true => FrameOfSavedPage::Removed,
-        false => FrameOfSavedPage::OfThisProcess,
+        false => FrameOfSavedPage::OfThisProcess(history_entry),
     };
     let attributes = attributes.into_iter().map(dom_snapshot::SavedAttribute::from).collect();
     let (frame, document) =
