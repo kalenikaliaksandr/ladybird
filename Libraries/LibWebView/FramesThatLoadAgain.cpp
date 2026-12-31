@@ -43,6 +43,9 @@ static bool would_get_other_rights(CanonicalNavigable const& frame)
         return true;
     // NB: What the document declares itself comes with its response again.
     auto permissions_policy = frame.create_a_permissions_policy_from_a_response(document.origin(), HTTP::HeaderList::create());
+    // NB: A frame that loads again may not take the focus, whatever its element says.
+    auto may_take_focus = to_underlying(Web::PermissionsPolicy::PolicyControlledFeature::FocusWithoutUserActivation);
+    permissions_policy.inherited_policy[may_take_focus] = document.permissions_policy().inherited_policy[may_take_focus];
     return permissions_policy.inherited_policy != document.permissions_policy().inherited_policy;
 }
 

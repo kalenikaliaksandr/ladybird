@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>The focus and a frame that loads again</title>
+    </head>
+    <body>
+        <input id="field" />
+        <iframe id="frame" width="200" height="60"></iframe>
+        <script>
+            // The script of the frame takes the focus each time that the frame loads. As it is of another site, it
+            // loads again in the loaded page, where the user is in the field already.
+            let blurs = 0;
+            field.addEventListener("blur", () => ++blurs);
+            const url = new URL("../../../data/snapshot/takes-the-focus.html", location);
+            url.hostname = "localhost";
+            frame.src = url;
+            const frameIsThere = () => frame.contentWindow.length === 1;
+            window.isReadyFor = step => frameIsThere() && (step !== "beforeSave" || document.activeElement === frame);
+            window.beforeSave = () => {
+                window.focusedBefore = document.activeElement.id;
+                field.focus();
+                blurs = 0;
+            };
+            window.afterLoad = () => ({ focusedBefore, focused: document.activeElement.id });
+            window.later = () => ({ frameIsThere: frameIsThere(), focused: document.activeElement.id, blurs });
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

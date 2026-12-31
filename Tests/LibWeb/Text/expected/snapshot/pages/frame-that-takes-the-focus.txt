@@ -1,0 +1,5 @@
+afterLoad, focusedBefore: "frame"
+afterLoad, focused: "field"
+later, frameIsThere: true
+later, focused: "field"
+later, blurs: 0

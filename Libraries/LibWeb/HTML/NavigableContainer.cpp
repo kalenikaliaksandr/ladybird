@@ -237,6 +237,9 @@ ReplicatedContainerState replicated_container_state(NavigableContainer& containe
     state.element.used_color_scheme = DOM::RustFFI::rust_html_navigable_container_used_color_scheme_is_dark(&container) ? CSS::PreferredColorScheme::Dark : CSS::PreferredColorScheme::Light;
     // NB: The page has had this document already, so its frame gets it as a traversal of its history would.
     auto shows_document_again = is<HTMLIFrameElement>(container) && DOM::RustFFI::rust_html_iframe_element_waits_for_document_that_loads_again(&container);
+    // NB: Its scripts run again, and must not take the focus from where the user has moved it since they first did.
+    if (shows_document_again && container.document().focused_area().ptr() != &container)
+        state.element.container_policy.set(PermissionsPolicy::PolicyControlledFeature::FocusWithoutUserActivation, {});
     state.document.cache_mode_while_loading = shows_document_again ? HTTP::CacheMode::ForceCache : container.document().cache_mode_while_loading();
     return state;
 }

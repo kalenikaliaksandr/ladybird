@@ -1,0 +1,7 @@
+<!doctype html>
+<button id="button">a button</button>
+<script>
+    button.focus();
+    // Pages of other sites see how many frames this one has, so they can tell when it is there.
+    document.body.append(document.createElement("iframe"));
+</script>
