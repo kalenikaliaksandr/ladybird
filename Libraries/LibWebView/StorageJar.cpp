@@ -92,6 +92,7 @@ StorageJar::~StorageJar()
 
 void StorageJar::notify(StorageChange const& change)
 {
+    m_digests_of_items.remove({ change.storage_endpoint, change.storage_key });
     // The registry hears of every change to every jar, by construction: nothing installed and nothing to forget.
     StorageAreaRegistry::the().did_change({}, *this, change);
     if (on_change)
@@ -124,6 +125,9 @@ ErrorOr<Vector<StorageItem>> StorageJar::get_all_items(StorageEndpointType stora
 
 ErrorOr<String> StorageJar::digest_of_items(StorageEndpointType storage_endpoint, String const& storage_key)
 {
+    StorageBottleLocation bottle { storage_endpoint, storage_key };
+    if (auto digest = m_digests_of_items.get(bottle); digest.has_value())
+        return *digest;
     auto items = TRY(get_all_items(storage_endpoint, storage_key));
     quick_sort(items, [](auto const& a, auto const& b) { return a.key.utf16_view() < b.key.utf16_view(); });
     Crypto::Hash::Hasher hasher { Crypto::Hash::HashKind::SHA256 };
@@ -144,8 +148,9 @@ ErrorOr<String> StorageJar::digest_of_items(StorageEndpointType storage_endpoint
         add(item.key);
         add(item.value);
     }
-    auto digest = hasher.finish();
-    return String::formatted("{}", encode_hex(digest.bytes()));
+    auto digest = TRY(String::formatted("{}", encode_hex(hasher.finish().bytes())));
+    m_digests_of_items.set(move(bottle), digest);
+    return digest;
 }
 
 StorageSetResult StorageJar::set_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& bottle_key, Utf16String const& bottle_value)
@@ -295,6 +300,7 @@ void StorageJar::clone_from(StorageJar const& other)
     VERIFY(!m_persisted_storage.has_value());
     VERIFY(!other.m_persisted_storage.has_value());
     m_transient_storage = other.m_transient_storage;
+    m_digests_of_items.clear();
 }
 
 Optional<Utf16String> StorageJar::TransientStorage::get_item(StorageLocation const& key)

@@ -186,6 +186,8 @@ private:
 
     Optional<PersistedStorage> m_persisted_storage;
     TransientStorage m_transient_storage;
+    // Each until something changes in its bottle.
+    HashMap<StorageBottleLocation, String> m_digests_of_items;
 };
 
 }
