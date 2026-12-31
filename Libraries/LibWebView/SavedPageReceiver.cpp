@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
 #include <AK/ByteBuffer.h>
 #include <AK/Mutex.h>
@@ -68,6 +69,8 @@ public:
             m_event_loop->deferred_invoke([] { Core::EventLoop::current().quit(0); });
     }
 
+    void stop_writing() { m_writes.store(false, MemoryOrder::memory_order_relaxed); }
+
     // Only for the thread that started this.
     SavedPageReceiver* receiver { nullptr };
 
@@ -79,13 +82,14 @@ private:
             m_buffer = TRY(ByteBuffer::create_uninitialized(256 * KiB));
         auto received = TRY(m_pipe->read_some(m_buffer));
         if (received.is_empty()) {
-            if (m_waits_for_disk)
+            if (m_waits_for_disk && m_writes.load(MemoryOrder::memory_order_relaxed))
                 TRY(m_file->sync_to_disk(Core::File::FlushCacheOfDrive::Yes));
             return true;
         }
         if (received.size() > m_limit_in_bytes - m_size)
             return Error::from_string_literal("TooLarge");
-        TRY(m_file->write_until_depleted(received));
+        if (m_writes.load(MemoryOrder::memory_order_relaxed))
+            TRY(m_file->write_until_depleted(received));
         m_size += received.size();
         return false;
     }
@@ -95,6 +99,7 @@ private:
     ByteBuffer m_buffer;
     u64 m_limit_in_bytes { 0 };
     bool m_waits_for_disk { true };
+    Atomic<bool> m_writes { true };
     u64 m_size { 0 };
 
     Mutex m_mutex;
@@ -113,6 +118,11 @@ SavedPageReceiver::~SavedPageReceiver()
 {
     m_transfer->receiver = nullptr;
     m_transfer->stop();
+}
+
+void SavedPageReceiver::stop_writing()
+{
+    m_transfer->stop_writing();
 }
 
 ErrorOr<SavedPageReceiver::Started> SavedPageReceiver::start(NonnullOwnPtr<Core::File> file, u64 limit_in_bytes, bool waits_for_disk, OnDone on_done)

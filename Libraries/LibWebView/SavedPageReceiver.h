@@ -41,6 +41,9 @@ public:
     // Ends the writing, whatever the renderer does, without a call of on_done. Whoever owns the file removes it.
     ~SavedPageReceiver();
 
+    // Nobody will use the file, but the renderer still has to get rid of the page. What comes from now on is only counted.
+    void stop_writing();
+
 private:
     class Transfer;
 

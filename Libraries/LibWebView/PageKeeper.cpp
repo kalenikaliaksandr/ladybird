@@ -495,6 +495,9 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
             saved_page.events.add(event);
     }
     m_saving->has_to_start_over |= !saved_page.events.are_complete();
+    // NB: None of these goes away again. The renderer still has to say what the end of this needs.
+    if (!m_saving->refusals_at_snapshot.is_empty() || m_saving->is_outdated || m_saving->what_the_renderer_got_wrong.has_value() || m_saving->has_to_start_over)
+        m_saving->receiver->stop_writing();
     saved_page.shared_data = SharedDataState::of(m_view.session(), saved_page.storage_key);
     auto session_storage = m_view.traversable().session_storage().get_all_items(Web::StorageAPI::StorageEndpointType::SessionStorage, saved_page.storage_key);
     saved_page.session_storage = session_storage.is_error() ? Vector<StorageItem> {} : session_storage.release_value();
