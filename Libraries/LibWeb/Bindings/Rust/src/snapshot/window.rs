@@ -19,7 +19,7 @@ use super::{Loader, Refusal, Snapshot, new_realm_for, once_loaded, page_writer, 
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
-use crate::bindings::world::{on_main_thread, with_call_context};
+use crate::bindings::world::{StoredValue, on_main_thread, with_call_context};
 use crate::bindings::world_realms::realms_in_worlds_of_type;
 use crate::bindings::wrapper_world::WrapperWorldType;
 use crate::css::css::SavedRegisteredProperty;
@@ -342,19 +342,17 @@ pub(super) const PARTS: &[WindowPart] = &[
     },
     WindowPart {
         name: "history.state",
-        wire: || Wire::Value,
+        wire: Option::<(StoredValue, Vec<u8>)>::wire,
         write: |writer, _| {
             let history = window_of(writer.realm()).associated_document().history();
-            writer.write_value(history.state_for_snapshot());
+            history.state_to_save().write(writer);
         },
-        read: |loader, _| {
-            let state = loader.read_value()?;
-            if !state.is_null() {
+        read: |loader, wire| {
+            if let Some((state, state_of_entry)) = Option::<(StoredValue, Vec<u8>)>::read(loader, wire)? {
                 after_insertion(loader, Stage::Elements, move |loader| {
                     let history = window_of(loader.realm()).associated_document().history();
-                    with_call_context(loader.vm(), loader.realm(), |cx| history.restore_state(cx, state))
-                        .then_some(())
-                        .ok_or_else(|| Refusal::new("history.state cannot be set"))
+                    history.restore_state(state, state_of_entry);
+                    Ok(())
                 });
             }
             Ok(())

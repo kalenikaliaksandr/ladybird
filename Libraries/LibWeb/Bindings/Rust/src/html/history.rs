@@ -17,6 +17,7 @@ use libjs_rust::api::{RecordedCell, Trace, Value, Vm};
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::html::navigable::NavigateParams;
 use libweb_rust::html::session_history_entry::{ScrollRestorationMode, SessionHistoryEntry};
+use libwebcommon_rust::html::serialization_records::storage_serialization_record_for_null;
 use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use crate::bindings::Exception;
@@ -494,18 +495,27 @@ impl NativeEventListener for GoBackFromErrorPage {
 }
 
 impl History {
-    pub(crate) fn state_for_snapshot(&self) -> Value {
-        self.state.get().raw_for_snapshot()
+    /// The state and that of the session history entry, unless both are null. Script can have changed the object since the
+    /// entry got its copy.
+    pub(crate) fn state_to_save(&self) -> Option<(StoredValue, Vec<u8>)> {
+        let state = self.state.get().raw_for_snapshot();
+        let entry = self
+            .document
+            .navigable()
+            .and_then(|navigable| navigable.active_session_history_entry());
+        let state_of_no_entry = storage_serialization_record_for_null();
+        let state_of_entry = entry.map_or_else(
+            || state_of_no_entry.clone(),
+            |entry| entry.classic_history_api_state().to_vec(),
+        );
+        (!state.is_null() || state_of_entry != state_of_no_entry)
+            .then(|| (StoredValue::from_snapshot(state), state_of_entry))
     }
 
-    /// Gives the session history entry and the object the state that the page had, without a navigate event.
+    /// Gives the session history entry and the object the states that they had, without a navigate event.
     // FIXME: Hub has the entries, and keeps their state.
-    pub(crate) fn restore_state(&self, cx: &BrandedCallContext<'_>, state: Value) -> bool {
-        let Ok(serialized_data) = structured_serialize_session_history_state(cx, state) else {
-            return false;
-        };
-        restore_the_state_of_the_active_history_entry(&self.document, serialized_data);
-        self.state.set(StoredValue::from_snapshot(state));
-        true
+    pub(crate) fn restore_state(&self, state: StoredValue, state_of_entry: Vec<u8>) {
+        restore_the_state_of_the_active_history_entry(&self.document, state_of_entry);
+        self.state.set(state);
     }
 }
