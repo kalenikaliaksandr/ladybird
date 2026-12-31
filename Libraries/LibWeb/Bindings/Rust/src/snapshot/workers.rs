@@ -83,20 +83,9 @@ unsafe extern "C" {
             bool,
         ),
     );
-    /// As web_html_run_a_worker() for a dedicated worker, with the meeting that has its state, a share of which this takes
-    /// over.
+    /// As web_html_run_a_worker(), for a dedicated worker if `of_saved_page` is No. This takes over a share of the meeting
+    /// that has the state of the worker, which is null for a shared worker that does not bring its state.
     fn web_page_snapshot_run_worker(
-        worker: *mut c_void,
-        url: &RustUrl,
-        outside_settings: *mut c_void,
-        outside_port: *mut c_void,
-        name: Utf16String,
-        r#type: WorkerType,
-        credentials: RequestCredentials,
-        meeting: *const c_void,
-    ) -> *mut c_void;
-    /// The same for the worker of a SharedWorker. Only one that brings the state has a meeting, and others null.
-    fn web_page_snapshot_run_shared_worker(
         worker: *mut c_void,
         url: &RustUrl,
         outside_settings: *mut c_void,
@@ -126,6 +115,7 @@ unsafe extern "C" {
 #[repr(u8)]
 #[derive(Clone, Copy)]
 enum SharedWorkerOfSavedPage {
+    No = 0,
     BringsState = 1,
     JoinsOtherOfPage = 2,
     WentOnWithoutPage = 3,
@@ -1025,6 +1015,8 @@ pub(crate) fn start(
             saved.name,
             saved.r#type,
             saved.credentials,
+            false,
+            SharedWorkerOfSavedPage::No,
             Arc::into_raw(meeting.clone()).cast(),
         ))
     };
@@ -1073,7 +1065,7 @@ fn join_shared(
     let url = parse_url(&to_join.constructor_url)?;
     // SAFETY: As in start(). Null stands for no meeting.
     let agent = unsafe {
-        CppCell::from_raw(web_page_snapshot_run_shared_worker(
+        CppCell::from_raw(web_page_snapshot_run_worker(
             core::ptr::from_ref(worker).cast_mut().cast(),
             &RustUrl::from_url(&url),
             settings_object_of_realm(loader.vm(), loader.realm()).as_ptr(),
@@ -1134,7 +1126,7 @@ pub(crate) fn start_shared(
     });
     // SAFETY: As in start(). Null stands for no meeting.
     let agent = unsafe {
-        CppCell::from_raw(web_page_snapshot_run_shared_worker(
+        CppCell::from_raw(web_page_snapshot_run_worker(
             core::ptr::from_ref(worker).cast_mut().cast(),
             &RustUrl::from_url(&url),
             settings_object_of_realm(loader.vm(), loader.realm()).as_ptr(),

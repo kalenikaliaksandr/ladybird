@@ -29,8 +29,7 @@ void web_html_terminate_worker_agent(WorkerAgentParent*);
 u64 web_page_snapshot_token_of_worker(WorkerAgentParent*);
 void web_page_snapshot_call_worker(WorkerAgentParent*, void* meeting);
 void web_page_snapshot_describe_worker(WorkerAgentParent*, void* context, void (*)(void*, URL::FFI::RustUrl const*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials, bool extended_lifetime));
-WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget*, URL::FFI::RustUrl const*, EnvironmentSettingsObject*, MessagePort*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials, void* meeting);
-WorkerAgentParent* web_page_snapshot_run_shared_worker(DOM::EventTarget*, URL::FFI::RustUrl const*, EnvironmentSettingsObject*, MessagePort*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials, bool extended_lifetime, SharedWorkerOfSavedPage, void* meeting);
+WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget*, URL::FFI::RustUrl const*, EnvironmentSettingsObject*, MessagePort*, FlatPtr name, Bindings::WorkerType, Bindings::RequestCredentials, bool extended_lifetime, SharedWorkerOfSavedPage, void* meeting);
 u64 web_page_snapshot_id_of_shared_worker(WorkerAgentParent*);
 bool web_page_snapshot_ends_shared_worker_with_page(WorkerAgentParent*);
 bool web_page_snapshot_is_shared_worker_still_to_be_connected(WorkerAgentParent*);
@@ -106,7 +105,7 @@ void web_page_snapshot_describe_worker(WorkerAgentParent* agent, void* context, 
     on_worker(context, &rust_url, options.name.raw_identity(), options.type, options.credentials, agent->has_extended_lifetime());
 }
 
-WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget* worker, URL::FFI::RustUrl const* rust_url, EnvironmentSettingsObject* outside_settings, MessagePort* outside_port, FlatPtr name, Bindings::WorkerType type, Bindings::RequestCredentials credentials, void* meeting)
+WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget* worker, URL::FFI::RustUrl const* rust_url, EnvironmentSettingsObject* outside_settings, MessagePort* outside_port, FlatPtr name, Bindings::WorkerType type, Bindings::RequestCredentials credentials, bool extended_lifetime, SharedWorkerOfSavedPage of_saved_page, void* meeting)
 {
     URL::URL url;
     url.set_from_rust(*rust_url);
@@ -114,18 +113,8 @@ WorkerAgentParent* web_page_snapshot_run_worker(DOM::EventTarget* worker, URL::F
     options.name = Utf16String::adopt_raw(name);
     options.type = type;
     options.credentials = credentials;
-    return WorkerAgentParent::create(move(url), options, false, outside_port, *outside_settings, *worker, AgentType::DedicatedWorker, SharedWorkerOfSavedPage::No, PageSnapshotMeeting { meeting }).ptr();
-}
-
-WorkerAgentParent* web_page_snapshot_run_shared_worker(DOM::EventTarget* worker, URL::FFI::RustUrl const* rust_url, EnvironmentSettingsObject* outside_settings, MessagePort* outside_port, FlatPtr name, Bindings::WorkerType type, Bindings::RequestCredentials credentials, bool extended_lifetime, SharedWorkerOfSavedPage of_saved_page, void* meeting)
-{
-    URL::URL url;
-    url.set_from_rust(*rust_url);
-    WorkerOptions options;
-    options.name = Utf16String::adopt_raw(name);
-    options.type = type;
-    options.credentials = credentials;
-    return WorkerAgentParent::create(move(url), options, extended_lifetime, outside_port, *outside_settings, *worker, AgentType::SharedWorker, of_saved_page, PageSnapshotMeeting { meeting }).ptr();
+    auto agent_type = of_saved_page == SharedWorkerOfSavedPage::No ? AgentType::DedicatedWorker : AgentType::SharedWorker;
+    return WorkerAgentParent::create(move(url), options, extended_lifetime, outside_port, *outside_settings, *worker, agent_type, of_saved_page, PageSnapshotMeeting { meeting }).ptr();
 }
 
 bool web_page_snapshot_has_unhandled_messages_of_browser_process(EnvironmentSettingsObject* settings_object)
