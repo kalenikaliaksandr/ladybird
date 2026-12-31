@@ -17,7 +17,7 @@
 //! There is no index: a start reads every record. A name is never used twice, but a record is written again when its page
 //! missed something. So each record starts with a salt, which its key depends on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -236,25 +236,27 @@ impl Store {
             kept: HashSet::new(),
             outdated: OutdatedRecords::default(),
         };
-        let mut pages = store.read_records::<PageRecord>()?;
-        let mut workers = store.read_records::<WorkerRecord>()?;
-        for name in store.names_with("outdated")? {
-            store.outdated.add(store.path(&name, "outdated"));
+        let names = store.names_by_extension()?;
+        let names_with = |extension: &str| names.get(extension).map(Vec::as_slice).unwrap_or_default();
+        let mut pages = store.read_records::<PageRecord>(names_with(PageRecord::EXTENSION));
+        let mut workers = store.read_records::<WorkerRecord>(names_with(WorkerRecord::EXTENSION));
+        for name in names_with("outdated") {
+            store.outdated.add(store.path(name, "outdated"));
         }
-        for name in store.names_with("returning")? {
-            store.outdate_file(&name, "returning")?;
+        for name in names_with("returning") {
+            store.outdate_file(name, "returning")?;
         }
-        for extension in ["record", "worker"] {
-            for name in store.names_with(extension)? {
-                if !store.kept.contains(&name) {
-                    store.outdate_file(&name, extension)?;
+        for extension in [PageRecord::EXTENSION, WorkerRecord::EXTENSION] {
+            for name in names_with(extension) {
+                if !store.kept.contains(name) {
+                    store.outdate_file(name, extension)?;
                 }
             }
         }
         for extension in ["page", "partial"] {
-            for name in store.names_with(extension)? {
-                if !store.kept.contains(&name) || extension == "partial" {
-                    remove_file(&store.path(&name, extension))?;
+            for name in names_with(extension) {
+                if !store.kept.contains(name) || extension == "partial" {
+                    remove_file(&store.path(name, extension))?;
                 }
             }
         }
@@ -286,33 +288,32 @@ impl Store {
         });
     }
 
-    fn read_records<T: RecordOfFile>(&mut self) -> io::Result<Vec<Stored<T>>> {
+    fn read_records<T: RecordOfFile>(&mut self, names: &[String]) -> Vec<Stored<T>> {
         let mut all = Vec::new();
-        for name in self.names_with(T::EXTENSION)? {
-            match self.read_record::<T>(&name) {
+        for name in names {
+            match self.read_record::<T>(name) {
                 Ok(one) => {
-                    self.kept.insert(name);
+                    self.kept.insert(name.clone());
                     all.push(one);
                 }
                 Err(why) => ak::dbgln!("A saved page of an earlier run is not used: {why}"),
             }
         }
-        Ok(all)
+        all
     }
 
     fn path(&self, name: &str, extension: &str) -> PathBuf {
         self.directory.join(format!("{name}.{extension}"))
     }
 
-    fn names_with(&self, extension: &str) -> io::Result<Vec<String>> {
-        let mut names = Vec::new();
+    fn names_by_extension(&self) -> io::Result<HashMap<String, Vec<String>>> {
+        let mut names = HashMap::<String, Vec<String>>::new();
         for entry in std::fs::read_dir(&self.directory)? {
-            let path = PathBuf::from(entry?.file_name());
-            let name = path.file_stem().and_then(|name| name.to_str());
-            if let Some(name) =
-                name.filter(|name| is_name(name) && path.extension().is_some_and(|own| own == extension))
+            let file_name = entry?.file_name();
+            if let Some((name, extension)) = file_name.to_str().and_then(|name| name.split_once('.'))
+                && is_name(name)
             {
-                names.push(name.to_string());
+                names.entry(extension.to_string()).or_default().push(name.to_string());
             }
         }
         Ok(names)
