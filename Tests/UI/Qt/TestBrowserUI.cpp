@@ -117,10 +117,17 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto large_popup_path = ak_string_from_qstring(QFileInfo(__FILE__).dir().absoluteFilePath("Extensions/large-popup"));
     auto new_tab_path = ak_string_from_qstring(QFileInfo(__FILE__).dir().absoluteFilePath("Extensions/new-tab"));
     auto commands_path = ak_string_from_qstring(QFileInfo(__FILE__).dir().absoluteFilePath("Extensions/shortcuts"));
+    // A test that starts the browser once more on the same profile says where that is.
+    ByteString profile_option = "--temporary-profile"sv;
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_PROFILE"))
+        profile_option = ByteString::formatted("--profile-path={}", ak_byte_string_from_qstring(qEnvironmentVariable("LADYBIRD_TEST_PROFILE")));
+    // NB: The test mode gives each page a position, which no file of a page has.
+    auto tests_saved_pages = qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES");
     // The first "--" is the value of an option. Only the second separates the URLs from the options.
     Array argument_strings {
         arguments.strings[0],
-        "--test-mode"sv,
+        tests_saved_pages ? "--enable-page-snapshots"sv : "--test-mode"sv,
+        profile_option.view(),
         "--load-extension"sv,
         extension_path.bytes_as_string_view(),
         "--load-extension"sv,
@@ -136,9 +143,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         "--"sv,
         "about:blank"sv,
     };
-    // NB: The test mode gives each page a position, which no file of a page has.
-    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES"))
-        argument_strings[1] = "--enable-page-snapshots"sv;
     return Test::run_browser_tests(arguments, argument_strings);
 }
 

@@ -12,6 +12,7 @@
 #include <UI/Qt/HubWindow.h>
 
 #include <QCoreApplication>
+#include <QFileInfo>
 #include <QPointer>
 #include <QTemporaryDir>
 #include <QWidget>
@@ -38,10 +39,8 @@ inline ErrorOr<int> run_browser_tests(Main::Arguments arguments, Span<StringView
 {
     QTemporaryDir directory;
     VERIFY(directory.isValid());
-    // A test that starts the browser once more on the same profile says where that is.
-    auto profile_path = qEnvironmentVariable("LADYBIRD_TEST_PROFILE", directory.path());
-    qputenv("XDG_DATA_HOME", profile_path.toUtf8());
-    qputenv("XDG_CACHE_HOME", profile_path.toUtf8());
+    for (auto const* root : { "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR" })
+        qputenv(root, directory.path().toUtf8());
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
 
@@ -51,6 +50,10 @@ inline ErrorOr<int> run_browser_tests(Main::Arguments arguments, Span<StringView
 #else
     auto application = TRY(Ladybird::Application::create(browser_arguments));
 #endif
+
+    // The default profile is the one of whoever runs the tests.
+    if (QFileInfo::exists(directory.filePath("Ladybird/Profiles")))
+        return Error::from_string_literal("A browser under test has to use a temporary profile or one that the test names");
 
     TestSuite::the().set_cleanup_after_each_test(close_windows_left_open);
     auto result = TestSuite::the().main(arguments.argv[0], arguments.strings);
