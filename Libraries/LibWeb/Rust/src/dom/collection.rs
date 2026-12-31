@@ -1876,14 +1876,21 @@ impl Collection {
         })
     }
 
-    /// None if this build does not know what made the collection.
+    /// None if this build does not know what made the collection, or if it lacks what its filter looks for.
     pub fn of_saved(cx: impl OnMainThread, saved: &SavedCollection, is_of_nodes: bool) -> Option<Self> {
         let _ = crate::dom::bindings::main_thread(cx);
         let (filter, _) = WAYS_TO_MAKE_COLLECTIONS
             .iter()
             .find(|(_, made_by)| *made_by == saved.made_by)?;
         let is_form = saved.root.class_id().is_a(NodeClassId::HTMLFormElement);
-        if *filter == CollectionFilter::NamedFormControls && !is_form {
+        let has_what_the_filter_looks_for = match filter {
+            CollectionFilter::All | CollectionFilter::Namespace | CollectionFilter::ClassNames => true,
+            CollectionFilter::QualifiedNameInHtmlDocument => saved.name.is_some() && saved.other_name.is_some(),
+            CollectionFilter::NamespaceAndLocalName => saved.other_name.is_some(),
+            CollectionFilter::NamedFormControls => is_form && saved.name.is_some(),
+            _ => saved.name.is_some(),
+        };
+        if !has_what_the_filter_looks_for {
             return None;
         }
         let quirks = if saved.in_quirks_mode {

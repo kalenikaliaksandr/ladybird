@@ -768,7 +768,14 @@ impl SavedInterface for Memory {
         })
     }
 
-    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+    fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let detach_key = detach_key(loader.vm());
+        let can_be_detached =
+            |buffer: &Gc<ArrayBuffer>| buffer.is_shared_array_buffer() || same_value(buffer.detach_key(), detach_key);
+        Refusal::damaged_unless(
+            this.buffer_objects.borrow().iter().all(can_be_detached),
+            "a [[BufferObject]] has another [[ArrayBufferDetachKey]]",
+        )?;
         set_loaded_host_object(this.address().cell(), this)
     }
 }

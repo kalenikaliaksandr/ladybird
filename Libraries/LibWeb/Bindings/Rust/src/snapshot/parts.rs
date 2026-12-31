@@ -744,6 +744,10 @@ impl NodePart for CustomElement {
             .iter()
             .find(|(_, other)| *other == name)
             .ok_or_else(|| Refusal::unknown_choice("custom element state", &name))?;
+        Refusal::damaged_unless(
+            *state != CustomElementState::Custom || self.definition.is_some(),
+            "a custom element has no definition",
+        )?;
         let definition = self.definition.map(|definition| definition.as_non_null().cast());
         dom_snapshot::restore_custom_element(
             on_main_thread(loader.vm()),

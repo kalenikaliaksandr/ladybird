@@ -188,7 +188,7 @@ impl SavedInterface for File {
 
     fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
         Ok(Self {
-            blob: Blob::of_saved(saved.blob),
+            blob: Blob::of_saved(saved.blob)?,
             name: saved.name,
             last_modified: saved.last_modified,
         })

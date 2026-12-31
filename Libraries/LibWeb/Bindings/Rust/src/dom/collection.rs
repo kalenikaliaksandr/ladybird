@@ -159,7 +159,8 @@ impl LiveCollection {
             class_names: self.class_names.clone(),
             in_quirks_mode: self.in_quirks_mode,
         };
-        Collection::of_saved(on_main_thread(loader.vm()), &saved, is_of_nodes).ok_or_else(unknown)
+        Collection::of_saved(on_main_thread(loader.vm()), &saved, is_of_nodes)
+            .ok_or_else(|| Refusal::damaged("a collection lacks what it looks for"))
     }
 
     pub(crate) fn is_kept(&self) -> bool {

@@ -858,8 +858,14 @@ impl Blob {
         }
     }
 
-    pub(crate) fn of_saved(saved: SavedBlob) -> Self {
-        Self::new(saved.byte_sequence.0, saved.r#type)
+    pub(crate) fn of_saved(saved: SavedBlob) -> Result<Self, Refusal> {
+        // NB: A response of a blob URL has the type as a header, which is isomorphic encoded.
+        let can_be_a_header = match saved.r#type.as_units() {
+            Utf16StringUnits::Ascii(_) | Utf16StringUnits::Latin1(_) => true,
+            Utf16StringUnits::Utf16(code_units) => code_units.iter().all(|&code_unit| code_unit <= 0xFF),
+        };
+        Refusal::damaged_unless(can_be_a_header, "a Blob has a type that no response can have")?;
+        Ok(Self::new(saved.byte_sequence.0, saved.r#type))
     }
 }
 
@@ -871,7 +877,7 @@ impl SavedInterface for Blob {
     }
 
     fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
-        Ok(Self::of_saved(saved))
+        Self::of_saved(saved)
     }
 
     fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
