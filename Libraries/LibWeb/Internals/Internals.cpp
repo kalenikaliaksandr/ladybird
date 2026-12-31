@@ -31,8 +31,7 @@
 #include <LibGfx/Cursor.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
-#include <LibIPC/Encoder.h>
-#include <LibIPC/Message.h>
+#include <LibIPC/EncodedBytes.h>
 #include <LibMediaCodecs/Limits.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
@@ -2141,10 +2140,7 @@ static ErrorOr<ByteBuffer> encode_restrictions_of_frames(DOM::Document& document
             return Error::from_string_literal("a frame has another document by now");
         frames_to_load.append({ .window_number = frame.window_number, .restrictions = navigable->restrictions_of_active_document.release_value() });
     }
-    IPC::MessageBuffer buffer;
-    IPC::Encoder encoder { buffer };
-    TRY(encoder.encode(frames_to_load));
-    return ByteBuffer::copy(buffer.data().span());
+    return IPC::encode_to_bytes(frames_to_load);
 }
 
 // Writes the page to `path`, with its key, the response of its document and the restrictions of its frames beside it, and

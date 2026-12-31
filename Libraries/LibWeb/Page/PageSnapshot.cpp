@@ -5,7 +5,6 @@
  */
 
 #include <AK/HashMap.h>
-#include <AK/MemoryStream.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/ScopeGuard.h>
@@ -14,7 +13,7 @@
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/Timer.h>
 #include <LibGC/Root.h>
-#include <LibIPC/Decoder.h>
+#include <LibIPC/EncodedBytes.h>
 #include <LibURL/Parser.h>
 #include <LibURL/RustIntegration.h>
 #include <LibWeb/DOM/Document.h>
@@ -133,12 +132,7 @@ static Vector<OutsidePort> hand_outside_ports_over()
             port.messages.append(move(*adopt_own(*message)));
         if (rust_port.transport) {
             auto buffer = adopt_own(*rust_port.transport)->take_buffer();
-            Queue<IPC::Attachment> attachments;
-            for (auto& attachment : buffer.take_attachments())
-                attachments.enqueue(move(attachment));
-            FixedMemoryStream stream { buffer.data().span() };
-            IPC::Decoder decoder { stream, attachments };
-            port.transport = MUST(decoder.decode<IPC::TransportHandle>());
+            port.transport = MUST(IPC::decode_from_bytes<IPC::TransportHandle>(buffer.data().span(), buffer.take_attachments()));
         }
         static_cast<Vector<OutsidePort>*>(context)->append(move(port));
     });
