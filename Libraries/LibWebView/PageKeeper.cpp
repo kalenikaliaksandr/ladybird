@@ -184,26 +184,27 @@ Optional<SharedDataState> PageKeeper::shared_data_of(String const& storage_key) 
     };
 }
 
-void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(SavingOutcome)> on_done)
+void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
 {
     if (m_is_returning || m_is_left_to_next_run)
-        return on_done(SavingOutcome::IsRefused);
+        return on_done(SavingOutcome::IsRefused, m_is_returning ? "it is on its way back"sv : "the browser quits"sv);
     if (m_saving.has_value()) {
         // NB: The copy of a page that goes on is not what the tab can come back to, so that takes another one.
         if (m_saving->after_saving == Web::AfterSavingPage::StayFrozen || after_saving == Web::AfterSavingPage::GoOn)
-            return on_done(SavingOutcome::IsRefused);
-        m_saving->on_done = [this, after_saving, tell_first = move(m_saving->on_done), on_done = move(on_done)](SavingOutcome outcome) mutable {
-            tell_first(outcome);
+            return on_done(SavingOutcome::IsRefused, "it is being saved already"sv);
+        m_saving->on_done = [this, after_saving, tell_first = move(m_saving->on_done), on_done = move(on_done)](SavingOutcome outcome, StringView why_not_saved) mutable {
+            tell_first(outcome, why_not_saved);
             save(after_saving, move(on_done));
         };
         return;
     }
     if (auto refusals = this->refusals(); !refusals.is_empty()) {
+        auto why_not_saved = ByteString::join(", "sv, refusals);
         if (Application::the().saved_page_store())
-            dbgln("The page {} is not saved: {}", page_for_log(), ByteString::join(", "sv, refusals));
+            dbgln("The page {} is not saved: {}", page_for_log(), why_not_saved);
         forget_older_page();
         auto outcome = outcome_of_refusals(refusals);
-        return FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(on_done), outcome] { on_done(outcome); });
+        return FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(on_done), outcome, why_not_saved] { on_done(outcome, why_not_saved); });
     }
     start_saving(after_saving, 1, move(on_done));
 }
@@ -241,7 +242,7 @@ bool PageKeeper::later_run_may_have_page() const
     return store && !store->is_temporary() && m_view.is_private() == IsPrivate::No && m_view.session_tab_id().has_value() && may_be_stored(m_view.traversable());
 }
 
-void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, Function<void(SavingOutcome)> on_done)
+void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
 {
     auto const& traversable = m_view.traversable();
     auto const& document = traversable.active_document();
@@ -250,7 +251,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     auto fail = [&](StringView why) {
         dbgln("The page {} is not saved: {}", page_for_log(), why);
         forget_older_page();
-        on_done(SavingOutcome::IsRefused);
+        on_done(SavingOutcome::IsRefused, why);
     };
     if (!shared_data.has_value())
         return fail("its storage can't be read"sv);
@@ -490,18 +491,20 @@ bool PageKeeper::make_room_for(SavedPage const& new_page, Web::AfterSavingPage a
 
 void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
 {
+    // NB: The report can be part of what is let go of here.
+    ByteString why_not_saved { report };
     auto saving = m_saving.release_value();
     saving.timer->stop();
     if (saving.after_saving == Web::AfterSavingPage::GoOn)
         m_page_is_frozen = false;
     if (outcome != SavingOutcome::IsSaved) {
-        dbgln("The page {} is not saved: {}", page_for_log(), report);
+        dbgln("The page {} is not saved: {}", page_for_log(), why_not_saved);
         store().remove_page(saving.page);
         forget_older_page();
     }
     if (outcome == SavingOutcome::IsSaved)
-        return saving.on_done(outcome);
-    FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(saving.on_done), outcome] { on_done(outcome); });
+        return saving.on_done(outcome, {});
+    FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(saving.on_done), outcome, why_not_saved = move(why_not_saved)] { on_done(outcome, why_not_saved); });
 }
 
 void PageKeeper::let_page_go_on()
@@ -772,7 +775,7 @@ void PageKeeper::save_if_hidden_for_a_while(MonotonicTime now)
     if (!later_run_may_have_page())
         return;
     m_time_of_last_save = now;
-    save(Web::AfterSavingPage::GoOn, [this](SavingOutcome outcome) {
+    save(Web::AfterSavingPage::GoOn, [this](SavingOutcome outcome, StringView) {
         if (outcome != SavingOutcome::IsRefusedForNow)
             return m_pause_before_next_try.clear();
         m_time_of_last_save = MonotonicTime::now();

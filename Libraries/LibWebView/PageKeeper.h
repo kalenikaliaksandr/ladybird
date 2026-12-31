@@ -52,7 +52,7 @@ public:
     // A page that is to stay frozen does so until the tab lets go of it, or until let_page_go_on().
     // NB: A page that goes on keeps its file for a later run, in case this one is cut off. That lasts until the user does
     //     something in the page: from then on the older page could undo what they did.
-    void save(Web::AfterSavingPage, Function<void(SavingOutcome)> on_done);
+    void save(Web::AfterSavingPage, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void let_page_go_on();
     void did_take_snapshot(WebContentPage const&);
 
@@ -102,7 +102,7 @@ private:
     struct Saving {
         NonnullRefPtr<SavedPage> page;
         Web::AfterSavingPage after_saving;
-        Function<void(SavingOutcome)> on_done;
+        Function<void(SavingOutcome, StringView why_not_saved)> on_done;
         SharedDataState shared_data_at_start;
         size_t round { 0 };
         bool snapshot_is_taken { false };
@@ -117,7 +117,7 @@ private:
         Optional<String> what_keeps_frames {};
     };
 
-    void start_saving(Web::AfterSavingPage, size_t round, Function<void(SavingOutcome)> on_done);
+    void start_saving(Web::AfterSavingPage, size_t round, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void did_receive_file(ErrorOr<u64> size);
     void keep_page_once_complete();
     void finish_saving(SavingOutcome, StringView report);

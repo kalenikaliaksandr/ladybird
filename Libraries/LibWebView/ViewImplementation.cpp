@@ -6108,7 +6108,7 @@ void ViewImplementation::commit_discard()
     }
 
     // The page runs nothing from the moment when it is saved, so what is in the file stays right.
-    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, generation = m_discard_generation](PageKeeper::SavingOutcome outcome) {
+    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, generation = m_discard_generation](PageKeeper::SavingOutcome outcome, StringView) {
         if (!m_discard_requested || generation != m_discard_generation)
             return;
         auto is_saved = outcome == PageKeeper::SavingOutcome::IsSaved;
@@ -6160,7 +6160,7 @@ void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
         return on_done();
     m_is_being_left_to_next_run = true;
     // NB: The page would hear that it is closed otherwise, and change what it shares with others.
-    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](PageKeeper::SavingOutcome outcome) {
+    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](PageKeeper::SavingOutcome outcome, StringView) {
         if (outcome == PageKeeper::SavingOutcome::IsSaved)
             discard_document();
         else
