@@ -967,11 +967,10 @@ impl SavedInterface for IDBCursor {
             key_only,
             cached_key_value,
             cached_primary_key_value,
-            this: _,
-            // NB: The backend forgets the cursors of a transaction that is finished.
-            remote_id: _,
+            this: made_again!("with the object"),
+            remote_id: made_again!("the backend forgets the cursors of a transaction that is finished"),
             found,
-            found_value: _,
+            found_value: refused!("a request of IndexedDB that is under way"),
         } = self;
         if found.borrow().is_some() {
             writer.refuse("a request of IndexedDB that is under way");

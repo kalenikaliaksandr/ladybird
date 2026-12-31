@@ -93,6 +93,7 @@ use navigations::Navigations;
 #[allow(unused_imports, reason = "each kind needs some of it")]
 pub(crate) mod prelude {
     pub(crate) use libjs_rust::api::{CellHeader, Gc};
+    pub(crate) use libsnapshot_rust::{in_part, lost, made_again, refused};
 
     pub(crate) use super::fields::{
         CopyOfField, ObjectOfWindow, SavedBytes, SavedEventTargetRef, SavedNodeRef, SavedUrl, name_in, named_values,

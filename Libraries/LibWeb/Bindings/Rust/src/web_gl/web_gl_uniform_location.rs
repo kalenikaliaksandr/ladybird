@@ -69,9 +69,9 @@ impl SavedInterface for WebGLUniformLocation {
 
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
-            handle: _,
+            handle: lost!("with the context that the object is of"),
             program,
-            link_count: _,
+            link_count: lost!("with the context that the object is of"),
         } = self;
         SavedUniformLocation { program: *program }
     }

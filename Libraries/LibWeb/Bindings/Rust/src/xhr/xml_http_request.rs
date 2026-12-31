@@ -2478,8 +2478,7 @@ impl SavedInterface for XMLHttpRequest {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             target,
-            // NB: That of the record.
-            realm: _,
+            realm: made_again!("that of the record"),
             upload_object,
             state,
             send,
@@ -2489,8 +2488,7 @@ impl SavedInterface for XMLHttpRequest {
             request_method,
             request_url,
             author_request_headers,
-            // NB: Only send() reads it, which sets it before.
-            request_body: _,
+            request_body: made_again!("send() sets it before it reads it"),
             synchronous,
             upload_complete,
             upload_listener,
@@ -2499,17 +2497,16 @@ impl SavedInterface for XMLHttpRequest {
             received_bytes,
             response_object,
             cached_response_objects,
-            fetch_controller: _,
+            fetch_controller: lost!("with the request that is under way"),
             override_mime_type,
-            // NB: These are of a request that is under way, which the loaded page loses.
-            request_body_transmitted: _,
-            last_upload_progress_timestamp: _,
-            last_download_progress_timestamp: _,
-            last_download_progress_loaded: _,
-            async_request: _,
-            fetched_request: _,
-            async_send_start_time: _,
-            timeout_timer: _,
+            request_body_transmitted: lost!("with the request that is under way"),
+            last_upload_progress_timestamp: lost!("with the request that is under way"),
+            last_download_progress_timestamp: lost!("with the request that is under way"),
+            last_download_progress_loaded: lost!("with the request that is under way"),
+            async_request: lost!("with the request that is under way"),
+            fetched_request: lost!("with the request that is under way"),
+            async_send_start_time: lost!("with the request that is under way"),
+            timeout_timer: lost!("with the request that is under way"),
         } = self;
         if self.has_young_request() {
             writer.refuse("an XMLHttpRequest that is still under way");

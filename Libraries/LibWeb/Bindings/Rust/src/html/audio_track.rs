@@ -146,8 +146,7 @@ impl SavedInterface for AudioTrack {
         let Self {
             base,
             enabled,
-            // NB: The record of the list has its tracks.
-            audio_track_lists: _,
+            audio_track_lists: made_again!("from the tracks of the list"),
         } = self;
         SavedAudioTrack {
             track: base.to_saved(writer),

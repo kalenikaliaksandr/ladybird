@@ -539,7 +539,7 @@ impl WaitForAll {
 impl WaitForAll {
     fn write_state(&self, writer: &mut Writer<'_>) {
         let Self {
-            steps: _,
+            steps: made_again!("the kind of the promise says which they are"),
             realm,
             rejected,
             total,

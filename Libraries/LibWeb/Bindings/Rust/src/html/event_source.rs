@@ -843,27 +843,23 @@ impl SavedInterface for EventSource {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
+            realm: made_again!("that of the record"),
             url,
-            // NB: The next connection sets it.
-            final_url_origin: _,
-            // NB: It follows from the URL and withCredentials.
-            request: _,
+            final_url_origin: made_again!("the next connection sets it"),
+            request: made_again!("from the URL and withCredentials"),
             reconnection_time,
             last_event_id,
-            // NB: An event that is not complete is discarded with its connection.
-            event_type: _,
-            data: _,
-            last_event_id_buffer: _,
+            event_type: made_again!("what is not complete is discarded with the connection"),
+            data: made_again!("what is not complete is discarded with the connection"),
+            last_event_id_buffer: made_again!("what is not complete is discarded with the connection"),
             with_credentials,
             ready_state,
-            pending_data: _,
-            is_start_of_stream: _,
-            last_was_cr: _,
+            pending_data: made_again!("what is not complete is discarded with the connection"),
+            is_start_of_stream: made_again!("what is not complete is discarded with the connection"),
+            last_was_cr: made_again!("what is not complete is discarded with the connection"),
             end_of_delay,
             fetch_controller,
-            reconnection_timer: _,
+            reconnection_timer: made_again!("the loaded page connects at once"),
         } = self;
         let fetch_controller = fetch_controller.borrow();
         if let Some(fetch_controller) = &*fetch_controller {

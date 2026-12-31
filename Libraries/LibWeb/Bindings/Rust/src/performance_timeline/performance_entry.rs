@@ -243,7 +243,7 @@ impl PerformanceEntry {
             entry_type,
             start_time,
             duration,
-            object: _,
+            object: made_again!("with the object"),
         } = self;
         SavedPerformanceEntry {
             name: name.clone(),

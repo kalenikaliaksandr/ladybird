@@ -409,13 +409,11 @@ impl SavedInterface for BroadcastChannel {
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
+            realm: made_again!("that of the record"),
             channel_name,
             closed_flag,
-            // NB: Both are those of the page.
-            origin: _,
-            storage_key: _,
+            origin: made_again!("that of the page"),
+            storage_key: made_again!("that of the page"),
             creation_number,
         } = self;
         SavedBroadcastChannel {

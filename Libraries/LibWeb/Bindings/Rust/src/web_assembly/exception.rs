@@ -207,8 +207,7 @@ impl SavedInterface for Exception {
     fn to_saved(&self, _: &mut Writer<'_>) -> SavedException {
         let Self {
             address,
-            // NB: That of the exception.
-            tag: _,
+            tag: made_again!("from the exception in the store"),
             stack,
         } = self;
         SavedException {

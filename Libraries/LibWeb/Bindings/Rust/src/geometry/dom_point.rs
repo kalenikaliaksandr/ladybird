@@ -174,7 +174,7 @@ impl SnapshotField for DOMPoint {
         }
         let Self {
             point,
-            current_translate_of: _,
+            current_translate_of: refused!("the current translate of an svg element"),
         } = self;
         point.write(writer);
     }

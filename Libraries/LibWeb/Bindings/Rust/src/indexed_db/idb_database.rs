@@ -557,12 +557,10 @@ impl SavedInterface for IDBDatabase {
             state,
             object_store_set,
             associated_database,
-            // NB: That of the record.
-            realm: _,
+            realm: made_again!("that of the record"),
             transactions,
-            // NB: The numbers of the connection in the backend, which gives a loaded one new ones.
-            remote_client: _,
-            remote_id: _,
+            remote_client: made_again!("the backend gives a loaded connection new numbers"),
+            remote_id: made_again!("the backend gives a loaded connection new numbers"),
         } = self;
         let is_open = state.get() == ConnectionState::Open;
         if !transactions.borrow().is_empty()

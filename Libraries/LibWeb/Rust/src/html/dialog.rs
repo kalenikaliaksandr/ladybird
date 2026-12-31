@@ -224,27 +224,15 @@ pub struct SavedDialog {
 }
 
 pub(crate) fn saved_dialog(dialog: NodeRef) -> SavedDialog {
-    let DialogCore {
-        request_close_source_element,
-        previously_focused_element,
-        has_close_watcher,
-        // NB: Style says it again.
-        hidden_by_content_blocker: _,
-        // NB: It is only true while requestClose() runs.
-        enable_close_watcher_for_request_close: _,
-        return_value: _,
-        request_close_return_value,
-        // NB: A page with a task that is still to run is not saved.
-        toggle_task_tracker: _,
-    } = dialog_core(&dialog);
+    let core = dialog_core(&dialog);
     // SAFETY: The dialog keeps the elements alive, and nothing writes its strings while they are copied.
     unsafe {
         SavedDialog {
             return_value: return_value(dialog),
-            request_close_return_value: (*request_close_return_value.get()).clone(),
-            request_close_source_element: NodeRef::from_member(request_close_source_element),
-            previously_focused_element: NodeRef::from_member(previously_focused_element),
-            has_close_watcher: has_close_watcher.get(),
+            request_close_return_value: (*core.request_close_return_value.get()).clone(),
+            request_close_source_element: NodeRef::from_member(&core.request_close_source_element),
+            previously_focused_element: NodeRef::from_member(&core.previously_focused_element),
+            has_close_watcher: core.has_close_watcher.get(),
         }
     }
 }

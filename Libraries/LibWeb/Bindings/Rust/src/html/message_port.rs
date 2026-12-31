@@ -1095,21 +1095,19 @@ impl SavedInterface for MessagePort {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
-            message_event_target: _,
+            realm: made_again!("that of the record"),
+            message_event_target: made_again!("that of the port"),
             remote_port,
             has_been_shipped,
             has_ever_been_entangled,
-            fail_next_transfer_for_testing: _,
-            transport: _,
+            fail_next_transfer_for_testing: lost!("what a test has asked for"),
+            transport: made_again!("with the channel of the port"),
             port_message_queue,
             pending_outgoing_messages,
-            // NB: It tells tasks apart, and none is queued.
-            message_task_generation: _,
+            message_task_generation: made_again!("it tells tasks apart, and none is queued"),
             should_shutdown_on_enable,
             enabled,
-            keep_alive: _,
+            keep_alive: made_again!("with the channel of the port"),
             detached,
         } = self;
         if !pending_outgoing_messages.borrow().is_empty() {

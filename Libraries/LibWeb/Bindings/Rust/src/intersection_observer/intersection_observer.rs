@@ -572,13 +572,12 @@ impl SavedInterface for IntersectionObserver {
             root_margin,
             scroll_margin,
             thresholds,
-            // FIXME: Script that kept `observer.thresholds` finds another array there.
-            thresholds_arrays: _,
+            thresholds_arrays: lost!("that observer.thresholds is still the same array"),
             delay,
             track_visibility,
             queued_entries,
             observation_targets,
-            document: _,
+            document: made_again!("that of the page"),
         } = self;
         if !queued_entries.borrow().is_empty() {
             writer.refuse("entries of an IntersectionObserver that are still to be delivered");

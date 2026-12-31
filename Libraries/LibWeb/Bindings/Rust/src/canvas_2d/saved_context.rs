@@ -443,9 +443,9 @@ impl SavedDrawingState {
             shadow_offset_y,
             shadow_blur,
             shadow_color,
-            filter: _,
-            filter_operations: _,
-            filter_string: _,
+            filter: in_part!("SavedDrawingState: filter"),
+            filter_operations: in_part!("SavedDrawingState: filter"),
+            filter_string: in_part!("SavedDrawingState: filter"),
             line_width,
             line_cap,
             line_join,
@@ -666,7 +666,7 @@ where
 
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let ContextState {
-            canvas_cell: _,
+            canvas_cell: in_part!("SavedContext2D: canvas"),
             canvas,
             context_attributes,
             size,
@@ -675,14 +675,12 @@ where
             states,
             path,
             path_transform,
-            // Read by saved_pixels().
-            content: _,
-            loss_pending: _,
-            backing_storage_memory: _,
-            // OPTIMIZATION: These only save work.
-            cached_readback: _,
-            color_cache: _,
-            font_cache: _,
+            content: in_part!("SavedContext2D: output bitmap"),
+            loss_pending: made_again!("taking the picture of the canvas finishes the loss"),
+            backing_storage_memory: made_again!("counts the memory of the new context"),
+            cached_readback: made_again!("a cache"),
+            color_cache: made_again!("a cache"),
+            font_cache: made_again!("a cache"),
         } = &self.state;
         let CanvasRenderingContext2DSettings {
             alpha,

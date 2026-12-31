@@ -149,10 +149,10 @@ impl AudioTrackList {
 
     pub(crate) fn tracks_of_snapshot(&self, _: &DeferGc<'_>) -> Vec<Ref<AudioTrack>> {
         let Self {
-            event_target: _,
-            this: _,
+            event_target: made_again!("the kind of the list writes it"),
+            this: made_again!("the head of the list has the element"),
             audio_tracks,
-            media_element: _,
+            media_element: made_again!("the head of the list has the element"),
         } = self;
         audio_tracks.borrow().clone()
     }

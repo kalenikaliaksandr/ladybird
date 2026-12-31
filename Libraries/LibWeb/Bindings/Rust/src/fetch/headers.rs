@@ -486,7 +486,7 @@ impl SavedInterface for Headers {
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
             header_list,
-            sorted_headers: _,
+            sorted_headers: made_again!("a cache"),
             guard,
         } = self;
         SavedHeaders {

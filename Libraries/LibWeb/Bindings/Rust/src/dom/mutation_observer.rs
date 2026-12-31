@@ -551,8 +551,7 @@ impl SavedInterface for MutationObserver {
         let Self {
             callback,
             creation_index,
-            // NB: The nodes have the registrations.
-            node_list: _,
+            node_list: made_again!("from the registrations of the nodes"),
             transient_node_set,
             record_queue,
         } = self;

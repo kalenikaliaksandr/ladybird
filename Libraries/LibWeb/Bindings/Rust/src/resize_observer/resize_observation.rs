@@ -147,7 +147,7 @@ impl ResizeObservation {
             target,
             observed_box,
             last_reported_size,
-            first_rendering_update_to_gather: _,
+            first_rendering_update_to_gather: made_again!("the next rendering update of the page"),
         } = self;
         let size = last_reported_size.get();
         Some(SavedResizeObservation {

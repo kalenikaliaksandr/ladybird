@@ -414,7 +414,7 @@ pub(crate) struct SavedMediaSession {
 impl MediaSession {
     pub(crate) fn to_saved(&self, _: &mut Writer<'_>) -> SavedMediaSession {
         let Self {
-            window: _,
+            window: made_again!("that of the page"),
             metadata,
             playback_state,
             action_handlers,

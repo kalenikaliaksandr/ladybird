@@ -197,9 +197,8 @@ impl SavedInterface for MediaQueryList {
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
-            document: _,
+            realm: made_again!("that of the record"),
+            document: made_again!("that of the page"),
             media,
             matches,
             has_changed_state,

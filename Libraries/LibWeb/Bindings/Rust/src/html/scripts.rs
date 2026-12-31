@@ -1011,10 +1011,9 @@ impl KindByHand for ClassicScriptKind {
         let script: NonNull<c_void> = cell.as_non_null().cast();
         let state = javascript_state_of(script);
         let ScriptJavaScriptState {
-            record: _,
+            record: made_again!("the kind writes it as the record of its script"),
             parse_error,
-            // NB: Only developer tools show it.
-            parse_error_position: _,
+            parse_error_position: lost!("what only developer tools show"),
             error_to_rethrow,
             world_realm,
             fetch_options,
@@ -1089,10 +1088,9 @@ impl KindByHand for ModuleScriptKind {
         let script: NonNull<c_void> = cell.as_non_null().cast();
         let state = javascript_state_of(script);
         let ScriptJavaScriptState {
-            record: _,
+            record: made_again!("the kind writes it as the record of its script"),
             parse_error,
-            // NB: Only developer tools show it.
-            parse_error_position: _,
+            parse_error_position: lost!("what only developer tools show"),
             error_to_rethrow,
             world_realm,
             fetch_options,

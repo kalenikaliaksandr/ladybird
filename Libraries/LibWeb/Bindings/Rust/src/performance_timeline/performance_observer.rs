@@ -397,7 +397,7 @@ impl SavedInterface for PerformanceObserver {
 
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
-            realm: _,
+            realm: made_again!("that of the record"),
             callback,
             observer_buffer,
             observer_type,

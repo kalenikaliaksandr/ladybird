@@ -314,8 +314,7 @@ impl SavedInterface for MediaStream {
             event_target,
             id,
             tracks,
-            // NB: Whatever plays the stream is refused.
-            observers: _,
+            observers: made_again!("whatever plays the stream is refused"),
         } = self;
         SavedMediaStream {
             event_target: event_target.clone(),

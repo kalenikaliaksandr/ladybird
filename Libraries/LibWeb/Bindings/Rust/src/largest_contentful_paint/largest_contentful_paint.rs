@@ -180,8 +180,8 @@ impl LargestContentfulPaintCandidate {
             size,
             width,
             height,
-            request: _,
-            load_time: _,
+            request: made_again!("only the entry of a new candidate needs it"),
+            load_time: made_again!("only the entry of a new candidate needs it"),
         } = self;
         SavedLargestContentfulPaintCandidate {
             // SAFETY: The cell is an element.

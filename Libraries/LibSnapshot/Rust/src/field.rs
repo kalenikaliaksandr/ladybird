@@ -390,3 +390,36 @@ impl SnapshotField for () {
         Ok(())
     }
 }
+
+/// What becomes of a field that a writer takes no value of. These stand for `_` in the pattern that takes a type apart, and
+/// say the same as the answers of `SnapshotInParts`. check_state_bits.py lets no writer have a field with `_`.
+#[macro_export]
+macro_rules! made_again {
+    ($why:literal) => {
+        _
+    };
+}
+
+/// For a field that is written by its value or by another function, as `"Record: field"`.
+#[macro_export]
+macro_rules! in_part {
+    ($field:literal) => {
+        _
+    };
+}
+
+/// For a field that something else refuses the page with, by the text of the refusal.
+#[macro_export]
+macro_rules! refused {
+    ($refusal:literal) => {
+        _
+    };
+}
+
+/// For what a loaded page goes on without.
+#[macro_export]
+macro_rules! lost {
+    ($what:literal) => {
+        _
+    };
+}

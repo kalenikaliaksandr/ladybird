@@ -231,7 +231,7 @@ impl SavedInterface for ImageBitmapRenderingContext {
 
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
-            canvas_cell: _,
+            canvas_cell: made_again!("with the canvas"),
             canvas,
             bitmap_mode,
             origin_clean,

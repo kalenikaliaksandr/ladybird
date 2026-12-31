@@ -856,8 +856,7 @@ impl SavedInterface for OffscreenCanvas {
             width,
             height,
             placeholder_link,
-            // NB: Only one with a placeholder has a frame to commit.
-            placeholder_commit_is_pending: _,
+            placeholder_commit_is_pending: made_again!("only a canvas with a placeholder has a frame to commit"),
             detached,
         } = self;
         if placeholder_link.get().is_some() {

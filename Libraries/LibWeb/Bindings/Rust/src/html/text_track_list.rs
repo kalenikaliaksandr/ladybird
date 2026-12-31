@@ -689,9 +689,9 @@ impl TextTrackList {
 
     pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> SavedTextTrackList {
         let Self {
-            event_target: _,
+            event_target: made_again!("the kind of the list writes it"),
             text_tracks,
-            media_element: _,
+            media_element: made_again!("the head of the list has it"),
             list_of_newly_introduced_cues,
             time_marches_on_last_time,
             blocked_on_parser,

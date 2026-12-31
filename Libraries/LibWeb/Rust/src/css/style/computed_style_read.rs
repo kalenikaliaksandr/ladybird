@@ -56,6 +56,7 @@ use crate::layout::node_data::NodeSlotId;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use ak::{Utf16FlyString, Utf16String};
+use libsnapshot_rust::made_again;
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock};
 
@@ -693,8 +694,8 @@ impl ComputedStyleDeclarations {
         let Self {
             pseudo_element,
             name_argument,
-            custom_property_names: _,
-            transient_style: _,
+            custom_property_names: made_again!("a cache"),
+            transient_style: made_again!("a cache"),
         } = self;
         let Some(kind) = *pseudo_element else {
             return Some(Utf16String::default());

@@ -186,8 +186,8 @@ impl SavedInterface for TextMetrics {
         } = self.ink();
         let Self {
             measurements,
-            ink: _,
-            unmeasured_ink_bytes: _,
+            ink: in_part!("SavedTextMetrics: actualBoundingBoxLeft"),
+            unmeasured_ink_bytes: made_again!("the ink of a loaded object is measured"),
         } = self;
         let TextMeasurements {
             width,

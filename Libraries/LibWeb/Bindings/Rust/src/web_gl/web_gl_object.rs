@@ -262,14 +262,14 @@ impl WebGLObject {
     pub(super) fn to_saved(&self) -> SavedWebGLObject {
         let Self {
             context,
-            handle: _,
+            handle: lost!("with the context that the object is of"),
             context_generation,
             invalidated,
-            marked_for_deletion: _,
-            attachment_count: _,
+            marked_for_deletion: lost!("with the context that the object is of"),
+            attachment_count: lost!("with the context that the object is of"),
             label,
-            memory: _,
-            was_bound: _,
+            memory: lost!("with the context that the object is of"),
+            was_bound: lost!("with the context that the object is of"),
         } = self;
         SavedWebGLObject {
             context: *context,

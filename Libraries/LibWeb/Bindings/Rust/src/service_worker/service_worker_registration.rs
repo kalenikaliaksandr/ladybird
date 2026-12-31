@@ -460,8 +460,7 @@ impl SavedInterface for ServiceWorkerRegistration {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
+            realm: made_again!("that of the record"),
             id,
             scope_url,
             update_via_cache,

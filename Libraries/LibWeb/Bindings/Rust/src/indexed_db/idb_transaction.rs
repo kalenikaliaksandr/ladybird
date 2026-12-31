@@ -582,16 +582,15 @@ impl SavedInterface for IDBTransaction {
             associated_request,
             aborted,
             scope,
-            // NB: What follows only means something until the transaction is finished.
-            request_list: _,
-            cleanup_event_loop: _,
+            request_list: made_again!("only a transaction that is not finished has it"),
+            cleanup_event_loop: made_again!("only a transaction that is not finished has it"),
             object_store_handles,
             index_handles,
-            store_mutation_logs: _,
-            original_version: _,
-            commit_confirmed: _,
-            remote_client: _,
-            remote_id: _,
+            store_mutation_logs: made_again!("only a transaction that is not finished has it"),
+            original_version: made_again!("only a transaction that is not finished has it"),
+            commit_confirmed: made_again!("only a transaction that is not finished has it"),
+            remote_client: made_again!("only a transaction that is not finished has it"),
+            remote_id: made_again!("only a transaction that is not finished has it"),
         } = self;
         if state.get() != TransactionState::Finished || associated_request.get().is_some() {
             writer.refuse("a transaction of IndexedDB that is under way");

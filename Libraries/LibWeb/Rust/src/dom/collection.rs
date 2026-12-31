@@ -43,6 +43,7 @@ use libgc_api::Visitor;
 use libgc_api::WeakImpl;
 use libgc_api::member::store_member;
 use libgc_api::visitor::EdgeStores;
+use libsnapshot_rust::made_again;
 use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
 
 use super::child_index::element_children_stamp;
@@ -1857,7 +1858,7 @@ impl Collection {
         let Self {
             core,
             names,
-            named_elements: _,
+            named_elements: made_again!("a cache"),
         } = self;
         if core.is_static() || core.scope != CollectionScope::Descendants {
             return None;

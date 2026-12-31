@@ -1037,7 +1037,7 @@ impl SavedInterface for TextTrack {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            this: _,
+            this: made_again!("with the object"),
             kind,
             label,
             language,
@@ -1056,10 +1056,10 @@ impl SavedInterface for TextTrack {
             awaiting_track_url_change,
             processing_model_url,
             awaiting_readiness,
-            src_generation: _,
-            fetch_controller: _,
-            fetch_src_generation: _,
-            aborted_src_generation: _,
+            src_generation: made_again!("only a load that is under way looks at it"),
+            fetch_controller: refused!("a text track that is about to load"),
+            fetch_src_generation: made_again!("only a load that is under way looks at it"),
+            aborted_src_generation: made_again!("only a load that is under way looks at it"),
             awaiting_stable_state,
         } = self;
         if loading.get() || awaiting_readiness.get() || awaiting_stable_state.get() {

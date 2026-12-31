@@ -260,7 +260,7 @@ impl SavedInterface for PerformanceNavigationTiming {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             resource_timing,
-            document: _,
+            document: made_again!("that of the page"),
             redirect_count,
             navigation_type,
         } = self;

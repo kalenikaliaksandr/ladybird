@@ -395,7 +395,7 @@ pub(crate) struct SavedTrustedTypePolicyFactory {
 impl TrustedTypePolicyFactory {
     pub(crate) fn saved(&self) -> SavedTrustedTypePolicyFactory {
         let Self {
-            realm: _,
+            realm: made_again!("that of the record"),
             created_policy_names,
             default_policy,
             empty_html,

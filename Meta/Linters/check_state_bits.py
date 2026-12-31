@@ -5,7 +5,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Every flag in a LibWeb file with state_bits! must say what a saved page does with it. What flags and the fields of types
-with SnapshotInParts say must be there, and so must the classes that the tables of page snapshots name."""
+with SnapshotInParts say must be there, and so must the classes that the tables of page snapshots name. A writer says what
+becomes of each field that it leaves out."""
 
 import pathlib
 import re
@@ -41,6 +42,8 @@ ASKED = re.compile(
 )
 ALIAS = re.compile(r"\btype (\w+) = ([^;]*);")
 ANSWER = re.compile(r'\b(in_part|refused|quiet)\s+(?:= )?"([^"]*)"')
+# The macros that stand for `_` in the pattern that takes a type apart.
+ANSWER_IN_PATTERN = re.compile(r'\b(in_part|refused)!\(\s*"([^"]*)"\s*\)')
 WINDOW_PART = re.compile(r'\bWindowPart \{\s*(?://[^\n]*\n\s*)*name: "([^"]*)"')
 RECORD = re.compile(r"\b(?:struct|enum) (\w+)[^;{]*\{\n(.*?)^ *\}$", re.DOTALL | re.MULTILINE)
 RECORD_WITHOUT_FIELDS = re.compile(r"\bstruct (\w+) \{\}$", re.MULTILINE)
@@ -62,6 +65,16 @@ TABLES_OF_CLASSES = "Libraries/LibWeb/Bindings/Rust/src/snapshot/"
 NAMES_ONLY = re.compile(r"\bmade_again: &\[(.*?)\],$", re.DOTALL | re.MULTILINE)
 # The first text of an entry of a table with more than the name.
 NAME_WITH_MORE = re.compile(r'\(\s*"([A-Z]\w*)",\s*(?:&\[|\||crate::|super::)')
+
+# A function that takes something apart to save it, or to say what a file has no place for.
+WRITER = re.compile(
+    r"\bfn (?:\w*(?:saved|snapshot|would_be_lost)\w*[<(]|\w+(?:<[^>]*>)?\([^{;]*\bWriter<)[^{;]*\{", re.MULTILINE
+)
+PATTERN = re.compile(r"\blet (?:\w+::)*[A-Z]\w* \{(?P<fields>[^;]*?)\} = ")
+FIELD_WITHOUT_ANSWER = re.compile(r"\b(\w+): _(?=[,\s])|(?<=[\s{])(\.\.)(?=[,\s])")
+
+# What the compiler thread is given of the heap, which has nothing to do with pages.
+SNAPSHOTS_OF_THE_JIT = "Libraries/LibJS/Rust/src/jit/"
 
 LOOSE_BIT = re.compile(r"\bconst\s+(\w+)\s*:\s*u\d+\s*=\s*\(?\s*1(?:_?u\d+)?\s*<<\s*\w+\s*\)?\s*;")
 
@@ -91,6 +104,9 @@ def check_answers(sources):
                     else:
                         answers.append((f"{file}:{line}", *answer.groups()))
             rest = has_answers.sub("", rest)
+        for answer in ANSWER_IN_PATTERN.finditer(source):
+            answers.append((f"{file}:{source.count(chr(10), 0, answer.start()) + 1}", *answer.groups()))
+        rest = ANSWER_IN_PATTERN.sub("", rest)
         refusals.append(rest)
         if "snapshot" not in source.lower():
             continue
@@ -114,6 +130,22 @@ def check_answers(sources):
     for name, place in types_in_parts.items():
         if name not in asked:
             yield f"{place}: nothing asks {name} what is not at rest"
+
+
+def check_thrown_away_fields(sources):
+    """Finds each field that a writer leaves out of a record and does not say why."""
+    for file, source in sources.items():
+        if file.startswith(SNAPSHOTS_OF_THE_JIT):
+            continue
+        source = re.sub(r"//[^\n]*", lambda comment: " " * len(comment[0]), source)
+        writers = [writer.start() for writer in WRITER.finditer(source)]
+        functions = [function.start() for function in re.finditer(r"\bfn \w+", source)]
+        for pattern in PATTERN.finditer(source) if writers else ():
+            if max((start for start in functions if start < pattern.start()), default=-1) not in writers:
+                continue
+            for field in FIELD_WITHOUT_ANSWER.finditer(pattern["fields"]):
+                line = source.count("\n", 0, pattern.start("fields") + field.start()) + 1
+                yield f"{file}:{line}: say what becomes of {field[1] or 'the rest'} with made_again!, in_part!, refused! or lost!"
 
 
 def check_class_names(sources):
@@ -150,7 +182,7 @@ def main():
         ["git", "ls-files", "--", *LIBRARIES_WITH_FLAGS], capture_output=True, text=True, check=True
     ).stdout.splitlines()
     sources = {file: pathlib.Path(file).read_text() for file in files}
-    failures = [*check_answers(sources), *check_class_names(sources)]
+    failures = [*check_answers(sources), *check_thrown_away_fields(sources), *check_class_names(sources)]
     for file, source in sources.items():
         if not file.startswith("Libraries/LibWeb/"):
             continue

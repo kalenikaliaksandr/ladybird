@@ -2821,23 +2821,22 @@ impl MediaDevices {
     /// What a page snapshot has of the object, or None if it is as a new one, which has a salt that nobody has seen.
     pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> Option<SavedMediaDevices> {
         let Self {
-            event_target: _,
-            window: _,
+            event_target: in_part!("window: event targets of the window"),
+            window: made_again!("that of the page"),
             fallback_device_id_salt,
             group_id_salt,
-            // NB: The tracks of live devices are lost, and say so.
-            devices_live_map: _,
+            devices_live_map: made_again!("the tracks of live devices are lost, and say so"),
             devices_accessible_map,
             stored_device_list,
             can_expose_camera_info,
             can_expose_microphone_info,
-            media_stream_track_sources: _,
+            media_stream_track_sources: made_again!("the tracks of live devices are lost, and say so"),
             pending_enumerate_devices_requests,
             pending_get_user_media_requests,
             awaiting_fresh_audio_device_list,
             awaiting_camera_list,
-            audio_device_list_listener: _,
-            camera_list_listener: _,
+            audio_device_list_listener: made_again!("with the object"),
+            camera_list_listener: made_again!("with the object"),
         } = self;
         if !pending_enumerate_devices_requests.borrow().is_empty()
             || !pending_get_user_media_requests.borrow().is_empty()

@@ -27,6 +27,7 @@ use core::cell::Cell;
 use core::cell::UnsafeCell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::{in_part, made_again};
 
 use crate::dom::bindings::event_target_is_window;
 use crate::dom::dispatch::{CANCEL, EVENT_INIT_CANCELABLE, fire_an_event};
@@ -186,11 +187,10 @@ impl CloseWatcherManager {
     /// What a page snapshot has of the manager, or what of it a file has no place for.
     pub fn saved(&self) -> Result<SavedCloseWatchers, &'static str> {
         let Self {
-            groups: _,
+            groups: in_part!("SavedCloseWatchers: groups"),
             allowed_number_of_groups,
             next_user_interaction_allows_a_new_group,
-            // NB: Only the algorithms here hold ids, while they run.
-            next_id: _,
+            next_id: made_again!("only the algorithms of the manager hold ids, while they run"),
         } = self;
         let dialog_of = |close_watcher: &CloseWatcher| match close_watcher.action.hold() {
             HeldAction::Dialog(dialog) => Ok(dialog),

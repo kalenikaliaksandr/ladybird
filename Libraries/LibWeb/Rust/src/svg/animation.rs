@@ -18,6 +18,7 @@ use libcompositing_rust::easing::Easing;
 use libgc_api::Trace;
 use libgfx_rust::geometry::FloatPoint;
 use libgfx_rust::path::{Path, PathVertex};
+use libsnapshot_rust::made_again;
 use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 use smallvec::SmallVec;
@@ -2584,7 +2585,7 @@ pub struct SavedSvgTimeline {
 pub fn saved_svg_timeline(cx: impl OnMainThread, svg: &NodeCell) -> Option<SavedSvgTimeline> {
     let time_container = svg_time_container(node(cx, svg))?;
     let TimeContainer {
-        animations: _,
+        animations: made_again!("by the insertion of the animation elements"),
         has_begun,
         is_paused,
         time_to_seek_to_once_begun,
@@ -2633,14 +2634,14 @@ pub struct SavedSvgAnimation {
 /// The state of an SVG animation element, or None for others and new ones.
 pub fn saved_svg_animation(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedSvgAnimation> {
     let AnimationElementState {
-        animation: _,
+        animation: made_again!("from the attributes of the element"),
         begin_instance_time_from_dom,
         end_instance_time_from_dom,
         time_events_reported_active,
         time_events_begin_time,
         time_events_iteration,
         time_events_last_checked_time,
-        referenced_motion_path_vertices: _,
+        referenced_motion_path: made_again!("a cache"),
     } = element_state(node(cx, element))?;
     let saved = SavedSvgAnimation {
         begin_instance_time_from_dom: begin_instance_time_from_dom.get(),

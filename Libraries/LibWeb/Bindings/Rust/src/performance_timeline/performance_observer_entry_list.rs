@@ -83,8 +83,10 @@ impl SnapshotField for PerformanceObserverEntryList {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        // NB: The realm is that of the record.
-        let Self { realm: _, entry_list } = self;
+        let Self {
+            realm: made_again!("that of the record"),
+            entry_list,
+        } = self;
         entry_list.write(writer);
     }
 

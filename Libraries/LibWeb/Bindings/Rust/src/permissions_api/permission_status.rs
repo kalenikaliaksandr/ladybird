@@ -191,12 +191,14 @@ impl SavedInterface for PermissionStatus {
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
+            realm: made_again!("that of the record"),
             name,
-            permission_name: _,
+            permission_name: in_part!("SavedPermissionStatus: [[query]]"),
             state,
-            query: PermissionDescriptor { name: _ },
+            query:
+                PermissionDescriptor {
+                    name: in_part!("SavedPermissionStatus: [[query]]"),
+                },
         } = self;
         SavedPermissionStatus {
             event_target: event_target.clone(),

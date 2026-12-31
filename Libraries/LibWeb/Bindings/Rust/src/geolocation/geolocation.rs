@@ -1067,15 +1067,15 @@ pub(crate) fn what_would_be_lost_of_visibility_wait(cell: Gc<libjs_rust::api::Ce
 impl Geolocation {
     pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> SavedGeolocation {
         let Self {
-            window: _,
+            window: made_again!("that of the page"),
             watch_ids,
             watch_position_data,
             // NB: The watches ask again for the position.
             pending_watch_position_requests: requests_of_watches,
             cached_position,
             timeout_timers,
-            visibility_waits: _,
-            next_timeout_timer: _,
+            visibility_waits: made_again!("the watches ask for the position again"),
+            next_timeout_timer: made_again!("the watches ask for the position again"),
         } = self;
         let watch_ids = watch_ids.borrow();
         let requests_of_watches = requests_of_watches.borrow();

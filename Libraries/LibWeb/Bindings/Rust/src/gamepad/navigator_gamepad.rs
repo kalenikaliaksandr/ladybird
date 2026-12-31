@@ -13,6 +13,7 @@ use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libsnapshot_rust::made_again;
 use libweb_rust::dom::event_target::EventTargetCell;
 
 use crate::bindings::global_object::CppWindow;
@@ -376,8 +377,7 @@ impl NavigatorGamepad {
         let Self {
             has_gamepad_gesture,
             gamepads,
-            // NB: The browser says again what is connected.
-            available_gamepads: _,
+            available_gamepads: made_again!("the browser says again what is connected"),
         } = self;
         let has_gamepads = has_gamepad_gesture.get() || gamepads.borrow().iter().any(Option::is_some);
         has_gamepads.then_some("a Gamepad that the page has seen")

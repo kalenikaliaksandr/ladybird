@@ -387,12 +387,11 @@ impl ServiceWorkerContainer {
     /// The ready promise of the page, if script asked for it.
     pub(crate) fn saved_ready_promise(&self, writer: &mut Writer<'_>) -> Option<StoredPromise> {
         let Self {
-            // NB: The record of the window has it.
-            event_target: _,
+            event_target: in_part!("window: event targets of the window"),
             realm,
             ready_promises,
-            // NB: The request for news is pending until it is told.
-            has_other_controller_than_when_saved: _,
+            has_other_controller_than_when_saved:
+                made_again!("a page that was not told yet has a request that is under way"),
         } = self;
         let ready_promises = ready_promises.borrow();
         if ready_promises.iter().any(|(promise_realm, _)| promise_realm != realm) {

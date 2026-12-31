@@ -493,7 +493,7 @@ impl SavedInterface for URL {
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
             url,
-            serialized: _,
+            serialized: made_again!("a cache"),
             query,
         } = self;
         SavedURL {

@@ -963,7 +963,7 @@ impl KindByHand for RegistryKind {
         let CustomElementRegistry {
             global_document,
             is_scoped,
-            scoped_documents: _,
+            scoped_documents: made_again!("by the insertion of the elements that have it"),
             custom_element_definitions,
             element_definition_is_running,
             when_defined_promise_map,

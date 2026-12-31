@@ -2190,7 +2190,7 @@ impl SavedInterface for ReadableByteStreamController {
             pull_algorithm,
             pulling,
             pending_pull_intos,
-            queue: _,
+            queue: in_part!("SavedReadableByteStreamController: [[queue]]"),
             queue_total_size,
             started,
             strategy_hwm,

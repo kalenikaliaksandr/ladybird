@@ -1026,7 +1026,7 @@ impl SavedInterface for TrustedTypePolicy {
 
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
         let Self {
-            realm: _,
+            realm: made_again!("that of the record"),
             name,
             create_html,
             create_script,

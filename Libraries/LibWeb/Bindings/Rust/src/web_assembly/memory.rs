@@ -745,8 +745,7 @@ impl SavedInterface for Memory {
     fn to_saved(&self, _: &mut Writer<'_>) -> SavedMemory {
         let Self {
             address,
-            // NB: The type of the memory says it.
-            shared: _,
+            shared: made_again!("from the type of the memory"),
             buffer_objects,
         } = self;
         SavedMemory {

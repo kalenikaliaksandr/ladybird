@@ -229,10 +229,9 @@ impl SavedInterface for VideoTrack {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             base,
-            this: _,
+            this: made_again!("with the object"),
             selected,
-            // NB: The record of the list has its tracks.
-            video_track_lists: _,
+            video_track_lists: made_again!("from the tracks of the list"),
         } = self;
         SavedVideoTrack {
             track: base.to_saved(writer),

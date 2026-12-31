@@ -74,7 +74,11 @@ impl SavedInterface for MessageChannel {
     type Saved = SavedMessageChannel;
 
     fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
-        let Self { realm: _, port1, port2 } = self;
+        let Self {
+            realm: made_again!("that of the record"),
+            port1,
+            port2,
+        } = self;
         SavedMessageChannel {
             port1: *port1,
             port2: *port2,

@@ -1394,9 +1394,9 @@ impl SavedInterface for FontFace {
 
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
-            this: _,
-            environment: _,
-            id: _,
+            this: made_again!("with the object"),
+            environment: made_again!("that of the page"),
+            id: made_again!("with the object"),
             font_status_promise,
             data,
             urls,
@@ -1404,16 +1404,20 @@ impl SavedInterface for FontFace {
             values,
             parsed_font,
             font_must_not_be_stored,
-            rendering_typeface: _,
-            // NB: A load that is under way starts again, and with it the timeline of the font.
-            font_loader: _,
-            font_download_timer_start: _,
-            font_download_timer: _,
-            font_display_time_for_testing: _,
-            font_display_period: _,
-            font_display_failed: _,
-            font_download_completed: _,
-            is_from_injected_style_sheet: _,
+            rendering_typeface: made_again!("from the font"),
+            font_loader: made_again!("a load that is under way starts again, and with it the timeline of the font"),
+            font_download_timer_start:
+                made_again!("a load that is under way starts again, and with it the timeline of the font"),
+            font_download_timer:
+                made_again!("a load that is under way starts again, and with it the timeline of the font"),
+            font_display_time_for_testing: lost!("the time that a test has set"),
+            font_display_period:
+                made_again!("a load that is under way starts again, and with it the timeline of the font"),
+            font_display_failed: lost!("that the font of a FontFace of script came too late for its font-display"),
+            font_download_completed:
+                made_again!("a load that is under way starts again, and with it the timeline of the font"),
+            is_from_injected_style_sheet:
+                made_again!("no script and so no file reaches a face of an injected style sheet"),
             css_connection,
             // NB: The document has the faces that script added to its fonts.
             containing_sets,

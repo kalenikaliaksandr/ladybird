@@ -970,7 +970,7 @@ impl SavedInterface for CryptoKey {
 
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
-            r#type: _,
+            r#type: in_part!("SavedCryptoKey: [[type]]"),
             extractable,
             algorithm,
             key_usages,

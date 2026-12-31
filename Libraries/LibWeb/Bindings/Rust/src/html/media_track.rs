@@ -173,10 +173,9 @@ impl MediaTrackBase {
     pub(crate) fn to_saved(&self, writer: &mut Writer<'_>) -> SavedMediaTrack {
         let Self {
             media_element,
-            // NB: The resource loads again, and has its tracks by their ids.
-            track_in_playback_manager: _,
+            track_in_playback_manager: made_again!("the resource loads again, and has its tracks by their ids"),
             id,
-            kind: _,
+            kind: in_part!("SavedMediaTrack: kind"),
             label,
             language,
             source_buffer,

@@ -668,9 +668,8 @@ impl SavedInterface for Response {
         let Self {
             response,
             headers,
-            // NB: The stream of the body has what script can tell of these.
-            fetched_bodies: _,
-            fetch_controller: _,
+            fetched_bodies: made_again!("the stream of the body has what script can tell of it"),
+            fetch_controller: made_again!("the stream of the body has what script can tell of it"),
         } = self;
         let body = response.unsafe_response().body.as_ref();
         SavedResponse {

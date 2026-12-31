@@ -292,11 +292,10 @@ impl SavedInterface for ResizeObserver {
         let Self {
             callback,
             observation_targets,
-            // NB: These are gathered anew in each rendering update.
-            active_targets: _,
-            skipped_targets: _,
-            document: _,
-            is_registered: _,
+            active_targets: made_again!("each rendering update gathers them anew"),
+            skipped_targets: made_again!("each rendering update gathers them anew"),
+            document: made_again!("that of the page"),
+            is_registered: made_again!("from the targets"),
         } = self;
         SavedResizeObserver {
             callback: callback.clone(),

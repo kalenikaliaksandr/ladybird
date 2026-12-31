@@ -324,8 +324,7 @@ impl SavedInterface for IDBRequest {
             error,
             source,
             transaction,
-            // NB: Only the steps of a request that is under way look at it.
-            aborted: _,
+            aborted: made_again!("only the steps of a request that is under way look at it"),
             iterated_cursor,
         } = self;
         if !done.get() || iterated_cursor.get().is_some() {

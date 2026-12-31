@@ -626,13 +626,13 @@ impl SavedInterface for AbortSignal {
             event_target,
             abort_reason,
             abort_algorithms,
-            live_abort_algorithms_after_pruning: _,
-            next_abort_algorithm_id: _,
+            live_abort_algorithms_after_pruning: made_again!("it only says when to look for dead ones again"),
+            next_abort_algorithm_id: made_again!("from the last of the algorithms"),
             source_signals,
             dependent_signals,
-            live_dependent_signals_after_pruning: _,
+            live_dependent_signals_after_pruning: made_again!("it only says when to look for dead ones again"),
             kept_dependent_signals,
-            kept_by_source_signals: _,
+            kept_by_source_signals: made_again!("once the page is loaded"),
             dependent,
         } = self;
         let abort_algorithms = abort_algorithms.borrow();

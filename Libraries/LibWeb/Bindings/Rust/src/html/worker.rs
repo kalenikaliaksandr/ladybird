@@ -247,8 +247,7 @@ impl SavedInterface for Worker {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
+            realm: made_again!("that of the record"),
             outside_port,
             agent,
         } = self;

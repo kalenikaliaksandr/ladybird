@@ -10,6 +10,7 @@ use core::marker::PhantomData;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{DeferGc, Realm, Trace, Vm};
+use libsnapshot_rust::in_part;
 use libweb_rust::dom::fullscreen::{fullscreen_elements_for_snapshot, tell_page_of_end_of_fullscreen};
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
@@ -266,7 +267,7 @@ impl NodePart for MediaState {
             network_state,
             ready_state,
             error,
-            error_code: _,
+            error_code: in_part!("MediaState: error"),
             current_time,
             default_playback_start_position,
             duration,

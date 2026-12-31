@@ -825,10 +825,9 @@ impl SavedInterface for MediaStreamTrack {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            this: _,
-            // NB: What comes from the source has no place in a file.
-            media: _,
-            realm_of_source: _,
+            this: made_again!("with the object"),
+            media: lost!("the source of the track, which ends"),
+            realm_of_source: lost!("the source of the track, which ends"),
             kind,
             id,
             label,

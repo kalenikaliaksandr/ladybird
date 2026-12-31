@@ -635,9 +635,8 @@ impl AudioContext {
     fn to_saved(&self, writer: &mut Writer<'_>) -> SavedAudioContext {
         let Self {
             context,
-            // NB: Both are constants.
-            base_latency: _,
-            output_latency: _,
+            base_latency: made_again!("a constant"),
+            output_latency: made_again!("a constant"),
             pending_resume_promises,
             suspended_by_user,
             renderer,

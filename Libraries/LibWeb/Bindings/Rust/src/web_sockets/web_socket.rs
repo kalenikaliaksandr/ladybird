@@ -846,15 +846,14 @@ impl SavedInterface for WebSocket {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             event_target,
-            // NB: That of the record.
-            realm: _,
-            connection: _,
+            realm: made_again!("that of the record"),
+            connection: lost!("the connection, which the loaded page finds closed"),
             url,
             ready_state,
             binary_type,
             buffered_amount,
             has_disappeared,
-            protocol_of_lost_connection: _,
+            protocol_of_lost_connection: in_part!("SavedWebSocket: protocol in use"),
         } = self;
         if has_disappeared.get() {
             writer.refuse("a WebSocket whose document is gone");

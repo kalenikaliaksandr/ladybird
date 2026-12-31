@@ -377,12 +377,11 @@ impl SavedInterface for MediaMetadata {
             artist,
             album,
             artwork_images,
-            artwork_version: _,
+            artwork_version: made_again!("it tells the states of one page from each other"),
             converted_artwork_images,
             chapter_information,
             chapter_information_arrays,
-            // NB: The state of the media session says whose metadata it has.
-            media_session: _,
+            media_session: made_again!("from the metadata of the media session"),
         } = self;
         SavedMediaMetadata {
             title: title.borrow().clone(),

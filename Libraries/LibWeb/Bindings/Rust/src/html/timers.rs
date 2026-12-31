@@ -1241,7 +1241,7 @@ impl GlobalTimers {
                 arguments,
                 world_realm,
                 repeat,
-                id: _,
+                id: in_part!("SavedTimer: id"),
                 initiating_script,
             } = &***task;
             if world_realm.is_some() {

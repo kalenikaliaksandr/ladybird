@@ -1380,8 +1380,7 @@ impl SavedInterface for Cache {
     fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
         let Self {
             cache_id,
-            // NB: The number of the object for this process.
-            object_id: _,
+            object_id: made_again!("the number of the object in this process"),
             name,
         } = self;
         // NB: The browser forgets such a list with the last object of a page that is for it.

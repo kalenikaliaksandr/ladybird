@@ -1175,15 +1175,14 @@ impl SavedInterface for Notification {
         let Self {
             event_target,
             notification,
-            // NB: No notification of a page has actions.
-            actions_arrays: _,
-            // NB: That of the record.
-            realm: _,
-            window: _,
+            actions_arrays: made_again!("no notification of a page has actions"),
+            realm: made_again!("that of the record"),
+            window: made_again!("that of the page"),
             state,
-            id: _,
-            icon: _,
-            fetch_timeout: _,
+            id: made_again!("with the object"),
+            icon: lost!("the icon of a notification that is not shown yet"),
+            icon_fetch: lost!("the icon of a notification that is not shown yet"),
+            fetch_timeout: lost!("the icon of a notification that is not shown yet"),
         } = self;
         let ConceptNotification {
             title,
@@ -1194,7 +1193,7 @@ impl SavedInterface for Notification {
             tag,
             data,
             timestamp,
-            origin: _,
+            origin: made_again!("that of the page"),
             renotify_preference,
             silent_preference,
             require_interaction_preference,

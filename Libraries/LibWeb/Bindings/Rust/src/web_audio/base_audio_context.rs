@@ -22,6 +22,7 @@ use libjs_rust::api::{
     EmbedderCell, ErrorKind, ErrorType, Gc, GcRefCell, GcWeak, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm,
 };
 use libmediaclient_rust::client::{Client, DecodedAudioData};
+use libsnapshot_rust::{in_part, made_again};
 use libweb_rust::dom::bindings::{DocumentFollower, DocumentStateChange, UniqueTaskSource};
 use libweb_webaudio::control_message::ControlMessage;
 use libweb_webaudio::control_message_queue::ControlMessageQueue;
@@ -686,26 +687,25 @@ impl BaseAudioContext {
     /// Names what the context has that a page snapshot has no place for.
     pub(super) fn what_a_snapshot_lacks(&self) -> Option<&'static str> {
         let Self {
-            event_target: _,
-            destination: _,
-            pending_promises: _,
-            // NB: Only the nodes of the graph have one, which are of kinds of their own.
-            next_node_id: _,
-            sample_rate: _,
-            listener: _,
-            global_object: _,
+            event_target: made_again!("the kind of the context writes it"),
+            destination: made_again!("with the object"),
+            pending_promises: in_part!("SavedAudioContext: [[pending promises]]"),
+            next_node_id: made_again!("a node takes the next one when it is made"),
+            sample_rate: made_again!("the head of the context has it"),
+            listener: made_again!("with the object"),
+            window: made_again!("that of the page"),
             state,
             control_thread_state,
-            rendering_thread_state: _,
-            media_element_event_task_source: _,
-            document_observer: _,
+            rendering_thread_state: made_again!("a context that has not run is as a new one"),
+            media_element_event_task_source: made_again!("a context that has not run is as a new one"),
+            document_follower: made_again!("with the object"),
             audio_worklet,
-            control_message_queue: _,
+            control_message_queue: made_again!("by the nodes of the context, which have kinds of their own"),
             playing_sources,
-            script_processor_nodes: _,
-            audio_worklet_pipes: _,
-            media_stream_sources: _,
-            this: _,
+            script_processor_nodes: made_again!("by the nodes of the context, which have kinds of their own"),
+            audio_worklet_pipes: made_again!("by the nodes of the context, which have kinds of their own"),
+            media_stream_sources: made_again!("by the nodes of the context, which have kinds of their own"),
+            this: made_again!("with the object"),
         } = self;
         if control_thread_state.get() == AudioContextState::Running || state.get() == AudioContextState::Running {
             return Some("an AudioContext that runs");
