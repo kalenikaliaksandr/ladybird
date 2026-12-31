@@ -182,6 +182,8 @@ pub(crate) struct AnimationEffectRecord {
     flags: u8,
     /// Whether script replaced keyframes the effect took from CSS, after which it takes no more from CSS.
     ignores_css_keyframes: bool,
+    /// Whether script gave the effect another target or composite operation.
+    has_target_or_composite_of_script: bool,
     /// Whether a frame can skip the style update of the effect, as the host last found it, and what from.
     per_frame_style_update_skip_decision: Option<RememberedPerFrameStyleUpdateSkipDecision>,
     /// The generation of the task in which the host last asked for an observation sample of the effect on behalf of a
@@ -222,6 +224,7 @@ impl AnimationEffectRecord {
             previous_phase: AnimationEffectPhase::Idle,
             flags: 0,
             ignores_css_keyframes: false,
+            has_target_or_composite_of_script: false,
             per_frame_style_update_skip_decision: None,
             observation_sample_task_generation: None,
             compositor_animation_state: None,
@@ -393,6 +396,19 @@ impl AnimationEffectRecord {
     #[must_use]
     pub(crate) fn ignores_css_keyframes(&self) -> bool {
         self.ignores_css_keyframes
+    }
+
+    pub(crate) fn note_target_or_composite_set_by_script(&mut self) {
+        self.has_target_or_composite_of_script = true;
+    }
+
+    /// Whether the style of the element of a CSS animation says all that there is to the effect of it.
+    #[must_use]
+    pub(crate) fn is_as_css_declares_it(&self) -> bool {
+        let has_keyframes_of_script = self
+            .keyframes()
+            .is_some_and(|keyframes| keyframes.origin() == KeyframeOrigin::Script);
+        !self.ignores_css_keyframes && !self.has_target_or_composite_of_script && !has_keyframes_of_script
     }
 
     #[must_use]

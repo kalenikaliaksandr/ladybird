@@ -19,6 +19,7 @@ use super::animation::{
 };
 use super::animation_frame::append_pending_animation_event;
 use super::bindings_api::parse_pseudo_element_selector;
+use super::compositor_update::set_needs_animated_style_update;
 use super::css_events::FfiCssEventType;
 use super::effect::{EffectFlag, resolve_effect_timing};
 use super::ffi::{
@@ -30,7 +31,7 @@ use super::pending_animation_events::{
     FfiPendingAnimationEvent, PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
 use super::procedures;
-use super::timeline_host::default_document_timeline;
+use super::timeline_host::{TimelineUpdateHost, default_document_timeline, update_current_time_from_layout};
 use super::timing::time_value::{max, min};
 use super::timing::{
     self, AnimationEffectPhase, AnimationPlayState, FillMode, OptionalTimeValue, TimeValue, TimeValueType,
@@ -192,13 +193,11 @@ pub fn saved_css_animations(
                 record.current_time(),
             )
         };
-        let ignores_css_keyframes = {
-            let record = animation.borrow();
-            record
-                .effect()
-                .is_none_or(|effect| effect.borrow().ignores_css_keyframes())
-        };
-        if flags != 0 || playback_rate != 1.0 || ignores_css_keyframes {
+        let effect_is_as_declared = animation
+            .borrow()
+            .effect()
+            .is_some_and(|effect| effect.borrow().is_as_css_declares_it());
+        if flags != 0 || playback_rate != 1.0 || !effect_is_as_declared {
             return Err("a CSS animation that script changed");
         }
         if !has_timeline(animation) {

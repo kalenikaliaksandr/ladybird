@@ -692,6 +692,12 @@ impl EffectRecordRef {
         self.0.borrow_mut().note_keyframes_set_by_script();
     }
 
+    /// Notes that script gives the effect another target or composite operation, which a page snapshot has to know where
+    /// CSS declares the effect.
+    pub fn note_target_or_composite_set_by_script(&self) {
+        self.0.borrow_mut().note_target_or_composite_set_by_script();
+    }
+
     /// The keyframes of CSS the effect runs as `getKeyframes()` returns them.
     #[must_use]
     pub fn computed_css_keyframes(&self, cx: impl OnMainThread) -> Vec<CssKeyframeValues> {

@@ -1335,6 +1335,7 @@ impl KeyframeEffect {
     }
 
     pub(crate) fn set_target(&self, cx: &BrandedCallContext<'_>, value: Option<CppInterface>) -> WebIdlResult<()> {
+        self.effect.record().note_target_or_composite_set_by_script();
         let element = value.map(|target| target.cell_ptr());
         let pseudo_element = self.target_as_script_sees_it(cx).1;
         let pseudo_element = pseudo_element.as_ref().and_then(parse_pseudo_element_selector);
@@ -1356,6 +1357,7 @@ impl KeyframeEffect {
         // pseudo-element parsing on the provided value, defined as the following:
         // NB: The actual definition is in pseudo_element_parsing().
         let pseudo_element = pseudo_element_parsing(value.as_ref())?;
+        self.effect.record().note_target_or_composite_set_by_script();
         let element = self.target_as_script_sees_it(cx).0;
         self.set_target_and_pseudo_element(cx, element, pseudo_element.as_ref());
         Ok(())
@@ -1368,6 +1370,7 @@ impl KeyframeEffect {
     }
 
     pub(crate) fn set_composite(&self, _cx: &BrandedCallContext<'_>, value: CompositeOperation) -> WebIdlResult<()> {
+        self.effect.record().note_target_or_composite_set_by_script();
         self.set_composite_operation(value);
         Ok(())
     }
@@ -1386,6 +1389,7 @@ impl KeyframeEffect {
         _cx: &BrandedCallContext<'_>,
         value: IterationCompositeOperation,
     ) -> WebIdlResult<()> {
+        self.effect.record().note_target_or_composite_set_by_script();
         self.set_iteration_composite_operation(value);
         Ok(())
     }
