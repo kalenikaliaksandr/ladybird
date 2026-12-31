@@ -17,7 +17,8 @@ use libweb_rust::dom::element::CustomElementState;
 use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
-    self as dom_snapshot, LazyLoadResumptionSteps, SavedEventTarget, SavedScript, SavedTextControl,
+    self as dom_snapshot, LazyLoadResumptionSteps, SavedDocumentMetadata, SavedEventTarget, SavedScript,
+    SavedTextControl,
 };
 
 use super::fields::SavedNodeRef;
@@ -83,6 +84,7 @@ pub(super) const fn part<P: NodePart>() -> Part {
 /// The parts that belong to no group of their own.
 pub(super) const PARTS: &[Part] = &[
     part::<CustomElement>(),
+    part::<DocumentMetadata>(),
     part::<DocumentState>(),
     part::<EventTargetState>(),
     part::<FileOfUseElement>(),
@@ -849,6 +851,59 @@ impl NodePart for DocumentState {
     }
 }
 
+/// What the response, the creator and the meta and base elements of a document said of it.
+#[derive(Snapshot)]
+struct DocumentMetadata {
+    #[snapshot("content type")]
+    content_type: Utf16FlyString,
+    /// In milliseconds since the Unix epoch.
+    #[snapshot("last modified")]
+    last_modified: Option<i64>,
+    #[snapshot("Content-Language")]
+    http_content_language: Option<Utf16String>,
+    #[snapshot("about base URL")]
+    about_base_url: Option<SavedUrl>,
+    #[snapshot("pragma-set default language")]
+    pragma_set_default_language: Option<Utf16String>,
+    #[snapshot("frozen base URL")]
+    frozen_base_url: Option<SavedUrl>,
+}
+
+impl NodePart for DocumentMetadata {
+    const NAME: &'static str = "document metadata";
+
+    fn of(_: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let saved = node
+            .is_document()
+            .then(|| dom_snapshot::saved_document_metadata(node))?;
+        Some(Self {
+            content_type: saved.content_type,
+            last_modified: saved.last_modified,
+            http_content_language: saved.http_content_language,
+            about_base_url: saved.about_base_url.map(SavedUrl),
+            pragma_set_default_language: saved.pragma_set_default_language,
+            frozen_base_url: saved.frozen_base_url.map(SavedUrl),
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let saved = SavedDocumentMetadata {
+            content_type: self.content_type,
+            last_modified: self.last_modified,
+            http_content_language: self.http_content_language,
+            about_base_url: self.about_base_url.map(|url| url.0),
+            pragma_set_default_language: self.pragma_set_default_language,
+            frozen_base_url: self.frozen_base_url.map(|url| url.0),
+        };
+        dom_snapshot::restore_document_metadata(node, &saved);
+        after_insertion(loader, Stage::Elements, move |loader| {
+            dom_snapshot::restore_what_elements_said_of_document(on_main_thread(loader.vm()), node.cell(), saved);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
 /// A document that nothing shows. https://dom.spec.whatwg.org/#concept-document
 #[derive(Snapshot)]
 struct OtherDocumentState {
@@ -856,8 +911,6 @@ struct OtherDocumentState {
     mode: Utf16FlyString,
     #[snapshot("encoding")]
     encoding: Utf16String,
-    #[snapshot("content type")]
-    content_type: Utf16FlyString,
     #[snapshot("URL")]
     url: SavedUrl,
 }
@@ -874,7 +927,6 @@ impl NodePart for OtherDocumentState {
         Some(Self {
             mode: Utf16FlyString::from_utf8(saved.mode),
             encoding: saved.encoding,
-            content_type: dom_bindings::document_content_type(cx, node.cell()),
             url: SavedUrl((*dom_bindings::document_url(cx, node.cell())).clone()),
         })
     }
@@ -885,7 +937,6 @@ impl NodePart for OtherDocumentState {
         if !dom_snapshot::restore_document(cx, node.cell(), &mode, (0, 0)) {
             return Err(Refusal::unknown_choice("mode of a document", &mode));
         }
-        dom_bindings::set_document_content_type(cx, node.cell(), self.content_type);
         dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
         dom_snapshot::restore_document_url(cx, node.cell(), self.url.0);
         Ok(())

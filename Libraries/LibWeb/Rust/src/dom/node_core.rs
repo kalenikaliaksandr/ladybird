@@ -1558,10 +1558,19 @@ impl DocumentCore {
         }
     }
 
-    /// Sets the pragma-set default language of the document to `language`.
-    pub(crate) fn set_pragma_set_default_language(&self, language: ak::Utf16String) {
+    /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
+    pub(crate) fn pragma_set_default_language(&self) -> Option<&StringField> {
+        self.pragma_set_default_language.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
+    pub(crate) fn set_pragma_set_default_language(&self, language: Option<ak::Utf16String>) {
         // SAFETY: The field holds a live AK::Optional<AK::Utf16String>, whose code units nothing borrows across a write.
-        drop(unsafe { self.pragma_set_default_language.replace(Some(language)) });
+        drop(unsafe { self.pragma_set_default_language.replace(language) });
+    }
+
+    pub(crate) fn http_content_language(&self) -> Option<&StringField> {
+        self.http_content_language.get()
     }
 
     /// The language of a node none of whose ancestors says one: the pragma-set default language, or else the language

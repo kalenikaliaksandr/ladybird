@@ -349,7 +349,9 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 
             // 9. Set the pragma-set default language to candidate.
             let document = inserted_node.document();
-            document.document_core().set_pragma_set_default_language(candidate);
+            document
+                .document_core()
+                .set_pragma_set_default_language(Some(candidate));
             let document_element = document_element(document).expect("the meta element is in the document tree");
             language_inputs::invalidate_style_after_language_change(main_thread, document_element);
         }

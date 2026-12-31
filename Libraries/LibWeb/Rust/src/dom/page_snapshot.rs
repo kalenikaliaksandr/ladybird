@@ -15,6 +15,7 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 
@@ -281,8 +282,9 @@ pub(super) fn insertion_steps_only_keep_registries(class: NodeClassId) -> bool {
             | Class::HTMLImageElement
             | Class::HTMLSourceElement
             | Class::HTMLTrackElement
-            // The base URL was frozen when the page set it.
+            // These open a close watcher, whose place among the others is in the file.
             | Class::HTMLDialogElement
+            // An element of this class is not saved.
             | Class::HTMLMarqueeElement
     )
 }
@@ -1094,6 +1096,57 @@ pub fn saved_document(cx: impl OnMainThread, document: &NodeCell) -> SavedDocume
         focus_trigger: focus::last_focus_trigger_name(document),
         flags: core.saved_flags(),
     }
+}
+
+/// What the response, the creator and the meta and base elements of a document said of it, which they may not say again.
+pub struct SavedDocumentMetadata {
+    pub content_type: Utf16FlyString,
+    /// In milliseconds since the Unix epoch.
+    pub last_modified: Option<i64>,
+    pub http_content_language: Option<Utf16String>,
+    pub about_base_url: Option<Url>,
+    pub pragma_set_default_language: Option<Utf16String>,
+    pub frozen_base_url: Option<Url>,
+}
+
+pub fn saved_document_metadata(document: NodeRef) -> SavedDocumentMetadata {
+    let core = document.document_core();
+    SavedDocumentMetadata {
+        content_type: core.content_type().to_fly_string(),
+        last_modified: core.last_modified(),
+        http_content_language: core.http_content_language().map(|language| language.to_utf16_string()),
+        about_base_url: core.about_base_url.get().map(|url| (*url).clone()),
+        pragma_set_default_language: core
+            .pragma_set_default_language()
+            .map(|language| language.to_utf16_string()),
+        frozen_base_url: core.frozen_base_url.get().map(|url| (*url).clone()),
+    }
+}
+
+/// Restores what a document has before its nodes.
+pub fn restore_document_metadata(document: NodeRef, saved: &SavedDocumentMetadata) {
+    let core = document.document_core();
+    core.set_content_type(saved.content_type.clone());
+    if let Some(last_modified) = saved.last_modified {
+        core.set_last_modified(last_modified);
+    }
+    if let Some(language) = &saved.http_content_language {
+        core.set_http_content_language(language.clone());
+    }
+    core.about_base_url.set(saved.about_base_url.clone().map(Rc::new));
+}
+
+/// Restores what the meta and base elements said when they were inserted, once they are inserted again.
+pub fn restore_what_elements_said_of_document(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    saved: SavedDocumentMetadata,
+) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    document
+        .document_core()
+        .set_pragma_set_default_language(saved.pragma_set_default_language);
+    crate::html::base::restore_frozen_base_url(&mut main_thread, document, saved.frozen_base_url);
 }
 
 /// Gives the document of a loaded page its mode, which the nodes that are made next depend on.

@@ -142,6 +142,15 @@ fn set_the_frozen_base_url(main_thread: &mut MainThread<'_>, element: NodeRef, o
     respond_to_base_url_changes(main_thread, document, &url, old_base_url);
 }
 
+/// Gives the document of a saved page the frozen base URL that its base element had: the URL that the attribute was
+/// parsed against may be another one now.
+pub(crate) fn restore_frozen_base_url(main_thread: &mut MainThread<'_>, document: NodeRef, url: Option<Url>) {
+    let old_base_url = document.document_object().base_url();
+    let core = document.document_core();
+    core.frozen_base_url.set(url.map(Rc::new));
+    respond_to_base_url_changes(main_thread, document, &core.url.get(), &old_base_url);
+}
+
 /// The insertion steps of a base element.
 pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
     if is_in_a_document_tree(inserted_node) {
