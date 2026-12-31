@@ -1176,6 +1176,14 @@ protected:
     void update_capture(CaptureDevice);
 
     void load(Web::HTML::PreparedNavigationDescriptor, WebContentPage::NavigationInitiator, ShowPendingURL);
+    // Whether the tab has yet to handle the loss of its process, the page that is away has something to ask before it goes,
+    // or the page has yet to hear of what the user did before they went on.
+    bool has_to_wait_before_page_may_be_left() const;
+    enum class IfPageDoesNotComeBack : u8 {
+        ForgetIt,
+        DoNothing,
+    };
+    void run_once_page_may_be_left(IfPageDoesNotComeBack, Function<void()> steps);
     void clear_deferred_first_load();
     Optional<NavigationToRetry> navigation_to_retry_for(CanonicalNavigation const&) const;
     void retry_navigation(NavigationToRetry, Web::Bindings::NavigationHistoryBehavior);

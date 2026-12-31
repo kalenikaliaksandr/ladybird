@@ -1474,6 +1474,28 @@ void ViewImplementation::clear_deferred_first_load()
     ExtensionTabs::view_did_change(*this);
 }
 
+bool ViewImplementation::has_to_wait_before_page_may_be_left() const
+{
+    return m_is_about_to_hear_of_lost_process || m_page_keeper->has_to_ask_page_that_is_away() || m_page_keeper->keeps_input_that_acts();
+}
+
+void ViewImplementation::run_once_page_may_be_left(IfPageDoesNotComeBack if_page_does_not_come_back, Function<void()> steps)
+{
+    if (m_is_about_to_hear_of_lost_process)
+        return run_once_loss_of_process_is_handled(move(steps));
+    if (m_page_keeper->has_to_ask_page_that_is_away()) {
+        return m_page_keeper->bring_back_page_that_has_to_be_asked([this, if_page_does_not_come_back, steps = move(steps)](PageKeeper::PageIsBack page_is_back) mutable {
+            if (page_is_back == PageKeeper::PageIsBack::No) {
+                if (if_page_does_not_come_back == IfPageDoesNotComeBack::DoNothing)
+                    return;
+                m_page_keeper->forget_page("the tab goes on to another page"sv);
+            }
+            steps();
+        });
+    }
+    m_page_keeper->run_once_page_is_back(move(steps));
+}
+
 void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation, WebContentPage::NavigationInitiator initiator, ShowPendingURL show_pending_url)
 {
     // AD-HOC: See is_url_too_long_to_navigate_to(). The navigation only fails, and the view stays as it is.
@@ -1482,22 +1504,8 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
         return;
     }
 
-    if (m_is_about_to_hear_of_lost_process) {
-        run_once_loss_of_process_is_handled([this, navigation = move(navigation), initiator = move(initiator), show_pending_url]() mutable {
-            load(move(navigation), move(initiator), show_pending_url);
-        });
-        return;
-    }
-    if (m_page_keeper->has_to_ask_page_that_is_away()) {
-        m_page_keeper->bring_back_page_that_has_to_be_asked([this, navigation = move(navigation), initiator = move(initiator), show_pending_url](PageKeeper::PageIsBack page_is_back) mutable {
-            if (page_is_back == PageKeeper::PageIsBack::No)
-                m_page_keeper->forget_page("the tab goes on to another page"sv);
-            load(move(navigation), move(initiator), show_pending_url);
-        });
-        return;
-    }
-    if (m_page_keeper->keeps_input_that_acts()) {
-        m_page_keeper->run_once_page_is_back([this, navigation = move(navigation), initiator = move(initiator), show_pending_url]() mutable {
+    if (has_to_wait_before_page_may_be_left()) {
+        run_once_page_may_be_left(IfPageDoesNotComeBack::ForgetIt, [this, navigation = move(navigation), initiator = move(initiator), show_pending_url]() mutable {
             load(move(navigation), move(initiator), show_pending_url);
         });
         return;
@@ -1686,17 +1694,9 @@ void ViewImplementation::answer_certificate_warning(Badge<CertificateUI>, URL::U
 
 void ViewImplementation::reload(BypassCache bypass_cache)
 {
-    if (m_is_about_to_hear_of_lost_process)
-        return run_once_loss_of_process_is_handled([this, bypass_cache] { reload(bypass_cache); });
-    if (m_page_keeper->has_to_ask_page_that_is_away()) {
-        return m_page_keeper->bring_back_page_that_has_to_be_asked([this, bypass_cache](PageKeeper::PageIsBack page_is_back) {
-            // NB: A page that did not come back is loaded again anyway.
-            if (page_is_back == PageKeeper::PageIsBack::Yes)
-                reload(bypass_cache);
-        });
-    }
-    if (m_page_keeper->keeps_input_that_acts())
-        return m_page_keeper->run_once_page_is_back([this, bypass_cache] { reload(bypass_cache); });
+    // NB: A page that does not come back is loaded again anyway.
+    if (has_to_wait_before_page_may_be_left())
+        return run_once_page_may_be_left(IfPageDoesNotComeBack::DoNothing, [this, bypass_cache] { reload(bypass_cache); });
     if (m_deferred_first_load.has_value()) {
         load_if_deferred();
         return;
@@ -1804,17 +1804,8 @@ void ViewImplementation::did_end_uncommitted_navigation(StringView reason)
 
 void ViewImplementation::traverse_the_history_by_delta(int delta, Function<void()> on_ready)
 {
-    if (m_is_about_to_hear_of_lost_process)
-        return run_once_loss_of_process_is_handled([this, delta, on_ready = move(on_ready)]() mutable { traverse_the_history_by_delta(delta, move(on_ready)); });
-    if (m_page_keeper->has_to_ask_page_that_is_away()) {
-        return m_page_keeper->bring_back_page_that_has_to_be_asked([this, delta, on_ready = move(on_ready)](PageKeeper::PageIsBack page_is_back) mutable {
-            if (page_is_back == PageKeeper::PageIsBack::No)
-                m_page_keeper->forget_page("the tab goes on to another page"sv);
-            traverse_the_history_by_delta(delta, move(on_ready));
-        });
-    }
-    if (m_page_keeper->keeps_input_that_acts())
-        return m_page_keeper->run_once_page_is_back([this, delta, on_ready = move(on_ready)]() mutable { traverse_the_history_by_delta(delta, move(on_ready)); });
+    if (has_to_wait_before_page_may_be_left())
+        return run_once_page_may_be_left(IfPageDoesNotComeBack::ForgetIt, [this, delta, on_ready = move(on_ready)]() mutable { traverse_the_history_by_delta(delta, move(on_ready)); });
     m_first_history_input_id = m_next_input_event_id;
     traverse_the_history_by_delta_impl(delta, move(on_ready));
 }
@@ -1834,17 +1825,8 @@ void ViewImplementation::traverse_the_history_by_delta_impl(int delta, Function<
 
 void ViewImplementation::traverse_the_history_to_step(i32 step, Function<void()> on_ready)
 {
-    if (m_is_about_to_hear_of_lost_process)
-        return run_once_loss_of_process_is_handled([this, step, on_ready = move(on_ready)]() mutable { traverse_the_history_to_step(step, move(on_ready)); });
-    if (m_page_keeper->has_to_ask_page_that_is_away()) {
-        return m_page_keeper->bring_back_page_that_has_to_be_asked([this, step, on_ready = move(on_ready)](PageKeeper::PageIsBack page_is_back) mutable {
-            if (page_is_back == PageKeeper::PageIsBack::No)
-                m_page_keeper->forget_page("the tab goes on to another page"sv);
-            traverse_the_history_to_step(step, move(on_ready));
-        });
-    }
-    if (m_page_keeper->keeps_input_that_acts())
-        return m_page_keeper->run_once_page_is_back([this, step, on_ready = move(on_ready)]() mutable { traverse_the_history_to_step(step, move(on_ready)); });
+    if (has_to_wait_before_page_may_be_left())
+        return run_once_page_may_be_left(IfPageDoesNotComeBack::ForgetIt, [this, step, on_ready = move(on_ready)]() mutable { traverse_the_history_to_step(step, move(on_ready)); });
     m_first_history_input_id = m_next_input_event_id;
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
@@ -7888,7 +7870,7 @@ void ViewImplementation::close_without_asking()
 
 void ViewImplementation::request_close()
 {
-    if (m_page_keeper->has_to_ask_page_that_is_away()) {
+    if (m_page_keeper->has_to_have_page_back_before_it_closes()) {
         return m_page_keeper->ask_page_that_is_away_whether_to_close([this](PageKeeper::AnswerOfPageThatWasAway answer) {
             if (answer == PageKeeper::AnswerOfPageThatWasAway::AskItNow)
                 request_close();
@@ -7896,8 +7878,6 @@ void ViewImplementation::request_close()
                 close_without_asking();
         });
     }
-    if (m_page_keeper->keeps_input_that_acts())
-        return m_page_keeper->run_once_page_is_back([this] { request_close(); });
     if (m_debugger_paused) {
         resume_debugger(DebuggerResumeMode::Continue);
         set_debugger_paused(false);
