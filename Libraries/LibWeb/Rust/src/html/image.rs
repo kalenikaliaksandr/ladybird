@@ -221,6 +221,9 @@ libsnapshot_rust::state_bits! {
         /// Whether the page has had the load event for the image that the img element loads, as it was saved with the image. One
         /// that is too large for the file of the page loads again.
         IMAGE_LOADS_AGAIN_IN_SILENCE = 5, made_again "loading sets it for an image whose event the page has had";
+        /// Whether the image was waiting for lazy loading when its page was saved. One with the same URL that is there after
+        /// loading ends that no more than it did in the page that was saved.
+        IMAGE_STILL_WAITS_FOR_LAZY_LOADING = 6, made_again "loading sets it from the state of the img element";
     }
 }
 
@@ -938,14 +941,18 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     // INTEROP: The cache shortcut in step 7 cannot handle responsive images because their source is not selected until
     //          step 10. Reuse an already decoded selected source here so that replacing an img element does not make
     //          the image disappear while the higher-layer cache processes the same resource again.
-    if use_available_image(
-        main_thread,
-        image,
-        LoadEventDelay::Stop,
-        &url,
-        &url_string,
-        pixel_density,
-    ) {
+    let still_waits_for_lazy_loading = image.core.has(IMAGE_STILL_WAITS_FOR_LAZY_LOADING);
+    image.core.set(IMAGE_STILL_WAITS_FOR_LAZY_LOADING, false);
+    if !still_waits_for_lazy_loading
+        && use_available_image(
+            main_thread,
+            image,
+            LoadEventDelay::Stop,
+            &url,
+            &url_string,
+            pixel_density,
+        )
+    {
         let mut task_state = ImageContinuationState::new(state.update_the_image_data_count, state.flags);
         task_state.url = url_string;
         task_state.previous_url = previous_url.clone();
@@ -1061,7 +1068,7 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     fetch_state.cors_setting = image.core.cors_setting.get();
 
     // AD-HOC: If the image request is already available or fetching, no need to start another fetch.
-    if image_request.is_available_or_fetching() {
+    if !still_waits_for_lazy_loading && image_request.is_available_or_fetching() {
         image.queue_waiting_for_fetch(main_thread, ImageContinuation::AwaitTheFetch, fetch_state);
         return;
     }
@@ -1995,7 +2002,9 @@ pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> u
 pub(super) fn update_the_image_data_for_relevant_mutation(main_thread: &mut MainThread<'_>, img: NodeRef, flags: u8) {
     // NB: What a page changes itself, it hears of.
     if !crate::dom::page_snapshot::is_loading_a_page() {
-        image_of(img).core.set(IMAGE_LOADS_AGAIN_IN_SILENCE, false);
+        let core = image_of(img).core;
+        core.set(IMAGE_LOADS_AGAIN_IN_SILENCE, false);
+        core.set(IMAGE_STILL_WAITS_FOR_LAZY_LOADING, false);
     }
     // NB: Step 2 waits for a fully active document, but dimension hints follow DOM changes right away.
     update_dimension_attribute_source(main_thread, img);
@@ -2034,6 +2043,9 @@ pub(crate) fn attribute_change_steps(
                 // 2. If resumptionSteps is null, then return.
                 // 4. Invoke resumptionSteps.
                 invoke_lazy_load_resumption_steps(main_thread, image);
+                if !crate::dom::page_snapshot::is_loading_a_page() {
+                    image.core.set(IMAGE_STILL_WAITS_FOR_LAZY_LOADING, false);
+                }
             }
         }
         // https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
@@ -2479,7 +2491,7 @@ pub(crate) fn saved_image(img: NodeRef) -> (bool, Option<&'static str>) {
     } else {
         None
     };
-    (is_done, busy)
+    (is_done || core.has(IMAGE_LOADS_AGAIN_IN_SILENCE), busy)
 }
 
 /// What an img element knows apart from its images.
@@ -2490,6 +2502,8 @@ pub struct SavedImageElement {
     /// In raw CSS pixels.
     #[snapshot("last auto-sizes width")]
     last_auto_sizes_width: Option<i32>,
+    #[snapshot("waits for lazy loading")]
+    waits_for_lazy_loading: bool,
 }
 
 /// None if a new img element knows as much. One in a picture element takes its dimensions from there after loading.
@@ -2497,10 +2511,13 @@ pub(crate) fn saved_image_element(img: NodeRef) -> Option<SavedImageElement> {
     let core = image_core(&img);
     let flags = ImageFlags(core.flags.get());
     let last_auto_sizes_width = core.last_auto_sizes_width.get().map(CssPixels::raw_value);
+    let waits_for_lazy_loading = has_lazy_load_resumption_steps(img) || core.has(IMAGE_STILL_WAITS_FOR_LAZY_LOADING);
     let is_in_picture = img.parent().is_some_and(is_picture);
-    (flags.0 != 0 || last_auto_sizes_width.is_some() || is_in_picture).then_some(SavedImageElement {
+    let has_state = flags.0 != 0 || last_auto_sizes_width.is_some() || waits_for_lazy_loading || is_in_picture;
+    has_state.then_some(SavedImageElement {
         flags,
         last_auto_sizes_width,
+        waits_for_lazy_loading,
     })
 }
 
@@ -2511,8 +2528,12 @@ pub(crate) fn restore_image_element(img: NodeRef, saved: SavedImageElement) -> b
     }
     let core = image_core(&img);
     saved.flags.put_into(&core.flags);
+    if saved.waits_for_lazy_loading && core.has(IMAGE_HAS_RESUMED_LAZY_LOADING) {
+        return false;
+    }
     core.last_auto_sizes_width
         .set(saved.last_auto_sizes_width.map(CssPixels::from_raw));
+    core.set(IMAGE_STILL_WAITS_FOR_LAZY_LOADING, saved.waits_for_lazy_loading);
     true
 }
 

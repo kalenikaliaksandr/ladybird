@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use ak::Utf16String;
 use libjs_rust::api::snapshot::{GcCell, class_of};
 use libjs_rust::api::{EmbedderCell, Realm, Trace};
+use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, basic_parse};
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedImageElement, SavedImageRequest};
@@ -25,7 +26,7 @@ use libweb_rust::html::image_provider::SharedResourceRequestRef;
 use super::groups::{Group, NOTHING};
 use super::parts::{NodePart, is_document_of_window, part};
 use super::prelude::*;
-use super::{as_document, realm_of_document};
+use super::{as_document, once_loaded, realm_of_document};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
@@ -36,6 +37,7 @@ use crate::html::decoded_image_data::{
 use crate::html::shared_resource_request::{
     RequestRef, SharedResourceRequest, finish_with_saved_image, request_from_cell, request_from_ref,
 };
+use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 
 pub(super) const GROUP: Group = Group {
     node_parts: &[
@@ -310,6 +312,7 @@ impl KindByHand for RequestKind {
             is_in_document: saved.is_in_document,
             response_forbids_storing: false,
         };
+        let url = Utf16String::from_utf8(saved.url.0.serialize(ExcludeFragment::No));
         let mut svg_image_data = null_mut();
         let request = dom_snapshot::outside_of_the_page_being_loaded(|| {
             // SAFETY: The document is live, and everything is lent for the call.
@@ -333,6 +336,13 @@ impl KindByHand for RequestKind {
         // SAFETY: C++ answers a live request.
         let request = unsafe { request_from_cell(request) };
         finish_with_saved_image(request, image_data, saved.is_cors_cross_origin);
+        if saved.is_in_document {
+            let realm = loader.realm();
+            once_loaded(loader, move |vm, _| {
+                let timeline = PerformanceTimeline::of(vm, realm);
+                timeline.forget_resource_that_loads_again_unnoticed(&url);
+            });
+        }
         Ok(request.upcast())
     }
 
@@ -364,6 +374,17 @@ impl NodePart for ShownImages {
         unsafe {
             web_page_snapshot_shown_image_requests(as_document(node).as_ptr(), (&raw mut images).cast(), append);
         }
+        // NB: The document has them in a hash map, and the first ones get into the file if there are too many.
+        images.sort_by_cached_key(|image| {
+            let key = LentRequest::of(*image);
+            (
+                key.url,
+                key.mode,
+                key.credentials_mode,
+                key.integrity_metadata,
+                key.referrer_policy,
+            )
+        });
         images.retain(|image| is_in_file(writer, *image));
         (!images.is_empty()).then_some(Self { images })
     }
