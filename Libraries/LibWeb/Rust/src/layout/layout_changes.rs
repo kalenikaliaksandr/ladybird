@@ -8,11 +8,12 @@
 //! a node by its slot or its identity and queues the change on the document's host; it does not reach the arena.
 
 use super::LayoutNodeArena;
+use super::layout_node_arena::LastRememberedSize;
 use super::math_formatting_context::MathAttributeFacts;
 use super::node_data::{NodeFlag, NodeSlotId};
 use super::svg_formatting_context::{FfiFloatPoint, FfiSvgTextPosition, SvgAttributeFacts};
 use super::tree_mutation::{HostCalls, HostWorkDue, OwedHostWork};
-use crate::css::css_pixels::CssPixelPoint;
+use crate::css::css_pixels::{CssPixelPoint, CssPixels};
 use crate::css::style::NaturalSize;
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::host::FfiNaturalSize;
@@ -59,6 +60,11 @@ pub(crate) enum LayoutChange {
     /// https://drafts.csswg.org/css-sizing-4/#last-remembered
     RecordLastRememberedSizes {
         skips_rows_enrolled_since_last_time: bool,
+    },
+    /// A page that was saved comes back, with the last remembered size that `element` had.
+    RestoreLastRememberedSize {
+        element: StyleNodeID,
+        size: LastRememberedSize,
     },
     /// A rendering update whose style update flies began, so the rows that enroll to remember their size from now on
     /// enroll beside it.
@@ -209,6 +215,7 @@ impl LayoutChange {
             Self::InvalidateSearchableText
             | Self::RecordLastSuccessfulPositionOptions
             | Self::RecordLastRememberedSizes { .. }
+            | Self::RestoreLastRememberedSize { .. }
             | Self::ForgetRowsEnrolledToRememberTheirSize
             | Self::ForceParallelLayout
             | Self::VerifyReusedLayouts => RowWrite::None,
@@ -263,6 +270,7 @@ impl LayoutChange {
             | Self::InvalidateSearchableText
             | Self::RecordLastSuccessfulPositionOptions
             | Self::RecordLastRememberedSizes { .. }
+            | Self::RestoreLastRememberedSize { .. }
             | Self::ForgetRowsEnrolledToRememberTheirSize
             | Self::PinNodeStyleRecordForHost { .. }
             | Self::ReleaseNodeStyleRecordPinForHost { .. }
@@ -307,6 +315,7 @@ impl LayoutChange {
             Self::RecordLastRememberedSizes {
                 skips_rows_enrolled_since_last_time,
             } => arena.record_last_remembered_sizes(skips_rows_enrolled_since_last_time),
+            Self::RestoreLastRememberedSize { element, size } => arena.restore_last_remembered_size(element, size),
             Self::ForgetRowsEnrolledToRememberTheirSize => arena.forget_rows_enrolled_to_remember_their_size(),
             Self::ForgetStyleNodes(style_nodes) => {
                 for style_node in style_nodes {
@@ -656,6 +665,19 @@ pub(crate) fn discard_layout_of_skipped_contents(host: &DocumentHost) {
     if host.has_skipped_contents_laid_out().replace(false) {
         queue(host, LayoutChange::DiscardLayoutOfSkippedContents);
     }
+}
+
+pub(crate) fn restore_last_remembered_size(
+    host: &DocumentHost,
+    element: StyleNodeID,
+    inline_size: Option<CssPixels>,
+    block_size: Option<CssPixels>,
+) {
+    let size = LastRememberedSize {
+        inline_size,
+        block_size,
+    };
+    queue(host, LayoutChange::RestoreLastRememberedSize { element, size });
 }
 
 pub(crate) fn set_elements_relevant_to_the_user(host: &DocumentHost, elements: Vec<(StyleNodeID, bool)>) {

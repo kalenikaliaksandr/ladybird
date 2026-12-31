@@ -1301,6 +1301,7 @@ void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* co
 bool web_page_snapshot_save(DOM::Document&, FlatPtr path, bool is_last_try);
 bool web_page_snapshot_load(DOM::Document&);
 void web_page_snapshot_update_layout(DOM::Document&);
+void web_page_snapshot_update_style(DOM::Document&);
 bool web_page_snapshot_has_tasks();
 bool web_page_snapshot_has_events();
 void web_page_snapshot_document_state(DOM::Document&, u8& quirks_mode, i32& scroll_x, i32& scroll_y);
@@ -2224,6 +2225,11 @@ bool web_page_snapshot_has_events()
 void web_page_snapshot_update_layout(DOM::Document& document)
 {
     document.update_layout(DOM::UpdateLayoutReason::Debugging);
+}
+
+void web_page_snapshot_update_style(DOM::Document& document)
+{
+    document.update_style();
 }
 
 void web_page_snapshot_document_state(DOM::Document& document, u8& quirks_mode, i32& scroll_x, i32& scroll_y)

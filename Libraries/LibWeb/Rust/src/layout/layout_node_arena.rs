@@ -7646,6 +7646,15 @@ impl LayoutNodeArena {
         sizes.get(&element).copied()
     }
 
+    pub(crate) fn last_remembered_sizes(&self) -> impl Iterator<Item = (StyleNodeID, LastRememberedSize)> + '_ {
+        let sizes = self.style_node_tables.last_remembered_sizes.iter();
+        sizes.map(|(&element, &size)| (element, size))
+    }
+
+    pub(crate) fn restore_last_remembered_size(&mut self, element: StyleNodeID, size: LastRememberedSize) {
+        self.style_node_tables.last_remembered_sizes.insert(element, size);
+    }
+
     /// https://drafts.csswg.org/css-sizing-4/#last-remembered
     /// "At the time that ResizeObserver events are determined and delivered, if an element has a auto keyword in
     ///  contain-intrinsic-size property, is capable of being a ResizeObserver target, but does not have size

@@ -14,6 +14,7 @@
 
 use core::cell::Cell;
 use core::ptr::NonNull;
+use std::collections::HashMap;
 
 use ak::{Utf16FlyString, Utf16String};
 
@@ -49,6 +50,7 @@ use super::slots::{
     SLOT_ASSIGNMENT_MANUAL, SLOT_ASSIGNMENT_NAMED, ShadowRootFlags,
 };
 use super::strings::StringField;
+use crate::css::css_pixels::CssPixels;
 use crate::css::declaration_block::DeclarationRef;
 use crate::css::property_metadata::{expanded_longhands_for_shorthand, property_name};
 use crate::css::serialize::{
@@ -56,6 +58,7 @@ use crate::css::serialize::{
 };
 use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_input;
+use crate::css::style::tree::StyleNodeID;
 use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 use crate::css::typed_om::{parse_declaration_value, property_from_name};
 use crate::html::custom_element_registry::{
@@ -69,6 +72,7 @@ use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::style_element::is_style_element_class;
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
 use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
+use crate::layout::layout_changes;
 use crate::namespace;
 use crate::selection::core::{SelectionCore, SelectionDirection};
 use crate::stage::MainThread;
@@ -1066,6 +1070,43 @@ pub fn element_scroll_offset(cx: impl OnMainThread, element: &NodeCell) -> (i32,
 pub fn restore_element_scroll_offset(cx: impl OnMainThread, element: &NodeCell, offset: (i32, i32)) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
     cssom_view::restore_element_scroll_offset(&mut main_thread, element, offset);
+}
+
+/// https://drafts.csswg.org/css-sizing-4/#last-remembered
+/// The raw values of the last remembered inline and block size of an element.
+pub type SavedRememberedSize = (Option<i32>, Option<i32>);
+
+/// The last remembered sizes of the elements of a document.
+#[derive(Default)]
+pub struct RememberedSizes(HashMap<StyleNodeID, SavedRememberedSize>);
+
+impl RememberedSizes {
+    pub fn of_document(cx: impl OnMainThread, document: &NodeCell) -> Self {
+        let (main_thread, document) = main_thread_and_node(cx, document);
+        let Some(host) = cssom_view::host_of(&main_thread, document) else {
+            return Self::default();
+        };
+        let raw = |size: Option<CssPixels>| size.map(|size| size.raw_value());
+        Self(host.ask(cssom_view::forced_read(), |state| {
+            let sizes = state.arena_mut().last_remembered_sizes();
+            sizes
+                .map(|(element, size)| (element, (raw(size.inline_size), raw(size.block_size))))
+                .collect()
+        }))
+    }
+
+    pub fn of_element(&self, element: NodeRef) -> Option<SavedRememberedSize> {
+        self.0.get(&element.style_node_id()?).copied()
+    }
+}
+
+/// Gives an element that has a style the size back, before the first layout.
+pub fn restore_remembered_size(cx: impl OnMainThread, element: &NodeCell, size: SavedRememberedSize) {
+    let (main_thread, element) = main_thread_and_node(cx, element);
+    if let (Some(host), Some(style_node)) = (cssom_view::host_of(&main_thread, element), element.style_node_id()) {
+        let (inline_size, block_size) = (size.0.map(CssPixels::from_raw), size.1.map(CssPixels::from_raw));
+        layout_changes::restore_last_remembered_size(host, style_node, inline_size, block_size);
+    }
 }
 
 pub fn restore_document_encoding(cx: impl OnMainThread, document: &NodeCell, encoding: &Utf16String) {

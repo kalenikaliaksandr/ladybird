@@ -24,7 +24,7 @@ use super::groups::GROUPS;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
-use super::{as_document, document_for, once_loaded, page_loader, realm_of_document};
+use super::{as_document, document_for, once_loaded, page_loader, page_writer, realm_of_document};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
@@ -87,6 +87,7 @@ pub(super) const PARTS: &[Part] = &[
     part::<OptionState>(),
     part::<OtherDocumentState>(),
     part::<RegisteredObservers>(),
+    part::<RememberedSize>(),
     part::<ScriptState>(),
     part::<ScrollOffset>(),
     part::<SmallThings>(),
@@ -817,6 +818,35 @@ impl NodePart for ScrollOffset {
             dom_snapshot::restore_element_scroll_offset(on_main_thread(loader.vm()), node.cell(), self.offset);
             Ok(())
         });
+        Ok(())
+    }
+}
+
+/// https://drafts.csswg.org/css-sizing-4/#last-remembered
+#[derive(Snapshot)]
+struct RememberedSize {
+    #[snapshot("last remembered inline and block size")]
+    size: dom_snapshot::SavedRememberedSize,
+}
+
+impl NodePart for RememberedSize {
+    const NAME: &'static str = "remembered size";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_element() || !node.is_connected() {
+            return None;
+        }
+        let cx = on_main_thread(writer.vm());
+        let document = node.document();
+        let sizes = page_writer(writer)
+            .remembered_sizes
+            .entry(core::ptr::from_ref(document.cell()))
+            .or_insert_with(|| dom_snapshot::RememberedSizes::of_document(cx, document.cell()));
+        sizes.of_element(node).map(|size| Self { size })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        page_loader(loader).remembered_sizes.push((node, self.size));
         Ok(())
     }
 }

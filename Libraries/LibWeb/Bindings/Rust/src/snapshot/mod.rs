@@ -76,6 +76,7 @@ use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_wi
 use crate::bindings::wrapper_world::{extension_world, forget_extension_world};
 use crate::dom::document::CppDocument;
 use libweb_rust::animation_snapshot::{SavedCssAnimations, finish_restoring_css_animations, restore_css_animations};
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
 
 use cells::KnownCells;
@@ -117,6 +118,8 @@ pub(crate) struct PageWriter<'a> {
     known_cells: OnceCell<Rc<KnownCells<'a>>>,
     pub(crate) fetch: fetch::FetchWriter<'a>,
     images: images::ImageWriter,
+    /// Those of each document, once an element of it was written.
+    remembered_sizes: HashMap<*const NodeCell, dom_snapshot::RememberedSizes>,
     web_assembly: web_assembly::WriterState<'a>,
 }
 
@@ -128,6 +131,7 @@ impl<'a> PageWriter<'a> {
             known_cells: OnceCell::new(),
             fetch: fetch::FetchWriter::new(defer_gc),
             images: images::ImageWriter::default(),
+            remembered_sizes: HashMap::new(),
             web_assembly: web_assembly::WriterState::new(defer_gc),
         }
     }
@@ -167,6 +171,8 @@ pub(crate) struct PageLoader<'a> {
     after_insertion: Vec<AfterInsertion>,
     /// What starts something, which nothing does while a page is loaded.
     once_loaded: Vec<StepsOnceLoaded>,
+    /// Layout knows an element by what it gets with its first style, and needs its size for the first layout.
+    remembered_sizes: Vec<(NodeRef, dom_snapshot::SavedRememberedSize)>,
     /// The style of the elements makes the animations, so they come last.
     css_animations: Vec<(NodeRef, SavedCssAnimations)>,
     pub(crate) fetch: fetch::FetchLoader<'a>,
@@ -488,6 +494,7 @@ static EMBEDDER: Embedder = Embedder {
             event_targets: HashMap::new(),
             after_insertion: Vec::new(),
             once_loaded: Vec::new(),
+            remembered_sizes: Vec::new(),
             css_animations: Vec::new(),
             fetch: fetch::FetchLoader::new(defer_gc),
             web_assembly: web_assembly::LoaderState::default(),
@@ -523,13 +530,25 @@ static EMBEDDER: Embedder = Embedder {
             .iter()
             .filter_map(|window| window.document.clone())
             .collect();
+        let remembered_sizes = core::mem::take(&mut page_loader(loader).remembered_sizes);
+        let cx = on_main_thread(loader.vm());
         for document in &documents {
+            let mut sizes = remembered_sizes
+                .iter()
+                .filter(|(element, _)| core::ptr::eq(element.document().cell(), document.cell()))
+                .peekable();
+            if sizes.peek().is_some() {
+                // SAFETY: The document is live.
+                unsafe { web_page_snapshot_update_style(document.as_ptr()) };
+            }
+            for (element, size) in sizes {
+                dom_snapshot::restore_remembered_size(cx, element.cell(), *size);
+            }
             // SAFETY: The document is live.
             unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
         }
         let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
         if !css_animations.is_empty() {
-            let cx = on_main_thread(loader.vm());
             for (element, saved) in css_animations {
                 restore_css_animations(cx, element.cell(), saved);
             }
@@ -806,6 +825,7 @@ pub unsafe extern "C" fn web_page_snapshot_save(
 
 unsafe extern "C" {
     fn web_page_snapshot_update_layout(document: *mut c_void);
+    fn web_page_snapshot_update_style(document: *mut c_void);
     /// Whether a task or a microtask waits to run.
     pub(crate) safe fn web_page_snapshot_has_tasks() -> bool;
 }
