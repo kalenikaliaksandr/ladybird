@@ -39,7 +39,17 @@ if (BUILD_TESTING AND NOT WIN32)
     # The browser's UI runs on Qt's offscreen platform here, with no display. The macOS UI takes every window for an
     # AppKit view, which only the Cocoa platform makes.
     if (LINUX)
-        ladybird_python_test(test-saved-pages.py ARGS $<TARGET_FILE:ladybird> TIMEOUT 300)
+        # These wait for what the browser does after a while, for minutes if one runs after the other.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test-saved-pages.py")
+        file(STRINGS test-saved-pages.py tests_of_saved_pages REGEX "^def test_")
+        foreach(test IN LISTS tests_of_saved_pages)
+            string(REGEX MATCH "test_[^(]+" test "${test}")
+            ladybird_python_test(test-saved-pages.py
+                NAME "test-saved-pages.${test}"
+                ARGS $<TARGET_FILE:ladybird> ${test}
+                TIMEOUT 300
+            )
+        endforeach()
         ladybird_python_test(test-webdriver-bookmarks-page.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-discarded-tab.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-picture-in-picture.py ARGS $<TARGET_FILE:WebDriver>)

@@ -323,9 +323,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.answers.put(body)
 
 
+# A browser that finds its own desktop file asks the desktop if it is the default one, and quits without waiting for
+# the answer. The program that it asks with ends by a signal then.
+def data_directories_without_desktop_files(directory):
+    copies = []
+    for source in filter(os.path.isdir, (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")):
+        copy = directory / f"system-data-{len(copies)}"
+        copy.mkdir()
+        for entry in Path(source).iterdir():
+            if entry.name != "applications":
+                (copy / entry.name).symlink_to(entry)
+        copies.append(str(copy))
+    return {"XDG_DATA_HOME": str(directory / "user-data"), "XDG_DATA_DIRS": ":".join(copies)}
+
+
 class Browser:
     def __init__(self, binary, directory, server):
         self.binary = binary
+        self.environment = {
+            **os.environ,
+            "QT_QPA_PLATFORM": "offscreen",
+            **data_directories_without_desktop_files(directory),
+        }
         self.server = server
         self.log = directory / "log"
         self.process = None
@@ -354,11 +373,16 @@ class Browser:
             *options,
             *(f"http://127.0.0.1:{self.server.server_port}{path}" for path in paths),
         ]
-        environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen", **(environment or {})}
         self.server.browser_count += 1
         self.server.commands.put(None)
         with self.log.open("ab") as log:
-            self.process = subprocess.Popen(arguments, env=environment, stdout=log, stderr=log, start_new_session=True)
+            self.process = subprocess.Popen(
+                arguments,
+                env={**self.environment, **(environment or {})},
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
 
     def options(self):
         return f"--profile-path={self.profile}", "--enable-page-snapshots", "--expose-internals-object"
@@ -366,12 +390,11 @@ class Browser:
     @contextlib.contextmanager
     def under_webdriver(self):
         driver = Path(self.binary).with_name("ladybird-driver")
-        environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
         self.server.browser_count += 1
         self.server.commands.put(None)
         with self.log.open("w+b") as log:
             self.process, port = webdriver.launch_webdriver(
-                str(driver), *self.options(), output=log, stderr=log, env=environment, start_new_session=True
+                str(driver), *self.options(), output=log, stderr=log, env=self.environment, start_new_session=True
             )
         capabilities = {"alwaysMatch": {"ladybird:headless": False, "webSocketUrl": True}}
         status, payload, response = webdriver.request(port, "POST", "/session", {"capabilities": capabilities})
@@ -1565,13 +1588,13 @@ def test_page_that_hangs_does_not_keep_the_browser_from_quitting(binary):
 
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
-    tests = [test for name, test in globals().items() if name.startswith("test_")]
-    names = sys.argv[2:]
-    for test in tests:
-        if names and test.__name__ not in names:
-            continue
-        print(f"{test.__name__}...", flush=True)
-        test(sys.argv[1])
+    tests = {name: test for name, test in globals().items() if name.startswith("test_")}
+    names = sys.argv[2:] or list(tests)
+    unknown_names = [name for name in names if name not in tests]
+    assert not unknown_names, f"There are no tests with these names: {unknown_names}"
+    for name in names:
+        print(f"{name}...", flush=True)
+        tests[name](sys.argv[1])
 
 
 if __name__ == "__main__":
