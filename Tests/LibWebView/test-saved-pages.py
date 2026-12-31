@@ -1424,6 +1424,49 @@ def test_page_that_cannot_be_saved(binary):
             assert server.requests_for_pages() == ([path] if is_unloaded else []), path
 
 
+def check_that_hidden_page_is_not_saved(binary, more, refusal):
+    pages = {
+        "/page": {"more": more, "types_text": False},
+        "/other": {"types_text": False},
+        "/worker": {
+            "contents": 'navigator.locks.request("lock", () => new Promise(() => {}));',
+            "content_type": "text/javascript",
+        },
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+        is_not_saved = f"is not saved: {refusal}"
+        wait_until(
+            lambda: is_not_saved in browser.log.read_text(errors="replace"), "no copy of the hidden page is made"
+        )
+        assert browser.files() == []
+        assert server.run("unload", "/page#pushed") is True
+        assert browser.files() == []
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "loaded")["turn"] == 1
+
+
+def test_page_that_takes_a_lock_before_it_rests_is_not_saved(binary):
+    holds_lock_while_it_rests = """
+        document.addEventListener("freeze", () => {
+            navigator.locks.request("lock", () => new Promise(resolve => {
+                document.addEventListener("resume", resolve);
+            }));
+        });
+    """
+    check_that_hidden_page_is_not_saved(binary, holds_lock_while_it_rests, "LockHeld")
+
+
+def test_page_that_starts_a_worker_before_it_rests_is_not_saved(binary):
+    has_worker_while_it_rests = """
+        document.addEventListener("freeze", () => { window.worker = new Worker("/worker"); });
+        document.addEventListener("resume", () => worker.terminate());
+    """
+    check_that_hidden_page_is_not_saved(binary, has_worker_while_it_rests, "HasWorkers")
+
+
 def unload_for_next_run(browser, server):
     before = server.report("/page", "loaded")
     assert server.run("unload", "/page#pushed") is True

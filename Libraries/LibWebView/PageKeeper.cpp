@@ -328,6 +328,8 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page)
     if (!m_saving.has_value() || &page != &m_view.page())
         return;
     m_saving->snapshot_is_taken = true;
+    // NB: The page ran on since it was asked for its file. A copy of it goes on again, so the end is too late to ask.
+    m_saving->refusals_at_snapshot = refusals();
     auto& saved_page = *m_saving->page;
     saved_page.shared_data = shared_data_of(saved_page.storage_key);
     m_view.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
@@ -348,6 +350,10 @@ void PageKeeper::did_save(Web::PageSavingResult result, StringView what_keeps_fr
         return finish_saving(false, result.report);
     if (!what_keeps_frames.is_empty())
         return finish_saving(false, what_keeps_frames);
+    if (!saving.refusals_at_snapshot.is_empty()) {
+        auto refusals = ByteString::join(", "sv, saving.refusals_at_snapshot);
+        return finish_saving(false, refusals);
+    }
     if (saving.is_outdated || saving.has_frame_with_new_document)
         return finish_saving(false, "the page went on"sv);
     auto const& traversable = m_view.traversable();

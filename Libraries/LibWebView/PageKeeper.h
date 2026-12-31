@@ -99,6 +99,7 @@ private:
         SharedDataState shared_data_at_start;
         size_t round { 0 };
         bool snapshot_is_taken { false };
+        Vector<StringView> refusals_at_snapshot {};
         bool is_outdated { false };
         bool has_frame_with_new_document { false };
         NonnullRefPtr<Core::Timer> timer;
