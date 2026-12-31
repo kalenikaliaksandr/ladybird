@@ -2440,7 +2440,9 @@ def test_later_run_has_the_page_once_its_service_worker_ended(binary):
         assert server.run("unload", "/page#pushed") is True
         assert browser.files("record") == []
         for process in browser.renderers():
-            os.kill(process, signal.SIGKILL)
+            # That of the page ends by itself, as its tab is unloaded.
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(process, signal.SIGKILL)
         browser.wait_for_record()
 
 
