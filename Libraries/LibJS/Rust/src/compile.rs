@@ -1004,23 +1004,6 @@ impl FunctionPayload {
         Some(*code)
     }
 
-    /// The same function where the code around it made other environments.
-    #[cfg(not(test))]
-    pub(crate) fn in_other_environments(
-        &self,
-        environment: Option<Arc<bytecode::codegen::EnclosingEnvironmentScope>>,
-    ) -> Self {
-        Self {
-            script: self.script.clone(),
-            row: self.row,
-            enclosing_code: EnclosingCode::of_loaded_function(environment.clone()),
-            enclosing_environment_scope: environment,
-            instance_elements: self.instance_elements.clone(),
-            compiled: Mutex::new(None),
-            was_called: AtomicBool::new(false),
-        }
-    }
-
     /// Drops the code that compiled ahead for the function, unless a call came to have the code.
     fn drop_code_if_uncalled(&self) {
         let mut compiled = self.compiled.lock().expect("nothing panics with the retained code");
@@ -1327,17 +1310,6 @@ impl SourceContext {
         }
         options
     }
-}
-
-/// The scopes of a source that was compiled in another process, and what they declare.
-#[cfg(not(test))]
-pub fn scopes_of_recompiled_source(
-    source: &ak::Utf16String,
-    context: SourceContext,
-    initial_line_number: u32,
-) -> Result<crate::parser::surroundings::SourceScopes, String> {
-    crate::parser::surroundings::SourceScopes::parse(source, context.parse_options(initial_line_number))
-        .map_err(describe_first_error)
 }
 
 #[cfg(not(test))]

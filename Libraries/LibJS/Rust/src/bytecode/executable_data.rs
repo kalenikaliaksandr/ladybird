@@ -258,7 +258,6 @@ impl PendingLiteralValue {
 }
 
 /// The value that an instance field of a class starts with.
-#[derive(Clone)]
 pub enum InstanceFieldValue {
     Undefined,
     Literal(PendingLiteralValue),
@@ -267,7 +266,6 @@ pub enum InstanceFieldValue {
 }
 
 /// An instance field of a class, in the order of [[Fields]] of the constructor.
-#[derive(Clone)]
 pub struct InstanceField {
     /// Whether the field has the same name for every evaluation of the class, unlike computed and private names.
     pub has_fixed_name: bool,
@@ -275,7 +273,7 @@ pub struct InstanceField {
 }
 
 /// What the code of a class constructor adds to `this`.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct InstanceElements {
     pub has_private_methods: bool,
     pub fields: Vec<InstanceField>,

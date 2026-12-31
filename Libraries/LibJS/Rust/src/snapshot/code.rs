@@ -19,6 +19,7 @@ use libsnapshot_rust::bits::{Bit, Flags, FlagsOf, Verdict, check};
 use libsnapshot_rust::kind::no_head;
 use libsnapshot_rust::loader::OwnTable;
 use libsnapshot_rust::wire::write_table;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -31,14 +32,14 @@ use libjs_parser::columns::function_flag;
 use libjs_parser::scopes::{ScopeKind, SourceScope};
 
 use super::Wire;
-use super::kinds::{self, Kind, Part, embedder, header, make_cell};
+use super::kinds::{self, Decision, Kind, Part, embedder, header, make_cell};
 use super::loader::check_class_of;
 use super::stream::{ByteReader, ByteWriter};
 use super::{Loader, Refusal, SnapshotField, SnapshotState, Writer};
 use crate::bytecode::codegen::EnclosingEnvironmentScope;
 use crate::bytecode::executable::Executable;
 use crate::bytecode::executable_data::EnvironmentLayout;
-use crate::compile::{RecompiledSource, SourceContext, recompile_source, scopes_of_recompiled_source};
+use crate::compile::{RecompiledSource, SourceContext, recompile_source};
 use crate::gc::class::class_of;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -53,7 +54,6 @@ use crate::layout::function_object::{SharedFunctionInstanceData, ecmascript_func
 use crate::layout::value::Value;
 use crate::layout_forward::ForeignCellSlot;
 use crate::parser::ScriptData;
-use crate::parser::surroundings::{CodeOfFunction, SourceScopes, Surrounding};
 use crate::runtime::array::Array;
 use crate::runtime::declarative_environment::BindingDescription;
 use crate::runtime::ecmascript_function_object::{
@@ -318,13 +318,18 @@ pub struct CodeWriter<'a> {
     scopes: Vec<ScopeOfScript>,
     scripts: HashMap<u32, (u32, Arc<ScriptData>), RandomState>,
     of_layouts: HashMap<*const EnvironmentLayout, u32, RandomState>,
+    /// The scopes that environments were compared with, by the addresses of the environments.
+    fitting_scopes: HashMap<usize, *const EnclosingEnvironmentScope, RandomState>,
     templates: ByteWriter,
     template_count: usize,
     paused_codes: ByteWriter,
     paused_code_numbers: HashMap<String, u32, RandomState>,
 }
 
+/// The id of a script and one of its scopes.
 type ScopeOfScript = Option<(u32, SourceScope)>;
+
+const ID_OF_NO_SCRIPT: u32 = 0;
 
 impl<'a> CodeWriter<'a> {
     pub fn new(defer_gc: &'a DeferGc<'a>) -> Self {
@@ -340,6 +345,7 @@ impl<'a> CodeWriter<'a> {
             scopes: Vec::new(),
             scripts: HashMap::default(),
             of_layouts: HashMap::default(),
+            fitting_scopes: HashMap::default(),
             templates: ByteWriter::default(),
             template_count: 0,
             paused_codes: ByteWriter::default(),
@@ -470,17 +476,20 @@ fn number_of_function(writer: &mut Writer<'_>, shared: Gc<SharedFunctionInstance
     number
 }
 
-fn number_of_bindings(
-    writer: &mut Writer<'_>,
+/// `function` is the one that the environment is of, for a function environment.
+fn scope_of_environment(
     environment: &DeclarativeEnvironment,
-    bindings: &[BindingDescription],
     function: Option<Gc<SharedFunctionInstanceData>>,
-) -> u32 {
-    let shape = environment.shape.get();
+) -> ScopeOfScript {
     // NB: An environment without bindings has no layout. That of a function knows the function.
-    let scope = match (shape, function.and_then(|function| function.payload())) {
+    match (
+        environment.shape.get(),
+        function.and_then(|function| function.payload()),
+    ) {
         // NB: Only layouts that a file had without a scope are of no script.
-        (Some(shape), _) => (shape.storage.script_id != 0).then_some((shape.storage.script_id, shape.storage.scope)),
+        (Some(shape), _) => {
+            (shape.storage.script_id != ID_OF_NO_SCRIPT).then_some((shape.storage.script_id, shape.storage.scope))
+        }
         (None, Some(payload)) => {
             let scope = SourceScope {
                 kind: ScopeKind::Function,
@@ -489,7 +498,17 @@ fn number_of_bindings(
             Some((payload.script.id, scope))
         }
         (None, None) => None,
-    };
+    }
+}
+
+fn number_of_bindings(
+    writer: &mut Writer<'_>,
+    environment: &DeclarativeEnvironment,
+    bindings: &[BindingDescription],
+    function: Option<Gc<SharedFunctionInstanceData>>,
+) -> u32 {
+    let shape = environment.shape.get();
+    let scope = scope_of_environment(environment, function);
     let layout = shape
         .filter(|shape| shape.size() == bindings.len())
         .map(|shape| Arc::as_ptr(&shape.storage));
@@ -570,8 +589,6 @@ struct LoadedSource<'a> {
     source: Rc<SourceCode>,
     script: Option<Arc<ScriptData>>,
     context: SourceContext,
-    /// Made when a function closes over other environments than this build's code would have made.
-    scopes: Option<Rc<SourceScopes>>,
     /// The Script Record of a source that is a script.
     record: Option<Gc<Script>>,
     /// The Source Text Module Record of one that is a module.
@@ -607,20 +624,12 @@ impl LoadedSource<'_> {
         }
         Ok(row)
     }
-
-    /// Whether what a function in the source finds around the code of the source is only looked up by name.
-    fn is_of_eval(&self) -> bool {
-        matches!(self.context, SourceContext::Eval { .. })
-    }
 }
 
-struct LoadedFunction {
+pub struct LoadedFunction {
     source: u32,
     row: u32,
-    shared: Gc<SharedFunctionInstanceData>,
-    /// Why some of the functions with this code do not close over what this build's code around it makes, and have shared
-    /// data of their own.
-    misfit: Option<Rc<str>>,
+    pub shared: Gc<SharedFunctionInstanceData>,
 }
 
 struct BindingList {
@@ -637,15 +646,8 @@ struct EnvironmentHead {
     walk: usize,
     outer: Option<(&'static Kind, u32)>,
     bindings: u32,
-    compared: Option<Comparison>,
-    /// What functions that do not fit this build's code are compiled in.
-    as_scope: Option<Arc<EnclosingEnvironmentScope>>,
-}
-
-/// What an environment was compared with, and why it or one around it is another, if it is.
-struct Comparison {
-    expected: *const EnclosingEnvironmentScope,
-    misfit: Option<Rc<str>>,
+    /// What this build's code makes in its place, once the two were compared.
+    fitting_scope: Option<*const EnclosingEnvironmentScope>,
 }
 
 /// An environment of the file, before its cell is made.
@@ -686,8 +688,6 @@ pub struct CodeLoader<'a> {
     private_scopes: HashMap<Gc<SharedFunctionInstanceData>, Rc<PrivateScope>, RandomState>,
     /// The sources of evals, by their addresses. A class around a direct eval is in another source.
     sources_of_evals: std::collections::HashSet<*const SourceCode>,
-    /// The shared data of functions that do not fit this build's code: by the number of the function, and what it is in.
-    misfits: HashMap<(u32, *const EnclosingEnvironmentScope), Gc<SharedFunctionInstanceData>, RandomState>,
 }
 
 impl<'a> CodeLoader<'a> {
@@ -706,7 +706,6 @@ impl<'a> CodeLoader<'a> {
             code_of_paused_functions: HashMap::default(),
             private_scopes: HashMap::default(),
             sources_of_evals: std::collections::HashSet::new(),
-            misfits: HashMap::default(),
         }
     }
 
@@ -824,6 +823,14 @@ impl<'a> CodeLoader<'a> {
             .ok_or_else(|| Refusal::damaged("a list of bindings is out of bounds"))
     }
 
+    fn scope_of_list(&self, list: &BindingList) -> Result<ScopeOfScript, Refusal> {
+        let Some((source, scope)) = list.scope else {
+            return Ok(None);
+        };
+        let script = self.source(source)?.script.as_ref();
+        Ok(Some((script.map_or(ID_OF_NO_SCRIPT, |script| script.id), scope)))
+    }
+
     fn environment(&self, (kind, index): EnvironmentNumber) -> Result<&EnvironmentHead, Refusal> {
         self.environments
             .get(&kind)
@@ -835,12 +842,10 @@ impl<'a> CodeLoader<'a> {
         &mut self.environments.get_mut(&kind).expect("the environment was there")[index as usize]
     }
 
-    pub fn function(&self, number: u32) -> Result<Gc<SharedFunctionInstanceData>, Refusal> {
-        Ok(self
-            .functions
+    pub fn function(&self, number: u32) -> Result<&LoadedFunction, Refusal> {
+        self.functions
             .get(number as usize)
-            .ok_or_else(|| Refusal::damaged("a function is out of bounds"))?
-            .shared)
+            .ok_or_else(|| Refusal::damaged("a function is out of bounds"))
     }
 
     /// Makes the cells of all environments and functions, laid out for the code of this build.
@@ -857,8 +862,7 @@ impl<'a> CodeLoader<'a> {
                     walk: 0,
                     outer,
                     bindings,
-                    compared: None,
-                    as_scope: None,
+                    fitting_scope: None,
                 })
             })?;
             loader.js_mut().code.environments.insert(kind, heads);
@@ -902,26 +906,15 @@ impl<'a> CodeLoader<'a> {
                 flags: LoadedFunctionFlags(FlagsOf::<FunctionFlags>::read(loader, &wire.fields()?[2].wire)?.word),
             })
         })?;
-        let mut misfits = Vec::new();
-        for (index, function) in functions.iter().enumerate() {
-            if let Some(misfit) = compare_environments(loader, function)? {
-                misfits.push((index, misfit));
-            }
-        }
-        // NB: These come second, as an environment that some function fits has the layout of this build's code.
-        let mut shared_of_misfits: HashMap<_, _, RandomState> = HashMap::default();
-        for (index, misfit) in misfits {
-            let shared = compile_in_loaded_environments(loader, &functions[index], misfit)?;
-            shared_of_misfits.insert(index, shared);
+        for function in &functions {
+            let shared = loader.js().code.function(function.code)?.shared;
+            compare_environments(&mut loader.js_mut().code, shared, function.environment)?;
         }
         make_environments(loader)?;
         let mut cells = Vec::with_capacity(functions.len());
         for (index, function) in functions.iter().enumerate() {
             loader.enter_context_of(kinds::FUNCTION, index)?;
-            let shared = match shared_of_misfits.get(&index) {
-                Some(&shared) => shared,
-                None => loader.js().code.function(function.code)?,
-            };
+            let shared = loader.js().code.function(function.code)?.shared;
             let environment = function
                 .environment
                 .map(|(kind, index)| environment_cell(loader, kind, index))
@@ -944,7 +937,7 @@ impl<'a> CodeLoader<'a> {
 
     /// The code that a paused function goes on in, compiled by this build.
     pub fn executable_to_go_on_in(loader: &mut Loader<'_>, function: u32) -> Result<Gc<Executable>, Refusal> {
-        let function = function_that_fits(loader, function, "is paused")?;
+        let function = loader.js().code.function(function)?;
         let (source, row) = (function.source, function.row);
         let shared = function.shared;
         loader.js_mut().code.kept_executables.insert((source, row));
@@ -958,7 +951,7 @@ impl<'a> CodeLoader<'a> {
         loader: &mut Loader<'_>,
         function: u32,
     ) -> Result<Gc<SharedFunctionInstanceData>, Refusal> {
-        let function = function_that_fits(loader, function, "has an arguments object")?;
+        let function = loader.js().code.function(function)?;
         let (source, row, shared) = (function.source, function.row, function.shared);
         compile(loader, source, row)?;
         Ok(shared)
@@ -994,22 +987,6 @@ fn read_heads<'a, T>(
         return Ok(Vec::new());
     };
     loader.read_apart(heads, |loader| (0..count).map(|_| read(loader, &wire)).collect())
-}
-
-/// A function whose code this build compiled as it always does. What a function does that closes over other environments
-/// than that code makes cannot go on in it.
-fn function_that_fits<'a>(loader: &'a Loader<'_>, number: u32, does: &str) -> Result<&'a LoadedFunction, Refusal> {
-    let functions = &loader.js().code.functions;
-    let function = functions
-        .get(number as usize)
-        .ok_or_else(|| Refusal::damaged("a function is out of bounds"))?;
-    match &function.misfit {
-        None => Ok(function),
-        Some(misfit) => Err(Refusal::new(format!(
-            "{misfit}, for {}, which {does}",
-            name_of_function(function.shared)
-        ))),
-    }
 }
 
 /// A reference to a cell that is not made yet.
@@ -1091,7 +1068,6 @@ fn read_source<'a>(
         source: source.clone(),
         script: recompiled.script.clone(),
         context,
-        scopes: None,
         record: None,
         module,
         rows: HashMap::default(),
@@ -1288,19 +1264,14 @@ fn read_function(loader: &mut Loader<'_>, wire: &Wire) -> Result<LoadedFunction,
     if let Some(cell) = script_or_module {
         shared.script_or_module.set(script_or_module_in(cell)?);
     }
-    Ok(LoadedFunction {
-        source,
-        row,
-        shared,
-        misfit: None,
-    })
+    Ok(LoadedFunction { source, row, shared })
 }
 
 fn read_template_object(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     let function = loader.read_index()?;
     let template = loader.read_index()? as usize;
     let object = loader.read_gc()?;
-    let function = function_that_fits(loader, function, "has a template object")?;
+    let function = loader.js().code.function(function)?;
     let (source, row, shared) = (function.source, function.row, function.shared);
     let executable = compile(loader, source, row)?;
     let Some(cache) = executable.template_object_caches_slice().get(template) else {
@@ -1322,78 +1293,160 @@ fn environment_cell(loader: &Loader<'_>, kind: &'static Kind, index: u32) -> Res
         .ok_or_else(|| Refusal::damaged("an environment is something else"))
 }
 
-/// Why the environments that a function closes over are not those that this build's code around it makes, if they are not.
-/// Walks both next to each other, from the inside out. A list of bindings that this build's code has as well gets the
-/// layout from there.
-fn compare_environments(loader: &mut Loader<'_>, function: &FunctionHead) -> Result<Option<Rc<str>>, Refusal> {
-    let code = &loader.js().code;
-    let source = code
-        .functions
-        .get(function.code as usize)
-        .map(|function| function.source);
-    let source = source.ok_or_else(|| Refusal::damaged("a function is out of bounds"))?;
-    let shared = code.function(function.code)?;
-    let payload = shared
+/// The scope that an environment is of, and the names and flags of its bindings.
+type ScopeAndBindings<'a> = (ScopeOfScript, Cow<'a, [(Utf16FlyString, u8)]>);
+
+/// Environments that functions close over, of a page that is saved or of a file that is loaded.
+trait ComparedEnvironments {
+    type Environment: Copy;
+    fn kind(&self, environment: Self::Environment) -> &'static Kind;
+    fn outer(&self, environment: Self::Environment) -> Result<Option<Self::Environment>, Refusal>;
+    fn scope_and_bindings(&self, environment: Self::Environment) -> Result<ScopeAndBindings<'_>, Refusal>;
+    /// Whether the environment is the one of the scope, once it was compared.
+    fn known_to_fit(&self, environment: Self::Environment, scope: &Arc<EnclosingEnvironmentScope>) -> Option<bool>;
+    fn note_that_it_fits(&mut self, environment: Self::Environment, scope: &Arc<EnclosingEnvironmentScope>);
+}
+
+struct EnvironmentsToSave<'a, 'b> {
+    code: &'a mut CodeWriter<'b>,
+    defer_gc: &'b DeferGc<'b>,
+}
+
+impl ComparedEnvironments for EnvironmentsToSave<'_, '_> {
+    type Environment = Gc<Environment>;
+
+    fn kind(&self, environment: Gc<Environment>) -> &'static Kind {
+        match kinds::decision_for(class_of(environment).id) {
+            Decision::Kind(kind) => kind,
+            _ => unreachable!("every class of environments has a kind"),
+        }
+    }
+
+    fn outer(&self, environment: Gc<Environment>) -> Result<Option<Gc<Environment>>, Refusal> {
+        Ok(environment.outer.get())
+    }
+
+    fn scope_and_bindings(&self, environment: Gc<Environment>) -> Result<ScopeAndBindings<'_>, Refusal> {
+        let Some(declarative) = environment.downcast::<DeclarativeEnvironment>() else {
+            return Ok((None, Cow::Borrowed(&[])));
+        };
+        let function = environment
+            .downcast::<FunctionEnvironment>()
+            .and_then(|environment| as_ecmascript_function_object(environment.function_object()))
+            .map(|function| function.shared_data());
+        let names_and_flags = declarative
+            .describe_bindings(self.defer_gc)
+            .into_iter()
+            .map(|binding| (binding.name, binding.flags & BINDING_FLAGS))
+            .collect();
+        Ok((scope_of_environment(&declarative, function), names_and_flags))
+    }
+
+    fn known_to_fit(&self, environment: Gc<Environment>, scope: &Arc<EnclosingEnvironmentScope>) -> Option<bool> {
+        let fitting = self.code.fitting_scopes.get(&(environment.as_ptr() as usize))?;
+        // NB: Code that was compiled again has other scopes that say the same.
+        (*fitting == Arc::as_ptr(scope)).then_some(true)
+    }
+
+    fn note_that_it_fits(&mut self, environment: Gc<Environment>, scope: &Arc<EnclosingEnvironmentScope>) {
+        self.code
+            .fitting_scopes
+            .insert(environment.as_ptr() as usize, Arc::as_ptr(scope));
+    }
+}
+
+impl ComparedEnvironments for CodeLoader<'_> {
+    type Environment = EnvironmentNumber;
+
+    fn kind(&self, (kind, _): EnvironmentNumber) -> &'static Kind {
+        kind
+    }
+
+    fn outer(&self, environment: EnvironmentNumber) -> Result<Option<EnvironmentNumber>, Refusal> {
+        Ok(self.environment(environment)?.outer)
+    }
+
+    fn scope_and_bindings(&self, environment: EnvironmentNumber) -> Result<ScopeAndBindings<'_>, Refusal> {
+        if environment.0 == kinds::OBJECT_ENVIRONMENT {
+            return Ok((None, Cow::Borrowed(&[])));
+        }
+        let list = self.binding_list(self.environment(environment)?.bindings)?;
+        Ok((self.scope_of_list(list)?, Cow::Borrowed(&list.bindings)))
+    }
+
+    fn known_to_fit(&self, environment: EnvironmentNumber, scope: &Arc<EnclosingEnvironmentScope>) -> Option<bool> {
+        let fitting = self.environment(environment).ok()?.fitting_scope?;
+        Some(fitting == Arc::as_ptr(scope))
+    }
+
+    /// Gives the list of bindings the layout that this build's code has.
+    fn note_that_it_fits(&mut self, environment: EnvironmentNumber, scope: &Arc<EnclosingEnvironmentScope>) {
+        let head = self.environment_mut(environment);
+        head.fitting_scope = Some(Arc::as_ptr(scope));
+        let list = head.bindings as usize;
+        if environment.0 != kinds::OBJECT_ENVIRONMENT {
+            self.binding_lists[list].layout = scope.layout().cloned();
+        }
+    }
+}
+
+/// Refuses a function that closes over other environments than those that this build's code around it makes, as its own code
+/// would find other variables in them. Walks both next to each other, from the inside out.
+fn compare_environments<E: ComparedEnvironments>(
+    environments: &mut E,
+    function: Gc<SharedFunctionInstanceData>,
+    mut environment: Option<E::Environment>,
+) -> Result<(), Refusal> {
+    let payload = function
         .payload()
         .ok_or_else(|| Refusal::damaged("a function has no source"))?;
     let mut expected = payload.enclosing_environment_scope.clone();
-    let mut environment = function.environment;
-    let mut walked = Vec::new();
     let misfit = loop {
-        let (scope, number) = match (&expected, environment) {
-            (Some(scope), Some(number)) if number.0 != kinds::GLOBAL_ENVIRONMENT => (scope.clone(), number),
-            (Some(_), _) => break Some("this build expects one more environment".into()),
-            (None, _) => break what_is_left_over(loader, source, environment)?.map(Rc::from),
+        let (scope, current) = match (&expected, environment) {
+            (Some(scope), Some(current)) if environments.kind(current) != kinds::GLOBAL_ENVIRONMENT => {
+                (scope.clone(), current)
+            }
+            (Some(_), _) => break Some("this build expects one more environment".to_string()),
+            (None, _) => break what_is_left_over(environments, SourceContext::of(&payload.script), environment)?,
         };
-        let head = loader.js().code.environment(number)?;
-        if let Some(Comparison { expected, misfit }) = &head.compared {
+        match environments.known_to_fit(current, &scope) {
             // NB: The rest of the way was compared for another function already.
-            break match core::ptr::eq(*expected, Arc::as_ptr(&scope)) {
-                true => misfit.clone(),
-                false => Some("this build expects two different environments in place of one".into()),
-            };
+            Some(true) => break None,
+            Some(false) => break Some("this build expects two different environments in place of one".to_string()),
+            None => {}
         }
-        let (outer, list) = (head.outer, head.bindings);
-        walked.push((number, Arc::as_ptr(&scope)));
-        if let Some(misfit) = misfit_of_environment(&loader.js().code, number.0, list, &scope)? {
-            break Some(misfit.into());
+        if let Some(misfit) = misfit_of_environment(environments, current, &scope)? {
+            break Some(misfit);
         }
-        if number.0 != kinds::OBJECT_ENVIRONMENT {
-            loader.js_mut().code.binding_lists[list as usize].layout = scope.layout().cloned();
-        }
-        environment = outer;
+        environments.note_that_it_fits(current, &scope);
+        environment = environments.outer(current)?;
         expected = scope.parent().cloned();
     };
-    for (number, expected) in walked {
-        let misfit = misfit.clone();
-        loader.js_mut().code.environment_mut(number).compared = Some(Comparison { expected, misfit });
+    match misfit {
+        None => Ok(()),
+        Some(misfit) => Err(Refusal::new(format!("{misfit}, for {}", name_of_function(function)))),
     }
-    Ok(misfit)
 }
 
 /// Why an environment is not the one that this build has in its place.
-fn misfit_of_environment(
-    code: &CodeLoader,
-    kind: &'static Kind,
-    list: u32,
+fn misfit_of_environment<E: ComparedEnvironments>(
+    environments: &E,
+    environment: E::Environment,
     expected: &EnclosingEnvironmentScope,
 ) -> Result<Option<String>, Refusal> {
     let (script_id, expected_scope) = expected.scope();
-    let is_of_object = kind == kinds::OBJECT_ENVIRONMENT;
+    let is_of_object = environments.kind(environment) == kinds::OBJECT_ENVIRONMENT;
     if is_of_object != (expected_scope.kind == ScopeKind::With) {
         return Ok(Some("this build expects an environment of another kind".to_string()));
     }
     if is_of_object {
         return Ok(None);
     }
-    let list = code.binding_list(list)?;
+    let (scope, bindings) = environments.scope_and_bindings(environment)?;
     let expected_count = expected.layout().map_or(0, |layout| layout.names.len());
-    let is_of_scope = match list.scope {
-        Some((source, scope)) => {
-            code.source(source)?
-                .script
-                .as_ref()
-                .is_some_and(|script| script.id == script_id)
+    let is_of_scope = match scope {
+        Some((script, scope)) => {
+            script == script_id
                 && (scope == expected_scope
                     // NB: Nothing says of an environment without bindings whether the function has others.
                     || (expected_count == 0
@@ -1406,10 +1459,9 @@ fn misfit_of_environment(
         None => {
             let is_of_eval = |(_, flags): &(Utf16FlyString, u8)| flags & BINDING_FLAG_CAN_BE_DELETED != 0;
             expected_count == 0
-                && (list.bindings.is_empty()
-                    || expected.stops_unresolved_lookups() && list.bindings.iter().all(is_of_eval)
-                    || list
-                        .bindings
+                && (bindings.is_empty()
+                    || expected.stops_unresolved_lookups() && bindings.iter().all(is_of_eval)
+                    || bindings
                         .iter()
                         .all(|binding| !is_of_eval(binding) && expected.imports().contains_key(&binding.0)))
         }
@@ -1417,7 +1469,7 @@ fn misfit_of_environment(
     if !is_of_scope {
         return Ok(Some("this build expects an environment of another scope".to_string()));
     }
-    let find = |name: &Utf16FlyString| list.bindings.iter().find(|(other, _)| other == name);
+    let find = |name: &Utf16FlyString| bindings.iter().find(|(other, _)| other == name);
     for index in 0..expected_count {
         let layout = expected.layout().expect("an environment with bindings has a layout");
         let name = &layout.names[index];
@@ -1432,9 +1484,9 @@ fn misfit_of_environment(
     let is_expected = |name| {
         expected.layout().is_some_and(|layout| layout.names.contains(name)) || expected.imports().contains_key(name)
     };
-    if list.bindings.len() != expected_count
+    if bindings.len() != expected_count
         && !expected.stops_unresolved_lookups()
-        && let Some((extra, _)) = list.bindings.iter().find(|(name, _)| !is_expected(name))
+        && let Some((extra, _)) = bindings.iter().find(|(name, _)| !is_expected(name))
     {
         return Ok(Some(format!(
             "this build expects no binding {} in an environment that has it",
@@ -1446,191 +1498,30 @@ fn misfit_of_environment(
 
 /// Why there is more around a function than its source has, if there is. `environment` is what comes after the last one
 /// that the source makes.
-fn what_is_left_over(
-    loader: &Loader<'_>,
-    source: u32,
-    mut environment: Option<EnvironmentNumber>,
+fn what_is_left_over<E: ComparedEnvironments>(
+    environments: &E,
+    context: SourceContext,
+    mut environment: Option<E::Environment>,
 ) -> Result<Option<String>, Refusal> {
-    let source = loader.js().code.source(source)?;
     // NB: An event handler that is an attribute runs in the environments of the element, its form and the document.
-    if source.context == SourceContext::DynamicFunction {
-        while let Some((kind, index)) = environment.filter(|(kind, _)| *kind == kinds::OBJECT_ENVIRONMENT) {
-            environment = loader.js().code.environment((kind, index))?.outer;
+    if context == SourceContext::DynamicFunction {
+        while let Some(of_object) =
+            environment.filter(|environment| environments.kind(*environment) == kinds::OBJECT_ENVIRONMENT)
+        {
+            environment = environments.outer(of_object)?;
         }
     }
     Ok(match environment {
         None => None,
-        Some((kind, _)) if kind == kinds::GLOBAL_ENVIRONMENT => None,
+        Some(environment) if environments.kind(environment) == kinds::GLOBAL_ENVIRONMENT => None,
         // NB: An eval makes an environment of its own, which its code finds everything further out through by name.
-        Some(number) if source.is_of_eval() => {
-            let list = loader.js().code.environment(number)?.bindings;
-            let is_made_by_eval =
-                number.0 == kinds::DECLARATIVE_ENVIRONMENT && loader.js().code.binding_list(list)?.scope.is_none();
+        Some(environment) if matches!(context, SourceContext::Eval { .. }) => {
+            let is_made_by_eval = environments.kind(environment) == kinds::DECLARATIVE_ENVIRONMENT
+                && environments.scope_and_bindings(environment)?.0.is_none();
             (!is_made_by_eval).then(|| "this build expects the environment of an eval".to_string())
         }
         Some(_) => Some("this build expects fewer environments".to_string()),
     })
-}
-
-/// Shared data for a function that closes over other environments than this build's code around it makes, as the build that
-/// wrote the file decided otherwise about which variables get into them. If these are environments that the source has
-/// around the function, with everything that it needs, the function is compiled for what they have. If not, the file is
-/// refused: a variable that is missing would be found as another one of the same name.
-fn compile_in_loaded_environments(
-    loader: &mut Loader<'_>,
-    head: &FunctionHead,
-    misfit: Rc<str>,
-) -> Result<Gc<SharedFunctionInstanceData>, Refusal> {
-    let vm = loader.vm();
-    let &LoadedFunction {
-        source: source_number,
-        row,
-        shared,
-        ..
-    } = &loader.js().code.functions[head.code as usize];
-    let payload = shared
-        .payload()
-        .expect("the environments of the function were compared");
-    let refuse = |why: String| Refusal::new(format!("{misfit}, and {why}, for {}", name_of_function(shared)));
-    let scopes = scopes_of_source(loader, source_number)?;
-
-    let is_of_same_code = |code: &CodeLoader, source: u32| {
-        let script = code.source(source).ok().and_then(|source| source.script.as_ref());
-        script.is_some_and(|script| script.id == payload.script.id)
-    };
-
-    // The environments that the source makes, from the inside out, and what is around them.
-    let mut around = Vec::new();
-    let mut statements = scopes.with_statements_around(row);
-    let mut next = head.environment;
-    while let Some(number) = next.filter(|(kind, _)| *kind != kinds::GLOBAL_ENVIRONMENT) {
-        let environment = loader.js().code.environment(number)?;
-        if number.0 == kinds::OBJECT_ENVIRONMENT {
-            if statements == 0 {
-                break;
-            }
-            statements -= 1;
-        } else {
-            let list = loader.js().code.binding_list(environment.bindings)?;
-            match list.scope {
-                Some((source, _)) if !is_of_same_code(&loader.js().code, source) => break,
-                None if loader.js().code.source(source_number)?.is_of_eval() => break,
-                None if !list.bindings.is_empty() => {
-                    return Err(refuse("an environment does not say what it is of".to_string()));
-                }
-                _ => {}
-            }
-        }
-        around.push(number);
-        next = environment.outer;
-    }
-    if let Some(why) = what_is_left_over(loader, source_number, next)? {
-        return Err(refuse(why));
-    }
-
-    let code = &loader.js().code;
-    let mut names = Vec::new();
-    for &number in &around {
-        if number.0 == kinds::OBJECT_ENVIRONMENT {
-            names.push(None);
-            continue;
-        }
-        let list = code.binding_list(code.environment(number)?.bindings)?;
-        let declared = list
-            .bindings
-            .iter()
-            .filter(|(_, flags)| flags & BINDING_FLAG_CAN_BE_DELETED == 0);
-        names.push(match list.scope {
-            Some((_, scope)) => Some(
-                scopes
-                    .check_environment(scope, declared.map(|(name, _)| name))
-                    .map(Some)
-                    .map_err(refuse)?,
-            ),
-            None => Some(None),
-        });
-    }
-    let surroundings: Vec<_> = names
-        .iter()
-        .map(|names| match names {
-            None => Surrounding::With,
-            Some(None) => Surrounding::Empty,
-            Some(Some(names)) => Surrounding::Bindings(names),
-        })
-        .collect();
-    scopes.check_function(row, &surroundings).map_err(refuse)?;
-
-    // The function is compiled for these, laid out as their cells will be.
-    let imports = {
-        let mut outermost = payload.enclosing_environment_scope.as_ref();
-        while let Some(parent) = outermost.and_then(|scope| scope.parent()) {
-            outermost = Some(parent);
-        }
-        outermost.map(|scope| scope.imports().clone()).unwrap_or_default()
-    };
-    let mut enclosing: Option<Arc<EnclosingEnvironmentScope>> = None;
-    for &number in around.iter().rev() {
-        let environment = loader.js().code.environment(number)?;
-        if let Some(scope) = &environment.as_scope {
-            enclosing = Some(scope.clone());
-            continue;
-        }
-        let list = environment.bindings;
-        let is_of_object = number.0 == kinds::OBJECT_ENVIRONMENT;
-        let layout = match is_of_object {
-            true => None,
-            false => layout_of_list(&mut loader.js_mut().code, list)?,
-        };
-        let scope = match is_of_object {
-            true => None,
-            false => loader.js().code.binding_list(list)?.scope.map(|(_, scope)| scope),
-        };
-        let stops_unresolved_lookups =
-            is_of_object || scope.is_some_and(|scope| scopes.can_get_bindings_from_eval(scope));
-        let is_of_module = number.0 == kinds::MODULE_ENVIRONMENT;
-        let imports = if is_of_module {
-            imports.clone()
-        } else {
-            Default::default()
-        };
-        let scope = EnclosingEnvironmentScope::for_loaded_environment(
-            layout,
-            (payload.script.id, scope.unwrap_or_default()),
-            imports,
-            stops_unresolved_lookups,
-            enclosing,
-        );
-        loader.js_mut().code.environment_mut(number).as_scope = Some(scope.clone());
-        enclosing = Some(scope);
-    }
-    let key = (head.code, enclosing.as_ref().map_or(core::ptr::null(), Arc::as_ptr));
-    if let Some(&known) = loader.js().code.misfits.get(&key) {
-        return Ok(known);
-    }
-    let own = shared.in_other_environments(vm, enclosing);
-    let code = &mut loader.js_mut().code;
-    if let Some(private_scope) = code.private_scopes.get(&shared).cloned() {
-        code.private_scopes.insert(own, private_scope);
-    }
-    code.misfits.insert(key, own);
-    code.functions[head.code as usize].misfit = Some(misfit);
-    Ok(own)
-}
-
-/// The scopes of a source, and what each of them declares.
-fn scopes_of_source(loader: &mut Loader<'_>, number: u32) -> Result<Rc<SourceScopes>, Refusal> {
-    let source = loader.js().code.source(number)?;
-    if let Some(scopes) = &source.scopes {
-        return Ok(scopes.clone());
-    }
-    let first_line = source
-        .script
-        .as_ref()
-        .map_or(1, |script| script.positions.initial_line_number());
-    let scopes = scopes_of_recompiled_source(&source.source.code(), source.context, first_line);
-    let scopes = Rc::new(scopes.map_err(|error| Refusal::new(format!("a source parses differently: {error}")))?);
-    loader.js_mut().code.sources[number as usize].scopes = Some(scopes.clone());
-    Ok(scopes)
 }
 
 fn make_environments(loader: &mut Loader<'_>) -> Result<(), Refusal> {
@@ -1694,13 +1585,9 @@ fn layout_of_list(code: &mut CodeLoader<'_>, number: u32) -> Result<Option<Arc<E
     if bindings.peek().is_none() && !list.is_catch_environment {
         return Ok(None);
     }
-    let (script_id, scope) = match list.scope {
-        Some((source, scope)) => (
-            code.source(source)?.script.as_ref().map_or(0, |script| script.id),
-            scope,
-        ),
-        None => (0, SourceScope::default()),
-    };
+    let (script_id, scope) = code
+        .scope_of_list(list)?
+        .unwrap_or((ID_OF_NO_SCRIPT, SourceScope::default()));
     let mut layout = EnvironmentLayout::new(script_id, scope);
     layout.is_catch_environment = list.is_catch_environment;
     for (name, flags) in bindings {
@@ -1709,6 +1596,19 @@ fn layout_of_list(code: &mut CodeLoader<'_>, number: u32) -> Result<Option<Arc<E
     let layout = Arc::new(layout);
     code.binding_lists[number as usize].layout = Some(layout.clone());
     Ok(Some(layout))
+}
+
+/// Refuses a function that would not load, as it closes over something that its source does not have.
+fn refuse_other_environments_than_code_makes(writer: &mut Writer<'_>, function: Gc<EcmascriptFunctionObject>) {
+    let (shared, defer_gc) = (function.shared_data(), writer.defer_gc());
+    if shared.payload().is_none() {
+        return;
+    }
+    let code = &mut writer.js_mut().code;
+    let mut environments = EnvironmentsToSave { code, defer_gc };
+    if let Err(misfit) = compare_environments(&mut environments, shared, function.environment()) {
+        writer.refuse(misfit.what);
+    }
 }
 
 fn write_environment_head(writer: &mut Writer<'_>, environment: &Environment, bindings: Option<u32>) {
@@ -2032,6 +1932,7 @@ pub const FUNCTION: Kind = Kind {
             } else {
                 let number = number_of_function(writer, function.shared_data());
                 writer.enter_field("[[Environment]]");
+                refuse_other_environments_than_code_makes(writer, function);
                 writer.write_head(|writer| {
                     writer.write_unsigned(u64::from(number));
                     writer.write_optional_reference(function.environment().map(Gc::upcast));

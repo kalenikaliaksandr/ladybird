@@ -123,7 +123,7 @@ fn read_code(loader: &mut Loader<'_>) -> Result<Option<Gc<SharedFunctionInstance
         "function" => {
             let number = loader.read_index()?;
             let executable = CodeLoader::executable_to_go_on_in(loader, number)?;
-            let shared = loader.js().code.function(number)?;
+            let shared = loader.js().code.function(number)?.shared;
             (executable, shared, name_of_function(shared))
         }
         "built-in function" => {

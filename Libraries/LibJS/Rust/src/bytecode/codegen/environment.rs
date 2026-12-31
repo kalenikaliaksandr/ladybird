@@ -35,23 +35,6 @@ pub struct EnclosingEnvironmentScope {
 }
 
 impl EnclosingEnvironmentScope {
-    /// An environment that is there already, without the code that made it.
-    pub fn for_loaded_environment(
-        layout: Option<Arc<EnvironmentLayout>>,
-        scope: (u32, SourceScope),
-        imports: HashMap<ak::Utf16FlyString, u32>,
-        stops_unresolved_lookups: bool,
-        parent: Option<Arc<Self>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            layout: OnceLock::from(layout),
-            scope_without_bindings: scope,
-            imports,
-            stops_unresolved_lookups,
-            parent,
-        })
-    }
-
     /// The bindings of the environment, once the code that creates it was compiled, or None if it has none.
     pub fn layout(&self) -> Option<&Arc<EnvironmentLayout>> {
         self.layout.get()?.as_ref()
