@@ -486,6 +486,7 @@ endpoint HubClient
 {
     crash_reports_changed() =|
     app_open_new_tab(Vector<URL::URL> urls) =|
+    load_tab_of_last_run_in_background(i64 session_tab_id) =|
     app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private) =|
     pip_open(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size) =|
     pip_hide(u64 view_id) =|

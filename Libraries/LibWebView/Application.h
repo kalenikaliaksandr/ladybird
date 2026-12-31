@@ -345,6 +345,9 @@ public:
     // Has the UI ask the user for a packed extension to install.
     virtual void choose_extension_to_install() { }
 
+    // Has the UI load a tab that the last run left and that nobody has opened yet, without showing it.
+    virtual void load_tab_of_last_run_in_background(i64) { }
+
     // The platform's notification support; the NotificationManager asks once, the first time a page shows one.
     virtual NonnullOwnPtr<NotificationBackend> create_notification_backend();
     // A click on a notification brought its page's tab into focus (the page's click handler didn't cancel it).

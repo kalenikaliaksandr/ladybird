@@ -2275,6 +2275,17 @@ void Application::finish_quit()
     });
 }
 
+void Application::load_tab_of_last_run_in_background(SessionTabId session_tab_id)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        for (int i = 0; window && i < window->tab_count(); ++i) {
+            if (auto* tab = window->tab_at(i); tab->session_tab_id() == session_tab_id)
+                return tab->ensure_loaded(Tab::IsShown::No);
+        }
+    }
+}
+
 // Has the Hub save the pages of the tabs that the next launch brings back, which it does only if it was started to.
 void Application::leave_pages_to_next_run(Function<void()> on_done)
 {

@@ -25,6 +25,7 @@
 #include <LibWebView/BuildInformation.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/IndexedDBRegistry.h>
+#include <LibWebView/PageWaker.h>
 #include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StringFFI.h>
@@ -214,9 +215,9 @@ static ErrorOr<Vector<FFI::FfiMissedEvent>> lend_missed_events(EventsWhileAway c
     // NB: A small buffer has its bytes in itself, so none may move once it is lent.
     messages.ensure_capacity(events.events().size());
     Vector<FFI::FfiMissedEvent> lent;
-    for (auto const& event : events.events()) {
+    for (auto const& shared_event : events.events()) {
         FFI::FfiMissedEvent lent_event {};
-        TRY(event.visit(
+        TRY(shared_event->event.visit(
             [&](EventsWhileAway::StorageChanged const& changed) -> ErrorOr<void> {
                 lent_event.storage_key = ffi_bytes(changed.change.storage_key);
                 lent_event.url = ffi_bytes(changed.url);
@@ -385,7 +386,7 @@ static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 save
             dbgln("A saved page of an earlier run is not used: {}", event.error());
             return;
         }
-        page->events.add(event.release_value());
+        page->events.add(EventsWhileAway::share(event.release_value()));
     }
     page->was_visible = record->was_visible;
     page->had_system_focus = record->had_system_focus;
@@ -455,6 +456,9 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
         page->ports_of_earlier_run->set_on_too_much([store = pages_store.ptr(), tab] {
             dbgln("The saved page of a tab of an earlier run is gone: too much waits for it");
             store->remove_page_of_tab(tab);
+        });
+        page->ports_of_earlier_run->set_on_half_full([tab] {
+            PageWaker::the().wake_tab_of_earlier_run(tab);
         });
     }
     pages_store->m_pages_of_earlier_runs = move(left.pages);
@@ -835,36 +839,39 @@ void SavedPageStore::remove_pages_with_session_cookies()
     });
 }
 
-void SavedPageStore::note_event_for_pages_of_earlier_runs(EventsWhileAway::Event const& event)
+void SavedPageStore::note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
-    m_pages_of_earlier_runs.remove_all_matching([&](auto, auto& page) {
-        if (page->has_worker_that_hears_of(event)) {
+    m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
+        if (page->has_worker_that_hears_of(event->event)) {
             dbgln("A saved page of an earlier run is gone: a worker of it would have heard of something");
             outdate_record(page);
             let_go_of_page_of_earlier_run(page);
             return true;
         }
-        return page->hears_of(event) && !add_missed_event(page, event);
+        return page->hears_of(event->event) && !add_missed_event(session_tab_id, page, event);
     });
 }
 
 void SavedPageStore::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
 {
-    m_pages_of_earlier_runs.remove_all_matching([&](auto, auto& page) {
+    m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
         if (!page->observes_cookies)
             return false;
         auto cookies = cookies_for(page->url);
-        return !cookies.is_empty() && !add_missed_event(page, EventsWhileAway::CookiesChanged { move(cookies) });
+        return !cookies.is_empty() && !add_missed_event(session_tab_id, page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }));
     });
 }
 
 // Returns false if the page can't be told of it any more, and is gone.
-bool SavedPageStore::add_missed_event(SavedPage& page, EventsWhileAway::Event const& event)
+bool SavedPageStore::add_missed_event(i64 session_tab_id, SavedPage& page, NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
     outdate_record(page);
     page.events.add(event);
-    if (page.events.are_complete())
+    if (page.events.are_complete()) {
+        if (page.events.take_half_of_the_room())
+            PageWaker::the().wake_tab_of_earlier_run(session_tab_id);
         return true;
+    }
     dbgln("A saved page of an earlier run is gone: too much happened while it was away");
     let_go_of_page_of_earlier_run(page);
     return false;

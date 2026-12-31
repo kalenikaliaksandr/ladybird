@@ -8,6 +8,8 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Error.h>
+#include <AK/NonnullRefPtr.h>
+#include <AK/RefCounted.h>
 #include <AK/String.h>
 #include <AK/Types.h>
 #include <AK/Utf16FlyString.h>
@@ -28,6 +30,7 @@ class RoomForWaitingMessages {
 public:
     // Returns whether there was room for the message.
     bool add(size_t size);
+    bool is_half_full() const;
 
 private:
     size_t m_size { 0 };
@@ -64,18 +67,31 @@ public:
     // Those with contents that only a process of the same build can read.
     using Message = Variant<CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted>;
 
+    // All tabs of a site share the copies of what happened.
+    struct SharedEvent final : public RefCounted<SharedEvent> {
+        explicit SharedEvent(Event event)
+            : event(move(event))
+        {
+        }
+
+        Event const event;
+    };
+    static NonnullRefPtr<SharedEvent const> share(Event);
+
     // The form that goes between processes.
     static ErrorOr<ByteBuffer> encode(Message const&);
     static ErrorOr<Event> decode(ReadonlyBytes);
 
-    void add(Event const&);
+    void add(NonnullRefPtr<SharedEvent const>);
     bool are_complete() const { return m_are_complete; }
+    // The other half of the room is for what happens until the page hears of these.
+    bool take_half_of_the_room() const { return m_room.is_half_full(); }
     bool is_empty() const { return m_events.is_empty(); }
 
-    Vector<Event> const& events() const { return m_events; }
+    Vector<NonnullRefPtr<SharedEvent const>> const& events() const { return m_events; }
 
 private:
-    Vector<Event> m_events;
+    Vector<NonnullRefPtr<SharedEvent const>> m_events;
     RoomForWaitingMessages m_room;
     bool m_are_complete { true };
 };

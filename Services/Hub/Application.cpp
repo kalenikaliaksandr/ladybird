@@ -270,6 +270,12 @@ void Application::show_extension_notice(String const& title, String const& text)
         WebView::Application::show_extension_notice(title, text);
 }
 
+void Application::load_tab_of_last_run_in_background(i64 session_tab_id)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::LoadTabOfLastRunInBackground>(session_tab_id);
+}
+
 void Application::choose_extension_to_install()
 {
     if (auto* ui = ConnectionFromUI::the())

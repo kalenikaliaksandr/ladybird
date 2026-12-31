@@ -312,10 +312,20 @@ public:
         Live,
         Unloaded,
     };
-    PagePresence presence() const { return is_discarded() ? PagePresence::Unloaded : PagePresence::Live; }
+    // NB: Nobody hears of a page that is only awake to hear of what others did.
+    PagePresence presence() const { return is_discarded() || m_is_awake_in_background ? PagePresence::Unloaded : PagePresence::Live; }
     bool has_discarded_document() const { return m_page_presence == PagePresence::Unloaded; }
     bool is_discarded() const { return m_deferred_first_load.has_value() || has_discarded_document(); }
     [[nodiscard]] bool ensure_page_for_discarded_tab();
+    // Brings the page of an unloaded tab back as if the user came to the tab, but leaves the tab hidden. Returns whether
+    // the page is on its way.
+    bool start_to_wake_in_background();
+    void will_wake_in_background();
+    bool is_awake_in_background() const { return m_is_awake_in_background; }
+    // From now on the tab is one like any other.
+    void stop_being_awake_in_background();
+    // For the same reason as before.
+    void unload_again(Function<void()> on_complete);
     // The UI may keep a tab that the Hub asked it to discard, such as one with an unfinished edit of its address.
     void did_answer_discard(u64 generation, bool accepted);
 
@@ -1728,6 +1738,7 @@ protected:
     Function<void()> m_on_discard_complete;
     PagePresence m_page_presence { PagePresence::Live };
     bool m_waiting_to_restore_discarded_document { false };
+    bool m_is_awake_in_background { false };
     DiscardReason m_discard_reason { DiscardReason::Inactivity };
     u64 m_discard_generation { 0 };
     Vector<Web::HTML::CrossProcessId> m_documents_to_discard;

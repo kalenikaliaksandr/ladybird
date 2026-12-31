@@ -90,6 +90,7 @@ set(SOURCES
     PageKeeper.cpp
     ParkedPorts.cpp
     PageTranslation.cpp
+    PageWaker.cpp
     PartitionedRequestServerClient.cpp
     PartsAtRest.cpp
     PictureInPictureManager.cpp

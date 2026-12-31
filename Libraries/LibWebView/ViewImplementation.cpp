@@ -61,6 +61,7 @@
 #include <LibWebView/PageHost.h>
 #include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
+#include <LibWebView/PageWaker.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
@@ -864,6 +865,7 @@ void ViewImplementation::set_system_visibility_state(Web::HTML::VisibilityState 
 
     if (visibility_state == Web::HTML::VisibilityState::Visible) {
         m_was_asked_to_close = false;
+        stop_being_awake_in_background();
         m_hidden_since.clear();
         end_discard_request();
         ExtensionIdentity::view_did_become_visible(*this);
@@ -890,6 +892,7 @@ void ViewImplementation::set_current_tab_of_window(bool current_tab_of_window)
     if (became_current_tab_of_window)
         ExtensionTabs::view_did_become_active(*this);
     if (current_tab_of_window) {
+        stop_being_awake_in_background();
         m_hidden_since.clear();
         end_discard_request();
         load_if_deferred();
@@ -1169,7 +1172,8 @@ void ViewImplementation::request_discard(DiscardReason reason, Function<void()> 
     ++m_discard_generation;
     m_documents_to_discard = traversable().active_document_ids();
     did_change_activity();
-    if (supports_discarding())
+    // NB: The UI has unloaded the page of a tab that is only awake in the background, as far as it knows.
+    if (supports_discarding() && !m_is_awake_in_background)
         return did_request_discard(m_discard_generation);
     save_history_for_discard();
 }
@@ -1384,6 +1388,55 @@ void ViewImplementation::load_if_deferred()
     m_history_visit_transition_for_next_load = HistoryVisitTransition::Restore;
     set_loading_state(true);
     traversable().reload(BypassCache::No);
+}
+
+void ViewImplementation::will_wake_in_background()
+{
+    m_is_awake_in_background = true;
+    // NB: The page is unloaded again, or stays, as if the user had just left the tab.
+    start_being_hidden();
+    did_change_activity();
+    did_change_state();
+}
+
+bool ViewImplementation::start_to_wake_in_background()
+{
+    if (!has_discarded_document() || is_loading() || is_closing() || m_discard_requested || m_waiting_to_restore_discarded_document
+        || traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden || m_current_tab_of_window
+        || traversable().has_pending_history_steps() || !m_page_keeper->page_can_wake_in_background())
+        return false;
+    will_wake_in_background();
+    if (auto result = m_page_keeper->check_file_of_page_that_wakes(); result.is_error()) {
+        m_is_awake_in_background = false;
+        m_page_keeper->could_not_wake_page("its file can't be read"sv);
+        return false;
+    }
+    if (!prepare_for_navigation()) {
+        m_is_awake_in_background = false;
+        return false;
+    }
+    m_history_visit_transition_for_next_load = HistoryVisitTransition::Restore;
+    set_loading_state(true);
+    traversable().reload(BypassCache::No);
+    return true;
+}
+
+void ViewImplementation::stop_being_awake_in_background()
+{
+    if (!m_is_awake_in_background)
+        return;
+    m_is_awake_in_background = false;
+    PageWaker::the().tab_is_like_any_other(*this);
+    did_change_activity();
+    if (m_is_loading && on_loading_state_change)
+        on_loading_state_change(true);
+    ExtensionTabs::view_did_change(*this);
+    did_change_state();
+}
+
+void ViewImplementation::unload_again(Function<void()> on_complete)
+{
+    request_discard(m_discard_reason, move(on_complete));
 }
 
 void ViewImplementation::load_from_browser_ui(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior history_handling)
@@ -5211,7 +5264,7 @@ void ViewImplementation::set_loading_state(bool is_loading)
         m_finished_loading_time = MonotonicTime::now();
     }
     did_change_activity();
-    if (on_loading_state_change)
+    if (on_loading_state_change && !m_is_awake_in_background)
         on_loading_state_change(is_loading);
     ExtensionTabs::view_did_change(*this);
 }
@@ -6095,6 +6148,7 @@ void ViewImplementation::discard_document()
     tab.remove_child_navigables_of(tab, tab.active_document());
     tab.set_page_standing_in_for_lost_document({}, old_page);
     m_page_presence = PagePresence::Unloaded;
+    m_is_awake_in_background = false;
     old_page.client().close_page_of_closed_tab(old_page.id());
     cancel_page_requests();
     reset_page_media_state();
@@ -6124,10 +6178,11 @@ void ViewImplementation::commit_discard()
             return;
         auto is_saved = outcome == PageKeeper::SavingOutcome::IsSaved;
         auto is_asked_for = first_is_one_of(m_discard_reason, DiscardReason::Extension, DiscardReason::UserRequest);
-        auto is_put_off = outcome == PageKeeper::SavingOutcome::IsRefusedForNow && !is_asked_for && m_discards_put_off < maximum_discards_to_put_off;
+        auto is_put_off = outcome == PageKeeper::SavingOutcome::IsRefusedForNow && (!is_asked_for || m_is_awake_in_background) && m_discards_put_off < maximum_discards_to_put_off;
         if (is_put_off)
             ++m_discards_put_off;
-        if (is_put_off || (!is_saved && had_user_edits())) {
+        // NB: The user has not asked to lose the state of a page that only woke in the background.
+        if (is_put_off || (!is_saved && (had_user_edits() || m_is_awake_in_background))) {
             end_discard_request();
             TabDiscarder::did_hide_a_tab();
             return;
@@ -6436,6 +6491,7 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         ShowOverlay,
         Restore,
         PrepareForNextNavigation,
+        LeaveUnloaded,
     };
 
     // NB: The process of a page that was on its way back ends when the browser quits.
@@ -6452,6 +6508,12 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         recovery_mode = RecoveryMode::Restore;
         closes_tab = m_was_asked_to_close || is_closing();
         navigation_away_from_returning_page = move(crash_state.navigation_to_retry);
+    }
+    if (m_is_awake_in_background && !m_was_asked_to_close && !is_closing()) {
+        if (navigation_away_from_returning_page.has_value())
+            stop_being_awake_in_background();
+        else
+            recovery_mode = RecoveryMode::LeaveUnloaded;
     }
 
     if (recovery_mode == RecoveryMode::ShowOverlay) {
@@ -6477,6 +6539,18 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
     // On a system shutdown, a tab's process can exit before the browser does, and a quitting browser needs no new one.
     if (Core::EventLoop::current().was_exit_requested())
         return;
+
+    if (recovery_mode == RecoveryMode::LeaveUnloaded) {
+        traversable().abandon_history_operations();
+        m_page_presence = PagePresence::Unloaded;
+        m_is_awake_in_background = false;
+        m_page_keeper->could_not_wake_page("its process ended while it was awake in the background"sv);
+        PageWaker::the().tab_is_like_any_other(*this);
+        did_change_state();
+        for (auto command_id : pending_crash_commands)
+            complete_webdriver_input_command(command_id, JsonValue {});
+        return;
+    }
 
     // Closing the tab can destroy this view, so it's closed on a later turn of the event loop.
     if (closes_tab || !respawn_web_content_process_after_crash()) {

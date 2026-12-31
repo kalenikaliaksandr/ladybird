@@ -451,8 +451,10 @@ void Tab::initialize(Optional<u64> hub_view_id, InitialTabState state)
     view().on_state_change = [this](Hub::ViewState const& previous_state) {
         if (previous_state.url != view().url() || previous_state.extension_document_url != view().extension_document_url())
             emit url_changed();
-        if (previous_state.presence != view().presence())
+        if (previous_state.presence != view().presence()) {
+            m_is_loaded_without_being_shown = false;
             emit loading_changed();
+        }
         if (previous_state.page_mute_state != view().page_mute_state())
             emit audio_state_changed(tab_index());
         describe_display_sharing();
@@ -666,10 +668,13 @@ void Tab::park_location_editing()
     m_location_edit->park_editing_session();
 }
 
-void Tab::ensure_loaded()
+void Tab::ensure_loaded(IsShown is_shown)
 {
-    if (is_loaded())
+    if (is_loaded()) {
+        if (is_shown == IsShown::Yes)
+            m_is_loaded_without_being_shown = false;
         return;
+    }
 
     // The view starts out blank. Keep the destination URL through loaded() so the window can lay out the tab for it.
     auto deferred_url = m_deferred_tab->url;
@@ -677,9 +682,10 @@ void Tab::ensure_loaded()
     auto first_load = AK::move(m_deferred_tab->first_load);
     initialize({}, { .extension_values = AK::move(m_deferred_tab->extension_values) });
     m_favicon_shrunk_until_loaded = true;
+    m_is_loaded_without_being_shown = is_shown == IsShown::No;
     // NB: The view tells that its load started only later. Should no load start by then, the favicon grows back.
     QTimer::singleShot(LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS, this, [this] {
-        if (m_is_loading || !m_favicon_shrunk_until_loaded)
+        if (m_is_loading || !m_favicon_shrunk_until_loaded || is_unloaded())
             return;
         m_favicon_shrunk_until_loaded = false;
         emit loading_changed();

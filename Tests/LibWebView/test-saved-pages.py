@@ -1550,12 +1550,12 @@ def test_page_that_cannot_come_back_is_loaded_again(binary):
             assert server.run("unload", "/page#pushed") is True
             assert len(browser.files()) == 1
             (page,) = browser.files()
-            change(browser, server)
             server.requests_for_pages()
+            change(browser, server)
             server.run("show", "/page#pushed")
             after = server.report("/page", "loaded")
             assert (after["turn"], after["counter"]) == (1, 2), (change.__name__, before, after)
-            assert server.requests_for_pages() == ["/page"], change.__name__
+            assert server.requests_for_pages().count("/page") == 1, change.__name__
             assert page not in browser.files(), change.__name__
             if change is damage_page:
                 browser.wait_until_renderer_of_failed_load_ended()
@@ -1748,6 +1748,7 @@ def test_worker_of_an_opaque_origin_hears_nothing_from_other_origins(binary):
 
 # In seconds, from termination_delay() in ServiceWorkerRegistry.cpp.
 TIME_UNTIL_SERVICE_WORKER_STOPS = 10
+TIME_AWAKE_IN_BACKGROUND = 10
 # Waits for the server before it answers, and then tells all of its clients too.
 SERVICE_WORKER = """
     const version = VERSION;
@@ -2250,6 +2251,113 @@ def test_page_goes_on_after_others_wrote_what_it_does_not_listen_to(binary):
 
 
 # A page does not come back without the caches that it has, which shows once some of its objects are there.
+HEARS_NUMBERS = """
+    new BroadcastChannel("news").onmessage = ({ data }) => {
+        heard.push(data.number);
+        if (data.is_last)
+            tell("heard all");
+    };
+"""
+
+
+def tells_much(first_number):
+    # More than half of what may wait for a page.
+    return {
+        "more": f"""
+            const channel = new BroadcastChannel("news");
+            for (let i = 0; i < 9; ++i)
+                channel.postMessage({{ number: {first_number} + i, is_last: i === 8, bytes: new Uint8Array(1024 * 1024) }});
+            tell("told");
+            return;
+        """,
+        "types_text": False,
+    }
+
+
+def check_that_hidden_page_heard_all(server, before, first_number):
+    after = server.wait_for_report("/page", "heard all")
+    assert after["life"] == before["life"], after
+    numbers = [what for what in after["heard"] if isinstance(what, int)]
+    assert numbers == [*range(first_number, first_number + 9)], after
+    assert "visible" not in after["heard"], after
+
+
+def is_unloaded(server, path):
+    return server.run("describe", path)["discarded"]
+
+
+def test_hidden_page_wakes_before_too_much_waits_for_it(binary):
+    pages = {"/page": {"more": HEARS_NUMBERS}, "/teller": tells_much(0), "/another-teller": tells_much(100)}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        (page,) = browser.files()
+
+        server.run("open", "/teller")
+        check_that_hidden_page_heard_all(server, before, 0)
+        assert is_unloaded(server, "/page#pushed"), "a page that only wakes for a moment does not count as loaded"
+        assert page not in browser.files()
+        wait_until(browser.files, "the page is unloaded again")
+        assert is_unloaded(server, "/page#pushed")
+
+        server.run("open", "/another-teller")
+        check_that_hidden_page_heard_all(server, before, 100)
+        wait_until(lambda: not is_unloaded(server, "/page#pushed"), "the page that has to wake so often stays loaded")
+
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "shown")
+        assert (after["life"], after["counter"]) == (before["life"], before["counter"] + 1), after
+        assert server.requests_for_pages() == ["/page", "/teller", "/another-teller"]
+
+
+def test_page_that_the_user_shows_while_it_is_awake_stays_loaded(binary):
+    pages = {"/page": {"more": HEARS_NUMBERS}, "/teller": tells_much(0), "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        server.run("open", "/teller")
+        check_that_hidden_page_heard_all(server, before, 0)
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+        server.run("open", "/other")
+        time.sleep(TIME_AWAKE_IN_BACKGROUND + 1)
+        assert not is_unloaded(server, "/page#pushed")
+
+
+def test_page_that_cannot_wake_waits_for_the_user(binary):
+    pages = {"/page": {"more": HEARS_NUMBERS}, "/teller": tells_much(0)}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        damage(*browser.files())
+        server.run("open", "/teller")
+        server.report("/teller", "told")
+        wait_until(lambda: "is not saved: CouldNotBeWoken" in browser.log.read_text(errors="replace"), "waking fails")
+        assert is_unloaded(server, "/page#pushed")
+        assert server.requests_for_pages() == ["/page", "/teller"]
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "loaded")["turn"] == 1
+        assert server.requests_for_pages() == ["/page"]
+
+
+def test_page_of_the_last_run_wakes_before_too_much_waits_for_it(binary):
+    pages = {"/page": {"more": HEARS_NUMBERS}, "/teller": tells_much(0), "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+        browser.stop()
+        browser.start()
+        server.run("open", "/teller")
+        check_that_hidden_page_heard_all(server, before, 0)
+        assert is_unloaded(server, "/page#pushed")
+        wait_until(browser.files, "the page is unloaded again")
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+        assert server.requests_for_pages() == ["/page", "/other", "/teller"]
+
+
 HOLDS_CACHE = """
     caches.open("box").then(cache => {
         window.cache_of_page = cache;

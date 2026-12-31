@@ -309,6 +309,7 @@ private:
     bool ask_windows_yet_to_agree_to_quit(bool recheck_documents = false);
     void finish_quit();
     void leave_pages_to_next_run(Function<void()> on_done);
+    void load_tab_of_last_run_in_background(SessionTabId);
     void cancel_quit();
 
     void will_create_event_loop(Main::Arguments&);

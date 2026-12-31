@@ -53,6 +53,8 @@ public:
 
     void set_on_too_much(Function<void()> on_too_much) { m_on_too_much = move(on_too_much); }
     bool have_too_much() const { return m_has_too_much; }
+    // Runs with each message once half of the room is taken. It must not let go of the ports.
+    void set_on_half_full(Function<void()> on_half_full) { m_on_half_full = move(on_half_full); }
 
     Vector<u64> numbers() const;
     // Gives them to the page again, with everything that came.
@@ -89,6 +91,7 @@ private:
 
     Vector<NonnullOwnPtr<Port>> m_ports;
     Function<void()> m_on_too_much;
+    Function<void()> m_on_half_full;
     RoomForWaitingMessages m_room;
     size_t m_attachment_count { 0 };
     bool m_has_too_much { false };

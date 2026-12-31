@@ -258,7 +258,7 @@ public:
     void remove_pages_with_session_cookies();
     HashMap<i64, NonnullRefPtr<SavedPage>> const& pages_of_earlier_runs() const { return m_pages_of_earlier_runs; }
     // NB: A tab that the user has not selected yet may have no view, which would hear of things for its page.
-    void note_event_for_pages_of_earlier_runs(EventsWhileAway::Event const&);
+    void note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
     void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
     // Writes the record again if the page has something to hear, or if its shared data changed.
@@ -280,7 +280,7 @@ public:
     void remove_page_of_earlier_run(SavedPage const&);
 
 private:
-    bool add_missed_event(SavedPage&, EventsWhileAway::Event const&);
+    bool add_missed_event(i64 session_tab_id, SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(ByteString const& name) const;
     struct RecordBeingWritten;

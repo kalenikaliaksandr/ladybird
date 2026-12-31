@@ -80,6 +80,7 @@ private:
     // ^HubClientEndpoint
     virtual void crash_reports_changed() override;
     virtual void app_open_new_tab(Vector<URL::URL> urls) override;
+    virtual void load_tab_of_last_run_in_background(i64 session_tab_id) override;
     virtual void app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private) override;
     virtual void pip_open(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size) override;
     virtual void pip_hide(u64 view_id) override;

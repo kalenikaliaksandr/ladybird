@@ -1119,6 +1119,11 @@ void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
         application.on_new_tab(urls);
 }
 
+void HubConnection::load_tab_of_last_run_in_background(i64 session_tab_id)
+{
+    Application::the().load_tab_of_last_run_in_background(session_tab_id);
+}
+
 void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private)
 {
     if (auto& application = Application::the(); application.on_new_window)

@@ -140,6 +140,15 @@ public:
     void take_over_blob_urls();
     BlobURLsOfSavedPage* blob_urls_of_returning_page();
 
+    // Whether the page can come back while its tab stays hidden, to hear of what waits for it.
+    bool page_can_wake_in_background() const;
+    ErrorOr<void> check_file_of_page_that_wakes();
+    // The tab stays unloaded until the user comes back to it.
+    void could_not_wake_page(StringView why);
+
+    // NB: The log is not told what the pages of private windows are.
+    String page_for_log() const;
+
     bool later_run_may_have_page() const;
     // The tab is one of the last run, whose page may be there.
     void find_page_of_earlier_run();
@@ -202,7 +211,6 @@ private:
     void did_keep_page(bool is_kept);
     void finish_saving(SavingOutcome, StringView report);
     void forget_older_page();
-    String page_for_log() const;
     void stop_returning();
     void forget_copy_of_living_page(StringView why);
     bool page_may_be_stored() const;
@@ -213,7 +221,7 @@ private:
     static SavedPageStore* store_if_any();
     static bool any_page_is_in_a_file();
     // Where the event is among those that the renderer of the page was sent.
-    void note_event(EventsWhileAway::Event const&, u64 number);
+    void note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
     u64 number_of_last_event_sent() const;
     void tell_page_what_it_missed(Web::HTML::CrossProcessId document_id);
     SavedPageStore& store() const;
@@ -235,6 +243,7 @@ private:
     bool m_is_left_to_next_run { false };
     Vector<Web::RestrictedFrameToLoad> m_restricted_frames_to_return;
     bool m_loads_page_once_process_is_gone { false };
+    bool m_could_not_be_woken { false };
     Vector<Function<void()>> m_steps_once_page_is_back;
     Optional<MonotonicTime> m_time_of_last_save;
     // How long the next try to save the hidden page waits, if the last one was only refused for then.

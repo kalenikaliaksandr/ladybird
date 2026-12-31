@@ -109,11 +109,15 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
-    bool is_unloaded() const { return !is_loaded() || view().presence() == WebView::ViewImplementation::PagePresence::Unloaded; }
+    bool is_unloaded() const { return !is_loaded() || m_is_loaded_without_being_shown || view().presence() == WebView::ViewImplementation::PagePresence::Unloaded; }
     RefPtr<SavedSessionValues> deferred_extension_values() const { return m_deferred_tab.has_value() ? m_deferred_tab->extension_values : m_extension_values_for_retry; }
     bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
+    enum class IsShown : bool {
+        No,
+        Yes,
+    };
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
-    void ensure_loaded();
+    void ensure_loaded(IsShown = IsShown::Yes);
 
     URL::URL url() const;
     bool is_new_tab_page() const;
@@ -310,6 +314,8 @@ private:
     // A tab that was not loaded keeps its favicon shrunk until its first load ends, as the loading ring takes the place
     // of the dashed ring.
     bool m_favicon_shrunk_until_loaded { false };
+    // The tab looks as if it was not loaded, until the Hub says what it is.
+    bool m_is_loaded_without_being_shown { false };
     QElapsedTimer m_load_started_clock;
     QElapsedTimer m_load_finished_clock;
     bool m_has_had_real_size { false };

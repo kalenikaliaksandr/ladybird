@@ -23,16 +23,26 @@ bool RoomForWaitingMessages::add(size_t size)
     return m_size <= maximum_size_of_waiting_messages;
 }
 
+bool RoomForWaitingMessages::is_half_full() const
+{
+    return m_size > maximum_size_of_waiting_messages / 2;
+}
+
 static size_t size_of(Optional<Utf16String> const& string)
 {
     return string.has_value() ? string->length_in_code_units() * sizeof(char16_t) : 0;
 }
 
-void EventsWhileAway::add(Event const& event)
+NonnullRefPtr<EventsWhileAway::SharedEvent const> EventsWhileAway::share(Event event)
+{
+    return make_ref_counted<SharedEvent>(move(event));
+}
+
+void EventsWhileAway::add(NonnullRefPtr<SharedEvent const> event)
 {
     if (!m_are_complete)
         return;
-    auto has_room = event.visit(
+    auto has_room = event->event.visit(
         [&](StorageChanged const& changed) {
             auto const& change = changed.change;
             // NB: Only somebody who knows what the area had before could tell what has changed.
@@ -48,7 +58,7 @@ void EventsWhileAway::add(Event const& event)
         },
         [&](auto const& message) { return m_room.add(message.serialized_message.size()); });
     if (has_room)
-        return m_events.append(event);
+        return m_events.append(move(event));
     m_are_complete = false;
     m_events.clear();
 }

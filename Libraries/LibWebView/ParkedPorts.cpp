@@ -159,6 +159,8 @@ void ParkedPorts::add(Port& port, Web::HTML::TransferDataEncoder message)
     auto has_room = m_room.add(message.buffer().data().size());
     m_attachment_count += message.buffer().attachments().size();
     port.messages.append(move(message));
+    if (m_on_half_full && (m_room.is_half_full() || m_attachment_count > maximum_attachment_count / 2))
+        m_on_half_full();
 
     if (m_has_too_much || (has_room && m_attachment_count <= maximum_attachment_count))
         return;
