@@ -419,6 +419,8 @@ impl NodePart for ScriptState {
 struct TextControlState {
     #[snapshot("value")]
     value: Utf16String,
+    #[snapshot("text beside the value")]
+    text_beside_value: Option<Utf16String>,
     #[snapshot("flags")]
     flags: TextControlFlagsOf,
     #[snapshot("value before the first user edit")]
@@ -442,6 +444,7 @@ impl TextControlState {
             .ok_or_else(|| Refusal::unknown_choice("selection direction", &direction))?;
         let saved = SavedTextControl {
             value: self.value,
+            text_beside_value: None,
             flags: self.flags,
             value_before_first_user_edit: self.value_before_first_user_edit,
             selection_direction: selection_direction as u8,
@@ -460,6 +463,7 @@ impl NodePart for TextControlState {
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
         let SavedTextControl {
             value,
+            text_beside_value,
             flags,
             value_before_first_user_edit,
             selection_direction,
@@ -468,6 +472,7 @@ impl NodePart for TextControlState {
         } = dom_snapshot::saved_text_control(on_main_thread(writer.vm()), node.cell())?;
         Some(Self {
             value,
+            text_beside_value,
             flags,
             value_before_first_user_edit,
             selection_direction: Utf16String::from_utf8(SELECTION_DIRECTIONS[usize::from(selection_direction)]),
@@ -479,7 +484,12 @@ impl NodePart for TextControlState {
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         // NB: The shadow tree of the control is made from its value as it is inserted, which can move the selection.
         self.clone().put_into(loader, node)?;
-        after_insertion(loader, Stage::Elements, move |loader| self.put_into(loader, node));
+        after_insertion(loader, Stage::Elements, move |loader| {
+            if let Some(text) = &self.text_beside_value {
+                dom_snapshot::restore_text_beside_value(on_main_thread(loader.vm()), node.cell(), text);
+            }
+            self.put_into(loader, node)
+        });
         Ok(())
     }
 }

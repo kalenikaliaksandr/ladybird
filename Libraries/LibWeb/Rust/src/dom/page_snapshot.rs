@@ -711,6 +711,8 @@ pub enum TextControlFlagsOf {
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
 pub struct SavedTextControl {
     pub value: Utf16String,
+    /// What an input shows where that is not its value.
+    pub text_beside_value: Option<Utf16String>,
     pub flags: TextControlFlagsOf,
     /// Of a textarea element with an edit that no change event has committed yet.
     pub value_before_first_user_edit: Option<Utf16String>,
@@ -720,7 +722,7 @@ pub struct SavedTextControl {
 }
 
 pub fn saved_text_control(cx: impl OnMainThread, element: &NodeCell) -> Option<SavedTextControl> {
-    let element = node(cx, element);
+    let (main_thread, element) = main_thread_and_node(cx, element);
     if !is_text_control(&element) {
         return None;
     }
@@ -728,6 +730,9 @@ pub fn saved_text_control(cx: impl OnMainThread, element: &NodeCell) -> Option<S
     let is_text_area = element.class_id().is_a(NodeClassId::HTMLTextAreaElement);
     Some(SavedTextControl {
         value: core.value.to_utf16_string(),
+        text_beside_value: (!is_text_area)
+            .then(|| crate::html::input_shadow_tree::text_beside_value(&main_thread, element))
+            .flatten(),
         flags: if is_text_area {
             TextControlFlagsOf::TextArea(TextAreaFlags(core.flags.get()))
         } else {
@@ -768,6 +773,14 @@ pub fn restore_text_control(cx: impl OnMainThread, element: &NodeCell, saved: Sa
     core.selection_start.set(saved.selection_anchor);
     core.selection_end.set(saved.selection_focus);
     true
+}
+
+/// Has an input that is in its document show what it showed, if that is not its value.
+pub fn restore_text_beside_value(cx: impl OnMainThread, input: &NodeCell, text: &Utf16String) {
+    let (mut main_thread, input) = main_thread_and_node(cx, input);
+    if input.class_id() == NodeClassId::HTMLInputElement {
+        crate::html::input_shadow_tree::restore_text_beside_value(&mut main_thread, input, text);
+    }
 }
 
 pub fn is_option(node: NodeRef) -> bool {
