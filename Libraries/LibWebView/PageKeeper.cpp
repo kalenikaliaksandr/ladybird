@@ -223,14 +223,21 @@ void PageKeeper::forget_older_page()
 }
 
 // A site that forbids storing its pages gets them back in this run only.
-static bool may_be_stored(CanonicalTraversable const& traversable)
+bool PageKeeper::page_may_be_stored() const
 {
-    auto may_be_stored = true;
+    auto const& traversable = m_view.traversable();
+    // NB: The frames that came from the file of a page have no headers. What was known when it was saved counts for them.
+    auto came_from_file = traversable.active_document().is_of_saved_page();
+    auto may_be_stored = !came_from_file || m_page_came_from_file_that_may_outlive_the_run;
     traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-        auto const& headers = navigable.active_document().response_headers();
-        auto cache_control = headers ? headers->get("Cache-Control"sv) : Optional<ByteString> {};
-        if (cache_control.has_value() && HTTP::contains_cache_control_directive(*cache_control, "no-store"sv))
+        auto const& document = navigable.active_document();
+        if (auto const& headers = document.response_headers()) {
+            auto cache_control = headers->get("Cache-Control"sv);
+            if (cache_control.has_value() && HTTP::contains_cache_control_directive(*cache_control, "no-store"sv))
+                may_be_stored = false;
+        } else if (!came_from_file && document.creation_url().scheme().is_one_of("http"sv, "https"sv)) {
             may_be_stored = false;
+        }
         return IterationDecision::Continue;
     });
     return may_be_stored;
@@ -239,7 +246,7 @@ static bool may_be_stored(CanonicalTraversable const& traversable)
 bool PageKeeper::later_run_may_have_page() const
 {
     auto const* store = Application::the().saved_page_store();
-    return store && !store->is_temporary() && m_view.is_private() == IsPrivate::No && m_view.session_tab_id().has_value() && may_be_stored(m_view.traversable());
+    return store && !store->is_temporary() && m_view.is_private() == IsPrivate::No && m_view.session_tab_id().has_value() && page_may_be_stored();
 }
 
 void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
@@ -273,7 +280,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     page->had_system_focus = traversable.has_system_focus();
     page->had_user_edits = m_view.had_user_edits();
     page->session_tab_id = m_view.session_tab_id();
-    page->may_outlive_the_run = may_be_stored(traversable);
+    page->may_outlive_the_run = page_may_be_stored();
 
     auto generation = ++m_generation;
     auto started = SavedPageReceiver::start(move(new_page.value().file), limits->size_of_a_file, [weak_this = make_weak_ptr(), generation](ErrorOr<u64> size) {
@@ -717,6 +724,7 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
     }
     dbgln("The page {} is back: {}", page_for_log(), report.trim_whitespace());
     stop_returning();
+    m_page_came_from_file_that_may_outlive_the_run = m_saved_page && m_saved_page->may_outlive_the_run;
     if (!m_saved_page || !store().outlives_the_run(*m_saved_page)) {
         forget_page("the tab shows it"sv);
         return true;

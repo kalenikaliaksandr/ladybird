@@ -1723,6 +1723,32 @@ def test_page_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
         assert browser.files() == []
 
 
+def test_page_with_a_frame_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
+    # The browser knows the headers of a frame only until the page comes from its file.
+    pages = {
+        "/page": {
+            "more": """
+            const frame = document.createElement("iframe");
+            frame.src = "/secret";
+            await new Promise(resolve => {
+                frame.onload = resolve;
+                document.body.append(frame);
+            });
+        """
+        },
+        "/secret": {"contents": "a secret", "headers": [("Cache-Control", "no-store")]},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        for _ in range(2):
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files()) == 1
+            assert browser.files("record") == []
+            server.run("show", "/page#pushed")
+            after = server.report("/page", "shown")
+            assert after["life"] == before["life"], after
+
+
 def test_hidden_page_goes_on_after_a_kill(binary):
     pages = {"/page": {}, "/other": {"types_text": False}}
     with running_browser(binary, "/page", pages=pages) as (browser, server):

@@ -131,6 +131,7 @@ private:
     void forget_older_page();
     String page_for_log() const;
     void stop_returning();
+    bool page_may_be_stored() const;
     static bool make_room_for(SavedPage const&, Web::AfterSavingPage, u64 size_of_all_files);
     Optional<SharedDataState> shared_data_of(String const& storage_key) const;
     SavedPageStore& store() const;
@@ -146,6 +147,7 @@ private:
     bool m_is_returning { false };
     // Whether something happened meanwhile that the page can't be told of, or its file is to be forgotten.
     bool m_return_is_outdated { false };
+    bool m_page_came_from_file_that_may_outlive_the_run { false };
     bool m_is_left_to_next_run { false };
     bool m_loads_page_once_process_is_gone { false };
     Optional<MonotonicTime> m_time_of_last_save;
