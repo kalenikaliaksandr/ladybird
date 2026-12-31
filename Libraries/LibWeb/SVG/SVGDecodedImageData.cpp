@@ -215,8 +215,7 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
         return false;
     auto [page_client, document, svg_root, scoped_document] = image.release_value();
 
-    auto promise = SVGImageDecodePromise::construct();
-    auto observer = DOM::DocumentObserver::create(*document, "SVGDecodedImageData"sv);
+    auto observer = DOM::DocumentObserver::create(*document);
     // Keep the loading state alive until the document finishes loading its internal resources.
     // NB: The observer's own function cannot keep the observer alive, as what it captures is traced from the observer.
     auto pending_decode = make_ref_counted<PendingDecode>(*observer, move(on_decoded));

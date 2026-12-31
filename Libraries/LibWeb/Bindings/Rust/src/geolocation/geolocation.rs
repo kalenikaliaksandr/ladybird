@@ -757,9 +757,12 @@ impl Geolocation {
             arguments,
             document_follower: RefCell::new(None),
         });
-        let observer =
-            document.observe_visibility_state("Geolocation", wait.as_ptr().cast(), document_visibility_changed);
-        *wait.observer.borrow_mut(vm) = Some(observer);
+        wait.document_follower
+            .replace(Some(document.follow(vm, wait, |vm, wait, change| {
+                if change == DocumentStateChange::BecameVisible {
+                    VisibilityWait::document_became_visible(wait, vm);
+                }
+            })));
         this.visibility_waits.borrow_mut(vm).push(wait);
     }
 }

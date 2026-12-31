@@ -1331,7 +1331,7 @@ void WebDriverConnection::wait_for_navigation_to_complete(OnNavigationComplete o
             return;
         }
 
-        connection->m_document_observer = Web::DOM::DocumentObserver::create(*document, "WebDriverConnection"sv);
+        connection->m_document_observer = Web::DOM::DocumentObserver::create(*document);
         connection->m_document_observer->set_document_readiness_observer(GC::create_function(GC::Heap::the(), GC::captures(connection, readiness_target), [](auto& connection, auto& readiness_target, Web::HTML::DocumentReadyState readiness) {
             if (!connection)
                 return;
@@ -1445,7 +1445,7 @@ void WebDriverConnection::wait_for_visibility_state(GC::Ref<GC::Function<void()>
     }
 
     auto timer = GC::Heap::the().allocate<GC::Timer>();
-    m_document_observer = Web::DOM::DocumentObserver::create(*document, "WebDriverConnection"sv);
+    m_document_observer = Web::DOM::DocumentObserver::create(*document);
 
     m_document_observer->set_document_visibility_state_observer(GC::create_function(GC::Heap::the(), GC::captures(timer, target_visibility_state), [](auto& timer, auto& target_visibility_state, Web::HTML::VisibilityState visibility_state) {
         if (visibility_state == target_visibility_state)

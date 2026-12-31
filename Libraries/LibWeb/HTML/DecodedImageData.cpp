@@ -222,34 +222,6 @@ size_t DecodedImageData::external_memory_size() const
     return info.external_memory_size ? info.external_memory_size(reinterpret_cast<GC::Cell const*>(this)) : 0;
 }
 
-static void tell_of_document_state_change(GC::Weak<DecodedImageData> const& weak_image_data, DOM::RustFFI::DocumentStateChange change)
-{
-    if (auto image_data = weak_image_data.ptr())
-        web_rust_decoded_image_data_document_state_changed(image_data.ptr(), change);
-}
-
-DOM::DocumentObserver* web_html_decoded_image_data_observe_document(DOM::Document& document, DecodedImageData* image_data)
-{
-    using DOM::RustFFI::DocumentStateChange;
-    auto observer = DOM::DocumentObserver::create(document, "DecodedImageData"sv);
-    auto weak_image_data = GC::Weak { *image_data };
-    observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(weak_image_data), [](auto& weak_image_data) {
-        tell_of_document_state_change(weak_image_data, DocumentStateChange::BecameInactive);
-    }));
-    observer->set_document_became_active(GC::create_function(GC::Heap::the(), GC::captures(weak_image_data), [](auto& weak_image_data) {
-        tell_of_document_state_change(weak_image_data, DocumentStateChange::BecameActive);
-    }));
-    observer->set_document_visibility_state_observer(GC::create_function(GC::Heap::the(), GC::captures(weak_image_data), [](auto& weak_image_data, VisibilityState visibility_state) {
-        tell_of_document_state_change(weak_image_data, visibility_state == VisibilityState::Hidden ? DocumentStateChange::BecameHidden : DocumentStateChange::BecameVisible);
-    }));
-    return observer.ptr();
-}
-
-bool web_html_decoded_image_data_document_is_fully_active_and_visible(DOM::DocumentObserver& observer)
-{
-    return observer.document()->is_fully_active() && !observer.document()->hidden();
-}
-
 static Compositor::CompositorConnection* ensure_compositor_connection(Page& page)
 {
     page.ensure_compositor_host();

@@ -179,12 +179,14 @@ impl GamepadHapticActuator {
             playing_effect_timer: GcRefCell::new(None),
         });
 
-        let observer = window.associated_document().observe_visibility_state(
-            "GamepadHapticActuator",
-            gamepad_haptic_actuator.as_ptr().cast(),
-            document_visibility_changed,
-        );
-        *gamepad_haptic_actuator.document_became_hidden_observer.borrow_mut(vm) = Some(observer);
+        let follower = window
+            .associated_document()
+            .follow(vm, gamepad_haptic_actuator, |vm, actuator, change| {
+                if change == DocumentStateChange::BecameHidden {
+                    Self::document_became_hidden(actuator, vm);
+                }
+            });
+        let _ = gamepad_haptic_actuator.document_follower.set(follower);
 
         gamepad_haptic_actuator
     }
