@@ -118,13 +118,12 @@ public:
     // Makes a page with a new file and a new key.
     struct NewPage {
         NonnullRefPtr<SavedPage> page;
-        IPC::File file;
+        NonnullOwnPtr<Core::File> file;
     };
     ErrorOr<NewPage> create_page();
     ErrorOr<IPC::File> open_page(SavedPage const&) const;
     void remove_page(SavedPage const&);
 
-    ErrorOr<u64> size_of_file(SavedPage const&) const;
     // What the files of all pages may take together, and that of one.
     struct Limits {
         u64 size_of_all_files { 0 };

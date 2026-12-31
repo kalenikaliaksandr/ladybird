@@ -246,7 +246,8 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     };
     if (!shared_data.has_value())
         return fail("its storage can't be read"sv);
-    if (!store().limits().has_value())
+    auto limits = store().limits();
+    if (!limits.has_value())
         return fail("DiskIsNearlyFull"sv);
     auto new_page = store().create_page();
     if (new_page.is_error()) {
@@ -266,6 +267,15 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     page->may_outlive_the_run = may_be_stored(traversable);
 
     auto generation = ++m_generation;
+    auto started = SavedPageReceiver::start(move(new_page.value().file), limits->size_of_a_file, [weak_this = make_weak_ptr(), generation](ErrorOr<u64> size) {
+        if (weak_this && generation == weak_this->m_generation)
+            weak_this->did_receive_file(move(size));
+    });
+    if (started.is_error()) {
+        warnln("Unable to receive the file of a page: {}", started.error());
+        store().remove_page(page);
+        return fail("it has no file"sv);
+    }
     auto timer = Core::Timer::create_single_shot(time_to_save_page, [this] {
         ++m_generation;
         finish_saving(false, "the renderer did not answer in time"sv);
@@ -279,22 +289,25 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
         .shared_data_at_start = shared_data.release_value(),
         .round = round,
         .timer = move(timer),
+        .receiver = move(started.value().receiver),
     };
     m_page_is_frozen = true;
     // NB: The user may wait for the end of this. A process in the background can take seconds for it on a busy machine.
     m_view.page().client().did_change_activity();
-    m_view.page().async_save_page(move(new_page.value().file), key, SavedPageStore::build(), after_saving, time_to_come_to_rest,
+    m_view.page().async_save_page(move(started.value().end_for_renderer), key, SavedPageStore::build(), after_saving, time_to_come_to_rest,
         [weak_this = make_weak_ptr(), generation](IPC::ReplyOr<Web::PageSavingResult> reply) {
             if (!weak_this || generation != weak_this->m_generation)
                 return;
             if (reply.is_error())
                 return weak_this->finish_saving(false, "the renderer is gone"sv);
-            auto result = reply.release_value();
-            if (!result.is_saved)
-                return weak_this->did_save(move(result), {});
-            ask_what_keeps_frames_from_loading_again(weak_this->m_view.traversable(), [weak_this, generation, result = move(result)](String what_keeps_frames) mutable {
-                if (weak_this && generation == weak_this->m_generation)
-                    weak_this->did_save(move(result), what_keeps_frames);
+            weak_this->m_saving->result = reply.release_value();
+            if (!weak_this->m_saving->result->is_saved)
+                return weak_this->keep_page_once_complete();
+            ask_what_keeps_frames_from_loading_again(weak_this->m_view.traversable(), [weak_this, generation](String what_keeps_frames) {
+                if (!weak_this || generation != weak_this->m_generation)
+                    return;
+                weak_this->m_saving->what_keeps_frames = move(what_keeps_frames);
+                weak_this->keep_page_once_complete();
             });
         });
 }
@@ -340,16 +353,31 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page)
     saved_page.session_storage = session_storage.is_error() ? Vector<StorageItem> {} : session_storage.release_value();
 }
 
-void PageKeeper::did_save(Web::PageSavingResult result, StringView what_keeps_frames)
+void PageKeeper::did_receive_file(ErrorOr<u64> size)
+{
+    if (size.is_error()) {
+        // NB: The renderer may still write to the pipe that nobody reads any more.
+        ++m_generation;
+        return finish_saving(false, size.error().is_errno() ? "DiskIsNearlyFull"sv : size.error().string_literal());
+    }
+    m_saving->size_of_file = size.release_value();
+    keep_page_once_complete();
+}
+
+void PageKeeper::keep_page_once_complete()
 {
     auto& saving = *m_saving;
+    // NB: The renderer only knows that nobody takes its file any more, and not why.
+    if (!saving.result.has_value() || !saving.size_of_file.has_value() || (saving.result->is_saved && !saving.what_keeps_frames.has_value()))
+        return;
+    auto result = *saving.result;
     // NB: Whoever turns down a page that the renderer did save has to let it go on.
     if (!result.is_saved || saving.after_saving == Web::AfterSavingPage::GoOn)
         m_page_is_frozen = false;
     if (!result.is_saved)
         return finish_saving(false, result.report);
-    if (!what_keeps_frames.is_empty())
-        return finish_saving(false, what_keeps_frames);
+    if (!saving.what_keeps_frames->is_empty())
+        return finish_saving(false, *saving.what_keeps_frames);
     if (!saving.refusals_at_snapshot.is_empty()) {
         auto refusals = ByteString::join(", "sv, saving.refusals_at_snapshot);
         return finish_saving(false, refusals);
@@ -380,14 +408,11 @@ void PageKeeper::did_save(Web::PageSavingResult result, StringView what_keeps_fr
             m_view.page().async_let_saved_page_go_on();
         return start_saving(last_round.after_saving, last_round.round + 1, move(last_round.on_done));
     }
-    auto size = store().size_of_file(saving.page);
     auto limits = store().limits();
-    if (size.is_error() || !limits.has_value())
+    if (!limits.has_value())
         return finish_saving(false, "DiskIsNearlyFull"sv);
-    saving.page->file_size = size.value();
+    saving.page->file_size = *saving.size_of_file;
     saving.page->saved_at = UnixDateTime::now();
-    if (size.value() > limits->size_of_a_file)
-        return finish_saving(false, "TooLarge"sv);
     if (!make_room_for(saving.page, saving.after_saving, limits->size_of_all_files))
         return finish_saving(false, "NoRoomForItsFile"sv);
     // NB: The newer one is there before the older one goes. The copy of a page that goes on is only of use to a later run.
@@ -459,6 +484,8 @@ void PageKeeper::finish_saving(bool is_saved, StringView report)
 {
     auto saving = m_saving.release_value();
     saving.timer->stop();
+    if (saving.after_saving == Web::AfterSavingPage::GoOn)
+        m_page_is_frozen = false;
     if (!is_saved) {
         dbgln("The page {} is not saved: {}", page_for_log(), report);
         store().remove_page(saving.page);

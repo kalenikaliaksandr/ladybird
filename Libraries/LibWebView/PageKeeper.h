@@ -21,6 +21,7 @@
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/SavedPageReceiver.h>
 #include <LibWebView/SavedPages.h>
 
 namespace WebView {
@@ -103,10 +104,16 @@ private:
         bool is_outdated { false };
         bool has_frame_with_new_document { false };
         NonnullRefPtr<Core::Timer> timer;
+        NonnullOwnPtr<SavedPageReceiver> receiver;
+        // The file is whole once the renderer says so, and once all that it wrote is on the disk.
+        Optional<Web::PageSavingResult> result {};
+        Optional<u64> size_of_file {};
+        Optional<String> what_keeps_frames {};
     };
 
     void start_saving(Web::AfterSavingPage, size_t round, Function<void(bool)> on_done);
-    void did_save(Web::PageSavingResult, StringView what_keeps_frames);
+    void did_receive_file(ErrorOr<u64> size);
+    void keep_page_once_complete();
     void finish_saving(bool is_saved, StringView report);
     void forget_older_page();
     String page_for_log() const;

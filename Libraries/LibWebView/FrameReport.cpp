@@ -211,7 +211,7 @@ void FrameReport::ask_about_next_root(NonnullRefPtr<WebContentPage> const& page)
         note_answer(index, "it can't be asked"sv);
         return ask_about_next_root(page);
     }
-    page->async_try_to_save_frame(m_frames[index].navigable, move(scratch_page.value().file), scratch_page.value().page->key, time_to_come_to_rest,
+    page->async_try_to_save_frame(m_frames[index].navigable, IPC::File::adopt_file(move(scratch_page.value().file)), scratch_page.value().page->key, time_to_come_to_rest,
         [self = NonnullRefPtr { *this }, page, index, scratch_page = scratch_page.value().page](IPC::ReplyOr<Web::PageSavingResult> reply) {
             if (auto* store = Application::the().saved_page_store())
                 store->remove_page(scratch_page);

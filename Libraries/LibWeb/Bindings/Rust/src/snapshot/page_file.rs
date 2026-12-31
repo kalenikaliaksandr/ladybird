@@ -123,7 +123,7 @@ pub unsafe extern "C" fn web_page_snapshot_write(
 }
 
 /// Writes what web_page_snapshot_write() made to the file, compressed and sealed. Any thread may do this. The report says
-/// what went wrong.
+/// what went wrong. The file may be a pipe to the browser process, which sees to it that the data gets to the disk.
 ///
 /// # Safety
 ///
@@ -153,10 +153,13 @@ pub unsafe extern "C" fn web_page_snapshot_write_file(
         saved_at: now.map_or(0, |now| now.as_secs()),
         unpacked_size: body.len() as u64,
     };
-    let written = container::write(&mut file, key, &header, |output| output.push(&body))
-        .and_then(|()| file.sync_data().map_err(container::Error::from));
-    match written {
+    match container::write(&mut file, key, &header, |output| output.push(&body)) {
         Ok(()) => true,
+        // NB: The browser process closes its end of the pipe at the limit for the size of a file.
+        Err(container::Error::Io(std::io::ErrorKind::BrokenPipe)) => {
+            report_to(context, append, "not written: TooLarge\n");
+            false
+        }
         Err(error) => {
             report_to(context, append, &format!("not written: {error:?}\n"));
             false

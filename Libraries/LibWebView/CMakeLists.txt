@@ -122,6 +122,7 @@ set(SOURCES
     ServiceWorkerStore.cpp
     ServiceWorkerStoredFiles.cpp
     ServiceWorkerStoredValues.cpp
+    SavedPageReceiver.cpp
     SavedPages.cpp
     SessionHistory.cpp
     SessionHistoryTraversalQueue.cpp

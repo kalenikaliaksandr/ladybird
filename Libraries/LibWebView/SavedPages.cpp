@@ -194,7 +194,7 @@ ErrorOr<SavedPageStore::NewPage> SavedPageStore::create_page()
     page->name = encode_hex(get_random<Array<u8, 16>>().span());
     page->key = get_random<Web::SavedPageKey>();
     auto file = TRY(Core::File::open(path_of(*page), Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew, 0600));
-    return NewPage { move(page), IPC::File::adopt_file(move(file)) };
+    return NewPage { move(page), move(file) };
 }
 
 ErrorOr<IPC::File> SavedPageStore::open_page(SavedPage const& page) const
@@ -210,11 +210,6 @@ void SavedPageStore::remove_page(SavedPage const& page)
         return FFI::saved_pages_remove(m_store, ffi_bytes(page.name));
     if (auto result = FileSystem::remove(path_of(page), FileSystem::RecursionMode::Disallowed); result.is_error() && result.error().code() != ENOENT)
         warnln("Unable to remove a saved page: {}", result.error());
-}
-
-ErrorOr<u64> SavedPageStore::size_of_file(SavedPage const& page) const
-{
-    return FileSystem::size_from_stat(path_of(page));
 }
 
 Optional<SavedPageStore::Limits> SavedPageStore::limits() const
