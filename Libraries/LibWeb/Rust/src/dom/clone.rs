@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 use super::attributes::copy_attributes;
 use super::document::{create_document, set_document_origin};
+use super::element::{drop_declarations_of_style_attribute, has_style_attribute_without_effect};
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_factory::ElementRegistry;
 use super::element_factory::create_an_element;
@@ -36,6 +37,7 @@ use super::node_objects;
 use super::node_ref::NodeRef;
 use super::node_ref::NullableNodeRef;
 use super::node_ref::RawNullableNodeRef;
+use super::page_snapshot::is_loading_a_page;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
@@ -346,6 +348,10 @@ fn clone_and_append(
         //          check the style attribute it was given again, so that styles set through CSSOM survive cloning.
         if may_have_inline_style_or_nonce {
             clone_inline_style(main_thread, node, copy);
+        }
+        // NB: No policy is asked while a page is loaded.
+        if is_loading_a_page() && has_style_attribute_without_effect(main_thread, node) {
+            drop_declarations_of_style_attribute(main_thread, copy);
         }
 
         // https://dom.spec.whatwg.org/#concept-node-clone
