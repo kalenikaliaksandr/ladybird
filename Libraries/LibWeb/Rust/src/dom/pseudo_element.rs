@@ -196,6 +196,21 @@ pub(crate) fn associated_shadow_host_pseudo_element_plus_one(element: NodeRef) -
     associated_shadow_host_pseudo_element(element).map_or(0, |pseudo_element| pseudo_element as u8 + 1)
 }
 
+/// The name of the element-reference pseudo-element of its shadow host that `element` is.
+pub(crate) fn name_of_associated_shadow_host_pseudo_element(element: NodeRef) -> Option<&'static str> {
+    pseudo_elements(element)?
+        .associated_shadow_host_pseudo_element
+        .get()
+        .map(PseudoElementType::name)
+}
+
+/// The element that the element-reference pseudo-element of `element` with the name stands for.
+pub(crate) fn referenced_element_by_name(element: NodeRef, name: &str) -> Option<NodeRef> {
+    (FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND..=LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND)
+        .filter_map(|kind| referenced_element(element, kind))
+        .find(|referenced| name_of_associated_shadow_host_pseudo_element(*referenced) == Some(name))
+}
+
 /// Has the element-reference pseudo-elements of `element` stand for no elements.
 pub(crate) fn clear_element_reference_pseudo_elements(element: NodeRef) {
     if let Some(referenced_elements) = pseudo_elements(element).and_then(|elements| elements.referenced_elements.get())

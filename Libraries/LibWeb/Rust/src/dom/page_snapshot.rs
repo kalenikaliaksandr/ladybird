@@ -230,6 +230,14 @@ pub fn url_of_file_of_use_element(element: NodeRef) -> Option<Url> {
         .flatten()
 }
 
+pub fn is_use_element(element: NodeRef) -> bool {
+    use_element::is_use_element(element)
+}
+
+pub fn is_media_element(element: NodeRef) -> bool {
+    element.class_id().is_a(NodeClassId::HTMLMediaElement)
+}
+
 /// Has a use element that is not in its document yet refer to a file. Returns whether the element is one.
 pub fn restore_url_of_file_of_use_element(element: NodeRef, url: Url) -> bool {
     let is_use_element = use_element::is_use_element(element);
@@ -247,8 +255,7 @@ pub fn load_file_of_use_element_again(element: NodeRef) {
 /// The state of a video or audio element, or what of it a file has no place for. None for other elements.
 pub fn saved_media(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<SavedMedia, &'static str>> {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
-    let is_media = element.class_id().is_a(NodeClassId::HTMLMediaElement);
-    is_media.then(|| crate::html::media_snapshot::saved_media(&mut main_thread, element))
+    is_media_element(element).then(|| crate::html::media_snapshot::saved_media(&mut main_thread, element))
 }
 
 /// Restores a video or audio element, whose media resource loads again once the page is loaded, as nothing is fetched
@@ -1615,6 +1622,32 @@ fn element_for_scrolling(element: NodeRef) -> NodeRef {
     let is_input = element.class_id() == NodeClassId::HTMLInputElement;
     let inner_text = is_input.then(|| crate::html::input_shadow_tree::inner_text_element(element));
     inner_text.flatten().unwrap_or(element)
+}
+
+/// The elements of the tree that the user agent made for `host`, which no file has, in tree order. The one that scrolls
+/// for the host is not among them.
+pub fn elements_of_user_agent(host: NodeRef) -> Vec<NodeRef> {
+    let mut elements = Vec::new();
+    if let Some(root) = host.shadow_root().filter(|root| is_user_agent_shadow_root(*root)) {
+        let scrolls_for_host = element_for_scrolling(host);
+        super::tree::for_each_shadow_including_descendant(root, &mut |node| {
+            if node.is_element() && node != scrolls_for_host {
+                elements.push(node);
+            }
+        });
+    }
+    elements
+}
+
+/// The name of the pseudo-element of its shadow host that an element of the user agent stands for.
+pub fn name_of_associated_shadow_host_pseudo_element(element: NodeRef) -> Option<&'static str> {
+    super::pseudo_element::name_of_associated_shadow_host_pseudo_element(element)
+}
+
+/// The element that the user agent made for `host` and that stands for the pseudo-element of the name.
+pub fn element_of_pseudo_element(cx: impl OnMainThread, host: &NodeCell, name: &str) -> Option<NodeRef> {
+    super::bindings::ensure_input_shadow_tree(cx, host);
+    super::pseudo_element::referenced_element_by_name(node(cx, host), name)
 }
 
 /// The raw value of what an element has scrolled to.

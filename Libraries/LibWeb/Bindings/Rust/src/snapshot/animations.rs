@@ -115,7 +115,7 @@ fn properties_of_script<T: Interface>(object: Ref<T>) -> Option<&'static str> {
 /// one without at its start, so this names only the ones with events that the page has still to be sent, and paused ones.
 /// https://drafts.csswg.org/css-animations-2/#event-dispatch
 #[derive(Snapshot)]
-struct CssAnimations {
+pub(super) struct CssAnimations {
     #[snapshot("animations with events to come")]
     animations: Vec<UnfinishedCssAnimation>,
     #[snapshot("paused animations")]
@@ -230,6 +230,14 @@ impl NodePart for CssAnimations {
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        let saved = self.into_saved()?;
+        restore_css_animations_later(loader, node, None, saved);
+        Ok(())
+    }
+}
+
+impl CssAnimations {
+    pub(super) fn into_saved(self) -> Result<SavedCssAnimations, Refusal> {
         let mut transitions = Vec::with_capacity(self.transitions.len());
         for transition in self.transitions {
             let mut events_to_come = Vec::with_capacity(transition.events_to_come.len());
@@ -265,13 +273,11 @@ impl NodePart for CssAnimations {
                 is_percentage: animation.is_percentage,
                 auto_align_start_time: animation.auto_align_start_time,
             });
-        let saved = SavedCssAnimations {
+        Ok(SavedCssAnimations {
             unfinished: unfinished.collect(),
             paused: paused.collect(),
             transitions,
-        };
-        restore_css_animations_later(loader, node, saved);
-        Ok(())
+        })
     }
 }
 

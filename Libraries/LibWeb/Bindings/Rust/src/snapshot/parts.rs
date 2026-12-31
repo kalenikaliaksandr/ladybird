@@ -9,7 +9,7 @@
 
 use ak::{Utf16FlyString, Utf16String};
 use core::ptr::NonNull;
-use libjs_rust::api::{EmbedderCell, Gc, Trace, Value};
+use libjs_rust::api::{EmbedderCell, Gc, Trace, Value, Vm};
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
@@ -22,6 +22,7 @@ use libweb_rust::dom::page_snapshot::{
     SavedFocus, SavedScript, SavedSnappedAreas, SavedTextControl,
 };
 
+use super::animations::CssAnimations;
 use super::fields::SavedUrl;
 use super::fields::{SavedElementRef, SavedEventTargetRef, SavedFormRef, SavedNodeRef};
 use super::groups::GROUPS;
@@ -32,7 +33,7 @@ use super::{
 };
 use super::{
     as_document, before_page_is_back, document_for, is_of_other_world, note_loss, once_loaded, page_loader,
-    page_writer, realm_of_document,
+    page_writer, realm_of_document, restore_css_animations_later,
 };
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
@@ -123,6 +124,7 @@ pub(super) const PARTS: &[Part] = &[
     part::<CustomElement>(),
     part::<DocumentMetadata>(),
     part::<DocumentState>(),
+    part::<ElementsOfUserAgent>(),
     part::<EventTargetState>(),
     part::<FileOfUseElement>(),
     part::<KeptWrapper>(),
@@ -1322,6 +1324,136 @@ impl NodePart for ScrollDirection {
         }
         after_insertion(loader, Stage::Interaction, move |loader| {
             dom_snapshot::restore_last_scroll_direction(on_main_thread(loader.vm()), node.cell(), self.edges);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// What scrolling, layout and time left in the elements that the user agent made for an element. They are not in the
+/// file, as a loaded page makes them anew.
+#[derive(Snapshot)]
+struct ElementsOfUserAgent {
+    #[snapshot("elements")]
+    elements: Vec<ElementOfUserAgent>,
+}
+
+#[derive(Snapshot)]
+struct ElementOfUserAgent {
+    #[snapshot("place")]
+    place: PlaceInTreeOfUserAgent,
+    #[snapshot("scrolled element")]
+    scroll_offset: Option<ScrollOffset>,
+    #[snapshot("scroller with a direction")]
+    scroll_direction: Option<ScrollDirection>,
+    #[snapshot("remembered size")]
+    remembered_size: Option<RememberedSize>,
+    #[snapshot("content visibility")]
+    content_visibility: Option<ContentVisibility>,
+    #[snapshot("CSS animations")]
+    css_animations: Option<CssAnimations>,
+}
+
+/// How a loaded page finds an element again that the user agent makes.
+#[derive(Clone, Snapshot)]
+pub(super) enum PlaceInTreeOfUserAgent {
+    /// https://drafts.csswg.org/css-pseudo-4/#element-backed
+    #[snapshot("pseudo-element")]
+    PseudoElement { name: Utf16String },
+    /// https://svgwg.org/svg2-draft/struct.html#UseShadowTree
+    #[snapshot("element in the shadow tree of a use element")]
+    CloneOfUseElement { position: u32 },
+}
+
+impl PlaceInTreeOfUserAgent {
+    fn of(host: NodeRef, element: NodeRef, position: usize) -> Option<Self> {
+        if dom_snapshot::is_use_element(host) {
+            return u32::try_from(position)
+                .ok()
+                .map(|position| Self::CloneOfUseElement { position });
+        }
+        // NB: Such an element may have elements of its own that the user agent made.
+        let is_of_host = element.root().host() == Some(host);
+        let name = dom_snapshot::name_of_associated_shadow_host_pseudo_element(element).filter(|_| is_of_host)?;
+        Some(Self::PseudoElement {
+            name: Utf16String::from_utf8(name),
+        })
+    }
+
+    /// The element, unless the host does not have it, as the user agent makes some only once they show something.
+    pub(super) fn find(&self, vm: &Vm, host: NodeRef) -> Option<NodeRef> {
+        match self {
+            Self::PseudoElement { name } => {
+                dom_snapshot::element_of_pseudo_element(on_main_thread(vm), host.cell(), &to_utf8(name))
+            }
+            Self::CloneOfUseElement { position } => {
+                let elements = dom_snapshot::elements_of_user_agent(host);
+                elements.get(usize::try_from(*position).ok()?).copied()
+            }
+        }
+    }
+}
+
+impl NodePart for ElementsOfUserAgent {
+    const NAME: &'static str = "elements that the user agent made";
+    const CLASS: NodeClassId = NodeClassId::Element;
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let mut elements = Vec::new();
+        for (position, element) in dom_snapshot::elements_of_user_agent(node).into_iter().enumerate() {
+            let scroll_offset = ScrollOffset::of(writer, element);
+            let scroll_direction = ScrollDirection::of(writer, element);
+            let remembered_size = RememberedSize::of(writer, element);
+            let content_visibility = ContentVisibility::of(writer, element);
+            let css_animations = CssAnimations::of(writer, element);
+            let has_any = scroll_offset.is_some()
+                || scroll_direction.is_some()
+                || remembered_size.is_some()
+                || content_visibility.is_some()
+                || css_animations.is_some();
+            if !has_any {
+                continue;
+            }
+            match PlaceInTreeOfUserAgent::of(node, element, position) {
+                Some(place) => elements.push(ElementOfUserAgent {
+                    place,
+                    scroll_offset,
+                    scroll_direction,
+                    remembered_size,
+                    content_visibility,
+                    css_animations,
+                }),
+                // NB: The controls of a loaded page are those of media that was not used yet.
+                None if dom_snapshot::is_media_element(node) => {}
+                None => writer.refuse("an element that the user agent made, with a state that no new one has"),
+            }
+        }
+        (!elements.is_empty()).then_some(Self { elements })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Elements, move |loader| {
+            for saved in self.elements {
+                if let Some(animations) = saved.css_animations {
+                    let animations = animations.into_saved()?;
+                    restore_css_animations_later(loader, node, Some(saved.place.clone()), animations);
+                }
+                let Some(element) = saved.place.find(loader.vm(), node) else {
+                    continue;
+                };
+                if let Some(offset) = saved.scroll_offset {
+                    offset.restore(loader, element)?;
+                }
+                if let Some(direction) = saved.scroll_direction {
+                    direction.restore(loader, element)?;
+                }
+                if let Some(size) = saved.remembered_size {
+                    size.restore(loader, element)?;
+                }
+                if let Some(visibility) = saved.content_visibility {
+                    visibility.restore(loader, element)?;
+                }
+            }
             Ok(())
         });
         Ok(())

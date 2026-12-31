@@ -204,7 +204,7 @@ pub(crate) struct PageLoader<'a> {
     remembered_sizes: Vec<(NodeRef, dom_snapshot::SavedRememberedSize)>,
     elements_relevant_to_the_user: Vec<NodeRef>,
     /// The style of the elements makes the animations, so they come last.
-    css_animations: Vec<(NodeRef, SavedCssAnimations)>,
+    css_animations: Vec<LoadedCssAnimations>,
     pub(crate) fetch: fetch::FetchLoader<'a>,
     web_assembly: web_assembly::LoaderState,
 }
@@ -916,8 +916,19 @@ static EMBEDDER: Embedder = Embedder {
         }
         let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
         if !css_animations.is_empty() {
-            for (element, saved) in css_animations {
-                restore_css_animations(cx, element.cell(), saved);
+            for LoadedCssAnimations {
+                element,
+                place_in_tree_of_user_agent,
+                saved,
+            } in css_animations
+            {
+                let element = match place_in_tree_of_user_agent {
+                    Some(place) => place.find(loader.vm(), element),
+                    None => Some(element),
+                };
+                if let Some(element) = element {
+                    restore_css_animations(cx, element.cell(), saved);
+                }
             }
             for document in &documents {
                 finish_restoring_css_animations(cx, document.cell());
@@ -1320,6 +1331,22 @@ fn list_of(refusals: &[Refusal]) -> String {
     refusals.iter().map(|refusal| format!("{refusal}\n")).collect()
 }
 
-pub(crate) fn restore_css_animations_later(loader: &mut Loader<'_>, element: NodeRef, saved: SavedCssAnimations) {
-    page_loader(loader).css_animations.push((element, saved));
+/// The CSS animations of an element, or of one that the user agent made for it.
+struct LoadedCssAnimations {
+    element: NodeRef,
+    place_in_tree_of_user_agent: Option<parts::PlaceInTreeOfUserAgent>,
+    saved: SavedCssAnimations,
+}
+
+fn restore_css_animations_later(
+    loader: &mut Loader<'_>,
+    element: NodeRef,
+    place_in_tree_of_user_agent: Option<parts::PlaceInTreeOfUserAgent>,
+    saved: SavedCssAnimations,
+) {
+    page_loader(loader).css_animations.push(LoadedCssAnimations {
+        element,
+        place_in_tree_of_user_agent,
+        saved,
+    });
 }
