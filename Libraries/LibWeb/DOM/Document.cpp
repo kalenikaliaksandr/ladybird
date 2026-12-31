@@ -174,6 +174,9 @@ void web_rust_update_document_for_history_step_application(Document*, HTML::Sess
 // Defined in Bindings/Rust/src/paint_timing/paint_timing.rs.
 bool web_rust_paint_timing_has_reported_paint(Document const&, bool contentful);
 
+// Defined in Bindings/Rust/src/html/timers.rs.
+void web_html_window_timers_document_resumed(HTML::Window&);
+
 // Defined in Bindings/Rust/src/html/history.rs.
 void* web_rust_document_history(Document*);
 // Defined in Bindings/Rust/src/resize_observer/document_resize_observers.rs.
@@ -1351,7 +1354,17 @@ void Document::fire_freeze_event()
 
 void Document::fire_resume_event()
 {
+    if (!has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::WasToldToFreeze))
+        return;
     RustFFI::rust_html_fire_resume_event(this);
+}
+
+void Document::have_timers_go_on_unless_waiting_for_resume()
+{
+    if (hears_nothing_until_resume())
+        return;
+    if (auto window = this->window())
+        web_html_window_timers_document_resumed(*window);
 }
 
 void Document::invalidate_full_activity()

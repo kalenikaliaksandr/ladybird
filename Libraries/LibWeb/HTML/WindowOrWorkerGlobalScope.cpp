@@ -171,6 +171,7 @@ enum TimerDocumentState : u8 {
     TimerDocumentLoaded = 1 << 1,
     TimerDocumentHidden = 1 << 2,
     TimerDocumentThrottled = 1 << 3,
+    TimerDocumentWaitsForResume = 1 << 4,
 };
 
 extern "C" u8 web_html_window_timer_document_state(Window&, double* wake_up_grid_origin);
@@ -184,6 +185,8 @@ u8 web_html_window_timer_document_state(Window& window, double* wake_up_grid_ori
         state |= TimerDocumentDestroyed;
     if (document.readiness() == DocumentReadyState::Complete)
         state |= TimerDocumentLoaded;
+    if (document.hears_nothing_until_resume())
+        state |= TimerDocumentWaitsForResume;
 
     // NB: A document takes its visibility state from its navigable when that activates it; until then — while it's
     //     still being populated, e.g. — the state is the default, hidden. So only a fully active document counts as

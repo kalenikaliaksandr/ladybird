@@ -3751,7 +3751,9 @@ void ConnectionFromClient::update_visibility_state(Web::PageId page_id, Web::HTM
         // NB: A window size that waits for the next rendering update would wait until the document is shown again.
         if (auto navigable = document->navigable(); navigable && visibility_state == Web::HTML::VisibilityState::Hidden)
             navigable->take_held_viewport_size();
-        document->update_the_visibility_state(visibility_state);
+        // NB: The page is told of the state that it has then as it goes on.
+        if (!document->hears_nothing_until_resume())
+            document->update_the_visibility_state(visibility_state);
     }));
 }
 

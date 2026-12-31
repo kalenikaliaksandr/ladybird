@@ -1,0 +1,2 @@
+The frame has waited for a request since it went on
+The timer of the page that was due meanwhile has fired

@@ -1547,7 +1547,7 @@ pub fn saved_place_in_document(document: NodeRef) -> SavedPlaceInDocument {
 }
 
 /// Restores the place without events. A document whose visibility state is another one now gets it with an event once the
-/// page resumes, see Page::tell_documents_to_resume().
+/// page resumes, see Page::let_documents_go_on().
 pub fn restore_place_in_document(cx: impl OnMainThread, document: &NodeCell, saved: &SavedPlaceInDocument) {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
     crate::html::document_lifecycle::restore_visibility(&mut main_thread, document, saved.is_visible);

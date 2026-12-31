@@ -69,6 +69,7 @@ const TIMER_DOCUMENT_DESTROYED: u8 = 1 << 0;
 const TIMER_DOCUMENT_LOADED: u8 = 1 << 1;
 const TIMER_DOCUMENT_HIDDEN: u8 = 1 << 2;
 const TIMER_DOCUMENT_THROTTLED: u8 = 1 << 3;
+const TIMER_DOCUMENT_WAITS_FOR_RESUME: u8 = 1 << 4;
 
 /// What the timers of the Window read of its associated Document.
 fn document_state_of(window: &CppWindow) -> DocumentState {
@@ -80,6 +81,7 @@ fn document_state_of(window: &CppWindow) -> DocumentState {
         loaded: state & TIMER_DOCUMENT_LOADED != 0,
         hidden: state & TIMER_DOCUMENT_HIDDEN != 0,
         throttled: state & TIMER_DOCUMENT_THROTTLED != 0,
+        waits_for_resume: state & TIMER_DOCUMENT_WAITS_FOR_RESUME != 0,
         wake_up_grid_origin,
     }
 }
@@ -116,6 +118,8 @@ struct DocumentState {
     /// Whether the document holds its timers back right now: it's hidden, it isn't playing audio, and it isn't the
     /// background page of an extension.
     throttled: bool,
+    /// Whether the document was told to freeze, so that no timer of the page fires until it hears that it goes on.
+    waits_for_resume: bool,
     wake_up_grid_origin: f64,
 }
 
@@ -208,7 +212,7 @@ struct Timer {
     interval: Cell<i32>,
     #[gc(untraced)]
     earliest_firing: Cell<MonotonicTime>,
-    /// Whether the platform timer runs.
+    /// Whether the platform timer runs, or fired while the document waited for its resume event.
     active: Cell<bool>,
     has_queued_firing: Cell<bool>,
 }
@@ -812,11 +816,15 @@ impl GlobalTimers {
     fn realign_timers(&self) {
         let document = self.document_state();
         let now = unsafe_shared_current_time();
-        for timer in self.timers.borrow().values() {
-            // NB: A timer that has fired and has its task queued is done with the clock.
-            if !timer.active.get() {
-                continue;
-            }
+        // NB: A timer that has fired and has its task queued is done with the clock.
+        let timers = self.timers.borrow();
+        let mut timers: Vec<_> = timers.iter().filter(|(_, timer)| timer.active.get()).collect();
+        // NB: Those that are overdue fire in the order in which they were due.
+        timers.sort_by(|(key, timer), (other_key, other_timer)| {
+            let order = timer.deadline.get().total_cmp(&other_timer.deadline.get());
+            order.then(key.cmp(other_key))
+        });
+        for (_, timer) in timers {
             let delay = self
                 .throttled_timer_delay(timer.throttling_class.get(), timer.deadline.get(), &document)
                 .unwrap_or_else(|| timer_delay_from(timer.deadline.get() - now));
@@ -943,6 +951,10 @@ impl TimerSteps for TimerRef {
     /// Runs what the timer runs when it fires.
     fn run_completion_step(self, vm: &Vm) {
         let timers = self.timers;
+        if timers.document_state().waits_for_resume {
+            self.active.set(true);
+            return;
+        }
         // NB: The intensive tier paces chained timers by their wake-ups (see throttled_timer_delay()), so note when one
         //     runs while the document holds its timers back.
         if self.throttling_class.get() == TimerThrottlingClass::Chained && timers.document_state().throttled {
@@ -1164,6 +1176,15 @@ pub(crate) fn document_audio_play_state_changed(vm: &Vm, document: &CppDocument)
         .window()
         .filter(|window| window.associated_document().as_ptr() == document.as_ptr());
     if let Some(timers) = window.and_then(|window| timers_of_window_if_any(vm, &window)) {
+        timers.realign_timers();
+    }
+}
+
+/// Has the timers fire that were due since the associated Document of the Window was told to freeze, for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_window_timers_document_resumed(window: &LentCppCell<cpp_class::Window>) {
+    let vm = window.vm();
+    if let Some(timers) = timers_of_window_if_any(vm, &CppWindow::from_lent(window)) {
         timers.realign_timers();
     }
 }

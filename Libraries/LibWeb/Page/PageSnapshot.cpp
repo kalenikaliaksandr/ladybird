@@ -255,8 +255,7 @@ public:
     {
         m_is_cancelled = true;
         // NB: The file is written from a copy of the page's state, so the page does not have to wait for its end.
-        if (m_is_writing_file)
-            ends_early();
+        ends_early();
     }
 
 private:
@@ -282,6 +281,8 @@ private:
 
     bool ends_early()
     {
+        if (!m_on_done)
+            return true;
         if (m_is_cancelled)
             finish({ .report = "refused\nthe page is to go on\n"_string });
         else if (!m_document->is_fully_active())
@@ -333,10 +334,13 @@ private:
             page().did_enter_or_leave_file();
             page().client().page_did_take_snapshot(m_restricted_frames, events_that_page_listens_to(*m_document));
         }
-        if (outcome != WriteOutcome::Written || m_after_saving == AfterSavingPage::GoOn)
-            thaw();
-        if (outcome == WriteOutcome::Busy)
+        if (outcome == WriteOutcome::Busy) {
+            let_workers_and_ports_go_on();
+            page().thaw_documents();
             return try_to_write_again();
+        }
+        if (outcome != WriteOutcome::Written || m_after_saving == AfterSavingPage::GoOn)
+            have_page_go_on();
 
         PageSavingResult result {
             .is_saved = outcome == WriteOutcome::Written,
@@ -352,7 +356,6 @@ private:
 
     void write_file(void* body, PageSavingResult result)
     {
-        m_is_writing_file = true;
         Platform::run_on_thread_pool<PageSavingResult>(
             [body, file = move(m_file), key = m_key, build = m_build, result = move(result)]() mutable {
                 StringBuilder error;
@@ -363,32 +366,41 @@ private:
                 return move(result);
             },
             [self = NonnullRefPtr { *this }](PageSavingResult result) {
-                if (!self->m_is_cancelled)
+                if (!self->ends_early())
                     self->finish(move(result));
             });
     }
 
-    void thaw()
+    void let_workers_and_ports_go_on()
     {
-        if (!exchange(m_is_frozen, false))
+        if (exchange(m_is_frozen, false))
+            VERIFY(web_page_snapshot_let_page_go_on(nullptr, 0));
+    }
+
+    // NB: Script can't run where this is called from. The page stays frozen until it does, so that resume is the first
+    //     that it hears.
+    void have_page_go_on()
+    {
+        if (exchange(m_page_goes_on, true))
             return;
-        VERIFY(web_page_snapshot_let_page_go_on(nullptr, 0));
-        page().thaw_documents();
+        Core::deferred_invoke([self = NonnullRefPtr { *this }] {
+            self->let_workers_and_ports_go_on();
+            self->page().let_documents_go_on();
+        });
     }
 
     void finish(PageSavingResult result)
     {
+        auto on_done = move(m_on_done);
         if (current() == this)
             current() = nullptr;
         if (!result.is_saved || m_after_saving == AfterSavingPage::GoOn) {
-            thaw();
-            // NB: Script can't run where this is called from.
-            Core::deferred_invoke([document = m_document] { document->page().tell_documents_to_resume(); });
+            have_page_go_on();
         } else {
             result.outside_ports = hand_outside_ports_over();
             page_that_stays_frozen() = page().client().id();
         }
-        m_on_done(move(result), m_restricted_frames);
+        on_done(move(result), m_restricted_frames);
     }
 
     GC::Root<DOM::Document> m_document;
@@ -402,7 +414,7 @@ private:
     Vector<RestrictedFrame> m_restricted_frames;
     RefPtr<Core::Timer> m_timer;
     bool m_is_frozen { false };
-    bool m_is_writing_file { false };
+    bool m_page_goes_on { false };
     bool m_is_cancelled { false };
 };
 
@@ -432,8 +444,7 @@ void let_saved_page_go_on(Page& page, Vector<OutsidePort> outside_ports)
     if (!has_all_ports)
         return;
     page_that_stays_frozen() = {};
-    page.tell_documents_to_resume();
-    page.thaw_documents();
+    page.let_documents_go_on();
 }
 
 String traces_of_user(Page& page)
@@ -672,12 +683,15 @@ private:
             {
                 if (is_loaded)
                     report_frames_again(*document);
+                document->page().freeze_documents();
                 document->page().client().page_did_load_saved_page(document->id(), is_loaded, report.to_string_without_validation());
             }
         };
         RestrictedFramesOfLoadingPage restricted_frames { .to_make = move(m_saved_page.restricted_frames), .window_numbers_of_documents = {} };
         s_restricted_frames = &restricted_frames;
         ScopeGuard forget_restricted_frames = [] { s_restricted_frames = nullptr; };
+        // NB: What the page began to do before it was saved is there again as it loads, and resume comes first.
+        m_document->page().freeze_documents();
         Context context { *m_document };
         auto outcome = with_rust_ports(move(m_saved_page.outside_ports), [&](auto ports) {
             return web_page_snapshot_load(*m_document, take_native_handle(m_saved_page.file), m_saved_page.key.data(), ports.data(), ports.size(), &context, [](void* context, u8 const* text, size_t length) { append_to_report(&static_cast<Context*>(context)->report, text, length); }, [](void* context) { static_cast<Context*>(context)->tell(true); });
@@ -688,13 +702,13 @@ private:
         auto& page = m_document->page();
         page.did_enter_or_leave_file();
 
-        // NB: The page hears that it goes on before anything else, so no task of it may come first. What happened while it was
-        //     away has come from the browser process by now, and the event that hands it out comes before those from here.
-        page.tell_documents_to_resume();
+        // NB: What happened while the page was away has come from the browser process by now, and the event that hands it out
+        //     comes before those from here.
+        page.tell_documents_to_resume_and_thaw_them();
         Core::deferred_invoke([document = m_document, had_system_focus = m_saved_page.had_system_focus] {
             auto& page = document->page();
-            page.tell_of_change_of_system_focus_since(had_system_focus);
             page.tell_documents_of_visibility_state();
+            page.tell_of_change_of_system_focus_since(had_system_focus);
         });
     }
 

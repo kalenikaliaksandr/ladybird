@@ -427,7 +427,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
         for (auto& window : windows) {
             if (!web_html_window_has_idle_callbacks(*window))
                 continue;
-            if (window->associated_document().hidden() || window->associated_document().is_frozen()) {
+            if (window->associated_document().hidden() || window->associated_document().hears_nothing_until_resume()) {
                 has_callbacks_of_hidden_document = true;
                 continue;
             }
@@ -461,7 +461,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
 
             // 3. For each win of the same-loop windows for this event loop, perform the start an idle period algorithm for win with the following step: return the result of calling computeDeadline, coarsened given win's relevant settings object's cross-origin isolated capability. [REQUESTIDLECALLBACK]
             for (auto& window : windows) {
-                if (!window->associated_document().is_frozen())
+                if (!window->associated_document().hears_nothing_until_resume())
                     web_html_window_start_an_idle_period(*window);
             }
             has_runnable_tasks = m_task_queue->has_runnable_tasks();
@@ -729,8 +729,8 @@ void EventLoop::process_input_events() const
         auto document = navigable.active_document();
         if (!document || document->is_decoded_svg())
             continue;
-        // NB: The input of a frozen page waits for the thaw.
-        if (document->is_frozen())
+        // NB: The input of a page waits until the page goes on.
+        if (document->hears_nothing_until_resume())
             continue;
         if (!pages.contains_slow(GC::Ref { navigable.page() }))
             pages.append(navigable.page());
@@ -1307,11 +1307,15 @@ void EventLoop::update_the_rendering()
     // https://wicg.github.io/video-rvfc/#video-rvfc-rendering-step
     // For each fully active Document in docs, for each associated video element for that Document, run the video
     // frame request callbacks passing now as the timestamp.
-    for (auto& document : docs)
-        web_html_document_run_the_video_frame_request_callbacks(*document, relative_frame_timestamp_for(*document));
+    for (auto& document : docs) {
+        if (!document->hears_nothing_until_resume())
+            web_html_document_run_the_video_frame_request_callbacks(*document, relative_frame_timestamp_for(*document));
+    }
 
     // 14. For each doc of docs, run the animation frame callbacks for doc, passing in the relative high resolution time given frameTimestamp and doc's relevant global object as the timestamp.
     for (auto& document : docs) {
+        if (document->hears_nothing_until_resume())
+            continue;
         // FIXME: Bring this closer to the spec.
         set_rendering_pending(*document, RenderingPendingReason::ScheduledAnimationFrameCallbacks, 0);
         auto callback_count = web_html_global_scope_run_the_animation_frame_callbacks(*document->window(), relative_frame_timestamp_for(*document));

@@ -1,0 +1,30 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        const slow_url = await httpTestServer().createEcho("GET", "/timer-is-due-while-a-frame-resumes", {
+            status: 200,
+            headers: { "Access-Control-Allow-Origin": "*" },
+            body: "",
+            delay_ms: 100,
+        });
+        const frame = document.createElement("iframe");
+        const loaded = new Promise(resolve => (frame.onload = resolve));
+        frame.srcdoc = `<script>
+            document.addEventListener("resume", () => {
+                const request = new XMLHttpRequest();
+                request.open("GET", "${slow_url}", false);
+                request.send();
+                parent.println("The frame has waited for a request since it went on");
+            });
+        <\/script>`;
+        document.body.append(frame);
+        await loaded;
+
+        const timer = new Promise(resolve => setTimeout(resolve, 20));
+        await internals.freezePage(50);
+        await timer;
+        println("The timer of the page that was due meanwhile has fired");
+        frame.remove();
+    });
+</script>

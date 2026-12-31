@@ -109,9 +109,10 @@ void let_part_go_on(Page& page, bool will_be_asked_again)
 {
     if (RefPtr part = PartComingToRest::current(); part && &part->page() == &page)
         part->finish("a request to go on"_string);
-    if (!will_be_asked_again)
-        page.tell_documents_to_resume();
-    page.thaw_documents();
+    if (will_be_asked_again)
+        page.thaw_documents();
+    else
+        page.let_documents_go_on();
 }
 
 Vector<PortToOtherProcess> ports_to_other_processes()

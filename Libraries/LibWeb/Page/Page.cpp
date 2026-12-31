@@ -308,7 +308,7 @@ void Page::system_focus_changed()
     }
 
     if (auto navigable = hosted_focused_navigable()) {
-        if (auto document = navigable->active_document(); document && document->is_frozen()) {
+        if (auto document = navigable->active_document(); document && document->hears_nothing_until_resume()) {
             if (!m_focus_before_freeze_change.has_value())
                 m_focus_before_freeze_change = !client().has_focus();
             return;
@@ -363,8 +363,7 @@ bool Page::freeze_for_testing(u32 milliseconds, WebIDL::Promise& promise)
         return false;
 
     auto thaw = GC::create_function(heap(), GC::captures(*this, promise), [](Page& page, WebIDL::Promise& promise) {
-        page.tell_documents_to_resume();
-        page.thaw_documents();
+        page.let_documents_go_on();
         HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise) };
         WebIDL::resolve_promise(promise);
     });
@@ -409,21 +408,29 @@ void Page::tell_documents_to_freeze()
 bool Page::freeze_documents()
 {
     for (auto& document : fully_active_hosted_documents()) {
+        if (document->is_frozen())
+            continue;
         document->set_frozen(true);
         m_frozen_documents.append(document);
     }
     return !m_frozen_documents.is_empty();
 }
 
-void Page::tell_documents_to_resume()
+void Page::let_documents_go_on()
 {
+    tell_documents_to_resume_and_thaw_them();
+    tell_documents_of_visibility_state();
+    tell_of_noted_change_of_system_focus();
+}
+
+void Page::tell_documents_to_resume_and_thaw_them()
+{
+    // NB: All of them are still frozen, so nothing of the page overtakes the event.
     for (auto& document : fully_active_hosted_documents()) {
-        if (document->is_fully_active() && document->was_told_to_freeze())
-            document->fire_resume_event();
-        // NB: The document of a page that was loaded from a file has the visibility state that it was saved with.
         if (document->is_fully_active())
-            document->update_the_visibility_state(m_system_visibility_state);
+            document->fire_resume_event();
     }
+    thaw_documents();
 }
 
 void Page::thaw_documents()
@@ -432,7 +439,8 @@ void Page::thaw_documents()
         document->set_frozen(false);
     m_frozen_documents.clear();
     m_thaw_timer_for_testing = nullptr;
-    tell_of_noted_change_of_system_focus();
+    for (auto& document : fully_active_hosted_documents())
+        document->have_timers_go_on_unless_waiting_for_resume();
     // The frame that input asked for has gone by without it.
     client().request_frame();
 }

@@ -517,11 +517,14 @@ public:
 
     bool is_fully_active() const;
     bool is_frozen() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::IsFrozen); }
-    bool was_told_to_freeze() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::WasToldToFreeze); }
+    // From the freeze event to the resume event, script hears of no input, no change of focus or visibility, no timer and
+    // no frame, even while the document still finishes what it has begun.
+    bool hears_nothing_until_resume() const { return is_frozen() || has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::WasToldToFreeze); }
     bool is_firing_resume() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::FiringResume); }
     void set_frozen(bool);
     void fire_freeze_event();
     void fire_resume_event();
+    void have_timers_go_on_unless_waiting_for_resume();
     bool is_active() const;
 
     // To call whenever anything that decides if a document is fully active changes: a navigable's parent, its being

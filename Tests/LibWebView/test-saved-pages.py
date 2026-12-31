@@ -3248,6 +3248,117 @@ def test_page_hears_of_what_happens_while_it_comes_back(binary):
                 server.run("wait_for_tabs", None, paths=["/page#pushed"])
 
 
+TELLS_WHAT_COMES_BEFORE_RESUME = """
+    const came_before = new Set();
+    let waits_for_resume = false;
+    const note = name => {
+        if (waits_for_resume)
+            came_before.add(name);
+    };
+    for (const name of ["visibilitychange", "focus", "blur"])
+        addEventListener(name, () => note(name), true);
+    setInterval(() => note("interval"), 1);
+    const run_again_and_again = (name, ask) => ask(() => {
+        note(name);
+        run_again_and_again(name, ask);
+    });
+    run_again_and_again("timeout", steps => setTimeout(steps, 1));
+    run_again_and_again("frame", steps => requestAnimationFrame(steps));
+    run_again_and_again("idle period", steps => requestIdleCallback(steps));
+    run_again_and_again("end of an idle period", steps => requestIdleCallback(steps, { timeout: 1 }));
+    run_again_and_again("signal", steps => AbortSignal.timeout(1).addEventListener("abort", steps));
+    document.addEventListener("freeze", () => {
+        waits_for_resume = true;
+        tell("freezes");
+        fetch("/act");
+    });
+    document.addEventListener("resume", () => {
+        waits_for_resume = false;
+        tell(`before resume: ${[...came_before].join(", ") || "nothing"}`);
+        came_before.clear();
+    });
+"""
+
+
+def test_page_hears_that_it_goes_on_before_anything_else(binary):
+    pages = {"/page": {"more": TELLS_WHAT_COMES_BEFORE_RESUME}, "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        life = server.report("/page", "loaded")["life"]
+        server.run("open", "/other")
+        server.wait_for_report("/other", "loaded")
+
+        def check_that_nothing_came_before_resume(moment):
+            report = server.wait_for_report_that_starts_with("/page", "before resume")
+            assert (report["life"], report["why"]) == (life, "before resume: nothing"), (moment, report)
+            server.run("show", "/other#pushed")
+
+        # The page still finishes what it has begun, and can't be saved before that.
+        for delay_in_milliseconds in range(0, 500, 50):
+            server.run("start_to_unload", "/page#pushed")
+            server.wait_for_report("/page", "freezes")
+            time.sleep(delay_in_milliseconds / 1000)
+            server.run("show", "/page#pushed")
+            server.permissions_to_act.put(None)
+            check_that_nothing_came_before_resume(f"{delay_in_milliseconds} ms after the freeze event")
+
+        for _ in range(3):
+            server.permissions_to_act.put(None)
+            assert server.run("unload", "/page#pushed") is True
+            server.run("show", "/page#pushed")
+            check_that_nothing_came_before_resume("back from the file")
+        assert server.requests_for_pages().count("/page") == 1
+
+
+TELLS_IN_WHICH_ORDER_IT_IS_SHOWN = """
+    let order = [];
+    for (const name of ["visibilitychange", "focus", "blur"]) {
+        addEventListener(name, ({ target }) => {
+            const place = target === window ? "window" : target.nodeName;
+            order.push(`${name === "visibilitychange" ? document.visibilityState : name} at ${place}`);
+            if (name === "visibilitychange" && !document.hidden)
+                setTimeout(() => tell(`order: ${order.splice(0).join(", ")}`), 500);
+        }, true);
+    }
+    document.addEventListener("freeze", () => {
+        tell("freezes");
+        fetch("/act");
+    });
+"""
+
+
+def test_page_is_visible_before_it_has_the_focus(binary):
+    goes = ["blur at INPUT", "blur at window", "hidden at #document"]
+    comes = ["visible at #document", "focus at window", "focus at INPUT"]
+    pages = {"/page": {"more": TELLS_IN_WHICH_ORDER_IT_IS_SHOWN}, "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.wait_for_report("/other", "loaded")
+
+        def order_once_shown():
+            server.run("show", "/page#pushed")
+            server.permissions_to_act.put(None)
+            order = server.wait_for_report_that_starts_with("/page", "order: ")["why"]
+            server.run("show", "/other#pushed")
+            return order.removeprefix("order: ").split(", ")
+
+        # A page that stayed loaded hears of the focus right away, but of its visibility in a task.
+        order = order_once_shown()
+        assert sorted(order) == sorted(goes + comes), order
+        server.permissions_to_act.get(timeout=TIMEOUT)
+
+        server.run("start_to_unload", "/page#pushed")
+        server.wait_for_report("/page", "freezes")
+        order = order_once_shown()
+        assert (sorted(order[:3]), order[3:]) == (goes, comes), order
+
+        server.permissions_to_act.put(None)
+        assert server.run("unload", "/page#pushed") is True
+        order = order_once_shown()
+        assert (sorted(order[:3]), order[3:]) == (goes, comes), order
+        assert server.requests_for_pages().count("/page") == 1
+
+
 SCROLLS_WHILE_HIDDEN = """
     const order = [];
     for (const type of ["scroll", "scrollend"])

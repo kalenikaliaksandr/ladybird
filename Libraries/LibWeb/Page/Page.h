@@ -272,10 +272,13 @@ public:
     GC::RootVector<GC::Ref<DOM::Document>> fully_active_hosted_documents();
     bool freeze_documents();
     bool has_frozen_documents() const { return !m_frozen_documents.is_empty(); }
+    // Lets them finish what they have begun. Those that were told to freeze still hear nothing from outside.
     void thaw_documents();
+    // Fires resume at the documents that were told to freeze, before anything else of the page runs.
+    void let_documents_go_on();
+    void tell_documents_to_resume_and_thaw_them();
     // For a page that closes. The tasks that would destroy its documents otherwise are held as well.
     void destroy_frozen_documents();
-    void tell_documents_to_resume();
     // For a page that was saved with other answers to these.
     void tell_of_change_of_system_focus_since(bool had_system_focus);
     void tell_documents_of_visibility_state();
