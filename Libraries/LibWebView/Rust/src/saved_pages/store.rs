@@ -27,6 +27,7 @@ use libcrypto_rust::{ShaHashKind, hkdf_derive_key};
 use libsnapshot_rust::container::{self, Header};
 
 use super::record::{PageRecord, Record, WorkerRecord};
+use crate::web_extensions::profile_files::sync_directory;
 
 /// Older pages come from tabs that nobody missed, and the sites that they belong to have moved on.
 const MAXIMUM_AGE_IN_SECONDS: u64 = 60 * 24 * 60 * 60;
@@ -98,14 +99,6 @@ fn create_new_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
-}
-
-/// Makes the names in the directory last through a power failure.
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    if cfg!(unix) {
-        File::open(directory)?.sync_all()?;
-    }
-    Ok(())
 }
 
 /// Writes a file that is there as a whole or not at all. If that is to last through a power failure, it can take a while.
