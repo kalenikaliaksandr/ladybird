@@ -2809,6 +2809,17 @@ pub fn document_previous_document_unload_timing(cx: impl OnMainThread, this: &No
     node(cx, this).document_core().previous_document_unload_timing()
 }
 
+/// https://html.spec.whatwg.org/multipage/dom.html#previous-document-unload-timing
+pub fn set_document_previous_document_unload_timing(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    unload_timing: DocumentUnloadTimingInfo,
+) {
+    node(cx, this)
+        .document_core()
+        .set_previous_document_unload_timing(unload_timing);
+}
+
 /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
 pub fn document_is_ready_for_post_load_tasks(cx: impl OnMainThread, this: &NodeCell) -> bool {
     node(cx, this).document_core().is_ready_for_post_load_tasks()

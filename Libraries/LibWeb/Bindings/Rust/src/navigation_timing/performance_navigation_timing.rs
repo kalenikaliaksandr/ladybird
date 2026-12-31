@@ -12,7 +12,7 @@ use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Wrappable, allocate, inherits, realm_of_node_document};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits, realm_of_node_document};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::document::{CppDocument, document_of};
 use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
@@ -56,6 +56,11 @@ impl Wrappable for PerformanceNavigationTiming {}
 inherits!(PerformanceNavigationTiming, PerformanceResourceTiming, resource_timing);
 
 impl PerformanceNavigationTiming {
+    /// Has the document of a loaded page tell of the navigation that the page came from, not of the one that loads it.
+    pub(crate) fn set_as_that_of_its_document(this: Ref<Self>) {
+        this.document.set_navigation_timing_entry(this);
+    }
+
     // https://w3c.github.io/navigation-timing/#performanceentry
     pub(crate) fn entry_type(&self) -> Utf16String {
         // The entryType getter step is to return the DOMString "navigation".

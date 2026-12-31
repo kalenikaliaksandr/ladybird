@@ -47,7 +47,7 @@ use crate::html::navigable_scrolling::owed_scrollend_events;
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
 use libweb_rust::dom::cssom_view::{self, PendingScrollEventType};
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
-use libweb_rust::dom::node_core::DocumentLoadTimingInfo;
+use libweb_rust::dom::node_core::{DocumentLoadTimingInfo, DocumentUnloadTimingInfo};
 use libweb_rust::dom::page_snapshot::{
     ContentVisibilityAutoFlags, SavedDocumentFlags, ScriptFlags, TextControlFlagsOf,
 };
@@ -754,6 +754,9 @@ struct DocumentState {
     /// When it was parsed and loaded, in milliseconds since the time origin.
     #[snapshot("load timing info")]
     load_timing: Vec<f64>,
+    /// When the unload event of the document before it started and ended, in milliseconds since the time origin.
+    #[snapshot("previous unload")]
+    previous_unload: (f64, f64),
     #[snapshot("URL")]
     #[gc(untraced)]
     url: SavedUrl,
@@ -900,6 +903,7 @@ impl NodePart for DocumentState {
             writer.refuse("a page that script wrote into the initial about:blank of its tab");
         }
         let mut load_timing = dom_bindings::document_load_timing_info(on_main_thread(writer.vm()), node.cell());
+        let previous_unload = as_document(node).previous_document_unload_timing();
         Some(Self {
             encoding: saved.encoding,
             referrer: saved.referrer,
@@ -907,6 +911,10 @@ impl NodePart for DocumentState {
             focus: FocusState::of(writer, saved.focus),
             time_origin: load_timing.navigation_start_time - estimated_monotonic_time_of_the_unix_epoch(),
             load_timing: load_moments(&mut load_timing).map(|moment| *moment).to_vec(),
+            previous_unload: (
+                previous_unload.unload_event_start_time,
+                previous_unload.unload_event_end_time,
+            ),
             url: SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone()),
             was_initial_about_blank_opened,
             flags: saved.flags,
@@ -924,6 +932,15 @@ impl NodePart for DocumentState {
             *moment = saved;
         }
         dom_bindings::set_document_load_timing_info(cx, node.cell(), load_timing);
+        let (unload_event_start_time, unload_event_end_time) = self.previous_unload;
+        dom_bindings::set_document_previous_document_unload_timing(
+            cx,
+            node.cell(),
+            DocumentUnloadTimingInfo {
+                unload_event_start_time,
+                unload_event_end_time,
+            },
+        );
         dom_bindings::set_document_referrer(cx, node.cell(), self.referrer);
         let url = self.url.0;
         if is_document_that_the_browser_navigated_to(loader, node) {

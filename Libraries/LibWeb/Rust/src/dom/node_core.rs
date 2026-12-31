@@ -1291,7 +1291,7 @@ pub struct DocumentCore {
     load_timing_info: Cell<DocumentLoadTimingInfo>,
     /// https://html.spec.whatwg.org/multipage/dom.html#previous-document-unload-timing
     #[gc(untraced = "the times hold no cells")]
-    #[snapshot(lost = "when the page before unloaded")]
+    #[snapshot(in_part = "DocumentState: previous unload")]
     previous_document_unload_timing: Cell<DocumentUnloadTimingInfo>,
     /// The stamp of the last change to the set of style sheets of the document or of any of its shadow roots.
     #[snapshot(made_again = "tells the states of one page from each other")]

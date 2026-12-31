@@ -161,6 +161,12 @@ PAGE = """<!doctype html>
         state: history.state,
         session: sessionStorage.getItem("key"),
         frame: frames[0]?.count?.(),
+        navigation: [
+            performance.getEntriesByType("navigation")[0].type,
+            performance.navigation.type,
+            chrome.loadTimes().navigationType,
+            performance.timing.unloadEventEnd > 0,
+        ],
         heard: heard.splice(0),
     });
     (async () => {
@@ -489,7 +495,7 @@ def check_that_page_went_on(before, after):
     for name in ("counter", "box", "items"):
         assert after[name] == before[name] + 1, (name, before, after)
     assert after["title"] == f"changed {after['counter']}", after
-    for name in ("note", "text", "scroll", "history", "state", "session"):
+    for name in ("note", "text", "scroll", "history", "state", "session", "navigation"):
         assert after[name] == before[name], (name, before, after)
     assert after["heard"] == ["hidden", "freeze", "resume", "visible"], after
 
@@ -509,6 +515,20 @@ def test_page_goes_on(binary):
             server.run("wait_for_title", "/page#pushed", title=after["title"])
             before = after
         assert server.requests_for_pages() == ["/page"]
+
+
+def test_reloaded_page_goes_on(binary):
+    with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
+        first_life = server.report("/page", "loaded")
+        assert first_life["navigation"] == ["navigate", 0, "Other", False], first_life
+        server.run("reload", "/page#pushed")
+        before = server.report("/page", "loaded")
+        assert before["navigation"] == ["reload", 1, "Reload", True], before
+        assert server.run("unload", "/page#pushed") is True
+        server.run("show", "/page#pushed")
+        after = server.report("/page", "shown")
+        check_that_page_went_on(before, after)
+        assert server.requests_for_pages() == ["/page", "/page"]
 
 
 def test_page_goes_on_with_its_frame(binary):

@@ -743,6 +743,9 @@ impl PerformanceTimeline {
                     "a performance entry of a type that the global does not support",
                 ));
             }
+            if let AnyPerformanceEntry::PerformanceNavigationTiming(entry) = entry {
+                PerformanceNavigationTiming::set_as_that_of_its_document(entry);
+            }
             self.add_performance_entry(vm, &entry, false);
         }
         for dropped in saved.dropped_entries_counts {
