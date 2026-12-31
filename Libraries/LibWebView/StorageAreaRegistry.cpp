@@ -216,13 +216,15 @@ void StorageAreaRegistry::did_change(Badge<StorageJar>, StorageJar& jar, Storage
         on_change_for_devtools(jar, change);
 }
 
-void StorageAreaRegistry::tell_of_earlier_change(StorageAreaListener& listener, StorageJar& jar, StorageChange const& change, String const& url)
+Optional<Web::StorageAPI::StorageAreaId> StorageAreaRegistry::tell_of_earlier_change(StorageAreaListener& listener, StorageJar& jar, StorageChange const& change, String const& url)
 {
     auto* area = area_for(jar, { change.storage_endpoint, change.storage_key });
     if (!area)
-        return;
-    if (auto id = area->listener_ids.get(&listener); id.has_value())
+        return {};
+    auto id = area->listener_ids.get(&listener);
+    if (id.has_value())
         listener.storage_area_changed(*id, change.key, change.old_value, change.new_value, url);
+    return id;
 }
 
 void StorageAreaRegistry::tell_of_all_items(StorageAreaListener& listener, Web::StorageAPI::StorageAreaId id)

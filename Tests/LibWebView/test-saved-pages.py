@@ -4062,6 +4062,33 @@ def test_page_with_typed_text_goes_on_after_a_kill_right_after_others_wrote(bina
             assert (after["life"], after["text"]) == (before["life"], before["text"]), (record_is_written_again, after)
 
 
+def test_page_with_typed_text_has_the_newest_items_after_a_kill(binary):
+    hears = """
+        const numbers = [];
+        addEventListener("storage", ({ newValue }) => numbers.push(Number(newValue)));
+        window.describe_worker = () => ({ numbers, stored_number: Number(localStorage.getItem("number")) });
+        document.addEventListener("resume", () => setTimeout(() => tell("later"), 500));
+    """
+    pages: dict[str, dict] = {"/page": {"more": USER_TYPED["more"] + hears}}
+    for number in (1, 2):
+        stores = f'localStorage.setItem("number", {number}); await cookieStore.getAll();'
+        pages[f"/stores-{number}"] = {"more": stores, "types_text": False}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        server.run("open", "/stores-1")
+        server.wait_for_report("/stores-1", "loaded")
+        # The browser writes the record again a moment later, and is killed before it does so for the second number.
+        time.sleep(3)
+        server.run("open", "/stores-2")
+        server.wait_for_report("/stores-2", "loaded")
+        browser.kill()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "later")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+        assert (after["numbers"], after["stored_number"]) == ([1, 2], 2), after
+
+
 def test_page_with_typed_text_goes_on_without_its_shared_worker(binary):
     has_worker = (
         USER_TYPED["more"]

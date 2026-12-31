@@ -1780,7 +1780,8 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
     for (auto const& shared_event : m_saved_page->events.events()) {
         shared_event->event.visit(
             [&](EventsWhileAway::StorageChanged const& changed) {
-                StorageAreaRegistry::the().tell_of_earlier_change(client, *m_view.session().storage_jar, changed.change, changed.url);
+                if (auto area = StorageAreaRegistry::the().tell_of_earlier_change(client, *m_view.session().storage_jar, changed.change, changed.url); area.has_value())
+                    changed_storage_areas.set(*area);
             },
             [&](EventsWhileAway::CookiesChanged const& changed) {
                 client.will_send_event();
@@ -1814,7 +1815,8 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
                 m_view.session().service_worker_registry->page_hears_of_claim(client, environment_id_of(m_view.traversable().active_document()), claim);
             });
     }
-    // NB: A page that has no listener for them was told of no change, and reads its own copy of what is stored.
+    // NB: A page that has no listener for them was told of no change, and reads its own copy of what is stored. For one that has,
+    //     that copy is now as after the last change that it was told of, and a kill can lose those of the last moments.
     for (auto area : changed_storage_areas)
         StorageAreaRegistry::the().tell_of_all_items(client, area);
 }
