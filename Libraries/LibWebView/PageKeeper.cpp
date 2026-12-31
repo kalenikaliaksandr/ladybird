@@ -255,7 +255,8 @@ String PageKeeper::page_for_log() const
 //     once it is known that the page can't be saved as it is now, unless it has what the user typed.
 void PageKeeper::forget_older_page()
 {
-    if (!m_is_to_return && !(m_saved_page && m_saved_page->had_user_edits))
+    // NB: That there was no time to save it before the browser quits says nothing about the page.
+    if (!m_is_left_to_next_run && !m_is_to_return && !(m_saved_page && m_saved_page->had_user_edits))
         forget_page("the page went on, and could not be saved since"sv);
 }
 
@@ -733,7 +734,7 @@ void PageKeeper::let_page_go_on()
     if (m_saving.has_value()) {
         ++m_generation;
         finish_saving(SavingOutcome::IsRefusedForNow, "the page is to go on"sv);
-    } else {
+    } else if (m_is_to_return) {
         forget_page("the page goes on"sv);
     }
 }
@@ -1943,7 +1944,7 @@ void PageKeeper::leave_to_next_run()
         ++m_generation;
         finish_saving(SavingOutcome::IsRefused, "the browser quits"sv);
     }
-    if (m_saved_page && m_is_to_return && store().may_outlive_the_run(*m_saved_page))
+    if (m_saved_page && store().may_outlive_the_run(*m_saved_page))
         store().take_over_page_of_tab(m_saved_page.release_nonnull(), move(m_ports));
 }
 

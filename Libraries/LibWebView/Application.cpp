@@ -11,6 +11,7 @@
 #include <AK/JsonObject.h>
 #include <AK/LexicalPath.h>
 #include <AK/Math.h>
+#include <AK/QuickSort.h>
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
@@ -4636,6 +4637,18 @@ void Application::session_tab_did_close(i64 session_tab_id)
 
 // NB: A process that takes longer than this holds up the user, who wants to quit.
 static constexpr auto time_to_leave_pages = AK::Duration::from_seconds(3);
+// NB: If all of many pages were saved at once, none of them might be done in time.
+static constexpr size_t pages_to_save_at_once = 4;
+
+static Vector<ViewImplementation&> all_views()
+{
+    Vector<ViewImplementation&> views;
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        views.append(view);
+        return IterationDecision::Continue;
+    });
+    return views;
+}
 
 void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Function<void()> on_done)
 {
@@ -4663,11 +4676,8 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
     };
     auto leaving = adopt_ref(*new Leaving);
     leaving->on_done = [this, on_done = move(on_done)] mutable {
-        ViewImplementation::for_each_view([](ViewImplementation& view) {
-            view.page_keeper().leave_to_next_run();
-            view.page_keeper().forget_older_page();
-            return IterationDecision::Continue;
-        });
+        for (auto& view : all_views())
+            view.leave_file_of_page_to_next_run();
         m_saved_page_store->leave_to_next_run(*m_default_session);
         on_done();
     };
@@ -4691,19 +4701,55 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
     auto shared_workers_are_next = adopt_ref(*new SharedWorkersAreNext);
     shared_workers_are_next->leaving = leaving;
 
-    Vector<ViewImplementation&> views;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        views.append(view);
-        return IterationDecision::Continue;
-    });
-    for (auto& view : views) {
-        auto id = view.session_tab_id();
-        if (view.is_private() == IsPrivate::Yes || !id.has_value() || !session_tab_ids.contains_slow(*id)) {
-            view.page_keeper().forget_page("the next run does not have the tab"sv);
-            continue;
+    struct PagesToSave : public RefCounted<PagesToSave> {
+        // NB: The tab holds this until its page is saved, or until the tab is gone.
+        struct Turn : public RefCounted<Turn> {
+            ~Turn()
+            {
+                if (pages->shared_workers_are_next->leaving->on_done)
+                    Core::deferred_invoke([pages = move(pages)] { pages->save_next(); });
+            }
+
+            RefPtr<PagesToSave> pages;
+        };
+
+        void save_next()
+        {
+            while (shared_workers_are_next->leaving->on_done && !views.is_empty()) {
+                auto view = views.take_last();
+                if (!view)
+                    continue;
+                auto turn = adopt_ref(*new Turn);
+                turn->pages = *this;
+                return view->leave_page_to_next_run([turn = move(turn)] { });
+            }
         }
-        view.leave_page_to_next_run([shared_workers_are_next] { });
+
+        Vector<WeakPtr<ViewImplementation>> views;
+        RefPtr<SharedWorkersAreNext> shared_workers_are_next;
+    };
+    auto pages_to_save = adopt_ref(*new PagesToSave);
+    pages_to_save->shared_workers_are_next = shared_workers_are_next;
+
+    Vector<ViewImplementation*> views_with_page_to_save;
+    for (auto& view : all_views()) {
+        auto id = view.session_tab_id();
+        if (view.is_private() == IsPrivate::Yes || !id.has_value() || !session_tab_ids.contains_slow(*id))
+            view.page_keeper().forget_page("the next run does not have the tab"sv);
+        else if (view.keep_as_seen_until_page_is_saved_for_next_run())
+            views_with_page_to_save.append(&view);
+        else
+            view.leave_page_to_next_run([shared_workers_are_next] { });
     }
+    // NB: These are taken from the end. The page that has an older file loses least if there is no time for it.
+    auto loss = [](ViewImplementation& view) {
+        return (view.page_keeper().has_older_file() ? 0 : 2) + (view.had_user_edits() ? 1 : 0);
+    };
+    quick_sort(views_with_page_to_save, [&](auto* a, auto* b) { return loss(*a) < loss(*b); });
+    for (auto* view : views_with_page_to_save)
+        pages_to_save->views.append(view->make_weak_ptr());
+    for (size_t i = 0; i < pages_to_save_at_once; ++i)
+        pages_to_save->save_next();
 }
 
 void Application::leave_pages_that_are_away_to_next_run(Function<void()> on_done)
@@ -4713,10 +4759,8 @@ void Application::leave_pages_that_are_away_to_next_run(Function<void()> on_done
     m_saved_page_store->stop_waiting_for_disk();
     if (auto stop_waiting = move(m_stop_waiting_for_pages_to_leave))
         stop_waiting();
-    ViewImplementation::for_each_view([](ViewImplementation& view) {
-        view.page_keeper().leave_to_next_run();
-        return IterationDecision::Continue;
-    });
+    for (auto& view : all_views())
+        view.leave_file_of_page_to_next_run();
     m_saved_page_store->leave_to_next_run(*m_default_session);
     m_saved_page_store->run_once_no_record_is_being_written(move(on_done));
 }

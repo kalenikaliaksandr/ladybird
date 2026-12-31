@@ -92,6 +92,8 @@ public:
     // The page that is on its way back, if there is one.
     RefPtr<SavedPage const> returning_page() const { return m_is_returning ? m_saved_page : nullptr; }
     bool has_page_to_return_to() const { return m_saved_page && m_is_to_return; }
+    // Whether the page goes on beside a file, which shows an earlier moment.
+    bool has_older_file() const { return m_saved_page && !m_is_to_return; }
 
     // The document of the tab goes away, and the page with it unless it is to return.
     void page_goes_away();
@@ -172,8 +174,6 @@ public:
     void find_page_of_earlier_run();
     // The browser quits. What the tab does from now on changes nothing about its page in the next run.
     void leave_to_next_run();
-    // The file of a page that went on shows an earlier moment.
-    void forget_older_page();
     bool is_left_to_next_run() const { return m_is_left_to_next_run; }
     // Leaves a page that is on its way back in its file, if the next run may have it.
     bool take_back_returning_page();
@@ -282,6 +282,7 @@ private:
         Yes,
     };
     void run_what_waited(PageHadTimeForInput);
+    void forget_older_page();
     void forget_copy_of_living_page(StringView why);
     void copy_lacks_what_page_did();
     bool page_may_be_stored() const;

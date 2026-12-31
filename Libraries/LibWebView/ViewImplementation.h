@@ -1050,6 +1050,10 @@ public:
     PageKeeper const& page_keeper() const { return *m_page_keeper; }
     // Saves the page and closes it, for the next run of the browser to have it.
     void leave_page_to_next_run(Function<void()> on_done);
+    // Returns whether the tab has a page to save, which may have to wait for its turn. The windows are hidden meanwhile.
+    bool keep_as_seen_until_page_is_saved_for_next_run();
+    // The next run has what is in the file of the page by now, also if that is older than the page.
+    void leave_file_of_page_to_next_run();
     bool has_pending_permission_prompt() const { return !m_pending_permission_prompts.is_empty(); }
 
     WebContentPage& page() const;

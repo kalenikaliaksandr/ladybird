@@ -4459,15 +4459,15 @@ def test_file_of_a_page_goes_once_the_page_cannot_be_saved_any_more(binary):
         assert server.run("unload", "/page#pushed") is True
         assert page not in browser.files()
 
-    for steps, leave in ((HOLDS_WHAT_NO_FILE_HAS, quit), ("for (;;);", quit), (HOLDS_WHAT_NO_FILE_HAS, unload)):
-        changes_when_saved_again = f"""
-            let times = 0;
-            document.addEventListener("freeze", () => {{
-                if (++times === 2) {{
-                    {steps}
-                }}
-            }});
-        """
+    changes_when_saved_again = f"""
+        let times = 0;
+        document.addEventListener("freeze", () => {{
+            if (++times === 2) {{
+                {HOLDS_WHAT_NO_FILE_HAS}
+            }}
+        }});
+    """
+    for leave in (quit, unload):
         pages = {"/page": {"more": changes_when_saved_again, "types_text": False}, "/other": {"types_text": False}}
         with running_browser(binary, "/page", pages=pages) as (browser, server):
             life_before = server.report("/page", "loaded")["life"]
@@ -4480,7 +4480,51 @@ def test_file_of_a_page_goes_once_the_page_cannot_be_saved_any_more(binary):
             # NB: A tab that is shown while its page loads says so before the page has loaded.
             while (report := server.reports.get(timeout=TIMEOUT))["path"] != "/page" or report["life"] == life_before:
                 pass
-            assert report["turn"] == 1, (steps, leave.__name__, report)
+            assert report["turn"] == 1, (leave.__name__, report)
+
+
+def test_older_pages_come_back_if_a_quit_has_no_time_for_newer_ones(binary):
+    hangs_at_the_quit = """
+        document.addEventListener("freeze", () => {
+            const request = new XMLHttpRequest();
+            request.open("GET", "/browser-quits", false);
+            request.send();
+            while (request.responseText === "yes");
+        });
+    """
+    paths = [f"/page{number}" for number in range(6)]
+    pages = {path: {"more": hangs_at_the_quit, "types_text": False} for path in paths}
+    pages["/last"] = {"types_text": False}
+    with running_browser(binary, pages=pages) as (browser, server):
+        never_stored = [("Cache-Control", "no-store")]
+        server.add_page("/browser-quits", contents="no", headers=never_stored)
+        browser.start(paths[0])
+        lives = {}
+        for path in pages:
+            if path != paths[0]:
+                server.run("open", path)
+            lives[path] = server.wait_for_report(path, "loaded")["life"]
+            # An extension knows of a pinned tab from the start of the next run on.
+            server.run("pin", f"{path}#pushed")
+            browser.wait_for_session(f"{path}#pushed", "pinned")
+        wait_until(lambda: len(browser.files("record")) == len(paths), "the hidden pages have their copies")
+        copies = browser.files("record")
+        server.requests_for_pages()
+        server.add_page("/browser-quits", contents="yes", headers=never_stored)
+        browser.stop()
+        # The browser saves four pages at a time, and those that hang leave no time for the others. The one without a copy
+        # was the first.
+        assert server.requests_for_pages() == ["/browser-quits"] * 4
+        assert len(browser.files("record")) == len(pages) and set(copies) < set(browser.files("record"))
+        server.add_page("/browser-quits", contents="no", headers=never_stored)
+        server.lives_that_reported()
+        browser.start()
+        for path in pages:
+            server.run("show", f"{path}#pushed")
+            while (report := server.reports.get(timeout=TIMEOUT))["path"] != path:
+                pass
+            assert report["life"] == lives[path], (path, report)
+        assert not {*pages} & {*server.requests_for_pages()}
 
 
 def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(binary):

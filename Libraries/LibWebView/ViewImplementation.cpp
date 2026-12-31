@@ -6537,13 +6537,29 @@ void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
     m_page_keeper->run_once_page_is_back([this, on_done = move(on_done)]() mutable {
         // NB: The page would hear that it is closed otherwise, and change what it shares with others.
         m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](PageKeeper::SavingOutcome outcome, StringView) {
-            if (outcome == PageKeeper::SavingOutcome::IsSaved)
+            if (outcome == PageKeeper::SavingOutcome::IsSaved || m_page_keeper->has_older_file())
                 discard_document();
             else
                 m_page_keeper->let_page_go_on();
             on_done();
         });
     });
+}
+
+bool ViewImplementation::keep_as_seen_until_page_is_saved_for_next_run()
+{
+    if (is_discarded() || m_page_keeper->returning_page() || !m_page_keeper->later_run_may_have_page())
+        return false;
+    m_is_being_left_to_next_run = true;
+    return true;
+}
+
+void ViewImplementation::leave_file_of_page_to_next_run()
+{
+    auto page_goes_on_beside_its_file = m_page_keeper->has_older_file();
+    m_page_keeper->leave_to_next_run();
+    if (page_goes_on_beside_its_file && !is_discarded())
+        discard_document();
 }
 
 void ViewImplementation::unregister_view()
