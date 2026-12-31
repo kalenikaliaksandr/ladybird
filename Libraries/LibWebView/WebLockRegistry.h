@@ -8,6 +8,7 @@
 
 #include <AK/Function.h>
 #include <AK/WeakPtr.h>
+#include <AK/kmalloc.h>
 #include <LibIPC/Connection.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebCommon/WebLocks/Messages.h>
@@ -43,6 +44,8 @@ private:
 
 class WEBVIEW_API WebLockRegistry {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static WebLockRegistry& the();
 
     struct Key {
