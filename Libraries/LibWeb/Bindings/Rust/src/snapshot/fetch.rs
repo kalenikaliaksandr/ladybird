@@ -16,7 +16,9 @@ use libjs_rust::api::snapshot::{GcCell, HiddenObject};
 use libjs_rust::api::{DeferGc, EmbedderCell};
 
 use super::groups::{Group, KeptByStandard, NOTHING, object};
-use super::interfaces::{host_data, interface, internal, internal_and_set_up};
+#[cfg(web_idl_bindings)]
+use super::interfaces::host_data;
+use super::interfaces::{interface, internal, internal_and_set_up};
 use super::prelude::*;
 use super::window::WindowPart;
 use super::{Obstacle, name_of_cell};
