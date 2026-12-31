@@ -723,14 +723,6 @@ pub(crate) fn finalize(element: NodeRef) {
     release_playback(core);
 }
 
-pub(crate) fn update_media_controls(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    // NB: Their style sheet needs the insertion steps, which do not run while a page is loaded. load_media_again() gives
-    //     the element its controls.
-    if !crate::dom::page_snapshot::is_loading_a_page() {
-        media_controls::update(main_thread, element);
-    }
-}
-
 pub(crate) fn attribute_change_steps(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
@@ -740,9 +732,6 @@ pub(crate) fn attribute_change_steps(
 ) {
     let local_name = name.local_name().raw_identity();
     if local_name == ak::fly_string_raw!("src") {
-        if crate::dom::page_snapshot::is_loading_a_page() {
-            return;
-        }
         // https://html.spec.whatwg.org/multipage/media.html#attr-media-src
         // If a src attribute of a media element is set or changed, the user agent must invoke the media element's media
         // element load algorithm. (Removing the src attribute does not do this, even if there are source elements
@@ -753,7 +742,7 @@ pub(crate) fn attribute_change_steps(
         // FIXME: Propagate the exception.
         load_element(main_thread, element);
     } else if local_name == ak::fly_string_raw!("controls") {
-        update_media_controls(main_thread, element);
+        media_controls::update(main_thread, element);
     } else if local_name == ak::fly_string_raw!("loop") {
         // AD-HOC: Other browsers reflect the loop attribute in the ended attribute immediately, rather than once the
         //         event loop reaches step 1.

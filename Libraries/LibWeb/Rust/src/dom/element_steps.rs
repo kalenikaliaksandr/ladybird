@@ -244,6 +244,9 @@ pub(crate) struct ElementSteps {
     pub(crate) attribute_change_steps_need_parent: bool,
     /// Whether the class's own attribute change steps do nothing for id and class.
     pub(crate) attribute_change_steps_ignore_id_and_class: bool,
+    /// The attributes whose steps only start something as a new element gets them, such as a task or a fetch, and keep
+    /// nothing. An element of a saved page gets these without the steps: what they started is over, or in the file.
+    pub(crate) attributes_that_only_start_something: &'static [&'static [u8]],
     /// The insertion steps, the removing steps and the moving steps of a class, which its C++ class forwards to, see
     /// RUST_FORWARDED_STEPS. Those of a class that Rust has none for are those of its C++ class.
     pub(crate) insertion_steps: Option<(InsertionStep, InsertionStepsOfLoadedPage)>,
@@ -296,6 +299,7 @@ impl ElementSteps {
         attribute_change_steps_precede_base: false,
         attribute_change_steps_need_parent: false,
         attribute_change_steps_ignore_id_and_class: false,
+        attributes_that_only_start_something: &[],
         insertion_steps: None,
         removing_steps: None,
         moving_steps: None,
@@ -351,6 +355,14 @@ impl ElementSteps {
         assert!(self.attribute_change_steps.is_some());
         Self {
             attribute_change_steps_ignore_id_and_class: true,
+            ..self
+        }
+    }
+
+    const fn only_starting_something_for(self, attributes: &'static [&'static [u8]]) -> Self {
+        assert!(self.attribute_change_steps.is_some());
+        Self {
+            attributes_that_only_start_something: attributes,
             ..self
         }
     }
@@ -600,6 +612,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLDataListElement,
         ElementSteps::NONE
             .with_attribute_change_steps(data_list::attribute_change_steps)
+            .only_starting_something_for(&[b"id"])
             .with_insertion_steps(data_list::insertion_steps, Nothing)
             .with_removing_steps(data_list::removing_steps)
             .with_children_changed_steps(data_list::children_changed_steps),
@@ -613,6 +626,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
                 Instead(details::make_internal_shadow_tree_and_assign_its_slots),
             )
             .with_attribute_change_steps(details::attribute_change_steps)
+            .only_starting_something_for(&[b"name", b"open"])
             .with_children_changed_steps(details::children_changed_steps),
     ),
     (
@@ -719,7 +733,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(media::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
-            .with_attribute_change_steps(media::attribute_change_steps),
+            .with_attribute_change_steps(media::attribute_change_steps)
+            .only_starting_something_for(&[b"src", b"controls", b"preload", b"autoplay"]),
     ),
     (
         NodeClassId::HTMLVideoElement,
@@ -731,7 +746,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(html_video_element::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
-            .with_attribute_change_steps(html_video_element::attribute_change_steps),
+            .with_attribute_change_steps(html_video_element::attribute_change_steps)
+            .only_starting_something_for(&[b"src", b"controls", b"preload", b"autoplay", b"poster"]),
     ),
     (
         NodeClassId::HTMLMetaElement,

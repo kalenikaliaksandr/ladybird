@@ -17,7 +17,7 @@ use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 
 use super::attributes::{
     ParserAttribute, append_initial_attributes_and_run_steps_of, release_qualified_name, shared_element_data,
@@ -33,7 +33,7 @@ use super::element::{
 use super::element_core::{ElementCore, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
-use super::element_steps::run_insertion_steps;
+use super::element_steps::{element_steps, run_insertion_steps};
 use super::event_handlers::{
     SavedEventHandler, names_event_handler_content_attribute, restore_event_handlers, saved_event_handlers,
 };
@@ -498,10 +498,13 @@ fn set_attributes(main_thread: &mut MainThread<'_>, element: NodeRef, attributes
         })
         .collect();
     let shared = shared_element_data(element.document());
-    // NB: The file has the event handler maps, which the attributes do not tell: script may have changed them since, and a
-    //     policy may have blocked an attribute.
-    let runs_steps =
-        |name: &QualifiedNameImpl| !names_event_handler_content_attribute(name.local_name().raw_identity());
+    let only_start_something = element_steps(element.class_id()).attributes_that_only_start_something;
+    let runs_steps = |name: &QualifiedNameImpl| {
+        // NB: The file has the event handler maps, which the attributes do not tell: script may have changed them since,
+        //     and a policy may have blocked an attribute.
+        !names_event_handler_content_attribute(name.local_name().raw_identity())
+            && !matches!(name.local_name().units(), Utf16StringUnits::Ascii(units) if only_start_something.contains(&units))
+    };
     // SAFETY: The element is new and the names are held for the call. The document keeps the lists, which nothing else
     //         borrows.
     unsafe {

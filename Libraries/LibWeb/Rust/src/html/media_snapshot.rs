@@ -25,8 +25,9 @@ use super::media::{
     MEDIA_PLAYS_MEDIA_STREAM, MEDIA_SEEKING, MEDIA_SHOW_POSTER, MEDIA_SOURCE_SELECTION_IS_WAITING, MediaProviderKind,
     NETWORK_EMPTY, NETWORK_IDLE, NETWORK_LOADING, NETWORK_NO_SOURCE, append_pending_play_promise, buffered_ranges,
     current_time, has_playback_manager, media_core, pause_element, playback_manager_state, queue_firing_an_event,
-    set_current_src, set_paused, update_media_controls,
+    set_current_src, set_paused,
 };
+use super::media_controls;
 use super::media_data::{FailureSteps, load_url_resource};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -189,7 +190,7 @@ pub(crate) fn look_whether_resource_is_back(main_thread: &mut MainThread<'_>, el
                 html_video_element::set_intrinsic_video_dimensions(main_thread, element, Some(dimensions));
             }
             // NB: The controls follow the events that the page is spared.
-            update_media_controls(main_thread, element);
+            media_controls::update(main_thread, element);
         }
     }
     if resource.is_back.get() && (resource.network_state != NETWORK_IDLE || core.network_state.get() == NETWORK_IDLE) {
@@ -472,7 +473,7 @@ pub(crate) fn load_media_again(main_thread: &mut MainThread<'_>, element: NodeRe
     if element.class_id() == NodeClassId::HTMLVideoElement {
         html_video_element::determine_poster_frame_again(main_thread, element);
     }
-    update_media_controls(main_thread, element);
+    media_controls::update(main_thread, element);
     if resource_of_saved_page(&element).is_none() {
         return;
     }
