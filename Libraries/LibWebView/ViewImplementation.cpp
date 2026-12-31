@@ -879,6 +879,7 @@ void ViewImplementation::start_being_hidden()
     TabDiscarder::did_hide_a_tab();
     m_changed_title_while_hidden = false;
     m_changed_favicon_while_hidden = false;
+    m_discards_put_off = 0;
 }
 
 void ViewImplementation::set_current_tab_of_window(bool current_tab_of_window)
@@ -6092,6 +6093,9 @@ void ViewImplementation::discard_document()
     did_change_state();
 }
 
+// NB: A page can always have something under way, such as a request that is never answered, and would keep its tab.
+static constexpr size_t maximum_discards_to_put_off = 10;
+
 void ViewImplementation::commit_discard()
 {
     // A child frame can finish navigating while the UI decides or the pages save
@@ -6104,10 +6108,15 @@ void ViewImplementation::commit_discard()
     }
 
     // The page runs nothing from the moment when it is saved, so what is in the file stays right.
-    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, generation = m_discard_generation](bool is_saved) {
+    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, generation = m_discard_generation](PageKeeper::SavingOutcome outcome) {
         if (!m_discard_requested || generation != m_discard_generation)
             return;
-        if (!is_saved && had_user_edits()) {
+        auto is_saved = outcome == PageKeeper::SavingOutcome::IsSaved;
+        auto is_asked_for = first_is_one_of(m_discard_reason, DiscardReason::Extension, DiscardReason::UserRequest);
+        auto is_put_off = outcome == PageKeeper::SavingOutcome::IsRefusedForNow && !is_asked_for && m_discards_put_off < maximum_discards_to_put_off;
+        if (is_put_off)
+            ++m_discards_put_off;
+        if (is_put_off || (!is_saved && had_user_edits())) {
             end_discard_request();
             TabDiscarder::did_hide_a_tab();
             return;
@@ -6151,8 +6160,8 @@ void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
         return on_done();
     m_is_being_left_to_next_run = true;
     // NB: The page would hear that it is closed otherwise, and change what it shares with others.
-    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](bool is_saved) {
-        if (is_saved)
+    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](PageKeeper::SavingOutcome outcome) {
+        if (outcome == PageKeeper::SavingOutcome::IsSaved)
             discard_document();
         else
             m_page_keeper->let_page_go_on();

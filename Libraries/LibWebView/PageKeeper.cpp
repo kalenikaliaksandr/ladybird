@@ -56,6 +56,7 @@ static AK::Duration time_between_saves_while_hidden()
         return AK::Duration::from_seconds(for_testing->to_number<i64>().value_or(0));
     return AK::Duration::from_seconds(5 * 60);
 }
+static constexpr auto shortest_pause_before_next_try = AK::Duration::from_seconds(10);
 static constexpr auto time_after_return_to_blame_the_page = AK::Duration::from_seconds(60);
 
 PageKeeper::PageKeeper(ViewImplementation& view)
@@ -165,6 +166,12 @@ Vector<StringView> PageKeeper::refusals() const
     return refusals;
 }
 
+static PageKeeper::SavingOutcome outcome_of_refusals(Vector<StringView> const& refusals)
+{
+    auto all_of_them_pass = all_of(refusals, [](StringView name) { return name.is_one_of("Loading"sv, "NavigationRuns"sv, "UserIsAsked"sv, "UsesDevices"sv); });
+    return all_of_them_pass ? PageKeeper::SavingOutcome::IsRefusedForNow : PageKeeper::SavingOutcome::IsRefused;
+}
+
 Optional<SharedDataState> PageKeeper::shared_data_of(String const& storage_key) const
 {
     auto& session = m_view.session();
@@ -177,16 +184,16 @@ Optional<SharedDataState> PageKeeper::shared_data_of(String const& storage_key) 
     };
 }
 
-void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(bool)> on_done)
+void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(SavingOutcome)> on_done)
 {
     if (m_is_returning || m_is_left_to_next_run)
-        return on_done(false);
+        return on_done(SavingOutcome::IsRefused);
     if (m_saving.has_value()) {
         // NB: The copy of a page that goes on is not what the tab can come back to, so that takes another one.
         if (m_saving->after_saving == Web::AfterSavingPage::StayFrozen || after_saving == Web::AfterSavingPage::GoOn)
-            return on_done(false);
-        m_saving->on_done = [this, after_saving, tell_first = move(m_saving->on_done), on_done = move(on_done)](bool is_saved) mutable {
-            tell_first(is_saved);
+            return on_done(SavingOutcome::IsRefused);
+        m_saving->on_done = [this, after_saving, tell_first = move(m_saving->on_done), on_done = move(on_done)](SavingOutcome outcome) mutable {
+            tell_first(outcome);
             save(after_saving, move(on_done));
         };
         return;
@@ -195,7 +202,8 @@ void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(bool)> on
         if (Application::the().saved_page_store())
             dbgln("The page {} is not saved: {}", page_for_log(), ByteString::join(", "sv, refusals));
         forget_older_page();
-        return FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(on_done)] { on_done(false); });
+        auto outcome = outcome_of_refusals(refusals);
+        return FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(on_done), outcome] { on_done(outcome); });
     }
     start_saving(after_saving, 1, move(on_done));
 }
@@ -233,7 +241,7 @@ bool PageKeeper::later_run_may_have_page() const
     return store && !store->is_temporary() && m_view.is_private() == IsPrivate::No && m_view.session_tab_id().has_value() && may_be_stored(m_view.traversable());
 }
 
-void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, Function<void(bool)> on_done)
+void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, Function<void(SavingOutcome)> on_done)
 {
     auto const& traversable = m_view.traversable();
     auto const& document = traversable.active_document();
@@ -242,7 +250,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     auto fail = [&](StringView why) {
         dbgln("The page {} is not saved: {}", page_for_log(), why);
         forget_older_page();
-        on_done(false);
+        on_done(SavingOutcome::IsRefused);
     };
     if (!shared_data.has_value())
         return fail("its storage can't be read"sv);
@@ -278,7 +286,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     }
     auto timer = Core::Timer::create_single_shot(time_to_save_page, [this] {
         ++m_generation;
-        finish_saving(false, "the renderer did not answer in time"sv);
+        finish_saving(SavingOutcome::IsRefusedForNow, "the renderer did not answer in time"sv);
     });
     timer->start();
     auto key = page->key;
@@ -299,7 +307,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
             if (!weak_this || generation != weak_this->m_generation)
                 return;
             if (reply.is_error())
-                return weak_this->finish_saving(false, "the renderer is gone"sv);
+                return weak_this->finish_saving(SavingOutcome::IsRefused, "the renderer is gone"sv);
             weak_this->m_saving->result = reply.release_value();
             if (!weak_this->m_saving->result->is_saved)
                 return weak_this->keep_page_once_complete();
@@ -358,7 +366,7 @@ void PageKeeper::did_receive_file(ErrorOr<u64> size)
     if (size.is_error()) {
         // NB: The renderer may still write to the pipe that nobody reads any more.
         ++m_generation;
-        return finish_saving(false, size.error().is_errno() ? "DiskIsNearlyFull"sv : size.error().string_literal());
+        return finish_saving(SavingOutcome::IsRefused, size.error().is_errno() ? "DiskIsNearlyFull"sv : size.error().string_literal());
     }
     m_saving->size_of_file = size.release_value();
     keep_page_once_complete();
@@ -375,15 +383,15 @@ void PageKeeper::keep_page_once_complete()
     if (!result.is_saved || saving.after_saving == Web::AfterSavingPage::GoOn)
         m_page_is_frozen = false;
     if (!result.is_saved)
-        return finish_saving(false, result.report);
+        return finish_saving(result.may_be_saved_later ? SavingOutcome::IsRefusedForNow : SavingOutcome::IsRefused, result.report);
     if (!saving.what_keeps_frames->is_empty())
-        return finish_saving(false, *saving.what_keeps_frames);
+        return finish_saving(SavingOutcome::IsRefused, *saving.what_keeps_frames);
     if (!saving.refusals_at_snapshot.is_empty()) {
         auto refusals = ByteString::join(", "sv, saving.refusals_at_snapshot);
-        return finish_saving(false, refusals);
+        return finish_saving(outcome_of_refusals(saving.refusals_at_snapshot), refusals);
     }
     if (saving.is_outdated || saving.has_frame_with_new_document)
-        return finish_saving(false, "the page went on"sv);
+        return finish_saving(SavingOutcome::IsRefusedForNow, "the page went on"sv);
     auto const& traversable = m_view.traversable();
     // NB: The page stood still since it was written, but the user and the browser can have begun to navigate.
     auto is_navigating = false;
@@ -392,15 +400,15 @@ void PageKeeper::keep_page_once_complete()
         return is_navigating ? IterationDecision::Break : IterationDecision::Continue;
     });
     if (saving.after_saving == Web::AfterSavingPage::StayFrozen && is_navigating)
-        return finish_saving(false, "a navigation began while it was saved"sv);
+        return finish_saving(SavingOutcome::IsRefusedForNow, "a navigation began while it was saved"sv);
     if (has_frame_with_several_history_entries(traversable))
-        return finish_saving(false, "FrameHasSeveralHistoryEntries"sv);
+        return finish_saving(SavingOutcome::IsRefused, "FrameHasSeveralHistoryEntries"sv);
     // Somebody else may have changed the data without the page having heard of it yet, and the page may be on another
     // history entry by now.
     auto history_changed = traversable.has_pending_history_steps() || traversable.session_history().current_entry().navigation_api_id != saving.page->history_entry_id;
     if (history_changed || saving.page->shared_data != saving.shared_data_at_start) {
         if (saving.round == maximum_rounds)
-            return finish_saving(false, "its history or its storage keeps changing"sv);
+            return finish_saving(SavingOutcome::IsRefusedForNow, "its history or its storage keeps changing"sv);
         auto last_round = m_saving.release_value();
         store().remove_page(last_round.page);
         last_round.timer->stop();
@@ -410,23 +418,23 @@ void PageKeeper::keep_page_once_complete()
     }
     auto limits = store().limits();
     if (!limits.has_value())
-        return finish_saving(false, "DiskIsNearlyFull"sv);
+        return finish_saving(SavingOutcome::IsRefused, "DiskIsNearlyFull"sv);
     saving.page->file_size = *saving.size_of_file;
     saving.page->saved_at = UnixDateTime::now();
     if (!make_room_for(saving.page, saving.after_saving, limits->size_of_all_files))
-        return finish_saving(false, "NoRoomForItsFile"sv);
+        return finish_saving(SavingOutcome::IsRefused, "NoRoomForItsFile"sv);
     // NB: The newer one is there before the older one goes. The copy of a page that goes on is only of use to a later run.
     if (store().keep_page(saving.page))
         Application::the().did_keep_page_of_session_tab();
     else if (saving.after_saving == Web::AfterSavingPage::GoOn)
-        return finish_saving(false, "no later run can have it"sv);
+        return finish_saving(SavingOutcome::IsRefused, "no later run can have it"sv);
     forget_page("a newer one takes its place"sv);
     m_saved_page = saving.page;
     m_time_of_last_save = MonotonicTime::now();
     m_return_time.clear();
     m_is_to_return = saving.after_saving == Web::AfterSavingPage::StayFrozen;
     dbgln("Saved the page {}, which stood still for {} ms", page_for_log(), result.pause_in_milliseconds);
-    finish_saving(true, {});
+    finish_saving(SavingOutcome::IsSaved, {});
 }
 
 // Has the files of other pages go until the new one fits. The copies of pages that go on in their tabs are first, from the
@@ -480,20 +488,20 @@ bool PageKeeper::make_room_for(SavedPage const& new_page, Web::AfterSavingPage a
     return true;
 }
 
-void PageKeeper::finish_saving(bool is_saved, StringView report)
+void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
 {
     auto saving = m_saving.release_value();
     saving.timer->stop();
     if (saving.after_saving == Web::AfterSavingPage::GoOn)
         m_page_is_frozen = false;
-    if (!is_saved) {
+    if (outcome != SavingOutcome::IsSaved) {
         dbgln("The page {} is not saved: {}", page_for_log(), report);
         store().remove_page(saving.page);
         forget_older_page();
     }
-    if (is_saved)
-        return saving.on_done(true);
-    FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(saving.on_done)] { on_done(false); });
+    if (outcome == SavingOutcome::IsSaved)
+        return saving.on_done(outcome);
+    FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(saving.on_done), outcome] { on_done(outcome); });
 }
 
 void PageKeeper::let_page_go_on()
@@ -504,7 +512,7 @@ void PageKeeper::let_page_go_on()
         m_view.page().async_let_saved_page_go_on();
     if (m_saving.has_value()) {
         ++m_generation;
-        finish_saving(false, "the page is to go on"sv);
+        finish_saving(SavingOutcome::IsRefusedForNow, "the page is to go on"sv);
     } else {
         forget_page("the page goes on"sv);
     }
@@ -643,7 +651,7 @@ void PageKeeper::did_change_active_document()
     m_page_is_frozen = false;
     if (m_saving.has_value()) {
         ++m_generation;
-        finish_saving(false, "the tab went on to another page"sv);
+        finish_saving(SavingOutcome::IsRefused, "the tab went on to another page"sv);
     }
     if (!shows_returning_page()) {
         stop_returning();
@@ -756,13 +764,21 @@ void PageKeeper::save_if_hidden_for_a_while(MonotonicTime now)
     auto was_tried_since_hidden = m_time_of_last_save.has_value() && *m_time_of_last_save > *hidden_since;
     if (was_tried_since_hidden && m_saved_page)
         return;
+    if (!was_tried_since_hidden)
+        m_pause_before_next_try.clear();
     auto waits_for_its_turn = was_tried_since_hidden || (m_saved_page && m_time_of_last_save.has_value());
-    if (waits_for_its_turn && now - *m_time_of_last_save < time_between_saves_while_hidden())
+    if (waits_for_its_turn && now - *m_time_of_last_save < m_pause_before_next_try.value_or(time_between_saves_while_hidden()))
         return;
     if (!later_run_may_have_page())
         return;
     m_time_of_last_save = now;
-    save(Web::AfterSavingPage::GoOn, [](bool) { });
+    save(Web::AfterSavingPage::GoOn, [this](SavingOutcome outcome) {
+        if (outcome != SavingOutcome::IsRefusedForNow)
+            return m_pause_before_next_try.clear();
+        m_time_of_last_save = MonotonicTime::now();
+        auto pause = m_pause_before_next_try.has_value() ? *m_pause_before_next_try + *m_pause_before_next_try : shortest_pause_before_next_try;
+        m_pause_before_next_try = min(pause, time_between_saves_while_hidden());
+    });
 }
 
 void PageKeeper::find_page_of_earlier_run()
@@ -782,7 +798,7 @@ void PageKeeper::leave_to_next_run()
     m_is_left_to_next_run = true;
     if (m_saving.has_value()) {
         ++m_generation;
-        finish_saving(false, "the browser quits"sv);
+        finish_saving(SavingOutcome::IsRefused, "the browser quits"sv);
     }
     // NB: Any other page went on after it was written.
     if (!m_is_to_return)
@@ -804,7 +820,7 @@ bool PageKeeper::did_lose_process()
 {
     if (m_saving.has_value()) {
         ++m_generation;
-        finish_saving(false, "the renderer is gone"sv);
+        finish_saving(SavingOutcome::IsRefused, "the renderer is gone"sv);
     }
     m_page_is_frozen = false;
     // NB: The page may be what the process ended of. Any other one stays, since a system that shuts down ends the

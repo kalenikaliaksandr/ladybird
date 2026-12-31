@@ -43,10 +43,16 @@ public:
     Vector<StringView> refusals() const;
     bool is_saving() const { return m_saving.has_value(); }
 
+    enum class SavingOutcome : u8 {
+        IsSaved,
+        // The page, or the tab, was in the middle of something. Another try a while later may save the page.
+        IsRefusedForNow,
+        IsRefused,
+    };
     // A page that is to stay frozen does so until the tab lets go of it, or until let_page_go_on().
     // NB: A page that goes on keeps its file for a later run, in case this one is cut off. That lasts until the user does
     //     something in the page: from then on the older page could undo what they did.
-    void save(Web::AfterSavingPage, Function<void(bool is_saved)> on_done);
+    void save(Web::AfterSavingPage, Function<void(SavingOutcome)> on_done);
     void let_page_go_on();
     void did_take_snapshot(WebContentPage const&);
 
@@ -96,7 +102,7 @@ private:
     struct Saving {
         NonnullRefPtr<SavedPage> page;
         Web::AfterSavingPage after_saving;
-        Function<void(bool)> on_done;
+        Function<void(SavingOutcome)> on_done;
         SharedDataState shared_data_at_start;
         size_t round { 0 };
         bool snapshot_is_taken { false };
@@ -111,10 +117,10 @@ private:
         Optional<String> what_keeps_frames {};
     };
 
-    void start_saving(Web::AfterSavingPage, size_t round, Function<void(bool)> on_done);
+    void start_saving(Web::AfterSavingPage, size_t round, Function<void(SavingOutcome)> on_done);
     void did_receive_file(ErrorOr<u64> size);
     void keep_page_once_complete();
-    void finish_saving(bool is_saved, StringView report);
+    void finish_saving(SavingOutcome, StringView report);
     void forget_older_page();
     String page_for_log() const;
     void stop_returning();
@@ -136,6 +142,8 @@ private:
     bool m_is_left_to_next_run { false };
     bool m_loads_page_once_process_is_gone { false };
     Optional<MonotonicTime> m_time_of_last_save;
+    // How long the next try to save the hidden page waits, if the last one was only refused for then.
+    Optional<AK::Duration> m_pause_before_next_try;
     RefPtr<Core::Timer> m_return_timer;
     Optional<MonotonicTime> m_return_time;
 };

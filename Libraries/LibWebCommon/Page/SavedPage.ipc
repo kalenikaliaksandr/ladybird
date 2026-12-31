@@ -12,6 +12,7 @@ struct Web::SavedPageBuild {
 [ExistingCpp]
 struct Web::PageSavingResult {
     bool is_saved;
+    bool may_be_saved_later;
     String report;
     double pause_in_milliseconds;
 }

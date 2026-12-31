@@ -303,6 +303,8 @@ public:
     bool is_current_tab_of_window() const { return m_current_tab_of_window; }
     // When the user last stopped seeing the view, if they don't see it now.
     Optional<MonotonicTime> hidden_since() const { return m_hidden_since; }
+    // How often the tab was kept since it was hidden, as its page could not be saved right then.
+    size_t discards_put_off() const { return m_discards_put_off; }
     bool discard_requested() const { return m_discard_requested; }
     void request_discard(DiscardReason, Function<void()> on_complete = {});
     void discard_for_extension(Function<void()> on_complete);
@@ -1698,6 +1700,7 @@ protected:
 
     // NB: A view starts out hidden, until the UI shows it.
     Optional<MonotonicTime> m_hidden_since { MonotonicTime::now() };
+    size_t m_discards_put_off { 0 };
     Optional<MonotonicTime> m_stopped_playing_audio_time;
     Optional<MonotonicTime> m_finished_loading_time;
     bool m_changed_title_while_hidden { false };

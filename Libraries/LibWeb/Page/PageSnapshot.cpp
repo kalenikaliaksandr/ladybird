@@ -35,6 +35,7 @@ struct PageFileABI {
 
 enum class WriteOutcome : u8 {
     Busy,
+    RefusedForNow,
     Refused,
     Written,
 };
@@ -154,7 +155,7 @@ private:
         if (Core::ThreadEventQueue::current().is_processing_nested() || (!event_loop_is_quiet() && !is_last_try())) {
             // NB: Script that never comes to an end can't be waited for.
             if (is_last_try())
-                return finish({ .report = "refused\na script that waits for a nested event loop\n"_string });
+                return finish({ .may_be_saved_later = true, .report = "refused\na script that waits for a nested event loop\n"_string });
             return try_again();
         }
         // NB: The page goes on in a process that does not know what the mouse was over.
@@ -194,6 +195,7 @@ private:
 
         PageSavingResult result {
             .is_saved = outcome == WriteOutcome::Written,
+            .may_be_saved_later = outcome == WriteOutcome::RefusedForNow,
             .report = report.to_string_without_validation(),
             .pause_in_milliseconds = static_cast<double>((MonotonicTime::now() - start).to_microseconds()) / 1000,
         };
@@ -265,7 +267,7 @@ private:
 void save_page(DOM::Document& document, IPC::File file, SavedPageKey const& key, SavedPageBuild build, AfterSavingPage after_saving, AK::Duration limit, Function<void(PageSavingResult)> on_done)
 {
     if (PageSaver::current())
-        return on_done({ .report = "refused\nanother page is being saved\n"_string });
+        return on_done({ .may_be_saved_later = true, .report = "refused\nanother page is being saved\n"_string });
     auto saver = adopt_ref(*new PageSaver(document, move(file), key, move(build), after_saving, limit, move(on_done)));
     PageSaver::current() = saver;
     saver->start();

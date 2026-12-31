@@ -78,6 +78,9 @@ void TabDiscarder::check_tabs()
         ViewImplementation* least_recently_seen = nullptr;
         ViewImplementation* least_recently_seen_ending_a_process = nullptr;
         auto seen_less_recently = [](ViewImplementation& view, ViewImplementation* other) {
+            // NB: A tab whose page can't be saved right now would lose more than another one.
+            if (other && view.discards_put_off() != other->discards_put_off())
+                return view.discards_put_off() < other->discards_put_off();
             return !other || *view.hidden_since() < *other->hidden_since();
         };
         ViewImplementation::for_each_view([&](ViewImplementation& view) {

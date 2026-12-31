@@ -33,6 +33,8 @@ enum class AfterSavingPage : u8 {
 
 struct PageSavingResult {
     bool is_saved { false };
+    // Whether the page was only in the middle of something, so that another try a while later may save it.
+    bool may_be_saved_later { false };
     // Why the page can't be saved, or what it loses, one to a line.
     String report;
     // How long the page stood still, up to the moment when it could have gone on.

@@ -18,6 +18,8 @@ type AppendToReport = unsafe extern "C" fn(context: *mut c_void, text: *const u8
 pub enum WriteOutcome {
     /// The page should have another try, because it has something to do.
     Busy,
+    /// The page still had something to do at the last try.
+    RefusedForNow,
     Refused,
     Written,
 }
@@ -96,7 +98,11 @@ pub unsafe extern "C" fn web_page_snapshot_write(
     let (outcome, report) = match result {
         Err(refusals) if !is_last_try && refusals.iter().all(is_busy) => return WriteOutcome::Busy,
         Err(refusals) => (
-            WriteOutcome::Refused,
+            if refusals.iter().all(is_busy) {
+                WriteOutcome::RefusedForNow
+            } else {
+                WriteOutcome::Refused
+            },
             format!(
                 "refused in {elapsed:.1} ms\n{}{}",
                 list_of(&refusals),

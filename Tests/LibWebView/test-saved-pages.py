@@ -1847,6 +1847,7 @@ def test_hidden_page_is_saved_again_after_a_while(binary):
         server.run("open", "/other")
         server.report("/other", "loaded")
         browser.wait_for_record()
+        time_of_first = time.monotonic()
         first = browser.files()
         server.run("show", "/page#pushed")
         server.report("/page", "shown")
@@ -1854,6 +1855,46 @@ def test_hidden_page_is_saved_again_after_a_while(binary):
         server.run("show", "/other#pushed")
         server.report("/other", "shown")
         wait_until(lambda: len(browser.files("record")) == 1 and browser.files() != first, "the page is saved again")
+        assert time.monotonic() - time_of_first > 15
+
+
+WAITS_FOR_AN_ANSWER = {"more": 'new Image().src = "/act";'}
+
+
+def test_hidden_page_that_is_busy_is_saved_later(binary):
+    pages = {"/page": WAITS_FOR_AN_ANSWER, "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+        wait_until(lambda: "/page#pushed is not saved: " in browser.log.read_text(), "the busy page is refused")
+        assert not browser.files()
+        server.permissions_to_act.put(True)
+        browser.wait_for_record()
+
+
+def test_tab_of_a_busy_page_is_unloaded_later(binary):
+    pages = {"/page": {**WAITS_FOR_AN_ANSWER, "types_text": False}, "/other": {"types_text": False}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        tabs = json.loads((browser.profile / "config" / "Settings.json").read_text()).get("tabs", {})
+        browser.change_settings(tabs={**tabs, "discardHiddenTabsAfterMinutes": 1})
+        browser.start("/page")
+        before = server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.report("/other", "loaded")
+
+        def is_unloaded():
+            return server.run("describe", "/page#pushed")["discarded"]
+
+        def discards():
+            return re.findall(r"Discarding tab \S+/page#pushed", browser.log.read_text())
+
+        wait_until(lambda: len(discards()) > 1, "the browser tried to unload the tab twice", timeout=2 * TIMEOUT)
+        assert not is_unloaded()
+        server.permissions_to_act.put(True)
+        wait_until(is_unloaded, "the tab is unloaded")
+        server.run("show", "/page#pushed")
+        assert server.report("/page", "shown")["life"] == before["life"]
 
 
 def test_tab_in_which_the_user_typed_is_not_unloaded_by_itself(binary):
