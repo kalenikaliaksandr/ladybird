@@ -15,6 +15,7 @@ use libjs_rust::api::{CellHeader, Gc};
 use libweb_rust::animation_snapshot;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_core::DocumentReadyState;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
@@ -29,7 +30,7 @@ use super::{
     document_for, document_of_page, frame_with_realm, navigations, page_loader, page_writer, parts, realm_of_document,
 };
 use crate::bindings::world::on_main_thread;
-use crate::dom::document::CppDocument;
+use crate::dom::document::{CppDocument, create_document_for_parse_html};
 use crate::dom::dom_implementation::new_html_document_without_window;
 use crate::html::window;
 
@@ -68,10 +69,12 @@ enum NodeToMake {
     DocumentOfTemplateContents {
         mode: Utf16FlyString,
     },
-    /// An HTML document that nothing shows.
+    /// An HTML document that nothing shows. One that Document.parseHTMLUnsafe() made is no HTMLDocument object.
     #[snapshot("document without a window")]
     DocumentWithoutWindow {
         mode: Utf16FlyString,
+        #[snapshot("is an HTMLDocument object")]
+        is_html_document_object: bool,
     },
     #[snapshot("element")]
     Element {
@@ -281,7 +284,10 @@ fn kind_of_document(writer: &mut Writer<'_>, document: NodeRef) -> Option<NodeTo
     let mode = mode_of_document(writer, document);
     Some(match core::ptr::eq(document.cell(), of_templates.cell()) {
         true => NodeToMake::DocumentOfTemplateContents { mode },
-        false => NodeToMake::DocumentWithoutWindow { mode },
+        false => NodeToMake::DocumentWithoutWindow {
+            mode,
+            is_html_document_object: document.class_id().is_a(NodeClassId::HTMLDocument),
+        },
     })
 }
 
@@ -519,9 +525,16 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         NodeToMake::DocumentOfTemplateContents { mode } => {
             with_mode(dom_snapshot::document_of_template_contents(cx, document.cell()), &mode)?
         }
-        NodeToMake::DocumentWithoutWindow { mode } => {
-            let other = new_html_document_without_window(&document);
-            with_mode(as_node(cell_of(other.cell())).expect("a document is a node"), &mode)?
+        NodeToMake::DocumentWithoutWindow {
+            mode,
+            is_html_document_object,
+        } => {
+            let other = if is_html_document_object {
+                cell_of(new_html_document_without_window(&document).cell())
+            } else {
+                cell_of(create_document_for_parse_html(&document.relevant_settings_object()).cell())
+            };
+            with_mode(as_node(other).expect("a document is a node"), &mode)?
         }
         NodeToMake::Document { mode } => {
             with_mode(as_node(cell_of(document.cell())).expect("a document is a node"), &mode)?

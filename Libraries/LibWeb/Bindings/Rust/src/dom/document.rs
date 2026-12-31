@@ -2321,11 +2321,10 @@ pub(crate) enum ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions {
 
 /// A new Document for parseHTML() and parseHTMLUnsafe(), whose content type is "text/html" and whose allow
 /// declarative shadow roots is true.
-fn create_document_for_parse_html(cx: &BrandedCallContext<'_>) -> DomNode {
-    let associated_document = associated_document_for_parse_html(cx);
+pub(crate) fn create_document_for_parse_html(cx: impl OnMainThread, associated_document: &NodeCell) -> DomNode {
     let document = node_of(dom_bindings::create_document_for_fragment_parsing(
         cx,
-        associated_document.cell(),
+        associated_document,
     ));
     dom_bindings::set_document_content_type(cx, document.cell(), Utf16FlyString::from_utf8("text/html"));
     dom_bindings::document_set_loading_flag(

@@ -1813,13 +1813,15 @@ def test_page_hears_of_what_others_did_while_it_was_away(binary):
         assert server.requests_for_pages() == ["/page", "/frozen", "/teller"]
 
 
+HAS_FRAME_OF_ANOTHER_ORIGIN = """
+    const frame = document.createElement("iframe");
+    frame.src = `http://other.site.localhost:${location.port}/frame`;
+    document.body.append(frame);
+    return;
+"""
+
+
 def test_frame_of_another_origin_hears_of_what_others_did_while_it_was_away(binary):
-    adds_frame = """
-        const frame = document.createElement("iframe");
-        frame.src = `http://other.site.localhost:${location.port}/frame`;
-        document.body.append(frame);
-        return;
-    """
     frame = """<!doctype html>
         <script>
             const life = Math.random();
@@ -1844,7 +1846,7 @@ def test_frame_of_another_origin_hears_of_what_others_did_while_it_was_away(bina
         return;
     """
     pages = {
-        "/page": {"more": adds_frame},
+        "/page": {"more": HAS_FRAME_OF_ANOTHER_ORIGIN},
         "/frame": {"contents": frame},
         "/teller": {"more": tells_others, "types_text": False},
     }
@@ -1863,6 +1865,65 @@ def test_frame_of_another_origin_hears_of_what_others_did_while_it_was_away(bina
         assert after["life"] == before["life"], after
         assert sorted(after["heard"]) == ["hello from other.site.localhost", "key is from other.site.localhost"], after
         assert server.requests_for_pages() == ["/page", "/frame", "/teller", "/teller"]
+
+
+def test_documents_that_a_frame_of_another_origin_made_keep_its_origin(binary):
+    frame = """<!doctype html>
+        <script>
+            const life = Math.random();
+            const html = "<p>a paragraph</p>";
+            const documents = {
+                createHTMLDocument: document.implementation.createHTMLDocument("a title"),
+                parseFromString: new DOMParser().parseFromString(html, "text/html"),
+                parseHTML: Document.parseHTML(html),
+                parseHTMLUnsafe: Document.parseHTMLUnsafe(html),
+            };
+            const tell = why => {
+                const domains = Object.entries(documents).map(([maker, { domain }]) => [maker, domain]);
+                const report = { life, path: "/frame", why, domains: Object.fromEntries(domains) };
+                new Image().src = `/report?${encodeURIComponent(JSON.stringify(report))}`;
+            };
+            document.addEventListener("resume", () => tell("resumed"));
+            onload = () => tell("loaded");
+        </script>
+    """
+    makers = ["createHTMLDocument", "parseFromString", "parseHTML", "parseHTMLUnsafe"]
+    pages = {"/page": {"more": HAS_FRAME_OF_ANOTHER_ORIGIN}, "/frame": {"contents": frame}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        page = f"http://app.site.localhost:{server.server_port}/page"
+        browser.start(page)
+        before = server.report("/frame", "loaded")
+        assert before["domains"] == dict.fromkeys(makers, "other.site.localhost"), before
+        assert server.run("unload", f"{page}#pushed") is True
+        assert len(browser.files()) == 1
+        server.run("show", f"{page}#pushed")
+        after = server.wait_for_report("/frame", "resumed")
+        assert after["life"] == before["life"], after
+        assert after["domains"] == before["domains"], (before, after)
+
+
+def test_page_whose_sandboxed_frame_has_no_url_is_not_saved(binary):
+    has_sandboxed_frame = """
+        const frame = document.createElement("iframe");
+        frame.sandbox = "allow-scripts";
+        frame.srcdoc = `
+            <script>
+                const { domain } = document.implementation.createHTMLDocument("a title");
+                const report = { path: "/frame", why: "loaded", domain };
+                new Image().src = "/report?" + encodeURIComponent(JSON.stringify(report));
+            <\\/script>
+        `;
+        document.body.append(frame);
+        return;
+    """
+    with running_browser(binary, "/page", pages={"/page": {"more": has_sandboxed_frame}}) as (browser, server):
+        assert server.report("/frame", "loaded")["domain"] == ""
+        assert server.run("unload", "/page#pushed") is True
+        assert browser.files() == []
+        refusal = "a frame of another process whose document cannot be loaded again by its URL"
+        assert refusal in browser.log.read_text(errors="replace")
+        server.run("show", "/page#pushed")
+        assert server.report("/frame", "loaded")["domain"] == ""
 
 
 def test_worker_of_an_opaque_origin_hears_nothing_from_other_origins(binary):

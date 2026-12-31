@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Documents without a window</title>
+    </head>
+    <body>
+        <script>
+            const html = "<p>a paragraph</p>";
+            const documents = {
+                createHTMLDocument: document.implementation.createHTMLDocument("a title"),
+                parseFromString: new DOMParser().parseFromString(html, "text/html"),
+                parseHTML: Document.parseHTML(html),
+                parseHTMLUnsafe: Document.parseHTMLUnsafe(html),
+            };
+            const describe = other => [
+                Object.getPrototypeOf(other) === HTMLDocument.prototype,
+                Object.getPrototypeOf(other) === Document.prototype,
+                other.domain === document.domain,
+            ];
+            const descriptions = () => Object.entries(documents).map(([name, other]) => [name, ...describe(other)]);
+            window.beforeSave = () => (window.descriptionsBefore = JSON.stringify(descriptions()));
+            window.afterLoad = () => ({
+                asBefore: JSON.stringify(descriptions()) === descriptionsBefore,
+                ...Object.fromEntries(descriptions().map(([name, ...description]) => [name, description])),
+            });
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

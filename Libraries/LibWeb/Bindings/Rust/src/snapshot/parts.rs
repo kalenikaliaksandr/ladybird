@@ -32,8 +32,8 @@ use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
 use super::{
-    as_document, before_page_is_back, document_for, is_of_other_world, note_loss, once_loaded, page_loader,
-    page_writer, realm_of_document, restore_css_animations_later,
+    as_document, before_page_is_back, document_for, document_of_page, is_of_other_world, note_loss, once_loaded,
+    page_loader, page_writer, realm_of_document, restore_css_animations_later,
 };
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
@@ -1173,6 +1173,9 @@ struct OtherDocumentState {
     encoding: Utf16String,
     #[snapshot("URL")]
     url: SavedUrl,
+    /// Any other one is an opaque origin of its own, which nobody can tell from a new one.
+    #[snapshot("has the origin of the document of the window")]
+    has_origin_of_document_of_window: bool,
 }
 
 impl NodePart for OtherDocumentState {
@@ -1185,9 +1188,16 @@ impl NodePart for OtherDocumentState {
         }
         let cx = on_main_thread(writer.vm());
         let saved = dom_snapshot::saved_document(cx, node.cell());
+        let origin = as_document(node).origin();
+        let has_origin_of_document_of_window = document_for(writer, realm_of_document(node))
+            .is_some_and(|of_window| origin.is_same_origin(&of_window.origin()));
+        if !has_origin_of_document_of_window && !origin.is_opaque() {
+            writer.refuse("a document without a window that has the origin of another site");
+        }
         Some(Self {
             encoding: saved.encoding,
             url: SavedUrl((*dom_bindings::document_url(cx, node.cell())).clone()),
+            has_origin_of_document_of_window,
         })
     }
 
@@ -1195,6 +1205,9 @@ impl NodePart for OtherDocumentState {
         let cx = on_main_thread(loader.vm());
         dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
         dom_snapshot::restore_document_url(cx, node.cell(), self.url.0);
+        if self.has_origin_of_document_of_window {
+            as_document(node).set_origin(document_of_page(loader).origin());
+        }
         Ok(())
     }
 }
