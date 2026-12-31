@@ -83,6 +83,18 @@ SavedPageStore& PageKeeper::store() const
     return *Application::the().saved_page_store();
 }
 
+// NB: The tab loses these entries when it is unloaded, and the history would no longer be the one of the saved page.
+static bool has_frame_with_several_history_entries(CanonicalTraversable const& traversable)
+{
+    auto has_several = false;
+    traversable.for_each_in_subtree([&](CanonicalNavigable const& navigable) {
+        auto entries = traversable.session_history().get_session_history_entries(navigable);
+        has_several = entries.has_value() && entries->size() > 1;
+        return has_several ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    return has_several;
+}
+
 Vector<StringView> PageKeeper::refusals() const
 {
     Vector<StringView> refusals;
@@ -114,6 +126,8 @@ Vector<StringView> PageKeeper::refusals() const
     refuse_if(traversable.has_open_dialog() || m_view.has_pending_permission_prompt(), "UserIsAsked"sv);
     refuse_if(m_view.discard_blockers_of_activity(MonotonicTime::now()) != DiscardBlockers::None, "UsesDevices"sv);
     refuse_if(m_view.page_translation().is_translated(), "Translated"sv);
+
+    refuse_if(has_frame_with_several_history_entries(traversable), "FrameHasSeveralHistoryEntries"sv);
 
     auto group = traversable.active_browsing_context().group();
     refuse_if(group && group->browsing_context_set().size() > 1, "OtherTabCanReachIt"sv);
@@ -321,6 +335,8 @@ void PageKeeper::did_save(Web::PageSavingResult result, StringView what_keeps_fr
     });
     if (saving.after_saving == Web::AfterSavingPage::StayFrozen && is_navigating)
         return finish_saving(false, "a navigation began while it was saved"sv);
+    if (has_frame_with_several_history_entries(traversable))
+        return finish_saving(false, "FrameHasSeveralHistoryEntries"sv);
     // Somebody else may have changed the data without the page having heard of it yet, and the page may be on another
     // history entry by now.
     auto history_changed = traversable.has_pending_history_steps() || traversable.session_history().current_entry().navigation_api_id != saving.page->history_entry_id;

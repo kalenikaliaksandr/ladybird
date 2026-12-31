@@ -594,6 +594,42 @@ def test_page_waits_for_a_navigation_of_its_frame(binary):
         assert server.requests_for_pages() == ["/page", "/frame", "/slow-frame"]
 
 
+def test_page_whose_frame_made_a_history_entry_is_loaded_again(binary):
+    navigates_frame_once = """
+        const frame = document.createElement("iframe");
+        frame.src = "/frame";
+        // The browser counts the entry of a frame a little later than the frame has its document.
+        const tell_once_counted = () => history.length < 3 ? setTimeout(tell_once_counted) : tell("framed");
+        frame.onload = () => {
+            if (sessionStorage.getItem("navigated"))
+                return tell_once_counted();
+            sessionStorage.setItem("navigated", "yes");
+            frame.contentWindow.location = "/other-frame";
+        };
+        onpopstate = () => tell("went back");
+        document.body.append(frame);
+        return;
+    """
+    pages = {
+        "/page": {"more": navigates_frame_once, "types_text": False},
+        "/frame": count_from(0),
+        "/other-frame": count_from(100),
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "framed")
+        assert (before["frame"], before["history"]) == (101, 3), before
+        assert server.run("unload", "/page#pushed") is True
+        assert browser.files() == []
+        server.run("show", "/page#pushed")
+        loaded = server.report("/page", "framed")
+        # The page adds an entry each time that it loads.
+        assert (loaded["frame"], loaded["history"]) == (1, 3), loaded
+        server.run("go_back", "/page#pushed", steps=1)
+        after = server.report("/page", "went back")
+        assert (after["life"], after["frame"]) == (loaded["life"], 2), after
+        assert server.requests_for_pages() == ["/page", "/frame", "/other-frame", "/page", "/frame"]
+
+
 WRITES_DATABASE = {
     "more": """
         indexedDB.open("database").onupgradeneeded = event => {
