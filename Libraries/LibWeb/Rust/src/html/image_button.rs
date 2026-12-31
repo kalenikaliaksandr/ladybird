@@ -11,8 +11,7 @@
 //! The image of an input element in the Image Button state,
 //! https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image)
 
-use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
+use core::cell::RefCell;
 
 use libgc_api::Trace;
 use libsnapshot_rust::SnapshotInParts;
@@ -36,8 +35,7 @@ use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::layout_invalidation::LayoutTreeUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_tree_update;
-use crate::dom::node_ref::{NodeRef, RawNodeRef};
-use crate::dom::page_snapshot::is_loading_a_page;
+use crate::dom::node_ref::NodeRef;
 use crate::stage::MainThread;
 
 /// The state that an input element keeps once it was in the Image Button state.
@@ -50,12 +48,6 @@ pub(crate) struct ImageButtonState {
     /// The value of the src attribute that the element last handled in the Image Button state.
     #[snapshot(made_again = "from the src attribute")]
     last_src_value: RefCell<ak::Utf16String>,
-    /// Whether the page had the event for the image before it was saved.
-    #[snapshot(made_again = "loading sets it")]
-    loads_again_in_silence: Cell<bool>,
-    /// Whether the event that the page has had is the error event, so that only another one of these is silent.
-    #[snapshot(made_again = "loading sets it")]
-    had_failed: Cell<bool>,
 }
 
 // SAFETY: Visits the image in place. The other fields hold no cells, as the delayer holds its document weakly.
@@ -81,23 +73,8 @@ pub(crate) fn has_had_its_event(input: NodeRef) -> Option<bool> {
     Some(!shared_resource_request_is_pending(input))
 }
 
-pub(crate) fn load_again_in_silence(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    ensure_input_extras(main_thread, input)
-        .image_button
-        .loads_again_in_silence
-        .set(true);
-}
-
-pub(crate) fn image_failed(input: NodeRef) -> bool {
-    has_had_its_event(input) == Some(true)
-        && resource_request(input).is_some_and(|request| request.image_data().is_none())
-}
-
-pub(crate) fn expect_image_to_fail(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    ensure_input_extras(main_thread, input)
-        .image_button
-        .had_failed
-        .set(true);
+pub(crate) fn ensure_image<'a>(main_thread: &mut MainThread<'_>, input: NodeRef) -> &'a ElementImage {
+    &ensure_input_extras(main_thread, input).image_button.image
 }
 
 pub(crate) fn finalize(input: NodeRef) {
@@ -172,9 +149,7 @@ fn handle_src_attribute(main_thread: &mut MainThread<'_>, input: NodeRef, value:
     }
 
     let state = &ensure_input_extras(main_thread, input).image_button;
-    if !is_loading_a_page() {
-        state.loads_again_in_silence.set(false);
-    }
+    state.image.source_changed();
 
     // 1. Let url be the result of encoding-parsing a URL given the src attribute's value, relative to the element's
     //    node document.
@@ -235,10 +210,7 @@ pub(crate) fn image_fetch_ended(main_thread: &mut MainThread<'_>, input: NodeRef
         input,
         TaskSource::UserInteraction,
         move |main_thread, input| {
-            let is_silent = image_button_state(input).is_some_and(|state| {
-                let is_event_that_page_has_had = state.had_failed.take() == has_failed;
-                state.loads_again_in_silence.take() && is_event_that_page_has_had
-            });
+            let is_silent = image_button_state(input).is_some_and(|state| state.image.take_has_had_event(has_failed));
             if !is_silent {
                 fire_an_event(main_thread, input, event, 0);
             }

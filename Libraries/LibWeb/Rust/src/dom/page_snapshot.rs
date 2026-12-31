@@ -75,6 +75,7 @@ use crate::html::custom_element_registry::{
 use crate::html::focus;
 pub use crate::html::iframe::LazyLoadResumptionSteps;
 use crate::html::image::REFERRER_POLICIES;
+use crate::html::image_provider::{ElementImage, shown_image_data};
 use crate::html::label::LabelFlags;
 use crate::html::link::LinkFlags;
 pub use crate::html::navigable_container::FrameOfSavedPage;
@@ -1892,8 +1893,24 @@ pub fn saved_image(cx: impl OnMainThread, element: &NodeCell) -> Option<Result<b
             let (is_done, busy) = crate::html::image::saved_image(element);
             Some(busy.map_or(Ok(is_done), Err))
         }
-        NodeClassId::HTMLInputElement => image_button::has_had_its_event(element).map(Ok),
-        NodeClassId::SVGImageElement => svg_image_element::has_had_its_event(element).map(Ok),
+        _ => element_image_has_had_its_event(element).map(Ok),
+    }
+}
+
+/// None for an element that is no image button or SVG image element, and for one without an image.
+fn element_image_has_had_its_event(element: NodeRef) -> Option<bool> {
+    match element.class_id() {
+        NodeClassId::HTMLInputElement => image_button::has_had_its_event(element),
+        NodeClassId::SVGImageElement => svg_image_element::has_had_its_event(element),
+        _ => None,
+    }
+}
+
+/// None for an element that is no image button or SVG image element.
+fn ensure_element_image<'a>(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<&'a ElementImage> {
+    match element.class_id() {
+        NodeClassId::HTMLInputElement => Some(image_button::ensure_image(main_thread, element)),
+        NodeClassId::SVGImageElement => Some(svg_image_element::ensure_image(main_thread, element)),
         _ => None,
     }
 }
@@ -1959,22 +1976,18 @@ pub fn restore_source_in_picture(cx: impl OnMainThread, element: &NodeCell) -> b
 /// Whether the image of an image button or an SVG image element failed to load.
 pub fn image_failed(cx: impl OnMainThread, element: &NodeCell) -> bool {
     let element = node(cx, element);
-    match element.class_id() {
-        NodeClassId::HTMLInputElement => image_button::image_failed(element),
-        NodeClassId::SVGImageElement => svg_image_element::image_failed(element),
-        _ => false,
-    }
+    element_image_has_had_its_event(element) == Some(true)
+        && shown_image_data(element).is_some_and(|(image_data, _)| image_data.is_none())
 }
 
 /// Has an image button or an SVG image element say that its image loaded, and not that it failed again. False for others.
 pub fn expect_image_to_fail(cx: impl OnMainThread, element: &NodeCell) -> bool {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
-    match element.class_id() {
-        NodeClassId::HTMLInputElement => image_button::expect_image_to_fail(&mut main_thread, element),
-        NodeClassId::SVGImageElement => svg_image_element::expect_image_to_fail(&mut main_thread, element),
-        _ => return false,
+    let image = ensure_element_image(&mut main_thread, element);
+    if let Some(image) = image {
+        image.expect_to_fail();
     }
-    true
+    image.is_some()
 }
 
 /// Whether `url` is a blob URL that is no longer in the blob URL store, so that nothing can load what it was of again.
@@ -1989,15 +2002,10 @@ pub fn is_revoked_blob_url(url: &Utf16String) -> bool {
 
 pub fn restore_image(cx: impl OnMainThread, element: &NodeCell, has_had_its_event: bool) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
-    match element.class_id() {
-        NodeClassId::HTMLImageElement => crate::html::image::restore_image(element, has_had_its_event),
-        NodeClassId::HTMLInputElement if has_had_its_event => {
-            image_button::load_again_in_silence(&mut main_thread, element);
-        }
-        NodeClassId::SVGImageElement if has_had_its_event => {
-            svg_image_element::load_again_in_silence(&mut main_thread, element);
-        }
-        _ => {}
+    if element.class_id() == NodeClassId::HTMLImageElement {
+        crate::html::image::restore_image(element, has_had_its_event);
+    } else if has_had_its_event && let Some(image) = ensure_element_image(&mut main_thread, element) {
+        image.load_again_in_silence();
     }
 }
 

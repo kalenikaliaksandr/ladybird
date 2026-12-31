@@ -25,6 +25,7 @@ use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::is_loading_a_page;
 use crate::dom::trace::WrappableMember;
 use crate::html::animated_image::AnimatedImage;
 use crate::html::bitmap_image::BitmapImage;
@@ -124,9 +125,13 @@ pub(crate) struct ElementImage {
     resource_request: SharedResourceRequestMember,
     /// The raw GC::WeakImpl of the decoded image data that the element registered with as a client, or 0.
     registered_image_data: Cell<usize>,
+    /// Whether the page had the event for the image before it was saved.
+    loads_again_in_silence: Cell<bool>,
+    /// Whether the event that the page has had is the error event, so that only another one of these is silent.
+    had_failed: Cell<bool>,
 }
 
-// SAFETY: Visits the resource request in place. The other field holds no cell.
+// SAFETY: Visits the resource request in place. The other fields hold no cells.
 unsafe impl Trace for ElementImage {
     #[inline(always)]
     fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
@@ -162,6 +167,27 @@ impl ElementImage {
 
     pub(crate) fn unregister_client(&self, element: NodeRef) {
         unregister_image_client(element, &self.registered_image_data);
+    }
+
+    pub(crate) fn load_again_in_silence(&self) {
+        self.loads_again_in_silence.set(true);
+    }
+
+    pub(crate) fn expect_to_fail(&self) {
+        self.had_failed.set(true);
+    }
+
+    /// For an element that gets another image, unless that is the one that its page was saved with.
+    pub(crate) fn source_changed(&self) {
+        if !is_loading_a_page() {
+            self.loads_again_in_silence.set(false);
+        }
+    }
+
+    /// Whether the event that the element gets now, once, is one that the page has had before it was saved.
+    pub(crate) fn take_has_had_event(&self, has_failed: bool) -> bool {
+        let is_event_that_page_has_had = self.had_failed.take() == has_failed;
+        self.loads_again_in_silence.take() && is_event_that_page_has_had
     }
 }
 
