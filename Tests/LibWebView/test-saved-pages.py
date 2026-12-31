@@ -592,13 +592,17 @@ class Browser:
         wait_until(is_written, f"{url} is in the session")
 
 
+SAVES_HIDDEN_PAGES_SOON = {"LADYBIRD_SECONDS_HIDDEN_BEFORE_PAGE_IS_SAVED_FOR_TESTING": "1"}
+
+
 @contextlib.contextmanager
-def running_browser(binary, *paths, pages):
+def running_browser(binary, *paths, pages, environment=None):
     with tempfile.TemporaryDirectory(prefix="ladybird-saved-pages-") as directory:
         server = Server()
         for path, arguments in pages.items():
             server.add_page(path, **arguments)
         browser = Browser(binary, Path(directory), server)
+        browser.environment.update(environment or {})
         try:
             if paths:
                 browser.start(*paths)
@@ -4459,7 +4463,7 @@ def test_user_input_ends_the_file_of_a_page(binary):
             field.oninput = () => tell("typed");
         """
         pages = {"/page": {"more": types_when_shown}, "/other": {"types_text": False}}
-        with running_browser(binary, "/page", pages=pages) as (browser, server):
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
             server.report("/page", "loaded")
             server.run("open", "/other")
             server.report("/other", "loaded")
@@ -4500,7 +4504,7 @@ def test_file_of_a_page_goes_once_the_page_cannot_be_saved_any_more(binary):
     """
     for leave in (quit, unload):
         pages = {"/page": {"more": changes_when_saved_again, "types_text": False}, "/other": {"types_text": False}}
-        with running_browser(binary, "/page", pages=pages) as (browser, server):
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
             life_before = server.report("/page", "loaded")["life"]
             server.run("open", "/other")
             server.report("/other", "loaded")
@@ -4528,7 +4532,7 @@ def test_older_pages_come_back_if_a_quit_has_no_time_for_newer_ones(binary):
     paths = [f"/page{number}" for number in range(6)]
     pages = {path: {"more": HANGS_AT_THE_QUIT, "types_text": False} for path in paths}
     pages["/last"] = {"types_text": False}
-    with running_browser(binary, pages=pages) as (browser, server):
+    with running_browser(binary, pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         never_stored = [("Cache-Control", "no-store")]
         server.add_page("/browser-quits", contents="no", headers=never_stored)
         browser.start(paths[0])
@@ -4573,7 +4577,7 @@ def test_older_page_does_not_come_back_beside_the_newer_data_that_it_wrote(binar
         {HANGS_AT_THE_QUIT}
     """
     pages = {"/page": {"more": writes_once, "types_text": False}, "/other": {"types_text": False}}
-    with running_browser(binary, "/page", pages=pages) as (browser, server):
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         never_stored = [("Cache-Control", "no-store")]
         server.add_page("/browser-quits", contents="no", headers=never_stored)
         before = hide_page_and_wait_for_its_copy(browser, server)
@@ -4608,7 +4612,10 @@ def test_file_of_a_hidden_page_goes_when_the_page_writes_what_others_can_see(bin
                 },
                 "/other": {"types_text": False},
             }
-            with running_browser(binary, "/page", pages=pages) as (browser, server):
+            with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (
+                browser,
+                server,
+            ):
                 server.report("/page", "loaded")
                 server.run("open", "/other")
                 server.report("/other", "loaded")
@@ -4695,7 +4702,7 @@ def test_hidden_page_with_typed_text_keeps_its_copy(binary):
             "/other": {"types_text": False},
             "/sets-cookie": {"contents": "yes", "headers": [("Set-Cookie", "key=value; Max-Age=3600")]},
         }
-        with running_browser(binary, "/page", pages=pages) as (browser, server):
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
             before = hide_page_and_wait_for_its_copy(browser, server)
             # The record is written again a second after something came to it.
             time.sleep(3)
@@ -4731,7 +4738,7 @@ def test_copy_with_typed_text_is_renewed_once_the_page_did_something(binary):
             "/worker.js": {"contents": worker.replace("window.", "self."), "content_type": "text/javascript"},
             "/other": {"types_text": False},
         }
-        with running_browser(binary, "/page", pages=pages) as (browser, server):
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
             before = hide_page_and_wait_for_its_copy(browser, server)
             (older,) = browser.files("record")
 
@@ -4756,7 +4763,7 @@ def test_copy_with_typed_text_is_not_renewed_while_the_page_only_reads(binary):
         "/page": {"more": HOLDS_DATABASE_AND_CHANNEL + reads + USER_TYPED["more"]},
         "/other": {"types_text": False},
     }
-    with running_browser(binary, "/page", pages=pages) as (browser, server):
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         hide_page_and_wait_for_its_copy(browser, server)
         copy = browser.files("record")
         # A page that did something has a newer one by then.
@@ -4793,7 +4800,10 @@ def test_copy_with_typed_text_goes_once_the_user_sees_what_the_page_does(binary)
                 {USER_TYPED["more"]}
             """
             pages = {"/page": {"more": acts_once}, "/other": NEVER_SAVED}
-            with running_browser(binary, "/page", pages=pages) as (browser, server):
+            with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (
+                browser,
+                server,
+            ):
                 before = hide_page_and_wait_for_its_copy(browser, server)
                 server.run("show", "/page#pushed")
                 server.wait_for_report("/page", "acted")
@@ -4815,7 +4825,7 @@ def test_copy_with_typed_text_goes_once_the_user_sees_what_the_page_does(binary)
 
 def test_copy_with_typed_text_stays_while_the_user_only_looks_at_the_page(binary):
     pages = {"/page": USER_TYPED, "/other": NEVER_SAVED}
-    with running_browser(binary, "/page", pages=pages) as (browser, server):
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         before = hide_page_and_wait_for_its_copy(browser, server)
         copy = browser.files("record")
         server.run("show", "/page#pushed")
@@ -4827,7 +4837,7 @@ def test_copy_with_typed_text_stays_while_the_user_only_looks_at_the_page(binary
 
 def test_copy_with_typed_text_does_not_get_old(binary):
     pages = {"/page": USER_TYPED, "/other": {"types_text": False}}
-    with running_browser(binary, pages=pages) as (browser, server):
+    with running_browser(binary, pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         browser.start("/page", environment={"LADYBIRD_SECONDS_BETWEEN_PAGE_SAVES_FOR_TESTING": "1"})
         before = hide_page_and_wait_for_its_copy(browser, server)
         (older,) = browser.files("record")
@@ -4844,7 +4854,7 @@ def test_older_copy_with_typed_text_stays_if_there_can_be_no_newer_one(binary):
         {USER_TYPED["more"]}
     """
     pages = {"/page": {"more": writes_and_changes}, "/other": {"types_text": False}}
-    with running_browser(binary, "/page", pages=pages) as (browser, server):
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         before = hide_page_and_wait_for_its_copy(browser, server)
         records = browser.files("record")
         wait_until(lambda: "/page#pushed is not saved: " in browser.log.read_text(), "the newer copy is refused")
@@ -4885,7 +4895,7 @@ def test_copy_of_a_hidden_page_goes_for_what_it_can_not_be_told(binary):
             },
             "/other": {"types_text": False},
         }
-        with running_browser(binary, "/page", pages=pages) as (browser, server):
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
             server.report("/page", "loaded")
             server.run("open", "/other")
             server.wait_for_report("/other", "loaded")
@@ -4899,7 +4909,7 @@ def test_hidden_page_that_no_later_run_may_have_is_left_alone(binary):
         "/other": {"types_text": False},
         "/last": {"types_text": False},
     }
-    with running_browser(binary, "/page", pages=pages) as (browser, server):
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         server.report("/page", "loaded")
         for path in ("/other", "/last"):
             server.run("open", path)
@@ -4953,7 +4963,7 @@ def test_older_copy_of_a_page_does_not_stand_in_the_way_of_a_newer_one(binary):
                 "content_type": "text/javascript",
             },
         }
-        with running_browser(binary, "/page", pages=pages) as (browser, server):
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
             before = server.report("/page", "loaded")
             server.run("open", "/acts")
             server.wait_for_report("/acts", "loaded")
@@ -4966,7 +4976,7 @@ def test_older_copy_of_a_page_does_not_stand_in_the_way_of_a_newer_one(binary):
 
 def test_hidden_page_is_saved_again_after_a_while(binary):
     pages = {"/page": {}, "/other": {"types_text": False}}
-    with running_browser(binary, pages=pages) as (browser, server):
+    with running_browser(binary, pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         browser.start("/page", environment={"LADYBIRD_SECONDS_BETWEEN_PAGE_SAVES_FOR_TESTING": "20"})
         server.report("/page", "loaded")
         server.run("open", "/other")
@@ -4988,7 +4998,7 @@ WAITS_FOR_AN_ANSWER = {"more": 'new Image().src = "/act";'}
 
 def test_hidden_page_that_is_busy_is_saved_later(binary):
     pages = {"/page": WAITS_FOR_AN_ANSWER, "/other": {"types_text": False}}
-    with running_browser(binary, "/page", pages=pages) as (browser, server):
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
         server.report("/page", "loaded")
         server.run("open", "/other")
         server.report("/other", "loaded")

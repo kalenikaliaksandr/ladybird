@@ -57,14 +57,16 @@ static constexpr auto time_to_save_page = AK::Duration::from_seconds(10);
 static constexpr auto time_to_load_page = AK::Duration::from_seconds(10);
 // A page can change what it shares with others when it hears that it is to be saved, but not each time.
 static constexpr size_t maximum_rounds = 3;
-// The user looks at other tabs for a moment all the time.
-static constexpr auto time_hidden_before_saving = AK::Duration::from_seconds(10);
+static AK::Duration seconds_from_environment_or(StringView name, i64 seconds)
+{
+    if (auto for_testing = Core::Environment::get(name); for_testing.has_value())
+        seconds = for_testing->to_number<i64>().value_or(0);
+    return AK::Duration::from_seconds(seconds);
+}
 // NB: Each time writes the whole page, and a page that goes on is a little older in its file anyway.
 static AK::Duration time_between_saves_while_hidden()
 {
-    if (auto for_testing = Core::Environment::get("LADYBIRD_SECONDS_BETWEEN_PAGE_SAVES_FOR_TESTING"sv); for_testing.has_value())
-        return AK::Duration::from_seconds(for_testing->to_number<i64>().value_or(0));
-    return AK::Duration::from_seconds(5 * 60);
+    return seconds_from_environment_or("LADYBIRD_SECONDS_BETWEEN_PAGE_SAVES_FOR_TESTING"sv, 5 * 60);
 }
 static constexpr auto longest_time_between_saves_while_hidden = AK::Duration::from_seconds(60 * 60);
 static constexpr auto shortest_pause_before_next_try = AK::Duration::from_seconds(10);
@@ -1818,12 +1820,18 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
         StorageAreaRegistry::the().tell_of_all_items(client, area);
 }
 
+// The user looks at other tabs for a moment all the time.
+AK::Duration PageKeeper::time_hidden_before_saving()
+{
+    return seconds_from_environment_or("LADYBIRD_SECONDS_HIDDEN_BEFORE_PAGE_IS_SAVED_FOR_TESTING"sv, 10);
+}
+
 void PageKeeper::save_if_hidden_for_a_while(MonotonicTime now)
 {
     if (m_saving.has_value() || m_is_returning || m_view.is_discarded() || m_view.is_awake_in_background() || m_view.is_loading() || m_view.discard_requested())
         return;
     auto hidden_since = m_view.hidden_since();
-    if (!hidden_since.has_value() || now - *hidden_since < time_hidden_before_saving)
+    if (!hidden_since.has_value() || now - *hidden_since < time_hidden_before_saving())
         return;
     auto was_tried_since_hidden = m_time_of_last_save.has_value() && *m_time_of_last_save > *hidden_since;
     auto acted_at = m_saved_page ? m_saved_page->living_page_acted_at : Optional<MonotonicTime> {};

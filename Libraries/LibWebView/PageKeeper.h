@@ -145,6 +145,7 @@ public:
     // name, it is about every database of the storage key.
     static void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
     // Saves the page of a tab that the user hasn't seen for a while, in case the browser is cut off.
+    static AK::Duration time_hidden_before_saving();
     void save_if_hidden_for_a_while(MonotonicTime now);
 
     // The environment of a page that is in its file alone, or null if the tab has none. Service workers still find it among

@@ -32,7 +32,7 @@ Optional<AK::Duration> TabDiscarder::minimum_time_hidden_after_inactivity()
 }
 
 TabDiscarder::TabDiscarder()
-    : m_timer(Core::Timer::create_repeating(check_interval, [this] { check_tabs(); }))
+    : m_timer(Core::Timer::create_repeating(min(check_interval, PageKeeper::time_hidden_before_saving()), [this] { check_tabs(); }))
 {
     VERIFY(!s_the);
     s_the = this;
