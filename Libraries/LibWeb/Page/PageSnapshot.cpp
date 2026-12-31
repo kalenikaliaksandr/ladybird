@@ -252,9 +252,9 @@ public:
 
     void let_page_go_on()
     {
-        m_is_cancelled = true;
         // NB: The file is written from a copy of the page's state, so the page does not have to wait for its end.
-        ends_early();
+        if (m_on_done)
+            finish({ .report = "refused\nthe page is to go on\n"_string });
     }
 
 private:
@@ -282,12 +282,9 @@ private:
     {
         if (!m_on_done)
             return true;
-        if (m_is_cancelled)
-            finish({ .report = "refused\nthe page is to go on\n"_string });
-        else if (!m_document->is_fully_active())
-            finish({ .report = "refused\na page that went to another document before it was saved\n"_string });
-        else
+        if (m_document->is_fully_active())
             return false;
+        finish({ .report = "refused\na page that went to another document before it was saved\n"_string });
         return true;
     }
 
@@ -417,7 +414,6 @@ private:
     RefPtr<Core::Timer> m_timer;
     bool m_is_frozen { false };
     bool m_page_goes_on { false };
-    bool m_is_cancelled { false };
 };
 
 void save_page(DOM::Document& document, IPC::File file, SavedPageKey const& key, SavedPageBuild build, AfterSavingPage after_saving, AK::Duration limit, Function<void(PageSavingResult, ReadonlySpan<RestrictedFrame>)> on_done)
