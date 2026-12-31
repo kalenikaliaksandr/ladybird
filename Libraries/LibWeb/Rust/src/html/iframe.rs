@@ -17,6 +17,7 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 use libwebcommon_rust::html::sandboxing_flag_set::{SandboxingFlagSet, parse_a_sandboxing_directive};
 
@@ -125,19 +126,26 @@ enum SilentLoadStage {
 }
 
 /// The state of an iframe element.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct IFrameCore {
     /// https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag
+    #[snapshot(in_part = "LostWithDevice: elements in fullscreen")]
     iframe_fullscreen_flag: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/browsers.html#iframe-sandboxing-flag-set
+    #[snapshot(made_again = "from the sandbox attribute")]
     iframe_sandboxing_flag_set: Cell<SandboxingFlagSet>,
     /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-pending-resource-timing-start-time
+    #[snapshot(made_again = "only a frame that loads needs it")]
     pending_resource_timing_start_time: Cell<Option<f64>>,
     /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-pending-resource-timing-url
+    #[snapshot(made_again = "only a frame that loads needs it")]
     pending_resource_timing_url: RefCell<Option<Url>>,
     /// The id of the navigation whose response the pending resource timing is for.
+    #[snapshot(made_again = "only a frame that loads needs it")]
     pending_resource_timing_navigation_id: RefCell<Option<ak::Utf16String>>,
+    #[snapshot(in_part = "LazyFrame: navigate")]
     lazy_load_resumption_steps: RefCell<Option<LazyLoadResumptionSteps>>,
+    #[snapshot(in_part = "FrameHead: url")]
     silent_load: RefCell<Option<SilentLoad>>,
 }
 

@@ -10,6 +10,7 @@
 use core::cell::UnsafeCell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
@@ -27,14 +28,16 @@ use crate::html::reflected_token_lists::TokenListAttribute;
 use crate::stage::MainThread;
 
 /// The state of an output element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct OutputCore {
     /// The DOMTokenList that the htmlFor IDL attribute returns, which reflects the for content attribute, from the
     /// first time it is asked for.
+    #[snapshot(made_again = "the first time that script asks")]
     html_for: InterfaceObjectMember,
     /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-output-default-value-override
     #[gc(untraced = "a string holds no cells")]
+    #[snapshot(refused = "an output element whose value script set")]
     default_value_override: UnsafeCell<Option<ak::Utf16String>>,
 }
 

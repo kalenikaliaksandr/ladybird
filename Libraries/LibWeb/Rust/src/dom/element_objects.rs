@@ -38,6 +38,8 @@ use libgc_api::capi::{self, CellTypeInfo, GCVisitor};
 use libgc_api::cell::{self, Allocator, RustCell};
 use libgc_api::visitor::EdgeStores;
 use libgc_api::{Trace, Visitor};
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::Answers;
 
 use super::attributes;
 use super::element_core::ElementCore;
@@ -291,7 +293,7 @@ impl SVGElementObject {
 
 /// The state that the elements of a class of HTML elements keep in Rust, after the prefix of HTML::HTMLElement, which the
 /// class lists as its payload in its steps, see element_steps.rs. Rust makes, traces and destroys it with the element.
-pub(crate) trait RustPayload: Trace + Sized + 'static {
+pub(crate) trait RustPayload: SnapshotInParts + Trace + Sized + 'static {
     /// The name of the class, which LibGC reports its cells with.
     const NAME: &'static str;
 
@@ -365,6 +367,14 @@ pub(crate) struct PayloadClass {
     edge_stores: fn() -> EdgeStores,
     allocate:
         fn(&mut MainThread<'_>, NodeRef, &ElementConstructor<'_>, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
+    pub(super) name: &'static str,
+    pub(super) answers: Answers,
+    /// Names what refuses a page because of the payload of an element of the class.
+    ///
+    /// # Safety
+    ///
+    /// The element must be of the class.
+    pub(super) name_what_is_not_at_rest: unsafe fn(NodeRef, &mut Vec<&'static str>),
 }
 
 /// The class of the HTML elements whose payload is `P`.
@@ -377,6 +387,10 @@ pub(crate) const fn payload_class<P: RustPayload>() -> PayloadClass {
         type_info: type_info_of::<HTMLElementObjectWithPayload<P>>(),
         edge_stores: <HTMLElementObjectWithPayload<P> as Trace>::edge_stores,
         allocate: allocate_with_payload::<P>,
+        name: P::NAME,
+        answers: P::ANSWERS,
+        // SAFETY: Guaranteed by the caller.
+        name_what_is_not_at_rest: |element, names| unsafe { element.payload::<P>() }.name_what_is_not_at_rest(names),
     }
 }
 

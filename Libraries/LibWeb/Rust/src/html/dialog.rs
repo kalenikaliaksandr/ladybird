@@ -16,6 +16,7 @@ use core::cell::OnceCell;
 use core::cell::UnsafeCell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::css::style::computed_style_read;
 use crate::css::style::dom_inputs::record_element_state_changed;
@@ -64,31 +65,39 @@ use crate::stage::MainThread;
 const OPEN: BorrowedString<'static> = BorrowedString::constant("open");
 
 /// The state of a dialog element, but for its is modal flag, which is in the class state of its core.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct DialogCore {
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-request-close-source-element
+    #[snapshot(in_part = "DialogState: request close source element")]
     request_close_source_element: NodeMember,
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#previously-focused-element
+    #[snapshot(in_part = "DialogState: previously focused element")]
     previously_focused_element: NodeMember,
     /// Whether the close watcher is not null. The close watcher itself is the one of the element in the close watcher
     /// manager of its window, see html/close_watcher.rs.
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-close-watcher
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(in_part = "DialogState: has a close watcher")]
     has_close_watcher: Cell<bool>,
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(made_again = "style and layout run again")]
     hidden_by_content_blocker: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#enable-close-watcher-for-requestclose()
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(quiet = "StepRuns RequestClose")]
     enable_close_watcher_for_request_close: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-returnvalue
     #[gc(untraced = "a string holds no cells")]
+    #[snapshot(in_part = "DialogState: return value")]
     return_value: UnsafeCell<ak::Utf16String>,
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-request-close-return-value
     #[gc(untraced = "a string holds no cells")]
+    #[snapshot(in_part = "DialogState: request close return value")]
     request_close_return_value: UnsafeCell<Option<ak::Utf16String>>,
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-toggle-task-tracker
     #[gc(untraced = "a task id and a flag hold no cells")]
+    #[snapshot(in_parts)]
     toggle_task_tracker: ToggleTaskTracker,
 }
 

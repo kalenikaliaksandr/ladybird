@@ -14,6 +14,7 @@ use crate::dom::shadow_root::create_user_agent_shadow_root;
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::css::css_enums;
 use crate::css::style::dom_inputs::record_element_state_changed;
@@ -91,15 +92,18 @@ pub enum MeterValueState {
 }
 
 /// The state of a meter element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct MeterCore {
     /// The element of the shadow tree that draws the gauge, from the first time the element is inserted.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     bar: NodeMember,
     /// The element of the shadow tree, a child of the bar, that draws the actual value.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     fill: NodeMember,
     /// The region of the gauge the actual value was in when the element last worked it out.
     #[gc(untraced = "a state holds no cells")]
+    #[snapshot(made_again = "from the attributes of the element")]
     value_state: Cell<MeterValueState>,
 }
 
@@ -418,12 +422,14 @@ pub(crate) fn meter_values(main_thread: &MainThread<'_>, meter: NodeRef) -> Mete
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-progress-element
 
 /// The state of a progress element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct ProgressCore {
     /// The element of the shadow tree that draws the progress bar, from the first time the element is inserted.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     bar: NodeMember,
     /// The element of the shadow tree, a child of the bar, that draws the current value.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     fill: NodeMember,
 }
 

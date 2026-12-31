@@ -15,6 +15,7 @@ use crate::dom::hooks::InlineType;
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use std::rc::Rc;
 
 use crate::css::media_list::MediaList;
@@ -62,18 +63,23 @@ use crate::svg::use_element::ensure_svg_style_state;
 use crate::svg::use_element::svg_style_state;
 
 /// The state of a style element.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct StyleCore {
     /// The STYLE_* flags of the element.
+    #[snapshot(flags = StyleElementFlags)]
     flags: Cell<u8>,
     /// AD-HOC: The number of times the element's associated CSS style sheet was replaced or removed, which tells the
     ///         tasks queued for an earlier sheet to do nothing.
+    #[snapshot(made_again = "tells the sheets of one page from each other")]
     style_sheet_update_generation: Cell<u64>,
     /// The document whose parser created the element.
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     parser_document: Cell<Option<WeakNode>>,
     /// https://www.w3.org/TR/cssom/#associated-css-style-sheet
+    #[snapshot(in_part = "SheetOwnerState: style sheet")]
     associated_css_style_sheet: HeldSheet<ScopeSheet>,
     /// What delays the load event of the element's node document while its style sheet blocks scripts.
+    #[snapshot(refused = "DocumentLoads")]
     document_load_event_delayer: Cell<Option<DocumentLoadEventDelayer>>,
 }
 
@@ -149,12 +155,6 @@ fn existing_style_core<'a>(element: NodeRef) -> Option<&'a StyleCore> {
     }
     assert!(element.class_id() == NodeClassId::SVGStyleElement);
     svg_style_state(element)
-}
-
-/// The STYLE_* flags of a style element. None for other nodes.
-pub(crate) fn style_element_flags(node: NodeRef) -> Option<u8> {
-    let core = is_style_element_class(node.class_id()).then(|| existing_style_core(node))?;
-    core.map(|core| core.flags.get())
 }
 
 impl StyleCore {

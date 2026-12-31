@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::state_invalidation::record_current_state;
@@ -53,16 +54,19 @@ use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 
 /// The radio button group an input element is registered with.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 pub(crate) struct RadioButtonGroupMembership {
     /// The form, document or shadow root with whose radio button groups the element is registered, or null.
+    #[snapshot(made_again = "the element registers as it is inserted")]
     scope: NodeMember,
     /// The element in the radio button group of the element whose checkedness was true when the legacy-pre-activation
     /// behavior of the element ran, until its legacy-canceled-activation behavior runs or would have run.
     /// https://html.spec.whatwg.org/multipage/input.html#the-input-element:legacy-pre-activation-behavior
+    #[snapshot(made_again = "the next click sets it before it reads it")]
     legacy_pre_activation_behavior_checked_element_in_group: NodeMember,
     /// The name of the group the element is registered with, or the empty string.
     #[gc(untraced = "a string holds no cells")]
+    #[snapshot(made_again = "the element registers as it is inserted")]
     name: FlyStringField,
 }
 

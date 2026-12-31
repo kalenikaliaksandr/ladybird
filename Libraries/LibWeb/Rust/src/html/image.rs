@@ -27,6 +27,7 @@ use std::rc::Rc;
 
 use ak::Utf16StringUnits;
 use libgc_api::{Trace, Visitor};
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
 
@@ -83,61 +84,84 @@ use crate::painting::paintable_geometry;
 use crate::stage::MainThread;
 use core::ptr::NonNull;
 
+#[derive(SnapshotInParts)]
 pub(super) struct ImageCore {
     /// The number of times "update the image data" started for the img element, which tells an instance of it whether
     /// another one started after it.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     update_the_image_data_count: Cell<u64>,
     /// The count of the update of the image data whose task is to fire an error event, or zero.
+    #[snapshot(refused = "an image that changes")]
     update_that_owes_error_event: Cell<u64>,
     /// https://html.spec.whatwg.org/multipage/images.html#last-selected-source
+    #[snapshot(in_part = "ImageOfElement: last selected source")]
     last_selected_source: RefCell<Option<ak::Utf16String>>,
     /// The current request, or none before the img element has one.
     /// https://html.spec.whatwg.org/multipage/images.html#current-request
+    #[snapshot(in_part = "ImageOfElement: image data")]
     current_request: RefCell<Option<Rc<ImageRequest>>>,
     /// https://html.spec.whatwg.org/multipage/images.html#pending-request
+    #[snapshot(refused = "an image that changes")]
     pending_request: RefCell<Option<Rc<ImageRequest>>>,
     /// The serial of the image request the core made last.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     last_request_serial: Cell<u32>,
     /// The state of the crossorigin attribute, as C++'s HTML::CORSSettingAttribute has it.
+    #[snapshot(made_again = "from the crossorigin attribute")]
     cors_setting: Cell<u8>,
     /// The IMAGE_* flags of the img element.
+    #[snapshot(flags = ImageFlags)]
     flags: Cell<u8>,
     /// The ElementBoxKind last published for the img element, which its box was built with unless it is marked to be
     /// built again.
+    #[snapshot(made_again = "style and layout run again")]
     pub(super) recorded_box_kind: Cell<u8>,
     /// The map element the img element was found to be associated with, or null, as of the DOM tree version one less
     /// than `associated_map_dom_tree_version`.
+    #[snapshot(made_again = "a cache")]
     associated_map: NodeMember,
     /// One more than the DOM tree version as of which `associated_map` was found, or 0 where nothing was found.
+    #[snapshot(made_again = "a cache")]
     associated_map_dom_tree_version: Cell<u64>,
     /// The raw GC::WeakImpl of the decoded image data that the img element registered with as a client, or 0.
+    #[snapshot(made_again = "with the image")]
     registered_image_data: Cell<usize>,
     /// The cell of the lazy load resumption steps, or null.
     /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
+    #[snapshot(in_part = "SavedImageElement: waits for lazy loading")]
     lazy_load_resumption_steps: WrappableMember,
     /// The decode() calls on a deferred lazy image, which wait until its lazy load resumption steps run. Each is a cell
     /// of the Rust bindings.
+    #[snapshot(refused = "a decode() call that waits for an image")]
     decodes_waiting_for_lazy_load: RefCell<VecDeque<NonNull<c_void>>>,
+    #[snapshot(quiet = "ElementResourceLoads")]
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     /// The flags of the last "update the image data", if it waits until the node document is fully active.
+    #[snapshot(in_part = "ImageOfElement: waits until its document is fully active")]
     flags_of_waiting_update: Cell<Option<u8>>,
     /// The source element whose width and height attributes the img element maps, or null for the img element itself.
     /// https://html.spec.whatwg.org/multipage/embedded-content.html#concept-img-dimension-attribute-source
+    #[snapshot(made_again = "with the image")]
     pub(super) dimension_attribute_source: NodeMember,
     /// https://html.spec.whatwg.org/multipage/images.html#last-auto-sizes-width
+    #[snapshot(in_part = "SavedImageElement: last auto-sizes width")]
     pub(super) last_auto_sizes_width: Cell<Option<CssPixels>>,
     /// The Text node of the shadow tree that shows the alternative text of the img element, or null where it has none.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     pub(super) alt_text_node: NodeMember,
     /// The size of the viewport that the img element last selected an image source for.
+    #[snapshot(made_again = "with the image")]
     pub(super) last_seen_viewport_size: Cell<FfiCssPixelSize>,
     /// Whether the environment changed while the img element had a pending request, which it reacts to after that.
     #[snapshot(refused = "an image that changes")]
     environment_changed_while_pending: Cell<bool>,
     /// The zoom level of the page that the img element of an image document fits the viewport at, or 0 for any other img
     /// element.
+    #[snapshot(lost = "that a click on the image of an image document zooms it")]
     pub(super) image_document_zoom_level: Cell<f64>,
     /// The shared resource request that the next update of the image data presents instead of fetching the image, or
     /// null.
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     pub(super) resource_from_navigation_response: SharedResourceRequestMember,
 }
 
@@ -2473,11 +2497,6 @@ pub unsafe extern "C" fn rust_html_mark_boxes_of_images_associated_with_area(
 /// Whether an img element could load its image again.
 pub(crate) fn can_load_again(img: NodeRef) -> bool {
     is_fully_active(img.document())
-}
-
-/// The IMAGE_* flags of an img element. None for other nodes.
-pub(crate) fn image_flags(node: NodeRef) -> Option<u8> {
-    (node.class_id() == NodeClassId::HTMLImageElement).then(|| image_core(&node).flags.get())
 }
 
 /// Whether an img element has had the event for its image, and whether something is under way that a page snapshot cannot

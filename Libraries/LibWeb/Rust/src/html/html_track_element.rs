@@ -10,6 +10,7 @@
 //! The track element, https://html.spec.whatwg.org/multipage/media.html#the-track-element
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::dispatch::ERROR;
@@ -39,10 +40,11 @@ pub enum TrackElementAttribute {
     Default,
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct TrackCore {
     /// https://html.spec.whatwg.org/multipage/media.html#dom-track-track
+    #[snapshot(in_part = "TextTrackOfElement: track")]
     text_track: InterfaceObjectMember,
 }
 

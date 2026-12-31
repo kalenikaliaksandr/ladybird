@@ -17,6 +17,8 @@ use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use libsnapshot_rust::bits::FlagsOf;
+use libsnapshot_rust::field::AtRest;
+use libweb_html_tokenizer::parser::QuirksMode;
 use std::rc::Rc;
 
 use libgc_api::Trace;
@@ -262,6 +264,12 @@ mod ffi_test_stubs {
 #[repr(transparent)]
 pub struct NodeMember(Cell<u32>);
 
+impl AtRest for NodeMember {
+    fn is_at_rest(&self) -> bool {
+        self.get().is_none()
+    }
+}
+
 impl NodeMember {
     #[inline(always)]
     pub(crate) const fn null() -> Self {
@@ -443,6 +451,12 @@ impl DocumentTypeCore {
 /// element starts with its node, so it reads as a node.
 #[repr(transparent)]
 pub struct ElementMember(Cell<u32>);
+
+impl AtRest for ElementMember {
+    fn is_at_rest(&self) -> bool {
+        self.get().is_none()
+    }
+}
 
 impl ElementMember {
     /// A field that holds `element`, or null, as GC::Member's constructor makes it, which takes no write barrier.

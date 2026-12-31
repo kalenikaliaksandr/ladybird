@@ -72,14 +72,12 @@ use crate::html::custom_element_registry::{
 };
 use crate::html::focus;
 pub use crate::html::iframe::LazyLoadResumptionSteps;
-use crate::html::image::{ImageFlags, REFERRER_POLICIES, image_flags};
+use crate::html::image::REFERRER_POLICIES;
 use crate::html::label::LabelFlags;
 use crate::html::link::LinkFlags;
-use crate::html::media::{MediaFlags, media_flags};
 pub use crate::html::navigable_container::FrameOfSavedPage;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::select::select_flags;
-use crate::html::style_element::{StyleElementFlags, is_style_element_class, style_element_flags};
+use crate::html::style_element::is_style_element_class;
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
 use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
 use crate::layout::layout_changes;
@@ -89,6 +87,7 @@ use crate::stage::MainThread;
 use crate::svg::{svg_image_element, use_element};
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
+use libsnapshot_rust::field::Answers;
 use liburl_rust::{RustUrl, Url};
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
@@ -1485,34 +1484,6 @@ pub fn restore_document_encoding(cx: impl OnMainThread, document: &NodeCell, enc
     node(cx, document).document_core().set_encoding(encoding.clone());
 }
 
-/// The classes of elements that hold state of their own which a page snapshot has, or that hold none that is lost. An
-/// element with a payload of another class is refused.
-fn class_with_state_is_known(class: NodeClassId) -> bool {
-    use NodeClassId as Class;
-    matches!(
-        class,
-        Class::HTMLAnchorElement
-            | Class::HTMLAreaElement
-            | Class::HTMLDetailsElement
-            | Class::HTMLFormElement
-            | Class::HTMLImageElement
-            | Class::HTMLInputElement
-            | Class::HTMLLinkElement
-            | Class::HTMLMeterElement
-            | Class::HTMLOptionElement
-            | Class::HTMLProgressElement
-            | Class::HTMLScriptElement
-            | Class::HTMLSelectElement
-            | Class::HTMLSlotElement
-            | Class::HTMLStyleElement
-            | Class::HTMLTemplateElement
-            | Class::HTMLTextAreaElement
-            | Class::HTMLTrackElement
-            | Class::HTMLAudioElement
-            | Class::HTMLVideoElement
-    )
-}
-
 /// The class state of an element of the class, which is a word of flags of its own for each class.
 fn class_state_of(node: NodeRef, class: NodeClassId) -> Option<u8> {
     let core = node.element_core().filter(|_| node.class_id() == class)?;
@@ -1520,8 +1491,7 @@ fn class_state_of(node: NodeRef, class: NodeClassId) -> Option<u8> {
 }
 
 libsnapshot_rust::flags_at_rest! {
-    /// Names what is under way in a node, by its flags.
-    fn what_is_under_way(node: NodeRef) {
+    fn what_is_under_way_by_flags(node: NodeRef) {
         NodeFlags: Some(node.core().flags()),
         ElementStateFlags: node.element_core().map(|core| core.state_flags()),
         HtmlElementStateFlags: node.element_core().map(|core| core.html_element_state()),
@@ -1529,17 +1499,30 @@ libsnapshot_rust::flags_at_rest! {
         DocumentFlags: node.is_document().then(|| node.document_core().flags()),
         FormFlags: class_state_of(node, NodeClassId::HTMLFormElement),
         LabelFlags: class_state_of(node, NodeClassId::HTMLLabelElement),
-        SelectFlags: select_flags(node),
-        ImageFlags: image_flags(node),
-        MediaFlags: media_flags(node),
-        StyleElementFlags: style_element_flags(node),
     }
+}
+
+/// Names what is under way in a node, as the answers of its fields say.
+fn what_is_under_way(node: NodeRef) -> Vec<&'static str> {
+    let mut names = what_is_under_way_by_flags(node);
+    if let Some(payload) = super::element_steps::payload_class(node.class_id()) {
+        // SAFETY: The class is that of the element.
+        unsafe { (payload.name_what_is_not_at_rest)(node, &mut names) };
+    }
+    names
+}
+
+/// The types whose state no record has as a whole, and what each of their fields says about it. Types that they have as
+/// parts are not listed, as the answers lead to them.
+pub fn types_in_parts() -> Vec<(&'static str, Answers)> {
+    let payloads = super::element_steps::payload_classes();
+    payloads.map(|payload| (payload.name, payload.answers)).collect()
 }
 
 /// Names the state of a node that a page snapshot has no place for.
 pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'static str> {
     use NodeClassId as Class;
-    let (main_thread, node) = main_thread_and_node(cx, this);
+    let node = node(cx, this);
     let mut lacks = what_is_under_way(node);
     super::rare_extras::what_a_snapshot_lacks_of_extras(node, &mut lacks);
     let has_random_values = node.is_document()
@@ -1550,26 +1533,16 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
     if has_random_values {
         lacks.push("a style with random() in it, which would get other values");
     }
-    let class = node.class_id();
-    if !node.is_element() || class_with_state_is_known(class) {
-        return lacks;
-    }
-    if class == Class::HTMLDialogElement {
-        if crate::html::dialog::is_modal(node) {
-            lacks.push("a dialog that is modal");
-        }
-    } else if class == Class::HTMLOutputElement {
-        if crate::html::output::has_default_value_override(node) {
+    match node.class_id() {
+        Class::HTMLDialogElement if crate::html::dialog::is_modal(node) => lacks.push("a dialog that is modal"),
+        Class::HTMLOutputElement if crate::html::output::has_default_value_override(node) => {
             lacks.push("an output element whose value script set");
         }
-    } else if class == Class::HTMLIFrameElement {
-        // NB: One without a navigable is not in a document.
-    } else if class.is_a(Class::SVGAnimationElement) {
-        // NB: It has a part of its own.
-    } else if super::element_steps::has_payload(class) {
-        lacks.push("an object, embed, frame or marquee element");
+        Class::HTMLObjectElement | Class::HTMLEmbedElement | Class::HTMLMarqueeElement => {
+            lacks.push("an object, embed, frame or marquee element");
+        }
+        _ => {}
     }
-    let _ = main_thread;
     lacks
 }
 

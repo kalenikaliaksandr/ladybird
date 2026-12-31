@@ -26,6 +26,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use libwebcommon_rust::infra;
 use libwebcommon_rust::mime_sniff::mime_type::is_javascript_mime_type_essence_match;
 
@@ -125,29 +126,41 @@ enum StepsToRunWhenTheResultIsReady {
 }
 
 /// The state of a script element.
+#[derive(SnapshotInParts)]
 pub(crate) struct ScriptCore {
     /// The SCRIPT_* flags of the element.
+    #[snapshot(in_part = "ScriptState: flags")]
     flags: Cell<u8>,
     /// Whether the token that the parser made the element from had a duplicate attribute.
     /// AD-HOC: There is no specified way to know this. See https://github.com/whatwg/html/issues/3257.
+    #[snapshot(in_part = "ScriptState: had a duplicate attribute")]
     had_duplicate_attribute_during_tokenization: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-type
+    #[snapshot(in_part = "ScriptState: type")]
     script_type: Cell<ScriptType>,
     /// https://html.spec.whatwg.org/multipage/scripting.html#steps-to-run-when-the-result-is-ready
+    #[snapshot(refused = "a script that is still to be loaded or run")]
     steps_to_run_when_the_result_is_ready: Cell<StepsToRunWhenTheResultIsReady>,
     /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-result
+    #[snapshot(made_again = "only a script that is still to run needs it")]
     result_kind: Cell<ScriptResultKind>,
     /// The cell of the HTML::Script or the import map parse result that is the result, or null.
+    #[snapshot(made_again = "only a script that is still to run needs it")]
     result_cell: WrappableMember,
     /// https://html.spec.whatwg.org/multipage/scripting.html#parser-document
+    #[snapshot(made_again = "only a script that is still to run needs it")]
     parser_document: NodeMember,
     /// https://html.spec.whatwg.org/multipage/scripting.html#preparation-time-document
+    #[snapshot(made_again = "only a script that is still to run needs it")]
     preparation_time_document: NodeMember,
     /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-delay-load
+    #[snapshot(refused = "a script that is still to be loaded or run")]
     document_load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     /// NB: The line is a u32 so that the element stays small. One past what that holds saturates.
+    #[snapshot(in_part = "ScriptState: line")]
     source_line_number: Cell<u32>,
     /// https://www.w3.org/TR/trusted-types/#htmlscriptelement-script-text
+    #[snapshot(in_part = "ScriptState: [[ScriptText]]")]
     script_text: RefCell<ak::Utf16String>,
 }
 

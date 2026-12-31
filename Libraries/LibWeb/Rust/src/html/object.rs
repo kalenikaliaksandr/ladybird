@@ -13,6 +13,7 @@ use core::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::Url;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 use libwebcommon_rust::mime_sniff::resource::{SniffingContext, sniff};
@@ -62,17 +63,27 @@ enum Representation {
 }
 
 /// The state of an object element.
+#[derive(SnapshotInParts)]
 pub(crate) struct ObjectCore {
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     image: ElementImage,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     representation: Cell<Representation>,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     natural_size_of_content_document: Cell<FfiNaturalSize>,
     /// The document of the last object representation task queued, while that task has not started yet.
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     document_of_queued_representation_task: NodeMember,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     representation_task_count: Cell<u64>,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     load_event_delayers_for_representation_tasks: RefCell<Vec<DocumentLoadEventDelayer>>,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     load_event_delayers_for_resource_loads: RefCell<Vec<DocumentLoadEventDelayer>>,
     /// The resource fetches that still delay the load event, until their response is handled or they're stopped.
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     pending_resource_fetches: RefCell<HashSet<u64>>,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     last_resource_fetch_id: Cell<u64>,
 }
 

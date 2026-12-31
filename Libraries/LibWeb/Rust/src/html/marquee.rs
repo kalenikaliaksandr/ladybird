@@ -15,6 +15,7 @@ use crate::dom::shadow_root::create_user_agent_shadow_root;
 use core::cell::{Cell, RefCell};
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::cssom_view::{LayoutMetric, offset_size};
@@ -44,35 +45,43 @@ use crate::html::presentational_hints::has_attribute;
 use crate::stage::MainThread;
 
 /// The state of a marquee element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct MarqueeCore {
     /// Whether the element is turned on, rather than turned off.
     /// https://html.spec.whatwg.org/multipage/obsolete.html#concept-marquee-on
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     turned_on: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/obsolete.html#concept-marquee-current-loop-index
     #[gc(untraced = "a number holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     current_loop_index: Cell<i32>,
     /// Where the contents are along the direction of the animation, in CSS pixels from the left or top edge of the
     /// content area, or none before the animation has put them anywhere.
     #[gc(untraced = "a number holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     position: Cell<Option<f64>>,
     /// When the contents last left a position, and that position, which the frames after it move them on from.
     #[gc(untraced = "a time holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     moved_from: Cell<Option<(f64, f64)>>,
     /// The sizes of the container and the mover along the direction of the animation, in CSS pixels, as the current
     /// run of the animation measured them when it started.
     #[gc(untraced = "a number holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     extents: Cell<Option<(f64, f64)>>,
     /// Whether an alternating animation runs in the direction of the direction attribute, rather than the opposite one.
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     runs_forward: Cell<bool>,
     /// The generation of the frames of the timer, which a frame of an older generation, or one run while no frame is
     /// pending, takes no step for.
     #[gc(untraced = "a number holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     frame_generation: Cell<u64>,
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     frame_pending: Cell<bool>,
 }
 

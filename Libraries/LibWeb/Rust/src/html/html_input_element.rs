@@ -16,6 +16,7 @@
 use core::mem::offset_of;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::css::state_invalidation::record_current_state;
 use crate::css::style::input_types::StateFact;
@@ -53,21 +54,27 @@ use crate::html::text_control_editing::web_authentication_field_received_focus;
 use crate::selection::core::remove_all_ranges_of;
 use crate::stage::MainThread;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct InputPayload {
+    #[snapshot(in_parts)]
     control: TextControlCore,
+    #[snapshot(in_parts)]
     pub(crate) radio_button_group_membership: RadioButtonGroupMembership,
+    #[snapshot(in_parts)]
     pub(crate) text_input_parts: TextInputParts,
 }
 
 const _: () = assert!(HTML_ELEMENT_PAYLOAD_OFFSET + offset_of!(InputPayload, control) == TEXT_CONTROL_CORE_OFFSET);
 
 /// The parts of the shadow tree of a text input, which are null for the other types of inputs.
-#[derive(Default, Trace)]
+#[derive(Default, SnapshotInParts, Trace)]
 pub(crate) struct TextInputParts {
+    #[snapshot(made_again = "with the shadow tree of the element")]
     pub(crate) inner_text_element: NodeMember,
+    #[snapshot(made_again = "with the shadow tree of the element")]
     pub(crate) placeholder_element: NodeMember,
+    #[snapshot(made_again = "with the shadow tree of the element")]
     pub(crate) placeholder_text_node: NodeMember,
 }
 

@@ -31,6 +31,8 @@ use libmediaclient_rust::client::Client;
 use libmediaclient_rust::ffi::playback_manager_from_facade;
 use libmediaclient_rust::ffi::release_playback_manager_of_facade;
 use libmediaclient_rust::remote_playback_manager::RemotePlaybackManager;
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::Answers;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
@@ -109,75 +111,105 @@ type MediaSourceMember = InterfaceObjectMember;
 fields_without_cells!(PlaybackManagerField, MediaProviderKind, UniqueTaskSource);
 
 /// The state of a media element, which its payload starts with.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct MediaCore {
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currentsrc
+    #[snapshot(in_part = "MediaState: currentSrc")]
     pub current_src: StringField,
     /// https://html.spec.whatwg.org/multipage/media.html#official-playback-position
+    #[snapshot(in_part = "MediaState: official playback position")]
     pub official_playback_position: Cell<f64>,
     /// The generation of the tasks of the event loop that the official playback position was last set in.
+    #[snapshot(made_again = "each task sets the position again")]
     pub official_playback_position_task_generation: Cell<u64>,
     // NaN until the first observation of each media resource.
+    #[snapshot(made_again = "of the media resource, which loads again")]
     pub last_known_current_playback_position: Cell<f64>,
     // Monotonic nanoseconds, or -1 before the first timeupdate.
+    #[snapshot(made_again = "of the media resource, which loads again")]
     pub last_time_update_event_time_ns: Cell<i64>,
     // Monotonic nanoseconds, or -1 before the first progress event.
+    #[snapshot(made_again = "of the media resource, which loads again")]
     pub last_progress_event_time_ns: Cell<i64>,
     /// https://html.spec.whatwg.org/multipage/media.html#default-playback-start-position
+    #[snapshot(in_part = "MediaState: default playback start position")]
     pub default_playback_start_position: Cell<f64>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-duration
+    #[snapshot(in_part = "MediaState: duration")]
     pub duration: Cell<f64>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
+    #[snapshot(in_part = "MediaState: defaultPlaybackRate")]
     pub default_playback_rate: Cell<f64>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-playbackrate
+    #[snapshot(in_part = "MediaState: playbackRate")]
     pub playback_rate: Cell<f64>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
+    #[snapshot(in_part = "MediaState: volume")]
     pub volume: Cell<f64>,
     // https://html.spec.whatwg.org/multipage/media.html#timeline-offset, in milliseconds since the epoch, or NaN.
+    #[snapshot(in_part = "MediaState: timeline offset")]
     pub timeline_offset: Cell<f64>,
     // The playback manager that decodes and plays the media data of the element.
+    #[snapshot(made_again = "the media resource loads again")]
     pub playback_manager: PlaybackManagerField,
     /// The MEDIA_* flags of the element.
+    #[snapshot(flags = MediaFlags)]
     pub flags: Cell<u32>,
     /// How many times the resource selection algorithm of the element reached its waiting step, or started over, which
     /// tells one wait from the next. NB: Only compared for equality, with a wait whose task is still queued.
+    #[snapshot(made_again = "tells the waits of one page from each other")]
     pub source_selection_wait_count: Cell<u32>,
     /// The candidate of the resource selection algorithm of the element in its children mode, a source element child
     /// of the element, or null.
     /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
+    #[snapshot(lost = "that the next source element is tried if this one fails")]
     pub source_candidate: NodeMember,
     /// The node before the pointer of the resource selection algorithm of the element in its children mode, or null
     /// where the pointer is at the start of the children of the element.
+    #[snapshot(in_part = "MediaState: node before pointer")]
     pub node_before_pointer: NodeMember,
     /// Which run of the resource selection algorithm of the element in its children mode is the one that goes on,
     /// where MEDIA_HAS_SOURCE_SELECTION says that one does.
+    #[snapshot(lost = "that the next source element is tried if this one fails")]
     pub source_selection: Cell<u32>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
+    #[snapshot(in_part = "MediaState: networkState")]
     pub network_state: Cell<u8>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-readystate
+    #[snapshot(in_part = "MediaState: readyState")]
     pub ready_state: Cell<u8>,
     /// The code of the MediaError that the error attribute of the element returns, or MEDIA_ERROR_NONE where it
     /// returns null.
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
+    #[snapshot(in_part = "MediaState: error")]
     pub error_code: Cell<u8>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
+    #[snapshot(in_part = "MediaState: error")]
     pub(crate) error: InterfaceCellMember,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-audiotracks
+    #[snapshot(in_part = "MediaState: audioTracks")]
     pub(crate) audio_tracks: InterfaceCellMember,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-videotracks
+    #[snapshot(in_part = "MediaState: videoTracks")]
     pub(crate) video_tracks: InterfaceCellMember,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-texttracks
+    #[snapshot(in_part = "MediaState: textTracks")]
     pub(crate) text_tracks: InterfaceCellMember,
     /// https://html.spec.whatwg.org/multipage/media.html#assigned-media-provider-object
+    #[snapshot(refused = "a video or audio element that plays a MediaSource")]
     pub(crate) assigned_media_provider_object: InterfaceCellMember,
     /// https://w3c.github.io/media-source/#mediasource-attach
     // NB: Unlike the assigned media provider object, this is also set when a MediaSource is attached through a blob
     //     URL — so that the media element load algorithm can detach it.
+    #[snapshot(refused = "a video or audio element that plays a MediaSource")]
     pub(crate) attached_media_source: MediaSourceMember,
+    #[snapshot(refused = "a video or audio element that plays a Blob")]
     pub(crate) assigned_media_provider_object_kind: Cell<MediaProviderKind>,
+    #[snapshot(in_parts)]
     pub(crate) state: MediaElementStateField,
     /// https://html.spec.whatwg.org/multipage/media.html#media-element-event-task-source
+    #[snapshot(made_again = "with the element")]
     pub(crate) event_task_source: UniqueTaskSource,
 }
 
@@ -235,22 +267,50 @@ unsafe extern "C" {
 }
 
 /// The state of a media element that only Rust reads.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct MediaElementState {
     /// https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
+    #[snapshot(made_again = "the document of the loaded page has loaded")]
     delaying_the_load_event: RefCell<Option<DocumentLoadEventDelayer>>,
     /// https://html.spec.whatwg.org/multipage/media.html#list-of-pending-play-promises
+    #[snapshot(in_part = "MediaState: list of pending play promises")]
     pending_play_promises: RefCell<Vec<PromiseMember>>,
     // NB: Play promises that a kept task took, until it runs. The element holds them rather than the task, so that a
     //     promise reaction that refers to the element can't keep it alive through a task that never runs.
+    #[snapshot(quiet = "EventIsQueued")]
     play_promises_held_for_kept_tasks: RefCell<HashMap<u64, Vec<PromiseMember>>>,
+    #[snapshot(made_again = "tells the states of one page from each other")]
     next_held_play_promises_id: Cell<u64>,
+    #[snapshot(made_again = "of the media resource, which loads again")]
     pub(super) remote_fetch_data: RefCell<Option<Rc<RemoteFetchData>>>,
+    #[snapshot(made_again = "of the media resource, which loads again")]
     pub(super) current_fetch_generation: Cell<u32>,
     /// The steps that a failure of the resource fetch algorithm returns to, until one has.
+    #[snapshot(lost = "that the next source element is tried if this one fails")]
     pub(super) failure_steps: Cell<Option<FailureSteps>>,
+    #[snapshot(made_again = "of the media resource, which loads again")]
     pub(crate) selected_video_track: InterfaceObjectMember,
+    #[snapshot(refused = "a video or audio element that plays a MediaStream")]
     pub(super) media_stream_playback: RefCell<Option<Rc<dyn MediaStreamPlayback>>>,
+    #[snapshot(made_again = "the element gets its controls again once the page is loaded")]
+    pub(super) controls: RefCell<Option<Rc<MediaControls>>>,
+    /// Whether the element has the event listeners of its controls, which it keeps.
+    #[snapshot(made_again = "with the controls")]
+    pub(super) controls_listen_to_host: Cell<bool>,
+    /// Whether the document has the event listener of the controls of the element for changes of the selection.
+    #[snapshot(made_again = "with the controls")]
+    pub(super) controls_listen_to_selection: Cell<bool>,
+    /// The document in whose next animation frame the controls of the element update their timeline, if any.
+    #[snapshot(made_again = "with the controls")]
+    pub(super) timeline_update_document: RefCell<Option<WeakNode>>,
+    /// The serial number of the latest request for that. The earlier ones do nothing.
+    #[snapshot(made_again = "tells the requests of one page from each other")]
+    pub(super) timeline_update_serial: Cell<u64>,
+    #[snapshot(made_again = "of the media resource, which loads again")]
+    pub(super) video_sink: VideoSinkState,
+    #[snapshot(made_again = "of the media resource, which loads again")]
+    playback_position_update_timer: OnceCell<NodeTimer>,
+    #[snapshot(refused = "a video or audio element that is about to load")]
     pub(super) resource_of_saved_page: RefCell<Option<Rc<ResourceOfSavedPage>>>,
 }
 
@@ -279,6 +339,16 @@ pub trait MediaStreamPlayback {
 /// A MediaElementState, allocated when first needed.
 #[repr(transparent)]
 pub(crate) struct MediaElementStateField(Cell<*mut MediaElementState>);
+
+impl SnapshotInParts for MediaElementStateField {
+    const ANSWERS: Answers = MediaElementState::ANSWERS;
+
+    fn name_what_is_not_at_rest(&self, names: &mut Vec<&'static str>) {
+        if let Some(value) = self.get() {
+            value.name_what_is_not_at_rest(names);
+        }
+    }
+}
 
 impl MediaElementStateField {
     pub(crate) fn get(&self) -> Option<&MediaElementState> {
@@ -539,12 +609,6 @@ pub(crate) fn media_core(element: &NodeRef) -> &MediaCore {
             .cast::<MediaCore>()
             .as_ref()
     }
-}
-
-/// The MEDIA_* flags of a video or audio element. None for other nodes.
-pub(crate) fn media_flags(node: NodeRef) -> Option<u32> {
-    let is_media = node.class_id().is_a(NodeClassId::HTMLMediaElement);
-    is_media.then(|| media_core(&node).flags.get())
 }
 
 impl MediaCore {

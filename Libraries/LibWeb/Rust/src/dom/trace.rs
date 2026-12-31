@@ -22,6 +22,7 @@ use core::ptr::NonNull;
 use libgc_api::capi::GCVisitor;
 use libgc_api::visitor::EdgeStores;
 use libgc_api::{Trace, Visitor};
+use libsnapshot_rust::field::AtRest;
 
 use super::node::heap_region_base;
 use super::node_class::NodeClassId;
@@ -110,6 +111,12 @@ pub(super) use member_fields;
 #[repr(transparent)]
 pub(crate) struct WrappableMember(core::cell::Cell<u32>);
 
+impl AtRest for WrappableMember {
+    fn is_at_rest(&self) -> bool {
+        self.get().is_none()
+    }
+}
+
 member_fields!(WrappableMember);
 
 impl WrappableMember {
@@ -189,6 +196,12 @@ impl InterfaceObjectRef {
 #[derive(Default, Trace)]
 #[repr(transparent)]
 pub(crate) struct InterfaceObjectMember(WrappableMember);
+
+impl AtRest for InterfaceObjectMember {
+    fn is_at_rest(&self) -> bool {
+        self.get().is_none()
+    }
+}
 
 impl InterfaceObjectMember {
     #[inline(always)]

@@ -40,6 +40,8 @@ use ak::Utf16StringUnits;
 use hashbrown::HashSet;
 use libgc_api::Trace;
 use libgc_api::visitor::EdgeStores;
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::AtRest;
 
 use super::anchor_name_map::AnchorNameMapField;
 use super::attributes::fly_string_of;
@@ -87,6 +89,12 @@ use crate::stage::MainThread;
 /// node of it as the cell's edges are visited. C++ has Rust free the buffer as it destroys the cell.
 #[repr(transparent)]
 pub struct NodeListField(RawBuffer<NodeMember>);
+
+impl AtRest for NodeListField {
+    fn is_at_rest(&self) -> bool {
+        self.is_empty()
+    }
+}
 
 // SAFETY: Visits every node of the list in place.
 unsafe impl Trace for NodeListField {
@@ -267,16 +275,20 @@ libsnapshot_rust::state_bits! {
 
 /// The state of a slot, the payload of the element.
 /// https://dom.spec.whatwg.org/#concept-slot
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct SlotCore {
     /// https://dom.spec.whatwg.org/#slot-name, with none for the empty string.
+    #[snapshot(made_again = "from the name attribute")]
     name: OptionalFlyStringField,
     /// https://dom.spec.whatwg.org/#slot-assigned-nodes
+    #[snapshot(made_again = "slots are assigned as their nodes are inserted")]
     assigned_nodes: NodeListField,
     /// https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
+    #[snapshot(refused = "a node that is assigned to a slot by script")]
     manually_assigned_nodes: NodeListField,
     /// The SLOT_* flags.
+    #[snapshot(flags = SlotFlags)]
     flags: Cell<u8>,
 }
 

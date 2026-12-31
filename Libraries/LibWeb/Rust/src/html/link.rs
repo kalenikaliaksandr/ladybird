@@ -21,6 +21,7 @@ use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -108,28 +109,40 @@ libsnapshot_rust::state_bits! {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct LinkCore {
     /// The number of times the link element started to fetch and process its linked resource, which tells what a fetch
     /// continues with whether the element fetched again since.
+    #[snapshot(made_again = "tells the fetches of one page from each other")]
     current_fetch_generation: Cell<u64>,
     /// The LINK_TYPE_* flags of the link types that apply to the link element.
+    #[snapshot(flags = LinkTypeFlags)]
     relationship: Cell<u8>,
     /// The LINK_* flags of the link element.
+    #[snapshot(flags = LinkFlags)]
     flags: Cell<u8>,
     /// The sheet associated with the link, which the list of its document or shadow root holds while the link holds it.
+    #[snapshot(in_part = "SheetOwnerState: style sheet")]
     loaded_style_sheet: HeldSheet<Rc<NativeStyleSheet>>,
     /// The style sheet the link had when it was disabled, and the fetch generation then: enabling the link again before
     /// it starts another fetch puts the sheet back.
+    #[snapshot(refused = "a link that keeps its sheet while it is disabled")]
     style_sheet_kept_while_disabled: HeldSheet<ScopeSheet>,
+    #[snapshot(made_again = "restoring the sheet sets it")]
     loaded_style_sheet_fetch_generation: Cell<u64>,
+    #[snapshot(refused = "a link that keeps its sheet while it is disabled")]
     style_sheet_kept_while_disabled_fetch_generation: Cell<u64>,
+    #[snapshot(quiet = "ElementResourceLoads")]
     fetch_generation_waiting_for_critical_subresources: Cell<Option<u64>>,
+    #[snapshot(made_again = "the parser of a page that is saved is done")]
     parser_document: Cell<Option<WeakNode>>,
+    #[snapshot(quiet = "ElementResourceLoads")]
     document_load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     /// A Fetch::Infrastructure::FetchController.
+    #[snapshot(quiet = "ElementResourceLoads")]
     fetch_controller: WrappableMember,
     /// The loaded icon, a cell of the bindings.
+    #[snapshot(lost = "the icon that a link has loaded")]
     favicon: WrappableMember,
 }
 

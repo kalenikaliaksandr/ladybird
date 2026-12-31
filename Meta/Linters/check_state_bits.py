@@ -32,27 +32,42 @@ OTHER_BITS = {
 LIBRARIES_WITH_FLAGS = ("Libraries/LibJS/*.rs", "Libraries/LibWeb/*.rs")
 STATE_BITS = re.compile(r"\bstate_bits! \{.*?^(?P<indent> *)\}$", re.DOTALL | re.MULTILINE)
 TYPE_IN_PARTS = re.compile(
-    r"#\[derive\([^)]*\bSnapshotInParts\b[^)]*\)\][^{]*\bstruct \w+[^{]*\{.*?^\}$", re.DOTALL | re.MULTILINE
+    r"#\[derive\([^)]*\bSnapshotInParts\b[^)]*\)\][^{]*\bstruct (?P<name>\w+)[^{]*\{.*?^\}$", re.DOTALL | re.MULTILINE
+)
+# What asks a type with SnapshotInParts: a type that has it as a field, the table of elements, or code that names it.
+ASKED = re.compile(
+    r"#\[snapshot\(in_parts\)\]\s*(?:pub(?:\([^)]*\))? )?(?:\w+: )?([^\n]*)|\bRustPayload for (\w+)|\b(\w+)::ANSWERS\b"
 )
 ANSWER = re.compile(r'\b(in_part|refused|quiet)\s+(?:= )?"([^"]*)"')
 WINDOW_PART = re.compile(r'\bWindowPart \{\s*(?://[^\n]*\n\s*)*name: "([^"]*)"')
 RECORD = re.compile(r"\b(?:struct|enum) (\w+)[^;{]*\{\n(.*?)^ *\}$", re.DOTALL | re.MULTILINE)
 RECORD_WITHOUT_FIELDS = re.compile(r"\bstruct (\w+) \{\}$", re.MULTILINE)
+RECORD_BY_HAND = re.compile(
+    r'^impl[^{]* KindByHand for [^{]*\{.*?\bconst NAME: [^=]*= "([^"]*)";(.*?)^\}$', re.DOTALL | re.MULTILINE
+)
+FIELD_BY_HAND = re.compile(r'\bField::new\(\s*"([^"]*)"')
 NAMED_FIELD = re.compile(r'#\[snapshot\("([^"]*)"')
-FIELD = re.compile(r"^\s*(?:pub(?:\([^)]*\))? )?(?:r#)?(\w+)(?=:| \{|\(|,$)", re.MULTILINE)
+FIELD = re.compile(r"(?:^\s*|\{ |, )(?:pub(?:\([^)]*\))? )?(?:r#)?(\w+)(?=:| \{|\(|,$)", re.MULTILINE)
 
 LOOSE_BIT = re.compile(r"\bconst\s+(\w+)\s*:\s*u\d+\s*=\s*\(?\s*1(?:_?u\d+)?\s*<<\s*\w+\s*\)?\s*;")
 
 
 def check_answers(sources):
-    """Finds each `in_part` that names no field of a record, and each `refused` that no refusal is about."""
+    """Finds each `in_part` that names no field of a record, each `refused` that no refusal is about, and each type with
+    answers that nothing asks for them."""
     answers = []
     fields = {}
     refusals = []
+    types_in_parts = {}
+    asked = set()
     for file, source in sources.items():
+        for asking in ASKED.finditer(source):
+            asked.update(re.findall(r"\w+", "".join(filter(None, asking.groups()))))
         rest = source
         for has_answers in (STATE_BITS, TYPE_IN_PARTS):
             for body in has_answers.finditer(source):
+                if name := body.groupdict().get("name"):
+                    types_in_parts[name] = f"{file}:{source.count(chr(10), 0, body.start()) + 1}"
                 for answer in ANSWER.finditer(body[0]):
                     line = source.count("\n", 0, body.start() + answer.start()) + 1
                     if answer[1] == "quiet":
@@ -61,11 +76,13 @@ def check_answers(sources):
                         answers.append((f"{file}:{line}", *answer.groups()))
             rest = has_answers.sub("", rest)
         refusals.append(rest)
-        if "Snapshot" not in source:
+        if "snapshot" not in source.lower():
             continue
         fields.setdefault("window", set()).update(WINDOW_PART.findall(source))
         for record in RECORD_WITHOUT_FIELDS.findall(source):
             fields.setdefault(record, set()).add("")
+        for record, body in RECORD_BY_HAND.findall(source):
+            fields.setdefault(record, set()).update(FIELD_BY_HAND.findall(body))
         for record, body in RECORD.findall(source):
             names = set(NAMED_FIELD.findall(body)) | {name.replace("_", " ") for name in FIELD.findall(body)}
             fields.setdefault(record, set()).update(names)
@@ -76,6 +93,9 @@ def check_answers(sources):
                 yield f'{place}: no record {record} has the field "{field}"'
         elif not any(f'"{text}' in source for source in refusals):
             yield f'{place}: nothing refuses a page with "{text}"'
+    for name, place in types_in_parts.items():
+        if name not in asked:
+            yield f"{place}: nothing asks {name} what is not at rest"
 
 
 def main():

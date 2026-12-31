@@ -1203,6 +1203,10 @@ pub(super) fn payload_class(class: NodeClassId) -> Option<&'static PayloadClass>
     element_steps(class).payload
 }
 
+pub(super) fn payload_classes() -> impl Iterator<Item = &'static PayloadClass> {
+    ELEMENT_STEPS.iter().filter_map(|steps| steps.payload)
+}
+
 /// The finalizer that Rust has for the class `class`, if any.
 pub(super) fn finalizer(class: NodeClassId) -> Option<Finalizer> {
     element_steps(class).finalizer
@@ -1593,9 +1597,4 @@ pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRe
         None if super::view_transition_tree::shows_captured_image(element) => ElementBoxKind::Image,
         None => ElementBoxKind::FromDisplay,
     }
-}
-
-/// Whether the elements of the class have a state of their own in a payload.
-pub(super) fn has_payload(class: NodeClassId) -> bool {
-    element_steps(class).payload.is_some()
 }

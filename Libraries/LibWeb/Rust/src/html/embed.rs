@@ -15,6 +15,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::Url;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
@@ -61,13 +62,20 @@ pub struct EmbedResponse {
 }
 
 /// The state of an embed element.
+#[derive(SnapshotInParts)]
 pub(crate) struct EmbedCore {
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     image: ElementImage,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     setup_generation: Cell<u64>,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     was_rendered: Cell<bool>,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     natural_size_of_content_document: Cell<FfiNaturalSize>,
     /// The C++ Fetch::Infrastructure::FetchController, or null.
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     fetch_controller: WrappableMember,
+    #[snapshot(refused = "an object, embed, frame or marquee element")]
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
 }
 

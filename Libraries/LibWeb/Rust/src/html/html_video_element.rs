@@ -17,6 +17,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use libgc_api::Visitor;
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 
@@ -81,43 +82,62 @@ use crate::painting::host::FfiNaturalSize;
 use crate::stage::MainThread;
 use ak::time::MonotonicTime;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct VideoPayload {
+    #[snapshot(in_parts)]
     media: MediaCore,
+    #[snapshot(in_parts)]
     video: VideoCore,
 }
 
 const _: () = assert!(HTML_ELEMENT_PAYLOAD_OFFSET + offset_of!(VideoPayload, media) == MEDIA_CORE_OFFSET);
 
+#[derive(SnapshotInParts)]
 struct VideoCore {
     /// The poster frame, https://html.spec.whatwg.org/multipage/media.html#poster-frame
+    #[snapshot(made_again = "loading determines the poster frame")]
     poster_frame: ElementImage,
     /// The shared resource request of the poster frame being fetched, or null.
+    #[snapshot(made_again = "loading determines the poster frame")]
     pending_poster_request: SharedResourceRequestMember,
+    #[snapshot(made_again = "loading determines the poster frame")]
     pending_poster_url: RefCell<Option<Url>>,
+    #[snapshot(made_again = "tells the fetches of one page from each other")]
     current_poster_fetch_id: Cell<u64>,
 
+    #[snapshot(in_part = "MediaState: videoWidth and videoHeight")]
     intrinsic_video_dimensions: Cell<Option<(u32, u32)>>,
+    #[snapshot(made_again = "the element decides again what it shows")]
     natural_size: Cell<FfiNaturalSize>,
+    #[snapshot(made_again = "the element decides again what it shows")]
     representation: Cell<Option<VideoRepresentation>>,
     /// The decoded image data of the poster frame that the element represents, only to tell it from another.
+    #[snapshot(made_again = "the element decides again what it shows")]
     represented_poster_frame: Cell<Option<NonNull<c_void>>>,
 
+    #[snapshot(made_again = "loading determines the poster frame")]
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
 
+    #[snapshot(refused = "a video element with a Picture-in-Picture window")]
     picture_in_picture_window: InterfaceObjectMember,
+    #[snapshot(refused = "a video element with a Picture-in-Picture window")]
     pending_picture_in_picture_promises: RefCell<Vec<PromiseMember>>,
 
     /// The element whose frames this element shows in place of its own, such as in a Picture-in-Picture window.
+    #[snapshot(refused = "a video element with a Picture-in-Picture window")]
     visual_source: NodeMember,
+    #[snapshot(refused = "a video element with a Picture-in-Picture window")]
     visual_clones: RefCell<Vec<WeakNode>>,
 
     /// https://wicg.github.io/video-rvfc/#list-of-video-frame-request-callbacks
+    #[snapshot(refused = "a callback of requestVideoFrameCallback()")]
     list_of_video_frame_request_callbacks: RefCell<Vec<VideoFrameRequestCallback>>,
     // NB: The callbacks being run, which cancelVideoFrameCallback() also cancels by clearing their callback.
+    #[snapshot(quiet = "StepRuns VideoFrameRequestCallbacks")]
     running_video_frame_request_callbacks: RefCell<Vec<VideoFrameRequestCallback>>,
     /// https://wicg.github.io/video-rvfc/#last-presented-frame-identifier
+    #[snapshot(made_again = "of the media resource, which loads again")]
     last_presented_frame_identifier: Cell<u64>,
 }
 

@@ -81,7 +81,7 @@ libsnapshot_rust::state_bits! {
     pub struct ImageContinuationFlags: u8 {
         /// https://html.spec.whatwg.org/multipage/images.html#restart-the-animation
         pub IMAGE_CONTINUATION_RESTART_ANIMATIONS = 0, made_again "the image is loaded anew, so its animation starts";
-        pub IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS = 1, lost "that an image which is not loaded yet may fire no events";
+        pub IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS = 1, made_again "nothing sets it";
         /// Whether fetching the image delays the load event of the node document.
         pub IMAGE_CONTINUATION_DELAYS_LOAD_EVENT = 2,
             made_again "a page is saved after its load event, which nothing delays then";

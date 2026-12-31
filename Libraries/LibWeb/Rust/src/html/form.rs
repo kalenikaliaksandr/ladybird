@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use libgc_api::Trace;
 use libgc_api::WeakImpl;
+use libsnapshot_rust::SnapshotInParts;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use crate::css::state_invalidation::invalidate_after_default_state_change;
@@ -155,22 +156,27 @@ impl PastNamesField {
 }
 
 /// The state of a form element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct FormCore {
     /// The DOMTokenList of the relList IDL attribute, from the first time it is read.
+    #[snapshot(made_again = "the first time that script asks")]
     rel_list: InterfaceObjectMember,
     /// Whether default_button_for_style was set yet.
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     default_button_for_style_initialized: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/forms.html#past-names-map
+    #[snapshot(in_part = "PastNamesMap: entries")]
     past_names: PastNamesField,
     /// The default button whose :default style is current, so that the old one is restyled once it changes.
     #[gc(untraced = "a weak reference keeps no cell alive")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     default_button_for_style: Cell<Option<WeakImpl>>,
     /// The task of the planned navigation, as the id of the task in its task queue, or 0 where it is null.
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
     #[gc(untraced = "a task id holds no cells")]
+    #[snapshot(quiet = "EventIsQueued")]
     planned_navigation: Cell<u64>,
 }
 

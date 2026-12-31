@@ -27,6 +27,7 @@ use crate::html::text_control::reveal_cursor_in_control_if_pending;
 use ak::Utf16StringUnits;
 use core::mem::offset_of;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use libwebcommon_rust::infra::strings::normalize_newlines;
 
 use crate::dom::character_data;
@@ -88,10 +89,12 @@ use crate::render_state::ScriptForcedRead;
 use crate::selection::core::remove_all_ranges_of;
 use crate::stage::MainThread;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct TextAreaPayload {
+    #[snapshot(in_parts)]
     control: TextControlCore,
+    #[snapshot(in_parts)]
     area: TextAreaCore,
 }
 
@@ -126,22 +129,27 @@ impl RustPayload for TextAreaPayload {
 
 pub(crate) static PAYLOAD: PayloadClass = payload_class::<TextAreaPayload>();
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 struct TextAreaCore {
     /// The API value of the element where it differs from its raw value, which TEXT_AREA_API_VALUE_DIFFERS tells, and
     /// the empty string otherwise.
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-api-value
     #[gc(untraced = "a string holds no cells")]
+    #[snapshot(made_again = "normalize line breaks in the raw value")]
     api_value: StringField,
     /// The API value of the element before the first user edit that no change event has committed yet, where
     /// TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT tells that there is one, and the empty string otherwise.
     #[gc(untraced = "a string holds no cells")]
+    #[snapshot(in_part = "TextControlState: value before the first user edit")]
     value_before_first_user_edit: StringField,
     /// The parts of the shadow tree of the element: the element that holds its text node, and the element and the text
     /// node that show its placeholder.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     inner_text_element: NodeMember,
+    #[snapshot(made_again = "with the shadow tree of the element")]
     placeholder_element: NodeMember,
+    #[snapshot(made_again = "with the shadow tree of the element")]
     placeholder_text_node: NodeMember,
 }
 

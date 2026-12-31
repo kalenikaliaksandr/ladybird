@@ -19,6 +19,7 @@ use core::cell::Cell;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::css::style::language_inputs;
 use crate::dom::character_data;
@@ -52,39 +53,48 @@ use crate::html::key_input_hooks::pointers_hooks;
 use crate::page;
 use crate::stage::MainThread;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct TextControlCore {
     /// The value of an input element, or the raw value of a textarea element.
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
     /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-textarea-raw-value
     #[gc(untraced = "a string holds no cells")]
+    #[snapshot(in_part = "TextControlState: value")]
     pub value: StringField,
     /// The TEXT_CONTROL_*, INPUT_* and TEXT_AREA_* flags of the element.
     #[gc(untraced = "flags hold no cells")]
+    #[snapshot(in_part = "TextControlState: flags")]
     pub flags: Cell<u16>,
     /// The direction of the selection, a SELECTION_DIRECTION_*.
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#selection-direction
     #[gc(untraced = "a direction holds no cells")]
+    #[snapshot(in_part = "TextControlState: selection direction")]
     pub selection_direction: Cell<u8>,
     /// Which visual line the selection end renders on when it sits at a soft wrap boundary, a TEXT_AFFINITY_*.
     #[gc(untraced = "an affinity holds no cells")]
+    #[snapshot(lost = "on which of two lines a cursor between them is")]
     pub selection_end_affinity: Cell<u8>,
     /// The anchor and the focus of the selection, as code unit offsets into the relevant value. The focus of a backward
     /// selection is its start, so that the user extends it from there; without a selection, both are the text entry
     /// cursor position.
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-selection
     #[gc(untraced = "an offset holds no cells")]
+    #[snapshot(in_part = "TextControlState: selection anchor")]
     pub selection_start: Cell<u32>,
     #[gc(untraced = "an offset holds no cells")]
+    #[snapshot(in_part = "TextControlState: selection focus")]
     pub selection_end: Cell<u32>,
     /// The raw CSSPixels of the inline coordinate that consecutive moves of the selection end to other lines keep, until
     /// the selection changes another way, where TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE says there is one.
     #[gc(untraced = "a coordinate holds no cells")]
+    #[snapshot(made_again = "the next vertical move chooses a coordinate")]
     pub line_move_inline_coordinate: Cell<i32>,
+    #[snapshot(made_again = "with the shadow tree of the element")]
     pub text_node: NodeMember,
     /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     #[gc(untraced = "a flag holds no cells")]
+    #[snapshot(quiet = "EventIsQueued")]
     pub(crate) has_scheduled_selectionchange_event: Cell<bool>,
 }
 

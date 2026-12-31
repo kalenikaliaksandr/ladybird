@@ -23,6 +23,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::BasicParseOptions;
 use liburl_rust::RustUrl;
 use liburl_rust::State;
@@ -160,13 +161,15 @@ impl HyperlinkUrl {
 pub(crate) type HyperlinkUrlField = OnceCell<Box<HyperlinkUrl>>;
 
 /// The state of an a or area element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct HyperlinkCore {
     /// The DOMTokenList that the relList IDL attribute returns, which reflects the rel content attribute, from the
     /// first time it is asked for.
+    #[snapshot(made_again = "the first time that script asks")]
     rel_list: InterfaceObjectMember,
     #[gc(untraced = "a URL holds no cells")]
+    #[snapshot(made_again = "from the href attribute")]
     url: HyperlinkUrl,
 }
 
@@ -181,9 +184,10 @@ impl HyperlinkCore {
 }
 
 /// The state of an a element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct AnchorCore {
+    #[snapshot(in_parts)]
     hyperlink: HyperlinkCore,
 }
 
@@ -204,9 +208,10 @@ impl RustPayload for AnchorCore {
 }
 
 /// The state of an area element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct AreaCore {
+    #[snapshot(in_parts)]
     hyperlink: HyperlinkCore,
 }
 

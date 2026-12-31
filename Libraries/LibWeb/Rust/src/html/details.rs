@@ -17,6 +17,7 @@ use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
@@ -48,16 +49,19 @@ use crate::stage::MainThread;
 const OPEN: BorrowedString<'static> = BorrowedString::constant("open");
 
 /// The state of a details element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct DetailsCore {
     /// The slot of the internal shadow tree that takes the first summary element child of the element, from the first
     /// time the element is inserted.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     summary_slot: NodeMember,
     /// The slot of the internal shadow tree that takes the other children of the element.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     descendants_slot: NodeMember,
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#details-toggle-task-tracker
     #[gc(untraced = "a task id and a flag hold no cells")]
+    #[snapshot(in_parts)]
     toggle_task_tracker: ToggleTaskTracker,
 }
 

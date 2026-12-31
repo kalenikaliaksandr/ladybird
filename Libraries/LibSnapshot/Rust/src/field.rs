@@ -7,7 +7,8 @@
 //! How each type of field of a cell is written and read.
 
 use core::cell::{Cell, OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 
@@ -220,6 +221,24 @@ impl<T: SnapshotField> SnapshotField for Option<T> {
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
         let wire = wire.element()?;
         loader.read_boolean()?.then(|| T::read(loader, wire)).transpose()
+    }
+}
+
+impl<K, V> AtRest for HashMap<K, V> {
+    fn is_at_rest(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl<T: AtRest> AtRest for Rc<T> {
+    fn is_at_rest(&self) -> bool {
+        (**self).is_at_rest()
+    }
+}
+
+impl<T> AtRest for *const T {
+    fn is_at_rest(&self) -> bool {
+        self.is_null()
     }
 }
 

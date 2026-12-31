@@ -10,6 +10,7 @@ use crate::dom::entry_node::EntryNode;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::dom::adopt::adopt;
 use crate::dom::clone::CloneError;
@@ -28,11 +29,12 @@ use crate::dom::rooted_nodes::RootedNodes;
 use crate::stage::MainThread;
 
 /// The state of a template element.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct TemplateCore {
     /// https://html.spec.whatwg.org/multipage/scripting.html#template-contents, a DocumentFragment, or the shadow root
     /// that the parser attached in its place. It is null only until the creation steps of the element ran.
+    #[snapshot(in_part = "TemplateContents: template contents")]
     contents: NodeMember,
 }
 

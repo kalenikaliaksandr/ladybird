@@ -23,6 +23,7 @@ use core::sync::atomic::Ordering;
 
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::style::dom_inputs::record_element_state_changed;
@@ -58,17 +59,20 @@ use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
 /// The state of an option element, which C++ reads in place, see HTML/HTMLOptionElementInlines.h.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub struct OptionCore {
     /// https://html.spec.whatwg.org/multipage/form-elements.html#cached-nearest-ancestor-select-element
+    #[snapshot(made_again = "as the nodes are inserted")]
     pub cached_nearest_ancestor_select: NodeMember,
     /// The Text node of the option's row in the label sizer of its select element, which sizes the select element to
     /// fit its widest option, see select_rendering.rs.
+    #[snapshot(made_again = "with the shadow tree of the element")]
     pub label_sizer_text: NodeMember,
     /// When the option's selectedness was last set to true, as a count of all such settings, which the selectedness
     /// setting algorithm keeps the most recent of.
     #[gc(untraced = "a count holds no cells")]
+    #[snapshot(in_part = "OptionState: when it was selected last")]
     selectedness_update_index: Cell<u64>,
 }
 
