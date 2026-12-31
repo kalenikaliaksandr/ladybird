@@ -30,6 +30,7 @@ use libjs_parser::scopes::{ScopeKind, SourceScope};
 
 use super::Wire;
 use super::kinds::{self, Kind, Part, header, make_cell};
+use super::loader::check_class_of;
 use super::stream::{ByteReader, ByteWriter};
 use super::{Loader, Refusal, SnapshotField, SnapshotState, Writer};
 use crate::ast::ProgramType;
@@ -441,12 +442,7 @@ fn number_of_function(writer: &mut Writer<'_>, shared: Gc<SharedFunctionInstance
     let entry = writer.write_apart(|writer| {
         writer.write_unsigned(u64::from(source));
         write_place(writer, place);
-        let script_or_module = match shared.script_or_module.get() {
-            ScriptOrModule::Empty => None,
-            ScriptOrModule::Script(script) => Some(script.upcast::<CellHeader>()),
-            ScriptOrModule::Module(module) => Some(module.upcast()),
-        };
-        writer.write_optional_reference(script_or_module);
+        shared.script_or_module.get().write(writer);
     });
     if writer.is_searching() {
         return 0;
@@ -1187,6 +1183,35 @@ pub fn name_of_function(shared: Gc<SharedFunctionInstanceData>) -> String {
     }
 }
 
+fn script_or_module_in(cell: Gc<CellHeader>) -> Result<ScriptOrModule, Refusal> {
+    check_class_of(cell)?;
+    match (cell.downcast::<Script>(), cell.downcast::<Module>()) {
+        (Some(script), _) => Ok(ScriptOrModule::Script(script)),
+        (_, Some(module)) => Ok(ScriptOrModule::Module(module)),
+        _ => Err(Refusal::damaged("a [[ScriptOrModule]] is neither")),
+    }
+}
+
+impl SnapshotField for ScriptOrModule {
+    fn wire() -> Wire {
+        Wire::optional(Wire::Reference)
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_optional_reference(match self {
+            Self::Empty => None,
+            Self::Script(script) => Some(script.upcast()),
+            Self::Module(module) => Some(module.upcast()),
+        });
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        loader
+            .read_optional_reference()?
+            .map_or(Ok(Self::Empty), script_or_module_in)
+    }
+}
+
 fn read_function(loader: &mut Loader<'_>, wire: &Wire) -> Result<LoadedFunction, Refusal> {
     let source = loader.read_index()?;
     let place = read_place(loader, &wire.fields()?[1].wire)?;
@@ -1197,15 +1222,7 @@ fn read_function(loader: &mut Loader<'_>, wire: &Wire) -> Result<LoadedFunction,
         .map(|(kind, index)| loader.cell(kind, index))
         .transpose()?;
     if let Some(cell) = script_or_module {
-        shared
-            .script_or_module
-            .set(if let Some(script) = cell.downcast::<Script>() {
-                ScriptOrModule::Script(script)
-            } else if let Some(module) = cell.downcast::<Module>() {
-                ScriptOrModule::Module(module)
-            } else {
-                return Err(Refusal::damaged("a function has a [[ScriptOrModule]] that is neither"));
-            });
+        shared.script_or_module.set(script_or_module_in(cell)?);
     }
     Ok(LoadedFunction {
         source,
@@ -1841,8 +1858,8 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
             let cell = header(cell);
             let module: Gc<SourceTextModule> = cell.downcast().expect("the kind is that of modules");
             if index == 1 {
-                if let Some(host_defined) = loader.read_optional_reference()? {
-                    module.set_loaded_host_defined(host_defined.as_non_null().cast());
+                if let Some(host_defined) = loader.read_host_defined(|kinds| kinds.module)? {
+                    module.set_loaded_host_defined(host_defined);
                 }
                 return Ok(());
             }
@@ -2045,8 +2062,8 @@ pub const SCRIPT: Kind = Kind {
             let script: Gc<Script> = cell.downcast().expect("the kind is that of scripts");
             if index == 0 {
                 script.loaded_modules().replace(SavedModules::read(loader, wire)?.0);
-            } else if let Some(host_defined) = loader.read_optional_reference()? {
-                script.set_loaded_host_defined(host_defined.as_non_null().cast());
+            } else if let Some(host_defined) = loader.read_host_defined(|kinds| kinds.script)? {
+                script.set_loaded_host_defined(host_defined);
             }
             Ok(())
         },

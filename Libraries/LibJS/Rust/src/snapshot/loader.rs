@@ -13,8 +13,11 @@
 
 use ak::Utf16FlyString;
 
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
 use super::code::CodeLoader;
-use super::kinds::{self, Kind, all_kinds, embedder, header};
+use super::kinds::{self, Kind, KindsInHostDefined, all_kinds, embedder, header};
 use super::object::PropertyListLoader;
 use super::stream::ByteReader;
 use super::writer::{FLAGS_TO_CHECK, NAMES, STORED_MODULES, WEAK_ENTRIES, flags_to_come_to, value_tag};
@@ -77,6 +80,12 @@ pub trait JsLoader<'a> {
     fn read_binding_value(&mut self) -> Result<Value, Refusal>;
     fn read_accessor(&mut self) -> Result<Gc<Accessor>, Refusal>;
     fn read_cell(&mut self) -> Result<Gc<CellHeader>, Refusal>;
+    /// A cell that Gc::downcast() may be asked about, which is any but those of C++ and of WebAssembly.
+    fn read_cell_with_class(&mut self) -> Result<Gc<CellHeader>, Refusal>;
+    fn read_host_defined(
+        &mut self,
+        name_of_kind: fn(&KindsInHostDefined) -> &'static str,
+    ) -> Result<Option<NonNull<c_void>>, Refusal>;
     fn read_optional_reference(&mut self) -> Result<Option<Gc<CellHeader>>, Refusal>;
     fn read_gc<T: GcCell + Extends<CellHeader>>(&mut self) -> Result<Gc<T>, Refusal>;
     fn read_environment(&mut self) -> Result<Option<Gc<Environment>>, Refusal>;
@@ -181,13 +190,30 @@ impl<'a> JsLoader<'a> for Loader<'a> {
         Ok(header(self.read_reference()?.0))
     }
 
+    fn read_cell_with_class(&mut self) -> Result<Gc<CellHeader>, Refusal> {
+        let cell = self.read_cell()?;
+        check_class_of(cell)?;
+        Ok(cell)
+    }
+
+    fn read_host_defined(
+        &mut self,
+        name_of_kind: fn(&KindsInHostDefined) -> &'static str,
+    ) -> Result<Option<NonNull<c_void>>, Refusal> {
+        if !self.read_boolean()? {
+            return Ok(None);
+        }
+        let embedder = embedder().ok_or_else(|| Refusal::damaged("a cell of an embedder where there is none"))?;
+        self.read_reference_to(name_of_kind(&embedder.kinds_in_host_defined))
+            .map(Some)
+    }
+
     fn read_optional_reference(&mut self) -> Result<Option<Gc<CellHeader>>, Refusal> {
         self.read_boolean()?.then(|| self.read_cell()).transpose()
     }
 
     fn read_gc<T: GcCell + Extends<CellHeader>>(&mut self) -> Result<Gc<T>, Refusal> {
-        let cell = self.read_cell()?;
-        check_class_of(cell)?;
+        let cell = self.read_cell_with_class()?;
         if cell.downcast::<Symbol>().is_some_and(|symbol| symbol.is_private()) {
             return Err(Refusal::damaged("a private name in a public reference"));
         }
@@ -339,7 +365,7 @@ fn load(loader: &mut Loader<'_>) -> Result<(), Refusal> {
 }
 
 /// Refuses a cell of C++ or of WebAssembly, which has no class, where the file has to have one of the language.
-fn check_class_of(cell: Gc<CellHeader>) -> Result<(), Refusal> {
+pub(super) fn check_class_of(cell: Gc<CellHeader>) -> Result<(), Refusal> {
     // SAFETY: The loader has only live cells.
     if unsafe { super::block_class_pointer_at(cell.as_ptr().cast()) }.is_null() {
         return Err(Refusal::damaged("a field has a cell that only the embedder knows"));

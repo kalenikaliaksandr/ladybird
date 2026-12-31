@@ -15,9 +15,8 @@ use liburl_rust::url::ExcludeFragment;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::realm_data::realm_data;
 use crate::html::fetching::OnFetchScriptComplete;
-use crate::html::scripts::{has_module_that_is_yet_to_be_evaluated, realm_of_script};
+use crate::html::scripts::{ReferenceToModuleScript, has_module_that_is_yet_to_be_evaluated, realm_of_script};
 use crate::snapshot::prelude::*;
-use libjs_rust::api::ForeignCellSlot;
 
 #[derive(Clone, PartialEq, Eq, Hash, Trace)]
 pub(crate) struct ModuleLocationTuple {
@@ -91,7 +90,7 @@ pub(crate) struct SavedModule {
     #[snapshot("module type")]
     module_type: Utf16String,
     #[snapshot("module script")]
-    script: ForeignCellSlot,
+    script: Option<ReferenceToModuleScript>,
 }
 
 pub(crate) fn saved_module_map(writer: &mut Writer<'_>, module_map: &ModuleMap) -> Vec<SavedModule> {
@@ -106,13 +105,10 @@ pub(crate) fn saved_module_map(writer: &mut Writer<'_>, module_map: &ModuleMap) 
         if has_module_that_is_yet_to_be_evaluated(script.non_null()) {
             continue;
         }
-        let slot = ForeignCellSlot::empty();
-        // SAFETY: The module map keeps the script alive.
-        unsafe { slot.set(Some(script.non_null())) };
         saved.push(SavedModule {
             url: SavedUrl(location.url.clone()),
             module_type: location.module_type.clone(),
-            script: slot,
+            script: Some(ReferenceToModuleScript(script.clone())),
         });
     }
     // NB: The map gives them in another order each time.
@@ -145,9 +141,7 @@ pub(crate) fn restore_module_map(_: &DeferGc<'_>, module_map: &mut ModuleMap, sa
             url: module.url.0,
             module_type: module.module_type,
         };
-        if let Some(script) = module.script.get() {
-            // SAFETY: The slot has a live script.
-            let script = unsafe { CppCell::from_raw(script.as_ptr()) };
+        if let Some(ReferenceToModuleScript(script)) = module.script {
             module_map.insert(location, ModuleMapEntry::ModuleScript(script));
         }
     }

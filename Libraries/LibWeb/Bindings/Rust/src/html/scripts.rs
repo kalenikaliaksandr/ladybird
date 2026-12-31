@@ -990,6 +990,53 @@ impl ScriptHead {
     }
 }
 
+/// A classic script or a module script that a field of a page snapshot refers to.
+#[derive(Clone, Trace)]
+pub(crate) struct ReferenceToScript(pub(crate) CppCell);
+
+impl SnapshotField for ReferenceToScript {
+    fn wire() -> Wire {
+        Wire::Reference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self(script) = self;
+        // SAFETY: A CppCell keeps its cell alive.
+        writer.write_cell(unsafe { Gc::from_non_null(script.non_null().cast()) });
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        let (script, kind) = loader.read_reference()?;
+        if ![ClassicScriptKind::NAME, ModuleScriptKind::NAME].contains(&kind.name) {
+            return Err(Refusal::damaged("a field has something in place of a script"));
+        }
+        // SAFETY: The loader has only live cells.
+        Ok(Self(unsafe { CppCell::from_raw(script.as_ptr()) }))
+    }
+}
+
+/// A module script that a field of a page snapshot refers to.
+#[derive(Clone, Trace)]
+pub(crate) struct ReferenceToModuleScript(pub(crate) CppCell);
+
+impl SnapshotField for ReferenceToModuleScript {
+    fn wire() -> Wire {
+        Wire::Reference
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        let Self(module_script) = self;
+        // SAFETY: A CppCell keeps its cell alive.
+        writer.write_cell(unsafe { Gc::from_non_null(module_script.non_null().cast()) });
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        let module_script = loader.read_reference_to(ModuleScriptKind::NAME)?;
+        // SAFETY: The loader has only live cells.
+        Ok(Self(unsafe { CppCell::from_raw(module_script.as_ptr()) }))
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/webappapis.html#classic-script, a cell of C++ and its JavaScript state.
 pub(crate) struct ClassicScriptKind;
 
@@ -1053,10 +1100,8 @@ impl KindByHand for ClassicScriptKind {
         let state = javascript_state_of(cell.as_non_null().cast());
         match index {
             0 => {
-                if let Some(record) = loader.read_optional_reference()? {
-                    let record = record
-                        .downcast::<Script>()
-                        .ok_or_else(|| Refusal::damaged("the record of a script is none"))?;
+                if loader.read_boolean()? {
+                    let record = loader.read_gc::<Script>()?;
                     state.record.set(ScriptOrModule::Script(record));
                 }
             }
@@ -1122,10 +1167,8 @@ impl KindByHand for ModuleScriptKind {
         let state = javascript_state_of(cell.as_non_null().cast());
         match index {
             0 => {
-                if let Some(record) = loader.read_optional_reference()? {
-                    let record = record
-                        .downcast::<libjs_rust::api::SourceTextModule>()
-                        .ok_or_else(|| Refusal::damaged("the record of a script is none"))?;
+                if loader.read_boolean()? {
+                    let record = loader.read_gc::<libjs_rust::api::SourceTextModule>()?;
                     state.record.set(ScriptOrModule::Module(record.upcast()));
                 }
             }

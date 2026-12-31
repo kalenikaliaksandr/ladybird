@@ -45,8 +45,8 @@ pub use description::describe;
 pub use fields::WeakToWhatOthersReferTo;
 pub use frames::{GeneratorBrand, HasPausedFunction, empty_registers_that_a_paused_function_never_reads_again};
 pub use kinds::{
-    Embedder, EmbedderDecision, ExtraState, HiddenObject, InCell, KindByHand, StateOfEmbedderCell, embedder, header,
-    kind_by_hand, kind_of_embedder_cell, kind_of_embedder_cell_with, of as kind_of, set_embedder,
+    Embedder, EmbedderDecision, ExtraState, HiddenObject, InCell, KindByHand, KindsInHostDefined, StateOfEmbedderCell,
+    embedder, header, kind_by_hand, kind_of_embedder_cell, kind_of_embedder_cell_with, of as kind_of, set_embedder,
 };
 pub use libsnapshot_rust::field::{Answers, FieldAnswer};
 pub use libsnapshot_rust::writer::MAGIC;

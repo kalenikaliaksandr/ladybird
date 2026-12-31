@@ -183,7 +183,7 @@ impl SnapshotField for RustTransformSteps {
             Some(RustTransformSteps::new(cell.downcast::<EmbedderCell<T>>()?, stream))
         }
         let wires = wire.fields()?;
-        let cell = loader.read_cell()?;
+        let cell = loader.read_cell_with_class()?;
         let stream = Ref::read(loader, &wires[1].wire)?;
         of::<Decoder>(cell, stream)
             .or_else(|| of::<Encoder>(cell, stream))

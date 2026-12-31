@@ -239,6 +239,7 @@ pub const fn kind_by_hand<K: KindByHand>() -> Kind {
 pub struct Embedder {
     /// In the order in which their cells are made.
     pub kinds: fn() -> Vec<&'static Kind>,
+    pub kinds_in_host_defined: KindsInHostDefined,
     pub hidden_objects: fn() -> Vec<HiddenObject>,
     /// Whether the cell is one that the embedder allocates without telling LibGC a class of this library.
     pub has_no_class: fn(Gc<CellHeader>) -> bool,
@@ -261,6 +262,14 @@ pub struct Embedder {
     /// Runs before the first cell of a file is made, and once all have their state.
     pub start_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
     pub finish_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
+}
+
+/// The names of the kinds of cells that the embedder has in the [[HostDefined]] of a Script Record, a Source Text Module
+/// Record and a JobCallback Record.
+pub struct KindsInHostDefined {
+    pub script: &'static str,
+    pub module: &'static str,
+    pub job_callback: &'static str,
 }
 
 /// A built-in object that no property of the global object leads to, by the name that its standard gives it.

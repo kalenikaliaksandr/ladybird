@@ -83,7 +83,9 @@ impl<T: GcCell + Extends<CellHeader>> SnapshotField for GcWeak<T> {
         let Some((cell, _)) = loader.read_weak_reference()? else {
             return Ok(Self::null());
         };
-        let target = super::kinds::header(cell)
+        let cell = super::kinds::header(cell);
+        super::loader::check_class_of(cell)?;
+        let target = cell
             .downcast::<T>()
             .ok_or_else(|| Refusal::damaged("a weak reference has the wrong type"))?;
         Ok(Self::new(loader.vm().heap(), target))
@@ -188,7 +190,7 @@ impl SnapshotField for RegExpFlags {
     }
 }
 
-/// A cell of the embedder.
+/// The [[HostDefined]] of a JobCallback Record.
 impl SnapshotField for ForeignCellSlot {
     fn wire() -> Wire {
         Wire::optional(Wire::Reference)
@@ -200,10 +202,8 @@ impl SnapshotField for ForeignCellSlot {
 
     fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
         let slot = ForeignCellSlot::empty();
-        if let Some(cell) = loader.read_optional_reference()? {
-            // SAFETY: The loader has only live cells.
-            unsafe { slot.set(Some(cell.as_non_null().cast())) };
-        }
+        // SAFETY: The loader has only live cells.
+        unsafe { slot.set(loader.read_host_defined(|kinds| kinds.job_callback)?) };
         Ok(slot)
     }
 }

@@ -227,7 +227,7 @@ macro_rules! object_of_one_of {
                 loader: &mut $crate::snapshot::Loader<'_>,
                 _: &$crate::snapshot::Wire,
             ) -> Result<Self, $crate::snapshot::Refusal> {
-                let cell = loader.read_cell()?;
+                let cell = loader.read_cell_with_class()?;
                 $(if let Some(object) = cell.downcast::<libjs_rust::api::EmbedderCell<$crate::bindings::interface::Wrapped<$interface>>>() {
                     return Ok(Self::$variant(object));
                 })+

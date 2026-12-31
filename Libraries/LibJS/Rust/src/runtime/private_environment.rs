@@ -171,7 +171,7 @@ impl libsnapshot_rust::SnapshotField for PrivateSymbol {
     ) -> Result<Self, crate::snapshot::Refusal> {
         use crate::snapshot::JsLoader;
         loader
-            .read_cell()?
+            .read_cell_with_class()?
             .downcast::<Symbol>()
             .filter(|symbol| symbol.is_private())
             .map(Self)

@@ -572,7 +572,7 @@ impl KindByHand for SelectionKind {
         // SAFETY: The kind is that of selections.
         let selection: Ref<Selection> = unsafe { cell.cast_unchecked() };
         if index == 0 {
-            let range = loader.read_optional_reference()?;
+            let range = Option::<Ref<Range>>::read(loader, wire)?;
             after_insertion(loader, Stage::Interaction, move |loader| {
                 let range = range.map(|range| range.as_non_null().cast());
                 dom_snapshot::restore_selection_range(

@@ -18,7 +18,7 @@ use libjs_rust::api::{
 
 use crate::bindings::cpp_cell::CppCell;
 use crate::html::fetching::{base_url_of_script, resolve_a_module_specifier};
-use crate::html::scripts::javascript_state_of;
+use crate::html::scripts::{ReferenceToModuleScript, javascript_state_of};
 use crate::snapshot::prelude::*;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostgetimportmetaproperties
@@ -45,7 +45,9 @@ pub(crate) fn host_get_import_meta_properties(
     // 5. Let resolveFunction be ! CreateBuiltinFunction(steps, 1, "resolve", « »).
     let resolve_function = NativeFunction::create_closure(
         vm,
-        ResolveModuleSpecifier { module_script },
+        ResolveModuleSpecifier {
+            module_script: ReferenceToModuleScript(module_script),
+        },
         1,
         const { &PropertyKey::from_constant_string("resolve") },
         Some(realm),
@@ -98,11 +100,11 @@ pub(crate) fn host_get_supported_import_attributes(_: &Vm) -> Vec<Utf16String> {
 #[derive(Trace, Snapshot)]
 pub(crate) struct ResolveModuleSpecifier {
     #[snapshot("module script")]
-    module_script: CppCell,
+    module_script: ReferenceToModuleScript,
 }
 
 impl NativeClosure for ResolveModuleSpecifier {
     fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        resolve_steps(vm, &self.module_script)
+        resolve_steps(vm, &self.module_script.0)
     }
 }

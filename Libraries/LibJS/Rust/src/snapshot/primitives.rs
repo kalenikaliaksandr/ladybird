@@ -510,7 +510,7 @@ pub fn read_weak_entries(loader: &mut Loader<'_>, count: usize, wire: &Wire) -> 
     for _ in 0..count {
         let (part, _) = wire.choice(loader.read_index()?)?;
         let collection = loader.read_index()?;
-        let about = loader.read_cell()?;
+        let about = loader.read_cell_with_class()?;
         let kind = match part {
             "entry of a WeakMap" => kinds::WEAK_MAP,
             "value of a WeakSet" => kinds::WEAK_SET,

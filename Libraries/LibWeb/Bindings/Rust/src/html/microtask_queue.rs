@@ -42,7 +42,6 @@ use crate::html::promise_rejection_tracking::host_promise_rejection_tracker;
 use crate::indexed_db::internal::algorithms::cleanup_indexed_database_transactions;
 use crate::snapshot::prelude::*;
 use crate::web_assembly::memory::{host_grow_shared_array_buffer, host_resize_array_buffer};
-use libjs_rust::api::{CellHeader, Module, Script};
 
 unsafe extern "C" {
     /// Runs the steps of a microtask that C++ queued, a GC::Function<void()>, in the decoded SVG document if it is not
@@ -789,7 +788,7 @@ struct SavedHostDefined {
     incumbent_settings: CppEnvironmentSettingsObject,
     /// None if [[ActiveScriptContext]] is null, else its ScriptOrModule, if it has one.
     #[snapshot("[[ActiveScriptContext]]")]
-    active_script: Option<ForeignCellSlot>,
+    active_script: Option<ScriptOrModule>,
 }
 
 impl SnapshotField for JobCallbackHostDefined {
@@ -805,36 +804,14 @@ impl SnapshotField for JobCallbackHostDefined {
         } = self;
         SavedHostDefined {
             incumbent_settings: incumbent_settings.clone(),
-            active_script: active_script_realm.map(|_| {
-                let slot = ForeignCellSlot::empty();
-                let cell = match active_script_or_module {
-                    ScriptOrModule::Empty => None,
-                    ScriptOrModule::Script(script) => Some(script.as_non_null().cast()),
-                    ScriptOrModule::Module(module) => Some(module.as_non_null().cast()),
-                };
-                // SAFETY: The job callback keeps its script alive.
-                unsafe { slot.set(cell) };
-                slot
-            }),
+            active_script: active_script_realm.map(|_| *active_script_or_module),
         }
         .write(writer);
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
         let saved = SavedHostDefined::read(loader, wire)?;
-        let script = saved.active_script.as_ref().and_then(ForeignCellSlot::get);
-        let active_script_or_module = match script {
-            None => ScriptOrModule::Empty,
-            Some(cell) => {
-                // SAFETY: The slot has a live cell.
-                let cell = unsafe { Gc::<CellHeader>::from_non_null(cell.cast()) };
-                match (cell.downcast::<Script>(), cell.downcast::<Module>()) {
-                    (Some(script), _) => ScriptOrModule::Script(script),
-                    (_, Some(module)) => ScriptOrModule::Module(module),
-                    _ => return Err(Refusal::damaged("the script of a job callback is none")),
-                }
-            }
-        };
+        let active_script_or_module = saved.active_script.unwrap_or(ScriptOrModule::Empty);
         Ok(Self {
             incumbent_settings: saved.incumbent_settings,
             active_script_realm: match active_script_or_module {

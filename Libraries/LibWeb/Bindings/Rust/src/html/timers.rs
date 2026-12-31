@@ -15,8 +15,8 @@ use ak::Utf16String;
 use ak::time::{Duration, MonotonicTime};
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
-    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, ForeignCellSlot, Gc, GcRefCell, Object, Realm, Trace,
-    Utf16View, Value, Visitor, Vm,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Object, Realm, Trace, Utf16View, Value,
+    Visitor, Vm,
 };
 
 use crate::bindings::WebIdlResult;
@@ -41,7 +41,7 @@ use crate::html::fetching::base_url_of_script;
 use crate::html::microtask_queue::{active_script, timer_nesting_level_of_currently_running_task};
 use crate::html::running_scripts::run_a_classic_script;
 use crate::html::script_fetch_options::ScriptFetchOptions;
-use crate::html::scripts::{create_a_classic_script, javascript_state_of};
+use crate::html::scripts::{ReferenceToScript, create_a_classic_script, javascript_state_of};
 use crate::html::window_or_worker_global_scope::TimerHandler;
 use crate::platform::timer::CppTimer;
 use crate::snapshot::prelude::*;
@@ -1215,7 +1215,7 @@ struct SavedTimer {
     #[snapshot("milliseconds left")]
     remaining: f64,
     #[snapshot("initiating script")]
-    initiating_script: ForeignCellSlot,
+    initiating_script: Option<ReferenceToScript>,
 }
 
 /// A wait of run steps after a timeout for another specification.
@@ -1279,9 +1279,6 @@ impl GlobalTimers {
                 TaskHandler::Function(function) => (Some(function.clone()), None),
                 TaskHandler::String(string) => (None, Some(string.clone())),
             };
-            let slot = ForeignCellSlot::empty();
-            // SAFETY: The task keeps its initiating script alive.
-            unsafe { slot.set(initiating_script.as_ref().map(CppCell::non_null)) };
             let deadline = timer.deadline.get();
             timers.push((
                 deadline,
@@ -1294,7 +1291,7 @@ impl GlobalTimers {
                     repeat: *repeat,
                     nesting_level: *nesting_level,
                     remaining: left_of_wait,
-                    initiating_script: slot,
+                    initiating_script: initiating_script.clone().map(ReferenceToScript),
                 },
             ));
         }
@@ -1332,11 +1329,7 @@ impl GlobalTimers {
                 world_realm: None,
                 repeat: timer.repeat,
                 id: timer.id,
-                // SAFETY: The slot has a live cell.
-                initiating_script: timer
-                    .initiating_script
-                    .get()
-                    .map(|script| unsafe { CppCell::from_raw(script.as_ptr()) }),
+                initiating_script: timer.initiating_script.map(|ReferenceToScript(script)| script),
             });
             let throttling_class = if timer.nesting_level > 6 {
                 TimerThrottlingClass::Chained

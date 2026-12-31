@@ -62,7 +62,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use libjs_rust::api::snapshot::{
-    self, Context, Embedder, EmbedderDecision, GcCell, HiddenObject, Kept,
+    self, Context, Embedder, EmbedderDecision, GcCell, HiddenObject, Kept, KindsInHostDefined,
     empty_registers_that_a_paused_function_never_reads_again, kind_by_hand,
 };
 pub(crate) use libjs_rust::api::snapshot::{
@@ -642,6 +642,11 @@ fn hidden_objects() -> Vec<HiddenObject> {
 
 static EMBEDDER: Embedder = Embedder {
     kinds: all_kinds,
+    kinds_in_host_defined: KindsInHostDefined {
+        script: crate::html::scripts::ClassicScriptKind::NAME,
+        module: crate::html::scripts::ModuleScriptKind::NAME,
+        job_callback: crate::html::microtask_queue::JOB_CALLBACK_HOST_DEFINED.kind.name,
+    },
     hidden_objects,
     has_no_class: |cell| nodes::as_node(cell).is_some() || is_cpp_cell(cell),
     decide,
