@@ -1112,7 +1112,11 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     // 28. If the will lazy load element steps given the img return true, then:
     // INTEROP: Like Blink and WebKit, only defer until the image first resumes lazy loading. Subsequent source changes
     //          must not wait for another intersection observation.
-    if !image.core.has(IMAGE_HAS_RESUMED_LAZY_LOADING) && will_lazy_load_element(main_thread, image.img) {
+    // NB: The page may count on the size of an image that it has seen load, wherever that is by now.
+    if !image.core.has(IMAGE_HAS_RESUMED_LAZY_LOADING)
+        && !image.core.has(IMAGE_LOADS_AGAIN_IN_SILENCE)
+        && will_lazy_load_element(main_thread, image.img)
+    {
         // 1. Set the img's lazy load resumption steps to the rest of this algorithm starting with the step labeled
         //    fetch the image.
         // NB: The image waits for the fetch only once it resumes. The shared resource request may stay unfetched, and
