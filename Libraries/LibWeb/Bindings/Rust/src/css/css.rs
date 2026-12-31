@@ -11,8 +11,6 @@
 use ak::Utf16String;
 use libweb_rust::at_rule_id;
 use libweb_rust::custom_property_registration;
-use libweb_rust::dom::bindings::OnMainThread;
-use libweb_rust::dom::node::NodeCell;
 use libweb_rust::typed_om::{self, RegisteredSyntax, RetainedStyleValue};
 
 use super::css_rule::RuleText;
@@ -22,6 +20,7 @@ use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::document::CppDocument;
 use crate::snapshot::prelude::*;
 use crate::snapshot::to_utf8;
 
@@ -47,26 +46,41 @@ pub(crate) struct SavedRegisteredProperty {
 }
 
 impl SavedRegisteredProperty {
-    pub(crate) fn all_of(cx: impl OnMainThread, document: &NodeCell) -> Vec<Self> {
-        let registrations = custom_property_registration::registered_property_set(cx, document).into_iter();
-        registrations
-            .map(|registration| Self {
+    pub(crate) fn all_of(writer: &mut Writer<'_>, document: &CppDocument) -> Vec<Self> {
+        let cx = on_main_thread(writer.vm());
+        let registrations = custom_property_registration::registered_property_set(cx, document.cell());
+        let mut all = Vec::new();
+        for registration in registrations {
+            let saved = Self {
                 name: registration.name,
                 syntax: registration.syntax,
                 inherits: registration.inherits,
                 initial_value: registration.initial_value,
-            })
-            .collect()
+            };
+            let definition = saved.definition();
+            let is_same = CSS::parse_property_definition(&definition).is_ok_and(|(syntax, value)| {
+                let (name, inherits) = (&definition.name, definition.inherits);
+                custom_property_registration::is_registered_as(cx, document.cell(), name, syntax, inherits, value)
+            });
+            if !is_same {
+                writer.refuse("a custom property of script whose initial value does not survive its serialization");
+            }
+            all.push(saved);
+        }
+        all
+    }
+
+    fn definition(&self) -> PropertyDefinition {
+        PropertyDefinition {
+            name: self.name.clone(),
+            syntax: self.syntax.clone(),
+            inherits: self.inherits,
+            initial_value: self.initial_value.clone(),
+        }
     }
 
     pub(crate) fn restore(self, cx: &BrandedCallContext<'_>) -> Result<(), Refusal> {
-        let definition = PropertyDefinition {
-            name: self.name.clone(),
-            syntax: self.syntax,
-            inherits: self.inherits,
-            initial_value: self.initial_value,
-        };
-        CSS::register_property(cx, definition).map_err(|_| {
+        CSS::register_property(cx, self.definition()).map_err(|_| {
             Refusal::new(format!(
                 "the custom property {} cannot be registered again",
                 to_utf8(&self.name)
@@ -183,26 +197,10 @@ impl CSS {
         Ok(false)
     }
 
-    // https://www.w3.org/TR/css-properties-values-api-1/#the-registerproperty-function
-    pub(crate) fn register_property(cx: &BrandedCallContext<'_>, definition: PropertyDefinition) -> WebIdlResult<()> {
-        // 1. Let property set be the value of the current global object’s associated Document’s
-        //    [[registeredPropertySet]] slot.
-        let document = realm_window_associated_document(cx.realm());
-
-        // 2. If name is not a custom property name string, throw a SyntaxError and exit this algorithm.
-        if !typed_om::is_a_custom_property_name_string(&definition.name) {
-            return Err(Exception::dom("SyntaxError", "Invalid property name"));
-        }
-
-        // If property set already contains an entry with name as its property name (compared codepoint-wise),
-        // throw an InvalidModificationError and exit this algorithm.
-        if custom_property_registration::is_registered(on_main_thread(cx.vm()), document.cell(), &definition.name) {
-            return Err(Exception::dom(
-                "InvalidModificationError",
-                "Property already registered",
-            ));
-        }
-
+    // Steps 3 and 4 of https://www.w3.org/TR/css-properties-values-api-1/#the-registerproperty-function
+    fn parse_property_definition(
+        definition: &PropertyDefinition,
+    ) -> WebIdlResult<(RegisteredSyntax, Option<RetainedStyleValue>)> {
         // 3. Attempt to consume a syntax definition from syntax. If it returns failure, throw a SyntaxError.
         //    Otherwise, let syntax definition be the returned syntax definition.
         let Some(syntax_definition) = RegisteredSyntax::parse(&definition.syntax) else {
@@ -210,7 +208,7 @@ impl CSS {
         };
 
         // 4. If syntax definition is the universal syntax definition, and initialValue is not present,
-        let parsed_initial_value = match (syntax_definition.is_universal(), definition.initial_value) {
+        let parsed_initial_value = match (syntax_definition.is_universal(), definition.initial_value.clone()) {
             // let parsed initial value be empty.
             // This must be treated identically to the "default" initial value of custom properties, as defined in
             // [css-variables].
@@ -255,6 +253,30 @@ impl CSS {
                 Some(parsed)
             }
         };
+        Ok((syntax_definition, parsed_initial_value))
+    }
+
+    // https://www.w3.org/TR/css-properties-values-api-1/#the-registerproperty-function
+    pub(crate) fn register_property(cx: &BrandedCallContext<'_>, definition: PropertyDefinition) -> WebIdlResult<()> {
+        // 1. Let property set be the value of the current global object’s associated Document’s
+        //    [[registeredPropertySet]] slot.
+        let document = realm_window_associated_document(cx.realm());
+
+        // 2. If name is not a custom property name string, throw a SyntaxError and exit this algorithm.
+        if !typed_om::is_a_custom_property_name_string(&definition.name) {
+            return Err(Exception::dom("SyntaxError", "Invalid property name"));
+        }
+
+        // If property set already contains an entry with name as its property name (compared codepoint-wise),
+        // throw an InvalidModificationError and exit this algorithm.
+        if custom_property_registration::is_registered(on_main_thread(cx.vm()), document.cell(), &definition.name) {
+            return Err(Exception::dom(
+                "InvalidModificationError",
+                "Property already registered",
+            ));
+        }
+
+        let (syntax_definition, parsed_initial_value) = Self::parse_property_definition(&definition)?;
 
         // 5. Set inherit flag to the value of inherits.
         // 6. Let registered property be a struct with a property name of name, a syntax of syntax definition,

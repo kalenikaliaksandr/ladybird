@@ -318,8 +318,7 @@ pub(super) const PARTS: &[WindowPart] = &[
         wire: Vec::<SavedRegisteredProperty>::wire,
         write: |writer, _| {
             let document = window_of(writer.realm()).associated_document();
-            let registered = SavedRegisteredProperty::all_of(on_main_thread(writer.vm()), document.cell());
-            registered.write(writer);
+            SavedRegisteredProperty::all_of(writer, &document).write(writer);
         },
         read: |loader, wire| {
             let saved = Vec::<SavedRegisteredProperty>::read(loader, wire)?;

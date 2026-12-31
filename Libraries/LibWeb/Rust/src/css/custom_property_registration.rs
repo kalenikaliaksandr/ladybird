@@ -15,7 +15,7 @@ use crate::css::calc::calculated_values_equal;
 use crate::css::custom_properties::{CustomPropertyRegistry, RegisteredCustomProperty};
 use crate::css::parser::syntax::SyntaxNode;
 use crate::css::rule::NativeRuleType;
-use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
+use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value, while_serializing_without_loss};
 use crate::css::style::boundary::StyleChange;
 use crate::css::style::document_style::DocumentStyle;
 use crate::css::style::scope_sheets::{FfiScopeSheets, for_each_sheet};
@@ -122,13 +122,13 @@ impl CustomPropertyRegistration {
     }
 
     fn initial_value_for_reparse(&self) -> Option<TextSink> {
+        self.serialized_initial_value(SerializationMode::ResolvedValueForReparse)
+    }
+
+    fn serialized_initial_value(&self, mode: SerializationMode) -> Option<TextSink> {
         let initial_value = self.initial_value.as_ref()?;
         let mut sink = TextSink::new();
-        serialize_style_value(
-            &mut sink,
-            initial_value.data(),
-            SerializationMode::ResolvedValueForReparse,
-        );
+        serialize_style_value(&mut sink, initial_value.data(), mode);
         Some(sink)
     }
 
@@ -182,13 +182,32 @@ pub fn registered_property_set(cx: impl OnMainThread, document: &NodeCell) -> Ve
             name: name.clone().into(),
             syntax: registration.syntax.to_text(),
             inherits: registration.inherit,
-            initial_value: registration
-                .initial_value_for_reparse()
-                .map(TextSink::into_utf16_string),
+            initial_value: while_serializing_without_loss(|| {
+                registration.serialized_initial_value(SerializationMode::Normal)
+            })
+            .map(TextSink::into_utf16_string),
         })
         .collect();
     registrations.sort_by(|first, second| first.name.to_utf16().cmp(&second.name.to_utf16()));
     registrations
+}
+
+/// Whether the [[registeredPropertySet]] slot of `document` holds this registration of `name`.
+pub fn is_registered_as(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    name: &ak::Utf16String,
+    syntax: RegisteredSyntax,
+    inherit: bool,
+    initial_value: Option<RetainedStyleValue>,
+) -> bool {
+    let document = crate::dom::bindings::node(cx, document);
+    let registration = CustomPropertyRegistration::new(syntax.into_arc(), inherit, initial_value);
+    style_of(&document)
+        .registered_property_set
+        .borrow()
+        .get(&Utf16FlyString::from_utf16(&name.to_utf16()))
+        .is_some_and(|registered| *registered == registration)
 }
 
 /// Appends a registration to the [[registeredPropertySet]] slot of `document`.

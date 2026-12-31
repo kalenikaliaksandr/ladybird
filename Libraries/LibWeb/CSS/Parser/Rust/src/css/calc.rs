@@ -13,6 +13,7 @@
 //! Nothing constructs these yet; the FFI construction surface follows with
 //! the C++ staging.
 
+use crate::css::serialize::is_serializing_without_loss;
 use crate::css::style_value::{
     AnchorPayload, AnchorSizePayload, CalculatedPayload, RandomValueSharingPayload, StyleValueBox,
 };
@@ -3804,6 +3805,9 @@ impl CalcSerializer<'_> {
     /// https://drafts.csswg.org/css-values-4/#sort-a-calculations-children
     fn sort_children(children: &[Arc<CalcNode>]) -> Vec<Arc<CalcNode>> {
         let mut remaining: Vec<Arc<CalcNode>> = children.to_vec();
+        if is_serializing_without_loss() {
+            return remaining;
+        }
         let mut result = Vec::with_capacity(remaining.len());
         // 2. If nodes contains a number, remove it and append it.
         if let Some(index) = remaining
