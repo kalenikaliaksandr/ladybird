@@ -835,8 +835,7 @@ void PageKeeper::forget_page_that_is_away(SavedPage const& page, StringView why)
     // NB: No later run may have it either, also if the browser quits already.
     if (auto* keeper = keeper_of(page)) {
         keeper->store().outdate_record(*keeper->m_saved_page);
-        if (!keeper->m_is_returning)
-            keeper->forget_page(why);
+        keeper->forget_page(why);
     } else if (auto* store = Application::the().saved_page_store()) {
         if (auto earlier_page = store->page_of_earlier_run(page))
             store->outdate_record(*earlier_page);

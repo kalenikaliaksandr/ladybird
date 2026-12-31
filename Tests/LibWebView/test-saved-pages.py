@@ -5499,6 +5499,50 @@ def test_browser_that_starts_while_another_quits_waits_for_it(binary):
         assert browser.process and browser.process.poll() is None
 
 
+def unload_and_stop_on_the_way_back(browser, server, unload):
+    while True:
+        file = unload()
+        server.commands.put({"name": "show", "path": "/page#pushed"})
+        renderer = browser.stop_renderer_that_reads(file)
+        server.answers.get(timeout=TIMEOUT)
+        if renderer:
+            return renderer
+        server.wait_for_report("/page", "shown")
+
+
+def quit_with_stopped_renderer(browser, renderer):
+    assert browser.process
+    browser.process.terminate()
+    assert browser.process.wait(timeout=TIMEOUT) == 0
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(renderer, signal.SIGKILL)
+    browser.check_that_no_process_crashed()
+    browser.process = None
+
+
+def test_next_run_has_nothing_of_a_page_that_lost_its_shared_worker_on_its_way_back(binary):
+    pages = {
+        "/page": {"more": uses_worker('new SharedWorker("/worker.js").port') + MANY_OBJECTS, "types_text": False},
+        "/worker.js": worker_that_answers_after('self.channel = new BroadcastChannel("news");'),
+        "/other": {**NEVER_SAVED, "more": f'new BroadcastChannel("news").postMessage(1); {HOLDS_WHAT_NO_FILE_HAS}'},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.report("/page", "loaded")
+        browser.wait_for_session("/page#pushed", "1")
+
+        def unload():
+            unload_pages_and_wait_for_worker(browser, server, "/page")
+            wait_until(lambda: browser.files("record"), "a later run has the page")
+            (record,) = browser.files("record")
+            return record.with_suffix(".page")
+
+        renderer = unload_and_stop_on_the_way_back(browser, server, unload)
+        server.run("open", "/other")
+        wait_until(lambda: browser.files("worker") == [], "the shared worker is gone")
+        quit_with_stopped_renderer(browser, renderer)
+        assert browser.files("*") == []
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}
