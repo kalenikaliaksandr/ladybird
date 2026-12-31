@@ -282,6 +282,7 @@ public:
     // For a page that was saved with other answers to these.
     void tell_of_change_of_system_focus_since(bool had_system_focus);
     void tell_documents_of_visibility_state();
+    u64 times_documents_were_told_of_newest_visibility_state() const { return m_times_documents_were_told_of_newest_visibility_state; }
     void focused_navigable_changed_in_another_page(Optional<HTML::CrossProcessId>);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
@@ -674,6 +675,7 @@ private:
     size_t m_local_roots_left_to_discard { 0 };
 
     HTML::VisibilityState m_system_visibility_state { HTML::VisibilityState::Hidden };
+    u64 m_times_documents_were_told_of_newest_visibility_state { 0 };
 
     GC::Ref<HTML::HistoryExecutor> m_history_executor;
 

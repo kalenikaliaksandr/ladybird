@@ -463,6 +463,7 @@ void Page::tell_of_change_of_system_focus_since(bool had_system_focus)
 
 void Page::tell_documents_of_visibility_state()
 {
+    ++m_times_documents_were_told_of_newest_visibility_state;
     for (auto& document : fully_active_hosted_documents()) {
         if (document->is_fully_active())
             document->update_the_visibility_state(m_system_visibility_state);
