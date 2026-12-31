@@ -322,6 +322,9 @@ private:
             return try_again();
 
         auto start = MonotonicTime::now();
+        // NB: A style change that no frame has shown yet can start transitions, whose events the page waits for.
+        for (auto& document : page().fully_active_hosted_documents())
+            document->update_layout(DOM::UpdateLayoutReason::PageSnapshot);
         page().freeze_documents();
         m_is_frozen = true;
         web_page_snapshot_collect_garbage();

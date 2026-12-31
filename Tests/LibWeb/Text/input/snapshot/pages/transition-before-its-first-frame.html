@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>A transition that no frame has shown yet</title>
+        <style>
+            #box {
+                width: 100px;
+                height: 10px;
+                transition: width 50ms;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="box"></div>
+        <script>
+            const events = [];
+            for (const type of ["transitionrun", "transitionstart", "transitionend"])
+                box.addEventListener(type, ({ propertyName }) => events.push(`${type} of ${propertyName}`));
+            window.beforeSave = () => {
+                document.addEventListener("freeze", () => (box.style.width = "200px"), { once: true });
+            };
+            window.isReadyFor = step => step !== "later" || events.length >= 3;
+            window.later = () => events;
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

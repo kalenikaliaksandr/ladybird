@@ -2207,7 +2207,7 @@ size_t web_page_snapshot_waiting_event_count()
 
 void web_page_snapshot_update_layout(DOM::Document& document)
 {
-    document.update_layout(DOM::UpdateLayoutReason::Debugging);
+    document.update_layout(DOM::UpdateLayoutReason::PageSnapshot);
 }
 
 void web_page_snapshot_update_style(DOM::Document& document)
