@@ -551,6 +551,14 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// How many bytes of what write_sections() writes are heads and records.
+    pub fn size_of_heads_and_records(&self) -> usize {
+        let sections = self.sections.iter();
+        sections
+            .map(|section| section.heads.bytes.len() + section.records.bytes.len())
+            .sum()
+    }
+
     pub fn write_sections(&mut self, file: &mut ByteWriter) -> Result<(), Vec<Refusal>> {
         let is_missing = |target: &WeakTarget| {
             !target.may_be_gone && target.cell.is_some_and(|cell| self.numbers.get(cell).is_none())

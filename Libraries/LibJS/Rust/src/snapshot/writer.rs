@@ -616,6 +616,16 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
         }
         let scopes = super::code::write_scopes(self);
         let mut file = ByteWriter::default();
+        let js = self.js();
+        let size_of_content = self.size_of_heads_and_records()
+            + js.name_table.bytes.len()
+            + js.property_lists.size_of_entries()
+            + js.code.size_of_entries()
+            + scopes.bytes.len()
+            + weak_entries.output.bytes.len()
+            + stored_modules.bytes.len();
+        // NB: The names, types and weak references between them have room in the rest.
+        file.bytes.reserve(size_of_content + size_of_content / 8);
         file.raw(MAGIC);
         self.write_sections(&mut file)?;
         let js = self.js();

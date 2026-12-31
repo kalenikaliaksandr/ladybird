@@ -359,6 +359,18 @@ impl<'a> CodeWriter<'a> {
         next
     }
 
+    /// How many bytes of what finish() writes are entries of tables, besides the scopes.
+    pub fn size_of_entries(&self) -> usize {
+        let tables = [
+            &self.sources,
+            &self.functions,
+            &self.binding_lists,
+            &self.templates,
+            &self.paused_codes,
+        ];
+        tables.iter().map(|table| table.bytes.len()).sum()
+    }
+
     pub fn finish(&self, scopes: &ByteWriter, file: &mut ByteWriter) {
         let tables = [
             (SOURCES, self.kept_sources.len(), &self.sources),

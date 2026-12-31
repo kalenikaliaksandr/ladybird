@@ -100,6 +100,11 @@ pub fn lengths_of_property_lists(loader: &Loader<'_>) -> Result<Vec<usize>, Refu
 pub const ATTRIBUTES: &str = "attributes (1 [[Writable]], 2 [[Enumerable]], 4 [[Configurable]])";
 
 impl PropertyListWriter {
+    /// How many bytes of what finish() writes are lists.
+    pub fn size_of_entries(&self) -> usize {
+        self.lists.bytes.len()
+    }
+
     pub fn finish(&self, file: &mut ByteWriter) {
         write_table(
             file,
