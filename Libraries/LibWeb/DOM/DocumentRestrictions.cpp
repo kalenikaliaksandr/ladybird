@@ -161,6 +161,15 @@ public:
         add("origin"sv, { origin.serialize(), domain.has_value() ? domain->serialize() : String {} });
     }
 
+    // NB: A document can hide itself behind an opaque origin from those that it contains.
+    void add_ancestor_origins(ReadonlySpan<URL::Origin> origins)
+    {
+        Vector<String> values;
+        for (auto const& origin : origins)
+            values.append(origin.serialize());
+        add("ancestor origins"sv, values);
+    }
+
     static String yes_or_no(bool value) { return value ? "yes"_string : "no"_string; }
 
 private:
@@ -242,6 +251,9 @@ void web_page_snapshot_restrictions(Document& document, void* context, Restricti
     auto browsing_context = document.browsing_context();
     restrictions.add_sandboxing_flags("sandboxing flags of popups"sv, browsing_context ? browsing_context->popup_sandboxing_flag_set() : HTML::SandboxingFlagSet {});
     restrictions.add_origin(document.origin());
+    // NB: A document whose frame is gone tells nobody of its ancestors.
+    if (browsing_context)
+        restrictions.add_ancestor_origins(document.internal_ancestor_origin_objects_list().value_or({}));
     auto top_level_origin = settings.top_level_origin();
     restrictions.add("top-level origin"sv, { top_level_origin.has_value() ? top_level_origin->serialize() : String {} });
     restrictions.add("secure context"sv, { Restrictions::yes_or_no(HTML::is_secure_context(settings)) });
@@ -281,6 +293,7 @@ void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestric
     restrictions.add_policy_container(policy_container);
     restrictions.add_permissions_policy(of_document.permissions_policy);
     restrictions.add_origin(of_document.origin);
+    restrictions.add_ancestor_origins(of_document.ancestor_origins);
 }
 
 // What the document of a frame would have in the place of document_of_frame if it was made for a loaded page, whose own document has the headers.
@@ -303,6 +316,14 @@ void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, El
         restrictions.add_permissions_policy(PermissionsPolicy::create_a_permissions_policy_for_a_navigable(
             PermissionsPolicy::NavigableContainerPolicyInputs { container_document.permissions_policy(), container_document.origin(), {} }, document_of_frame.origin()));
     }
+
+    if (!container)
+        return;
+    ContainerDocumentOrigins container_document_origins {
+        .origin = container_document.origin(),
+        .internal_ancestor_origin_objects_list = container_document.internal_ancestor_origin_objects_list().value_or({}),
+    };
+    restrictions.add_ancestor_origins(internal_ancestor_origin_objects_list_creation_steps(document_of_frame.origin(), container_document_origins, HTML::determine_iframe_element_referrer_policy(const_cast<Element*>(container))));
 }
 
 }

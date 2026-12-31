@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Vector.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -15,11 +16,13 @@
 
 namespace Web::HTML {
 
-// The URL and the rights that a document was created with, as the browser process has them.
+// The URL and the rights that a document was created with, and whom it knows to be around it, as the browser process has
+// them.
 struct DocumentRestrictions {
     CrossProcessId document_id;
     URL::URL creation_url;
     URL::Origin origin;
+    Vector<URL::Origin> ancestor_origins;
     SandboxingFlagSet sandboxing_flags {};
     PermissionsPolicy::PermissionsPolicy permissions_policy;
     // NB: This has no integrity policies.

@@ -164,13 +164,28 @@ pub(super) fn origin_of_restricted_frame(window_number: u32) -> Option<Origin> {
 /// Gives the first document of a frame what the browser process has for the window with that number in the file. False if it
 /// has nothing for it, or if the document has another origin.
 pub(super) fn restrict_document_of_frame(vm: &Vm, document: &CppDocument, window_number: u32) -> bool {
+    unsafe extern "C" fn append_origin(origins: *mut c_void, origin: *const FfiOrigin) {
+        // SAFETY: These are the ancestor origins below, and the origin is lent for the call.
+        unsafe { (*origins.cast::<Vec<Origin>>()).push((*origin).to_origin()) };
+    }
+
     let mut sandboxing_flags = SandboxingFlagSet::default();
-    // SAFETY: The document is live.
+    let mut ancestor_origins = Vec::<Origin>::new();
+    // SAFETY: The document is live, and append_origin takes the ancestor origins.
     let is_restricted = unsafe {
-        web_page_snapshot_restrict_document_of_frame(document.as_ptr(), window_number, &mut sandboxing_flags)
+        web_page_snapshot_restrict_document_of_frame(
+            document.as_ptr(),
+            window_number,
+            &mut sandboxing_flags,
+            (&raw mut ancestor_origins).cast(),
+            append_origin,
+        )
     };
     if is_restricted {
-        dom_bindings::set_document_active_sandboxing_flag_set(on_main_thread(vm), document.cell(), sandboxing_flags);
+        let cx = on_main_thread(vm);
+        dom_bindings::set_document_active_sandboxing_flag_set(cx, document.cell(), sandboxing_flags);
+        dom_bindings::set_document_internal_ancestor_origin_objects_list(cx, document.cell(), ancestor_origins);
+        document.set_ancestor_origins_list(document.ancestor_origins_list_creation_steps(vm));
     }
     is_restricted
 }
@@ -205,6 +220,8 @@ unsafe extern "C" {
         document: *mut c_void,
         window_number: u32,
         sandboxing_flags: &mut SandboxingFlagSet,
+        ancestor_origins: *mut c_void,
+        on_ancestor_origin: unsafe extern "C" fn(*mut c_void, *const FfiOrigin),
     ) -> bool;
     fn web_page_snapshot_restrictions_in_the_browser_process(
         restrictions: &OpaqueRestrictions,

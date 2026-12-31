@@ -67,6 +67,7 @@ Web::HTML::DocumentRestrictions CanonicalDocument::restrictions() const
         .document_id = m_id,
         .creation_url = m_creation_url,
         .origin = m_origin,
+        .ancestor_origins = m_internal_ancestor_origin_objects_list,
         .sandboxing_flags = m_active_sandboxing_flag_set,
         .permissions_policy = m_permissions_policy,
         .policy_container = m_policy_container_at_creation,
@@ -80,6 +81,7 @@ bool CanonicalDocument::restrict_as_when_saved(Web::HTML::DocumentRestrictions c
     if (!has_origin_of_its_kind)
         return false;
     m_creation_url = restrictions.creation_url;
+    m_internal_ancestor_origin_objects_list = restrictions.ancestor_origins;
     m_active_sandboxing_flag_set = restrictions.sandboxing_flags;
     m_permissions_policy = restrictions.permissions_policy;
     m_policy_container_at_creation = restrictions.policy_container;

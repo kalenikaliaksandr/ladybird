@@ -65,7 +65,7 @@ void web_page_snapshot_list_kinds(FlatPtr file, u8 const* key, void* context, Ap
 LoadOutcome web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, void* context, AppendToReport);
 // For Bindings/Rust/src/snapshot/restrictions.rs.
 void web_page_snapshot_origin_of_restricted_frame(u32 window_number, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
-bool web_page_snapshot_restrict_document_of_frame(DOM::Document&, u32 window_number, HTML::SandboxingFlagSet& sandboxing_flags);
+bool web_page_snapshot_restrict_document_of_frame(DOM::Document&, u32 window_number, HTML::SandboxingFlagSet& sandboxing_flags, void* ancestor_origins, void (*on_ancestor_origin)(void*, URL::FFI::FfiOrigin const*));
 }
 
 static void append_to_report(void* context, u8 const* text, size_t length)
@@ -360,7 +360,7 @@ void web_page_snapshot_origin_of_restricted_frame(u32 window_number, void* origi
 }
 
 // NB: The browser process gives its own document the same rights, by the same number.
-bool web_page_snapshot_restrict_document_of_frame(DOM::Document& document, u32 window_number, HTML::SandboxingFlagSet& sandboxing_flags)
+bool web_page_snapshot_restrict_document_of_frame(DOM::Document& document, u32 window_number, HTML::SandboxingFlagSet& sandboxing_flags, void* ancestor_origins, void (*on_ancestor_origin)(void*, URL::FFI::FfiOrigin const*))
 {
     if (!s_restricted_frames)
         return false;
@@ -374,6 +374,8 @@ bool web_page_snapshot_restrict_document_of_frame(DOM::Document& document, u32 w
     document.set_permissions_policy(move(restrictions.permissions_policy));
     document.set_policy_container(HTML::create_a_policy_container_from_serialized_policy_container(restrictions.policy_container));
     sandboxing_flags = restrictions.sandboxing_flags;
+    for (auto const& ancestor_origin : restrictions.ancestor_origins)
+        URL::RustIntegration::lend_origin_to_ffi(ancestor_origin, [&](auto const& ffi_origin) { on_ancestor_origin(ancestor_origins, &ffi_origin); });
     s_restricted_frames->window_numbers_of_documents.set(document.id(), window_number);
     return true;
 }
