@@ -145,7 +145,7 @@ pub(super) struct NodeKind;
 
 impl KindByHand for NodeKind {
     const NAME: &'static str = "node";
-    const FIELD_COUNT: usize = 1;
+    const FIELD_COUNT: usize = 2;
 
     fn head() -> Wire {
         NodeHead::wire()
@@ -153,6 +153,7 @@ impl KindByHand for NodeKind {
 
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("state", parts::wire()));
+        fields.push(Field::new("known parts", parts::known_parts()));
     }
 
     fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
@@ -186,8 +187,11 @@ impl KindByHand for NodeKind {
         make_node(loader)
     }
 
-    fn read_field(cell: Gc<CellHeader>, _: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
-        parts::read(loader, as_node(cell).expect("the kind is that of nodes"), wire)
+    fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        match index {
+            0 => parts::read(loader, as_node(cell).expect("the kind is that of nodes"), wire),
+            _ => Ok(()),
+        }
     }
 }
 

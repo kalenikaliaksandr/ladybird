@@ -51,6 +51,11 @@ use libweb_rust::dom::page_snapshot::{
 /// A part of the state of nodes.
 pub(super) trait NodePart: SnapshotField + 'static {
     const NAME: &'static str;
+    /// Goes up when the part goes on to mean something else. Only pages that have the part are refused then.
+    const MEANING: u32 = 1;
+    /// Why nothing is lost in a file of a build that did not know the part, such as that it refused pages that needed it.
+    /// Without a reason, all such files are refused.
+    const ABSENT_BEFORE: Option<&'static str> = None;
 
     /// The part of the node, or None if the node has nothing to say, as a new one of its kind has not.
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self>;
@@ -61,6 +66,8 @@ pub(super) trait NodePart: SnapshotField + 'static {
 
 pub(super) struct Part {
     name: &'static str,
+    meaning: u32,
+    absent_before: Option<&'static str>,
     wire: fn() -> Wire,
     write_if_any: fn(&mut Writer<'_>, NodeRef, u64) -> bool,
     read: fn(&mut Loader<'_>, NodeRef, &Wire) -> Result<(), Refusal>,
@@ -69,6 +76,8 @@ pub(super) struct Part {
 pub(super) const fn part<P: NodePart>() -> Part {
     Part {
         name: P::NAME,
+        meaning: P::MEANING,
+        absent_before: P::ABSENT_BEFORE,
         wire: P::wire,
         write_if_any: |writer, node, index| {
             let Some(part) = P::of(writer, node) else {
@@ -107,9 +116,24 @@ fn all_parts() -> impl Iterator<Item = &'static Part> {
 }
 
 pub(super) fn wire() -> Wire {
-    let part_wires =
-        all_parts().map(|part| Field::new(part.name, Wire::Record(vec![Field::new("state", (part.wire)())])));
-    Wire::list(Wire::Choice(part_wires.collect()))
+    let choices = all_parts().map(|part| {
+        let meaning = Field::new(format!("meaning {}", part.meaning), Wire::NOTHING);
+        Field::new(
+            part.name,
+            Wire::Record(vec![Field::new("state", (part.wire)()), meaning]),
+        )
+    });
+    Wire::list(Wire::Choice(choices.collect()))
+}
+
+/// The parts that the build knows, which take no room in the records. A build that did not know a part may have left it
+/// out without a word, and the choices of its file cannot tell.
+pub(super) fn known_parts() -> Wire {
+    let names = all_parts().map(|part| Field {
+        absent_before: part.absent_before,
+        ..Field::new(part.name, Wire::NOTHING)
+    });
+    Wire::RecordByName(names.collect())
 }
 
 pub(super) fn write(writer: &mut Writer<'_>, node: NodeRef) {
@@ -131,7 +155,7 @@ pub(super) fn read(loader: &mut Loader<'_>, node: NodeRef, wire: &Wire) -> Resul
         let part = all_parts()
             .find(|part| part.name == name)
             .ok_or_else(|| Refusal::unknown_choice("part of a node", name))?;
-        let [Field { wire, .. }] = fields else {
+        let [Field { wire, .. }, _meaning] = fields else {
             return Err(Refusal::damaged("a part of a node has more than one state"));
         };
         (part.read)(loader, node, wire)?;
