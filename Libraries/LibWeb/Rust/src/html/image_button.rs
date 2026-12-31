@@ -77,6 +77,11 @@ pub(crate) fn ensure_image<'a>(main_thread: &mut MainThread<'_>, input: NodeRef)
     &ensure_input_extras(main_thread, input).image_button.image
 }
 
+/// Whether the image of `input`, which loads again in a loaded page, had failed to load before the page was saved.
+pub(super) fn image_is_expected_to_fail(input: NodeRef) -> bool {
+    image_button_state(input).is_some_and(|state| state.image.is_expected_to_fail())
+}
+
 pub(crate) fn finalize(input: NodeRef) {
     if let Some(state) = image_button_state(input) {
         state.image.unregister_client(input);

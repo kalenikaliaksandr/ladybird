@@ -1,0 +1,6 @@
+A page that stays
+{"selection":["Caret","BODY",3,"BODY",3,"Alternative text"],"hasSizeOfImage":false,"events":["error"]}
+{"selection":["Caret","BODY",3,"BODY",3,""],"hasSizeOfImage":true,"events":["error","load"]}
+A page that was saved
+{"selection":["Caret","BODY",3,"BODY",3,"Alternative text"],"hasSizeOfImage":false,"events":["error"]}
+{"selection":["Caret","BODY",3,"BODY",3,""],"hasSizeOfImage":true,"events":["error","load"]}

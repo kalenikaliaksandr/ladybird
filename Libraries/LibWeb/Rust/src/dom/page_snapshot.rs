@@ -2001,6 +2001,9 @@ pub fn expect_image_to_fail(cx: impl OnMainThread, element: &NodeCell) -> bool {
     let image = ensure_element_image(&mut main_thread, element);
     if let Some(image) = image {
         image.expect_to_fail();
+        if element.class_id() == NodeClassId::HTMLInputElement {
+            input_shadow_tree::update_image_button_alt_text_shadow_tree(&mut main_thread, element);
+        }
     }
     image.is_some()
 }

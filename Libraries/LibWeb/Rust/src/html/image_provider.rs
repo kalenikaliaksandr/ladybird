@@ -177,10 +177,16 @@ impl ElementImage {
         self.had_failed.set(true);
     }
 
+    /// Whether the image had failed to load before the page was saved, and has not been tried again yet.
+    pub(crate) fn is_expected_to_fail(&self) -> bool {
+        self.had_failed.get()
+    }
+
     /// For an element that gets another image, unless that is the one that its page was saved with.
     pub(crate) fn source_changed(&self) {
         if !is_loading_a_page() {
             self.loads_again_in_silence.set(false);
+            self.had_failed.set(false);
         }
     }
 

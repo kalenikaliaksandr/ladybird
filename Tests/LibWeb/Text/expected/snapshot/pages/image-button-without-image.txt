@@ -1,0 +1,7 @@
+rightBeforeSave: {"selection":["Caret","Submit"],"showsText":[true,true,true,false],"events":["error of 0","error of 1","error of 2"]}
+afterLoad, selection: ["Caret","Submit"]
+afterLoad, showsText: [true,true,true,false]
+afterLoad, events: ["error of 0","error of 1","error of 2"]
+later, selection: ["Caret","Submit"]
+later, showsText: [true,true,true,false]
+later, events: ["error of 0","error of 1","error of 2"]

@@ -1,0 +1,81 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Selection in the text of an image button whose image loads the second time</title>
+        <style>
+            input {
+                display: block;
+                font: 20px monospace;
+            }
+        </style>
+    </head>
+    <body>
+        <p>before</p>
+        <input type="image" alt="Alternative text" />
+        <p>after</p>
+        <script src="../../include.js"></script>
+        <script>
+            const image = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"></svg>`;
+            const button = document.querySelector("input");
+            const events = [];
+            button.onload = button.onerror = ({ type }) => events.push(type);
+            const nextEvent = () =>
+                new Promise(resolve => {
+                    for (const type of ["load", "error"]) button.addEventListener(type, resolve, { once: true });
+                });
+
+            async function answerWith(status, path = "/image-of-button") {
+                return httpTestServer().createEcho("GET", path, {
+                    replace: true,
+                    status,
+                    headers: { "Content-Type": "image/svg+xml", "Cache-Control": "no-store" },
+                    body: status === 200 ? image : "",
+                });
+            }
+            async function selectTextOfButtonWithoutImage() {
+                const url = await answerWith(404);
+                const failed = nextEvent();
+                button.src = url;
+                await failed;
+                const { left, right, top, bottom } = button.getBoundingClientRect();
+                const y = (top + bottom) / 2;
+                internals.mouseDown(left + 1, y);
+                internals.mouseMove(right - 1, y);
+                internals.mouseUp(right - 1, y);
+                println(describe());
+            }
+            function describe() {
+                const { anchorNode, anchorOffset, focusNode, focusOffset, type } = getSelection();
+                const { width, height } = button.getBoundingClientRect();
+                const places = [anchorNode?.nodeName, anchorOffset, focusNode?.nodeName, focusOffset];
+                return JSON.stringify({
+                    selection: [type, ...places, getSelection().toString()],
+                    hasSizeOfImage: width === 30 && height === 20,
+                    events,
+                });
+            }
+
+            promiseTest(async () => {
+                println("A page that stays");
+                await selectTextOfButtonWithoutImage();
+                let loaded = nextEvent();
+                button.src = await answerWith(200, "/another-image");
+                await loaded;
+                println(describe());
+
+                println("A page that was saved");
+                events.length = 0;
+                await selectTextOfButtonWithoutImage();
+                await answerWith(200);
+                loaded = nextEvent();
+                await new Promise(resolve => {
+                    document.addEventListener("resume", resolve, { once: true });
+                    internals.unloadAndLoadThroughUIProcess();
+                });
+                await loaded;
+                println(describe());
+            });
+        </script>
+    </body>
+</html>

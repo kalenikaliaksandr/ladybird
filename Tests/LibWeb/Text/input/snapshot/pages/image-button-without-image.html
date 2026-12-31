@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Selection in the text of an image button whose image fails to load again</title>
+        <style>
+            input {
+                display: block;
+                font: 20px monospace;
+            }
+        </style>
+    </head>
+    <body>
+        <input type="image" src="no-such-image.png" />
+        <input type="image" src="no-such-image.png" alt="Alternative text" />
+        <input type="image" src="no-such-image.png" alt="" />
+        <script>
+            const buttons = [...document.querySelectorAll("input")];
+            const events = [];
+            for (const [index, button] of buttons.entries())
+                button.onload = button.onerror = ({ type }) => events.push(`${type} of ${index}`);
+
+            function describe() {
+                const { width, height } = buttons[0].getBoundingClientRect();
+                return {
+                    selection: [getSelection().type, getSelection().toString()],
+                    showsText: [width > 24, height > 0, buttons[1].offsetWidth > 24, buttons[2].offsetWidth > 24],
+                    events: events.sort(),
+                };
+            }
+
+            function beforeSave() {
+                const { left, right, top, bottom } = buttons[0].getBoundingClientRect();
+                const y = (top + bottom) / 2;
+                internals.mouseDown(left + 1, y);
+                internals.mouseMove(right - 1, y);
+                internals.mouseUp(right - 1, y);
+            }
+            function rightBeforeSave() {
+                println(`rightBeforeSave: ${JSON.stringify(describe())}`);
+            }
+            window.afterLoad = describe;
+            window.later = describe;
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

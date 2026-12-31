@@ -71,6 +71,7 @@ use crate::html::html_element::remove_attribute;
 use crate::html::html_element::set_attribute_value;
 use crate::html::html_input_element::TextInputParts;
 use crate::html::html_input_element::input_payload;
+use crate::html::image_button::image_is_expected_to_fail;
 use crate::html::image_provider::shared_resource_request_is_pending;
 use crate::html::image_provider::shown_image_data;
 use crate::html::input;
@@ -1155,7 +1156,9 @@ fn image_button_alternative_text(element: Element<'_>) -> ak::Utf16String {
 /// Whether `input`, an image button, renders as its alternative text: it has no image, and is not about to get one.
 fn image_button_renders_as_alt_text(input: NodeRef) -> bool {
     let has_image_data = shown_image_data(input).is_some_and(|(image_data, _)| image_data.is_some());
-    !has_image_data && !shared_resource_request_is_pending(input)
+    // NB: A loaded page goes on showing the text while it tries again, so that a selection in the text has its place.
+    let is_about_to_get_an_image = shared_resource_request_is_pending(input) && !image_is_expected_to_fail(input);
+    !has_image_data && !is_about_to_get_an_image
 }
 
 /// Whether `input`, an image button, shows its alternative text in its shadow tree, rather than its image in an image
@@ -1210,7 +1213,10 @@ pub(crate) fn update_image_button_alt_text_shadow_tree(main_thread: &mut MainThr
         create_image_button_alt_text_shadow_tree(main_thread, input);
         return;
     };
-    set_text_node_data(main_thread, text, &alternative_text);
+    // NB: Replacing the text with the same one would take the ends of a selection out of it.
+    if text.read(main_thread).data() != &alternative_text {
+        set_text_node_data(main_thread, text, &alternative_text);
+    }
 }
 
 /// Shows the picker of `input`, if applicable, on each click on `button`, a node of its shadow tree.
