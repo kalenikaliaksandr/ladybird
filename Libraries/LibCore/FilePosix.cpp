@@ -10,6 +10,7 @@
 #include <LibCore/File.h>
 #include <LibCore/System.h>
 
+#include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -128,6 +129,17 @@ ErrorOr<bool> File::try_lock_until_closed()
     if (errno == EWOULDBLOCK)
         return false;
     return Error::from_syscall("flock"sv, errno);
+}
+
+ErrorOr<void> File::sync_to_disk([[maybe_unused]] FlushCacheOfDrive flush_cache_of_drive)
+{
+#if defined(AK_OS_MACOS)
+    if (flush_cache_of_drive == FlushCacheOfDrive::Yes && fcntl(fd(), F_FULLFSYNC) == 0)
+        return {};
+#endif
+    if (fsync(fd()) < 0)
+        return Error::from_syscall("fsync"sv, errno);
+    return {};
 }
 
 ErrorOr<struct stat> File::stat(StringView path)

@@ -256,6 +256,13 @@ ErrorOr<bool> File::try_lock_until_closed()
     return Error::from_windows_error();
 }
 
+ErrorOr<void> File::sync_to_disk(FlushCacheOfDrive)
+{
+    if (!FlushFileBuffers(m_handle.native()))
+        return Error::from_windows_error();
+    return {};
+}
+
 static struct stat stat_from_file_information(DWORD attributes, u64 file_size, FILETIME creation_time, FILETIME last_access_time, FILETIME last_write_time)
 {
     struct stat st = {};

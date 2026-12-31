@@ -95,6 +95,15 @@ public:
 
     ErrorOr<bool> try_lock_until_closed();
 
+    // Waits until the drive has everything that was written.
+    // NB: On macOS that alone leaves it in the cache of the drive, which a power failure empties. Flushing that cache as
+    //     well takes much longer.
+    enum class FlushCacheOfDrive : bool {
+        No,
+        Yes,
+    };
+    ErrorOr<void> sync_to_disk(FlushCacheOfDrive);
+
     static ErrorOr<struct stat> stat(StringView path);
     static ErrorOr<struct stat> fstat(Handle const&);
 

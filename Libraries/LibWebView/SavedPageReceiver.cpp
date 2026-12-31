@@ -17,30 +17,7 @@
 #include <LibWebView/SavedPageReceiver.h>
 #include <fcntl.h>
 
-#if defined(AK_OS_WINDOWS)
-#    include <AK/Windows.h>
-#else
-#    include <unistd.h>
-#endif
-
 namespace WebView {
-
-static ErrorOr<void> sync_to_disk(Core::File& file)
-{
-#if defined(AK_OS_WINDOWS)
-    if (!FlushFileBuffers(file.handle().native()))
-        return Error::from_windows_error();
-#else
-#    if defined(AK_OS_MACOS)
-    // NB: fsync() leaves the data in the cache of the drive there.
-    if (fcntl(file.fd(), F_FULLFSYNC) == 0)
-        return {};
-#    endif
-    if (fsync(file.fd()) < 0)
-        return Error::from_syscall("fsync"sv, errno);
-#endif
-    return {};
-}
 
 // What the thread works with. It outlives the receiver by the moment that the thread needs to stop.
 class SavedPageReceiver::Transfer final : public AtomicRefCounted<Transfer> {
@@ -103,7 +80,7 @@ private:
         auto received = TRY(m_pipe->read_some(m_buffer));
         if (received.is_empty()) {
             if (m_waits_for_disk)
-                TRY(sync_to_disk(*m_file));
+                TRY(m_file->sync_to_disk(Core::File::FlushCacheOfDrive::Yes));
             return true;
         }
         if (received.size() > m_limit_in_bytes - m_size)

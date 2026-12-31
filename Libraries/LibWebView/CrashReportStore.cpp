@@ -254,9 +254,7 @@ static ErrorOr<void> finish_report_file(Core::File& file, UnixDateTime crashed_a
     information.FileAttributes = FILE_ATTRIBUTE_READONLY;
     if (!SetFileInformationByHandle(file.handle().native(), FileBasicInfo, &information, sizeof(information)))
         return Error::from_windows_error();
-    if (!FlushFileBuffers(file.handle().native()))
-        return Error::from_windows_error();
-    return {};
+    return file.sync_to_disk(Core::File::FlushCacheOfDrive::No);
 }
 
 static void remove_path(ByteString const& path)
@@ -352,9 +350,7 @@ static ErrorOr<void> finish_report_file(Core::File& file, UnixDateTime crashed_a
     if (futimens(file.fd(), times) < 0)
         return Error::from_errno(errno);
     TRY(Core::System::fchmod(file.fd(), 0400));
-    if (fsync(file.fd()) < 0)
-        return Error::from_errno(errno);
-    return {};
+    return file.sync_to_disk(Core::File::FlushCacheOfDrive::No);
 }
 
 static void remove_path(ByteString const& path)
