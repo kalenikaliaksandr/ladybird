@@ -351,7 +351,7 @@ pub(crate) fn set_intrinsic_video_dimensions(
     //         Also, the spec is not explicit on whether to fire the event when the element is emptied, but the check
     //         for HAVE_NOTHING implies that it should not fire in that case. Therefore, skip the event if the
     //         dimensions are not available. This matches other browsers.
-    if let Some((width, height)) = dimensions {
+    if dimensions.is_some() {
         // the user agent must queue a media element task given the media element to fire an event named resize at the
         // media element.
         queue_a_media_element_task(
@@ -362,10 +362,24 @@ pub(crate) fn set_intrinsic_video_dimensions(
                 fire_an_event(main_thread, video, RESIZE, 0);
             },
         );
+    }
+    show_intrinsic_video_dimensions(main_thread, video);
+}
 
+/// Gives a video element of a saved page the dimensions that the page has heard of already.
+pub(super) fn restore_intrinsic_video_dimensions(
+    main_thread: &mut MainThread<'_>,
+    video: NodeRef,
+    dimensions: Option<(u32, u32)>,
+) {
+    video_core(&video).intrinsic_video_dimensions.set(dimensions);
+    show_intrinsic_video_dimensions(main_thread, video);
+}
+
+fn show_intrinsic_video_dimensions(main_thread: &mut MainThread<'_>, video: NodeRef) {
+    if let Some((width, height)) = video_core(&video).intrinsic_video_dimensions.get() {
         (page::hooks().video_size_did_change)(video.cell(), width, height);
     }
-
     update_representation(main_thread, video);
 }
 

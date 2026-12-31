@@ -444,7 +444,7 @@ pub(crate) fn restore_media(main_thread: &mut MainThread<'_>, element: NodeRef, 
         });
     core.timeline_offset.set(saved.timeline_offset);
     if element.class_id() == NodeClassId::HTMLVideoElement && saved.video_dimensions.is_some() {
-        html_video_element::set_intrinsic_video_dimensions(main_thread, element, saved.video_dimensions);
+        html_video_element::restore_intrinsic_video_dimensions(main_thread, element, saved.video_dimensions);
     }
     if network_state != NETWORK_IDLE && network_state != NETWORK_LOADING {
         return;
