@@ -64,7 +64,7 @@ pub(crate) use libjs_rust::api::snapshot::{
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, Object, Realm, Vm, wrappable_of};
 use libsnapshot_rust::container;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
-use libweb_rust::dom::page_snapshot as dom_snapshot;
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, FrameOfSavedPage};
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::CppEventTarget;
@@ -302,7 +302,8 @@ fn realm_of_cell(cell: Gc<CellHeader>) -> Option<Gc<Realm>> {
             .then(|| crate::html::scripts::realm_of_script(cell.as_non_null().cast()));
     }
     if let Some(object) = cell.downcast::<Object>() {
-        return wrappers::realm_of_window_proxy(object);
+        return wrappers::realm_of_window_proxy(object)
+            .or_else(|| wrappers::realm_around_frame_that_loads_again(object));
     }
     images::realm_of(cell).or_else(|| interfaces::realm_of(cell))
 }
@@ -321,6 +322,9 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
             writer.refuse(why);
             return None;
         }
+    } else if document.browsing_context().is_some() {
+        writer.refuse("a window that no frame of the page has, and that is not closed");
+        return None;
     } else if let Some(document_of_page) = page_writer(writer).windows[0].document.clone()
         && let Some(why) = what_a_new_frame_has_otherwise(writer, &document, &document_of_page)
     {
@@ -412,8 +416,12 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
         .get(parent as usize)
         .and_then(|window| window.document.clone());
     let parent = parent.ok_or_else(|| Refusal::damaged("a frame comes before the document that it is in"))?;
+    let kind_of_frame = match is_gone {
+        true => FrameOfSavedPage::Removed,
+        false => FrameOfSavedPage::OfThisProcess,
+    };
     let (frame, document) =
-        dom_snapshot::make_frame(on_main_thread(loader.vm()), parent.cell(), name.as_ref(), is_gone);
+        dom_snapshot::make_frame(on_main_thread(loader.vm()), parent.cell(), name.as_ref(), kind_of_frame);
     let realm = realm_of_document(document);
     page_loader(loader).windows.push(LoadedWindow {
         realm,

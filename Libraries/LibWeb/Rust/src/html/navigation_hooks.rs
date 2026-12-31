@@ -28,6 +28,8 @@ pub struct NavigationHooks {
     /// Can run script.
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
     pub reload: fn(LocalNavigableRef),
+    /// The document that the frame of an iframe element had when the page was saved is loaded again.
+    pub post_messages_for_frame_that_loaded_again: fn(iframe: &NodeCell),
 }
 
 /// What the bindings do for navigables. Some of the hooks can run script, so nothing borrowed from the tree may be held

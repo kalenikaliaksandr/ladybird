@@ -31,6 +31,7 @@ use super::navigable_container::{
     destroy_the_child_navigable, navigate_an_iframe_or_frame, report_container_state, scrolling_attribute_changed,
     set_potentially_delays_the_load_event, shared_attribute_processing_steps, url_matches_about_blank,
 };
+use super::navigation_hooks;
 use super::presentational_hints::{attribute, attribute_in_no_namespace, has_attribute};
 use crate::css::style::environment_changes::recompute_style_of_element;
 use crate::dom::dispatch::{LOAD, fire_an_event};
@@ -70,8 +71,9 @@ pub(crate) struct IFrameCore {
     /// The id of the navigation whose response the pending resource timing is for.
     pending_resource_timing_navigation_id: RefCell<Option<ak::Utf16String>>,
     lazy_load_resumption_steps: RefCell<Option<LazyLoadResumptionSteps>>,
-    /// Whether the page has had the load event that is to come, as the frame of a saved page loads again.
-    loads_again_in_silence: Cell<bool>,
+    /// The URL of the document that the frame of a saved page had, until that is loaded again. The page has had its load
+    /// event.
+    url_that_loads_again_in_silence: RefCell<Option<Url>>,
 }
 
 // SAFETY: No field holds a cell.
@@ -265,6 +267,9 @@ fn process_the_iframe_attributes(
     iframe: NodeRef,
     initial_insertion: InitialInsertion,
 ) {
+    // NB: The page set a new destination, of which it hears.
+    iframe_core(&iframe).url_that_loads_again_in_silence.replace(None);
+
     // NB: What the frame shows is in the file of the page.
     if crate::dom::page_snapshot::is_loading_a_page() {
         return;
@@ -468,8 +473,17 @@ pub(crate) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, ifra
         return;
     }
 
-    // 4. If element's pending resource-timing start time is not null:
     let core = iframe_core(&iframe);
+    // NB: The page had the event and the entry of this document before it was saved.
+    if core.url_that_loads_again_in_silence.take().is_some() {
+        core.pending_resource_timing_start_time.set(None);
+        core.pending_resource_timing_url.replace(None);
+        core.pending_resource_timing_navigation_id.replace(None);
+        (navigation_hooks::hooks(main_thread).post_messages_for_frame_that_loaded_again)(iframe.cell());
+        return;
+    }
+
+    // 4. If element's pending resource-timing start time is not null:
     if let Some(start_time) = core.pending_resource_timing_start_time.get() {
         // 1. Assert: element's pending resource-timing URL is not null.
         let url = core
@@ -495,9 +509,6 @@ pub(crate) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, ifra
         core.pending_resource_timing_navigation_id.replace(None);
     }
 
-    if core.loads_again_in_silence.replace(false) {
-        return;
-    }
     // 5. Set childDocument's iframe load in progress flag.
     if let Some(child_document) = child_document {
         child_document
@@ -568,8 +579,20 @@ pub unsafe extern "C" fn rust_html_iframe_element_clear_pending_resource_timing_
     }
 }
 
-/// Has the frame of a loaded page show its document again, of which the page hears nothing.
-pub(crate) fn load_again_in_silence(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
-    iframe_core(&iframe).loads_again_in_silence.set(true);
-    process_the_iframe_attributes(main_thread, iframe, InitialInsertion::Yes);
+/// Has the frame of a loaded page show the document that it had again, of which the page hears nothing.
+pub(crate) fn load_again_in_silence(main_thread: &mut MainThread<'_>, iframe: NodeRef, url: &Url) {
+    set_url_that_loads_again_in_silence(iframe, url.clone());
+    let referrer_policy = referrer_policy_attribute_state(
+        attribute_in_no_namespace(as_element(main_thread, iframe), ak::fly_string_raw!("referrerpolicy"))
+            .map(|value| value.units()),
+    );
+    navigate_an_iframe_or_frame(main_thread, iframe, url, referrer_policy, None, InitialInsertion::Yes);
+}
+
+pub(crate) fn set_url_that_loads_again_in_silence(iframe: NodeRef, url: Url) {
+    iframe_core(&iframe).url_that_loads_again_in_silence.replace(Some(url));
+}
+
+pub(crate) fn url_that_loads_again_in_silence(iframe: NodeRef) -> Option<Url> {
+    iframe_core(&iframe).url_that_loads_again_in_silence.borrow().clone()
 }

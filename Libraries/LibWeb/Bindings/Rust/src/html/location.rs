@@ -93,6 +93,11 @@ impl Location {
         })
     }
 
+    /// Script can change no Location of a window that another process has, as that is always of another origin.
+    pub(crate) fn is_of_window_of_another_process(&self) -> bool {
+        matches!(self.relevant_global_object, RelevantGlobalObject::RemoteWindow(_))
+    }
+
     pub(crate) fn of_window(vm: &Vm, window: CppWindow) -> Ref<Self> {
         global_scope_object_in(
             vm,

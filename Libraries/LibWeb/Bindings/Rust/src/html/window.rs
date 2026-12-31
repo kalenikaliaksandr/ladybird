@@ -9,8 +9,9 @@
 
 //! The members of Window that are implemented in Rust, https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-window-object
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +19,7 @@ use ak::{Utf16FlyString, Utf16String};
 use indexmap::IndexSet;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, PropertyDescriptor, PropertyKey,
-    RecordedCell, Trace, Value, Vm, is_host_instance_of,
+    RecordedCell, Root, Trace, Value, Vm, is_host_instance_of,
 };
 use liburl_rust::origin::Origin;
 use liburl_rust::{FfiOrigin, Url};
@@ -28,16 +29,20 @@ use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::dom::bindings::{self as dom_bindings, CloseWatcherManager, OnMainThreadByContract};
 use libweb_rust::dom::event_target::EventTargetCell;
 use libweb_rust::dom::find_in_page;
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_ref::NodeRef;
+use libweb_rust::dom::page_snapshot;
 use libweb_rust::domurl;
 use libweb_rust::html::document_lifecycle::termination_nesting_level;
-use libweb_rust::html::navigable::{NavigateParams, UserNavigationInvolvement, WindowType};
-use libweb_rust::html::navigable_container::url_matches_about_blank;
+use libweb_rust::html::navigable::{NavigableRef, NavigateParams, UserNavigationInvolvement, WindowType};
+use libweb_rust::html::navigable_container::{self, url_matches_about_blank};
 use libweb_rust::html::tokenized_features::{
     TokenizedFeatures, check_if_a_popup_window_is_requested, parse_boolean_feature, tokenize_open_features,
 };
 use libweb_rust::html::web_view_hints::web_view_hints_from_tokenized_features;
 use libweb_rust::html::window::WindowCore;
 use libweb_rust::html::window_hooks::WindowHooks;
+use libweb_rust::html::window_proxy::WindowProxyCore;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 use libwebcommon_rust::referrer_policy::ReferrerPolicy as RequestReferrerPolicy;
@@ -48,7 +53,9 @@ use crate::bindings::conversions::{window_proxy_in_realm, window_proxy_object};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_event_target::{DomEventTarget, WindowOrRemoteWindow};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::environment_settings_object::{current_settings_object, settings_object_of_realm};
+use crate::bindings::environment_settings_object::{
+    CppEnvironmentSettingsObject, current_settings_object, settings_object_of_realm,
+};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::cell_from_abi;
 use crate::bindings::interface::{
@@ -1029,6 +1036,80 @@ impl EmbedderValue for PostedMessage {
     const CLASS: &'static EmbedderClass<Self> = &POSTED_MESSAGE_CLASS;
 }
 
+/// A message that the page posted to the frame of an iframe element before the document that the frame had when the page
+/// was saved was loaded again.
+#[derive(Trace)]
+struct MessageForFrameThatLoadsAgain {
+    frame: DomNode,
+    message: MessageToPost,
+}
+
+thread_local! {
+    // NB: The root lives as long as the VM, which keeps its roots until it goes away.
+    static MESSAGES_FOR_FRAMES_THAT_LOAD_AGAIN: OnceCell<ManuallyDrop<Root<'static, GcRefCell<Vec<MessageForFrameThatLoadsAgain>>>>> =
+        const { OnceCell::new() };
+}
+
+fn with_messages_for_frames_that_load_again<R>(
+    vm: &'static Vm,
+    steps: impl FnOnce(&GcRefCell<Vec<MessageForFrameThatLoadsAgain>>) -> R,
+) -> R {
+    MESSAGES_FOR_FRAMES_THAT_LOAD_AGAIN.with(|messages| {
+        let root = messages.get_or_init(|| ManuallyDrop::new(Root::new(vm, GcRefCell::new(Vec::new()))));
+        steps(root.get())
+    })
+}
+
+pub(crate) fn has_messages_for_frame_that_loads_again(frame: NodeRef) -> bool {
+    with_messages_for_frames_that_load_again(Vm::of_this_thread(), |messages| {
+        let messages = messages.borrow();
+        messages
+            .iter()
+            .any(|message| core::ptr::eq(message.frame.cell(), frame.cell()))
+    })
+}
+
+/// Posts the messages that waited for the document of the frame, in their order.
+pub(crate) fn post_messages_for_frame_that_loaded_again(frame: &NodeCell) {
+    let vm = Vm::of_this_thread();
+    // NB: Posting one may collect garbage, so the others stay in the list until their turn.
+    let take_next_message = || {
+        with_messages_for_frames_that_load_again(vm, |messages| {
+            let mut messages = messages.borrow_mut(vm);
+            let index = messages
+                .iter()
+                .position(|message| core::ptr::eq(message.frame.cell(), frame))?;
+            Some(messages.remove(index))
+        })
+    };
+    let window_proxy = navigable_container::content_window(on_main_thread(vm), frame);
+    // SAFETY: The navigable of the frame keeps its WindowProxy alive.
+    let window = NonNull::new(window_proxy)
+        .and_then(|window_proxy| WindowOrRemoteWindow::of_window_proxy(unsafe { WindowProxyCore::of(window_proxy) }));
+    while let Some(message) = take_next_message() {
+        let Some(window) = &window else {
+            TransferRecord::discard(message.message.serialize_with_transfer_result);
+            continue;
+        };
+        let (target_window, remote) = post_message_target(window);
+        post_message_to_window(vm, target_window, remote, message.message);
+    }
+}
+
+/// The iframe element of the frame that has the window, if the document that the frame had when the page was saved is
+/// still to arrive.
+fn frame_that_loads_again(vm: &Vm, target_window: &CppCell, remote: bool) -> Option<NodeRef> {
+    let frame = if remote {
+        // SAFETY: The target of a message to a window of another process is its live navigable.
+        unsafe { NavigableRef::from_cell(target_window.non_null()) }.container()?
+    } else {
+        // SAFETY: The target of a message to a Window of this process is that Window.
+        let window = unsafe { CppWindow::from_raw(target_window.as_ptr()) };
+        page_snapshot::container_of_document(on_main_thread(vm), window.associated_document().cell())?
+    };
+    page_snapshot::url_of_frame_that_loads_again(frame).map(|_| frame)
+}
+
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 pub(crate) fn window_post_message_steps(
     cx: &BrandedCallContext<'_>,
@@ -1081,12 +1162,53 @@ pub(crate) fn window_post_message_steps(
     // SAFETY: The WindowProxy of the incumbent Window is live.
     let source = unsafe { CppCell::from_raw(incumbent_window(cx.vm()).state().window()) };
 
+    let message = MessageToPost {
+        serialize_with_transfer_result,
+        target_origin,
+        incumbent_settings,
+        source,
+    };
+
+    // NB: The document that is there until the one of the saved page has loaded again must not get what the page sends.
+    if let Some(frame) = frame_that_loads_again(cx.vm(), &target_window, remote) {
+        with_messages_for_frames_that_load_again(Vm::of_this_thread(), |messages| {
+            messages.borrow_mut(cx.vm()).push(MessageForFrameThatLoadsAgain {
+                frame: DomNode::from(frame.cell()),
+                message,
+            });
+        });
+        return Ok(());
+    }
+
+    post_message_to_window(cx.vm(), target_window, remote, message);
+    Ok(())
+}
+
+/// What the window post message steps have of a message before their step 8.
+#[derive(Trace)]
+struct MessageToPost {
+    serialize_with_transfer_result: TransferRecordRef,
+    #[gc(untraced)]
+    target_origin: Option<Origin>,
+    incumbent_settings: CppEnvironmentSettingsObject,
+    source: CppCell,
+}
+
+// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+fn post_message_to_window(vm: &Vm, target_window: CppCell, remote: bool, message: MessageToPost) {
+    let MessageToPost {
+        serialize_with_transfer_result,
+        target_origin,
+        incumbent_settings,
+        source,
+    } = message;
+
     // 8. Queue a global task on the posted message task source given targetWindow to run the following steps:
     if remote {
         // NB: targetWindow lives in the process hosting this navigable's document, so the task is a request to the UI
         //     process, which forwards it there. That process represents the source's navigable, which names the source.
         //     A source whose [[Window]] has no navigable is null there.
-        let serialize_with_transfer_result = TransferRecord::into_cpp(serialize_with_transfer_result, cx.vm());
+        let serialize_with_transfer_result = TransferRecord::into_cpp(serialize_with_transfer_result, vm);
         let send = |target_origin| {
             // SAFETY: Every cell and origin is live, and the call takes over the record's contents.
             unsafe {
@@ -1103,7 +1225,7 @@ pub(crate) fn window_post_message_steps(
             Some(target_origin) => FfiOrigin::with_origin(target_origin, |target_origin| send(target_origin)),
             None => send(core::ptr::null()),
         }
-        return Ok(());
+        return;
     }
 
     // 8.2. Let origin be incumbentSettings's origin.
@@ -1111,7 +1233,7 @@ pub(crate) fn window_post_message_steps(
     let origin = incumbent_settings.origin();
 
     queue_posted_message(
-        cx.vm(),
+        vm,
         PostedMessage {
             // SAFETY: The target of a message to a Window of this process is that Window.
             target_window: unsafe { CppWindow::from_raw(target_window.as_ptr()) },
@@ -1121,7 +1243,6 @@ pub(crate) fn window_post_message_steps(
             source: Some(source),
         },
     );
-    Ok(())
 }
 
 pub(crate) fn queue_posted_message(vm: &Vm, posted_message: PostedMessage) {

@@ -64,6 +64,7 @@ use crate::html::custom_element_registry::{
 };
 use crate::html::focus;
 use crate::html::link::LinkFlags;
+pub use crate::html::navigable_container::FrameOfSavedPage;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::style_element::is_style_element_class;
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
@@ -74,14 +75,14 @@ use crate::stage::MainThread;
 use crate::svg::svg_image_element;
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
-use liburl_rust::RustUrl;
+use liburl_rust::{RustUrl, Url};
 
 pub use crate::html::image::{SavedImageElement, SavedImageRequest};
 pub use crate::html::media_snapshot::{SavedMedia, media_state_of_name};
 
 thread_local! {
     static IS_LOADING: Cell<bool> = const { Cell::new(false) };
-    static FRAMES_THAT_LOAD_AGAIN: core::cell::RefCell<Vec<NodeRef>> = const { core::cell::RefCell::new(Vec::new()) };
+    static FRAMES_THAT_LOAD_AGAIN: core::cell::RefCell<Vec<(NodeRef, Url)>> = const { core::cell::RefCell::new(Vec::new()) };
     static MEDIA_THAT_LOADS_AGAIN: core::cell::RefCell<Vec<(NodeRef, bool)>> =
         const { core::cell::RefCell::new(Vec::new()) };
 }
@@ -106,10 +107,10 @@ pub fn while_loading_a_page<R>(steps: impl FnOnce() -> R) -> R {
         let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
         crate::html::media_snapshot::load_media_again(&mut main_thread, element, is_audible);
     }
-    for frame in FRAMES_THAT_LOAD_AGAIN.take() {
+    for (element, url) in FRAMES_THAT_LOAD_AGAIN.take() {
         // SAFETY: Pages are loaded on the main thread.
         let mut main_thread = crate::dom::bindings::main_thread(unsafe { OnMainThreadByContract::new() });
-        crate::html::iframe::load_again_in_silence(&mut main_thread, frame);
+        crate::html::iframe::load_again_in_silence(&mut main_thread, element, &url);
     }
     result
 }
@@ -122,17 +123,31 @@ pub fn outside_of_the_page_being_loaded<R>(steps: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Has the frame of an iframe element load its document again once the page is loaded.
-pub fn load_frame_again_later(element: NodeRef) {
-    FRAMES_THAT_LOAD_AGAIN.with_borrow_mut(|frames| frames.push(element));
+/// Has the frame of an iframe element load the document that it showed again once the page is loaded.
+pub fn load_frame_again_later(element: NodeRef, url: Url) {
+    FRAMES_THAT_LOAD_AGAIN.with_borrow_mut(|frames| frames.push((element, url)));
 }
 
-/// Whether another process has the document of an iframe element.
+/// The URL of the document that another process had for the frame of an iframe element of a loaded page, while it is still
+/// to arrive.
+pub fn url_of_frame_that_loads_again(element: NodeRef) -> Option<Url> {
+    (element.class_id() == NodeClassId::HTMLIFrameElement)
+        .then(|| crate::html::iframe::url_that_loads_again_in_silence(element))
+        .flatten()
+}
+
+/// The URL of the document that another process has for the frame of an iframe element.
+pub fn url_of_frame_of_another_process(element: NodeRef) -> Option<Url> {
+    url_of_frame_that_loads_again(element)
+        .or_else(|| crate::html::navigable_container::content_navigable(element)?.active_document_url())
+}
+
+/// Whether another process has the document of an iframe element, or had it and it is still to arrive.
 pub fn is_frame_of_another_process(cx: impl OnMainThread, element: &NodeCell) -> bool {
     let element = node(cx, element);
     element.class_id() == NodeClassId::HTMLIFrameElement
         && crate::html::navigable_container::content_navigable(element)
-            .is_some_and(|navigable| navigable.as_local().is_none())
+            .is_some_and(|navigable| navigable.as_local().is_none() || url_of_frame_that_loads_again(element).is_some())
 }
 
 /// The state of a video or audio element, or what of it a file has no place for. None for other elements.
@@ -1359,7 +1374,7 @@ pub fn make_frame(
     cx: impl OnMainThread,
     parent: &NodeCell,
     name: Option<&Utf16String>,
-    is_gone: bool,
+    frame: FrameOfSavedPage,
 ) -> (NodeRef, NodeRef) {
     let (mut main_thread, parent) = main_thread_and_node(cx, parent);
     let main_thread = &mut main_thread;
@@ -1389,7 +1404,7 @@ pub fn make_frame(
         };
         set_attributes(main_thread, element, vec![attribute]);
     }
-    let document = crate::html::navigable_container::make_window_of_loaded_frame(main_thread, element, !is_gone);
+    let document = crate::html::navigable_container::make_window_of_loaded_frame(main_thread, element, frame);
     (element, document)
 }
 

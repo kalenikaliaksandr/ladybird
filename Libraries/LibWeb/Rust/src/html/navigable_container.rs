@@ -18,9 +18,11 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use ak::Utf16View;
 use libgc_api::Trace;
+use liburl_rust::origin::{OpaqueOriginKind, Origin};
 use liburl_rust::{BasicParseOptions, Url, basic_parse};
 use libwebcommon_rust::high_resolution_time::clocks::coarsened_shared_current_time;
 use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
@@ -40,6 +42,7 @@ use crate::crypto::crypto::generate_random_uuid;
 use crate::css::css_enums::visibility;
 use crate::dom::bindings::main_thread_and_node as main_thread_and_node_of_call;
 use crate::dom::dispatch::{LOAD, fire_an_event};
+use crate::dom::document::set_document_origin;
 use crate::dom::element::as_element;
 use crate::dom::layout_invalidation::{
     LayoutUpdateReason, publish_dom_paint_facts, set_needs_layout_update, set_needs_repaint_and_hit_test,
@@ -288,6 +291,14 @@ pub(crate) fn is_top_level_document(document: NodeRef) -> bool {
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
 pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    create_new_child_navigable_with_first_document(main_thread, element, |_, _| {});
+}
+
+fn create_new_child_navigable_with_first_document(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    change_first_document: impl FnOnce(&mut MainThread<'_>, NodeRef),
+) {
     // 1. Let parentNavigable be element's node navigable.
     let parent_navigable = node_navigable(element).expect("the element has a node navigable");
 
@@ -300,6 +311,7 @@ pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, eleme
     let document = (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
     // SAFETY: The bindings give a live document.
     let document = unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
+    change_first_document(main_thread, document);
 
     // 4. Let targetName be null.
     let mut target_name = None;
@@ -347,20 +359,39 @@ pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, eleme
     unsafe { web_html_append_the_steps_for_creating_a_child_navigable(element, navigable) };
 }
 
-/// The first document of the frame of an iframe element of a loaded page, which is not in the tree yet. Without a
-/// navigable, it is as the document of a frame that was removed.
+/// What an iframe element of a saved page had as its frame.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum FrameOfSavedPage {
+    /// Destroying its document took the browsing context of the document away.
+    Removed,
+    OfThisProcess,
+    /// Until its document is loaded again, there is nothing in it that the page may see, as before.
+    OfAnotherProcess,
+}
+
+/// The first document of the frame of an iframe element of a loaded page, which is not in the tree yet.
 pub(crate) fn make_window_of_loaded_frame(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    has_navigable: bool,
+    frame: FrameOfSavedPage,
 ) -> NodeRef {
-    if !has_navigable {
+    if frame == FrameOfSavedPage::Removed {
         let document =
             (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
         // SAFETY: The bindings give a live document.
-        return unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
+        let document = unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
+        document.document_core().clear_browsing_context();
+        return document;
     }
-    create_new_child_navigable(main_thread, element);
+    create_new_child_navigable_with_first_document(main_thread, element, |main_thread, document| {
+        if frame == FrameOfSavedPage::OfAnotherProcess {
+            set_document_origin(
+                main_thread,
+                document,
+                Rc::new(Origin::new_opaque(OpaqueOriginKind::Standard)),
+            );
+        }
+    });
     let navigable = content_navigable(element).and_then(NavigableRef::as_local);
     navigable
         .and_then(LocalNavigableRef::active_document)

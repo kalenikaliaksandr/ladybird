@@ -16,10 +16,12 @@ use libweb_rust::animation_snapshot;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
-use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedAttribute, SavedNode, SavedShadowRoot};
+use libweb_rust::dom::page_snapshot::{
+    self as dom_snapshot, FrameOfSavedPage, SavedAttribute, SavedNode, SavedShadowRoot,
+};
 use libweb_rust::dom::slots::ShadowRootFlags;
 
-use super::fields::{SavedName, SavedNodeRef};
+use super::fields::{SavedName, SavedNodeRef, SavedUrl};
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, NODE as NODE_KIND, Refusal, Snapshot, SnapshotField, Wire, Writer,
     document_for, document_of_page, frame_with_realm, page_loader, parts, realm_of_document,
@@ -27,6 +29,7 @@ use super::{
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::dom::dom_implementation::new_html_document_without_window;
+use crate::html::window;
 
 /// What a node is made from.
 #[derive(Snapshot)]
@@ -49,7 +52,7 @@ enum FrameHead {
     #[snapshot("of this process")]
     Realm { realm: u32 },
     #[snapshot("of another process")]
-    Elsewhere { name: Option<Utf16String> },
+    Elsewhere { name: Option<Utf16String>, url: SavedUrl },
 }
 
 #[derive(Snapshot)]
@@ -283,9 +286,20 @@ impl FrameHead {
         let cx = on_main_thread(writer.vm());
         // FIXME: Each process has to write a file, and Hub has to put them together. Until then, the document loads again.
         if dom_snapshot::is_frame_of_another_process(cx, node.cell()) {
+            let url = dom_snapshot::url_of_frame_of_another_process(node);
+            let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) else {
+                writer.refuse("a frame of another process whose document cannot be loaded again by its URL");
+                return None;
+            };
+            if window::has_messages_for_frame_that_loads_again(node) {
+                writer.refuse("a message to a frame of another process that is still to arrive: is under way");
+                return None;
+            }
             super::note_loss("the state of a frame of another process, which loads again");
-            let name = dom_snapshot::name_of_frame(node);
-            return Some(Self::Elsewhere { name });
+            return Some(Self::Elsewhere {
+                name: dom_snapshot::name_of_frame(node),
+                url: SavedUrl(url),
+            });
         }
         let content = dom_snapshot::content_document_of_frame(cx, node.cell())?;
         let realm = writer.number_of_realm(realm_of_document(content))?;
@@ -428,9 +442,10 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
             let frame = frame_with_realm(loader, realm);
             Some(frame.ok_or_else(|| Refusal::damaged("an iframe element has the window of another"))?)
         }
-        Some(FrameHead::Elsewhere { name }) => {
-            let (element, _) = dom_snapshot::make_frame(cx, node_document.cell(), name.as_ref(), false);
-            dom_snapshot::load_frame_again_later(element);
+        Some(FrameHead::Elsewhere { name, url }) => {
+            let kind_of_frame = FrameOfSavedPage::OfAnotherProcess;
+            let (element, _) = dom_snapshot::make_frame(cx, node_document.cell(), name.as_ref(), kind_of_frame);
+            dom_snapshot::load_frame_again_later(element, url.0);
             Some(element)
         }
     };

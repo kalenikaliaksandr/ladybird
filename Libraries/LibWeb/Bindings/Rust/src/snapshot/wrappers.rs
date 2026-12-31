@@ -29,14 +29,16 @@ use super::views::WayFromSheet;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage,
     WINDOW_PROXY as WINDOW_PROXY_KIND, WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, cells, interfaces,
-    name_of_cell, new_realm_for, nodes, to_utf8, views,
+    name_of_cell, new_realm_for, nodes, realm_of_document, to_utf8, views,
 };
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, window_proxy_of_realm};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
 use crate::bindings::global_object::CppWindow;
+use crate::bindings::interface::implementation_if_wrapper;
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::bindings::wrapper::preserve_wrapper_and_allow_cached_additions;
 use crate::dom::element::get_attribute_node_ns;
+use crate::html::location::Location;
 use crate::html::window_proxy::{
     WINDOW_PROXY_CLASS, origin_of_remote_window, window_in_this_process, window_proxy_core,
 };
@@ -165,7 +167,13 @@ fn way_from_window(
 /// The objects of the realm that script may have changed and that are about something, and what that is.
 fn objects_that_may_have_changes(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Vec<(Gc<Object>, Option<Subject>)> {
     let mut objects: Vec<_> = cells::known_cells(writer).host_objects_of(realm).collect();
-    objects.retain(|object| cell_behind(*object).is_some() && snapshot::may_have_changes(writer, *object));
+    objects.retain(|object| {
+        let is_of_window_of_another_process = implementation_if_wrapper::<Location>(*object)
+            .is_some_and(|location| location.is_of_window_of_another_process());
+        cell_behind(*object).is_some()
+            && !is_of_window_of_another_process
+            && snapshot::may_have_changes(writer, *object)
+    });
     let with_subject = |object| match subject_of(writer, object) {
         Ok(subject) => Some((object, Some(subject))),
         Err(EmbedderDecision::Refused(_)) => Some((object, None)),
@@ -259,19 +267,35 @@ pub(super) fn decide(writer: &mut Writer<'_>, object: Gc<Object>) -> EmbedderDec
     }
 }
 
-/// The realm of the window that a WindowProxy stands for now, if it is in this process.
-pub(super) fn realm_of_window_proxy(object: Gc<Object>) -> Option<Gc<Realm>> {
+/// The window that a WindowProxy stands for now, if it is in this process.
+fn window_of_window_proxy(object: Gc<Object>) -> Option<CppWindow> {
     if !is_host_instance_of(&object, &WINDOW_PROXY_CLASS) {
         return None;
     }
-    let window_proxy = window_proxy_from_object(object)?;
-    let window = window_in_this_process(window_proxy_core(&window_proxy))?;
+    let window = window_in_this_process(window_proxy_core(&window_proxy_from_object(object)?))?;
     // SAFETY: A WindowProxy keeps its window alive.
-    Some(
-        unsafe { CppWindow::from_raw(window.as_ptr()) }
-            .relevant_settings_object()
-            .realm(),
-    )
+    Some(unsafe { CppWindow::from_raw(window.as_ptr()) })
+}
+
+/// The iframe element that has the window, if that is only there until the document of another process has loaded again.
+fn frame_that_loads_again(window: &CppWindow) -> Option<NodeRef> {
+    let cx = on_main_thread(Vm::of_this_thread());
+    let frame = dom_snapshot::container_of_document(cx, window.associated_document().cell())?;
+    dom_snapshot::url_of_frame_that_loads_again(frame).map(|_| frame)
+}
+
+/// The realm of the window that a WindowProxy stands for now, if it is in this process and is of the page.
+pub(super) fn realm_of_window_proxy(object: Gc<Object>) -> Option<Gc<Realm>> {
+    let window = window_of_window_proxy(object)?;
+    frame_that_loads_again(&window)
+        .is_none()
+        .then(|| window.relevant_settings_object().realm())
+}
+
+/// The realm that has the frame of the WindowProxy, if the document of the frame is still to load again.
+pub(super) fn realm_around_frame_that_loads_again(object: Gc<Object>) -> Option<Gc<Realm>> {
+    let frame = frame_that_loads_again(&window_of_window_proxy(object)?)?;
+    Some(realm_of_document(frame.document()))
 }
 
 /// The object of the new realm that script did nothing to.
