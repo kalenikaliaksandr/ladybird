@@ -3159,12 +3159,16 @@ impl LayoutNodeArena {
         }
     }
 
+    #[inline]
     pub(crate) fn saved_scroll_offset_in_range(&self, slot: NodeSlotId) -> Option<CssPixelPoint> {
+        let offsets = &self.style_node_tables.saved_scroll_offsets_in_range;
+        if offsets.is_empty() && self.saved_viewport_scroll_offset_in_range.is_none() {
+            return None;
+        }
         if self.node_kind_if_live(slot)? == NodeKind::Viewport {
             return self.saved_viewport_scroll_offset_in_range;
         }
-        let offsets = &self.style_node_tables.saved_scroll_offsets_in_range;
-        if offsets.is_empty() || self.fieldset_scroll_box(slot).is_some() {
+        if self.fieldset_scroll_box(slot).is_some() {
             return None;
         }
         offsets
