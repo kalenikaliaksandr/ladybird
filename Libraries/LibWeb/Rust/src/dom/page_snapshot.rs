@@ -20,19 +20,23 @@ use std::rc::Rc;
 use ak::{Utf16FlyString, Utf16String};
 
 use super::attributes::{
-    ParserAttribute, append_initial_attributes, release_qualified_name, shared_element_data, synchronize_attribute,
+    ParserAttribute, append_initial_attributes_and_run_steps_of, release_qualified_name, shared_element_data,
+    synchronize_attribute,
 };
 use super::bindings::OnMainThreadByContract;
 use super::bindings::{OnMainThread, event_target, main_thread, main_thread_and_node, node};
 use super::cssom_view;
 use super::element::{
     CustomElementState, as_element, custom_element_state, inline_style_declarations, set_custom_element_state,
+    set_style_attribute_awaits_policy_check,
 };
 use super::element_core::{ElementCore, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
 use super::element_steps::run_insertion_steps;
-use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_event_handlers};
+use super::event_handlers::{
+    SavedEventHandler, names_event_handler_content_attribute, restore_event_handlers, saved_event_handlers,
+};
 use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
 use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
 use super::find_in_page::FoundRange;
@@ -45,7 +49,7 @@ use super::node_core::{DocumentCore, NodeCore, NodeType};
 use super::node_objects;
 use super::node_ref::NodeRef;
 use super::prefix::{CharacterDataPrefix, prefix_of};
-use super::qualified_name;
+use super::qualified_name::{self, QualifiedNameImpl};
 use super::range::{RangeCell, RangeCore, are_in_order, is_in_its_node, start_container};
 use super::rare_extras::RareExtras;
 use super::saved_scroll_offsets::keep_in_range_while_loading;
@@ -118,6 +122,12 @@ thread_local! {
 #[inline]
 pub fn is_loading_a_page() -> bool {
     IS_LOADING.get()
+}
+
+/// Whether the copy of an element whose style attribute a policy blocked has none of its declarations either, without
+/// another question to the policies. They answered for the copies of a saved page as well, and reported what they blocked.
+pub(super) fn copies_take_over_what_policies_blocked() -> bool {
+    is_loading_a_page()
 }
 
 /// Runs `steps` as part of loading a saved page.
@@ -488,9 +498,18 @@ fn set_attributes(main_thread: &mut MainThread<'_>, element: NodeRef, attributes
         })
         .collect();
     let shared = shared_element_data(element.document());
+    // NB: The file has the event handler maps, which the attributes do not tell: script may have changed them since, and a
+    //     policy may have blocked an attribute.
+    let runs_steps =
+        |name: &QualifiedNameImpl| !names_event_handler_content_attribute(name.local_name().raw_identity());
     // SAFETY: The element is new and the names are held for the call. The document keeps the lists, which nothing else
     //         borrows.
-    unsafe { append_initial_attributes(main_thread, element, &attributes, &shared.lists, None) };
+    unsafe {
+        append_initial_attributes_and_run_steps_of(main_thread, element, &attributes, &shared.lists, None, runs_steps);
+    }
+    // NB: The file says so of the elements whose attribute no policy has seen yet, and which ones a policy blocked. What
+    //     the others have may be from CSSOM.
+    set_style_attribute_awaits_policy_check(element, false);
     for attribute in &attributes {
         release_qualified_name(main_thread, attribute.name);
     }
@@ -2081,12 +2100,12 @@ pub fn has_style_attribute_without_effect(cx: impl OnMainThread, element: &NodeC
     super::element::has_style_attribute_without_effect(&main_thread, node)
 }
 
-pub fn is_detached_with_exempt_style_attribute(cx: impl OnMainThread, element: &NodeCell) -> bool {
-    super::element::is_detached_with_exempt_style_attribute(node(cx, element))
+pub fn style_attribute_awaits_policy_check(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    super::element::style_attribute_awaits_policy_check(node(cx, element))
 }
 
-pub fn exempt_style_attribute_from_policies(cx: impl OnMainThread, element: &NodeCell) {
-    super::element::exempt_style_attribute_from_policies(node(cx, element));
+pub fn have_style_attribute_await_policy_check(cx: impl OnMainThread, element: &NodeCell) {
+    set_style_attribute_awaits_policy_check(node(cx, element), true);
 }
 
 pub fn drop_declarations_of_style_attribute(cx: impl OnMainThread, element: &NodeCell) {

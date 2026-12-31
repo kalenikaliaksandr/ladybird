@@ -802,11 +802,12 @@ fn event_name_of_event_handler_content_attribute(
 
 /// Whether the attribute whose local name is `local_name` is an event handler content attribute.
 pub fn is_event_handler_content_attribute(local_name: &Utf16FlyString) -> bool {
-    event_name_of_event_handler_content_attribute(
-        local_name.raw_identity(),
-        EventHandlerContentAttributes::GlobalAndWindow,
-    )
-    .is_some()
+    names_event_handler_content_attribute(local_name.raw_identity())
+}
+
+/// As is_event_handler_content_attribute(), for the raw word of the fly string.
+pub(super) fn names_event_handler_content_attribute(local_name: usize) -> bool {
+    event_name_of_event_handler_content_attribute(local_name, EventHandlerContentAttributes::GlobalAndWindow).is_some()
 }
 
 /// The attribute change steps for the event handler content attributes that every element supports.
@@ -838,12 +839,6 @@ pub(crate) fn element_event_handler_attribute_changed(
     local_name: usize,
     value: Option<usize>,
 ) {
-    // NB: The file of a saved page has the event handler map, which an attribute does not tell: script may have changed it
-    //     since, and a policy may have blocked the attribute.
-    if super::page_snapshot::is_loading_a_page() {
-        return;
-    }
-
     // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then
     //    return.
     // NB: The caller checks the namespace.

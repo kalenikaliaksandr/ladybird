@@ -1516,6 +1516,35 @@ pub(crate) unsafe fn append_initial_attributes(
     shared_lists: &RefCell<SharedElementDataCache>,
     repeated_run: Option<(u32, &mut Option<RepeatedAttributes>)>,
 ) {
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        append_initial_attributes_and_run_steps_of(
+            main_thread,
+            element,
+            attributes,
+            shared_lists,
+            repeated_run,
+            |_| true,
+        );
+    }
+}
+
+/// As append_initial_attributes(), but an attribute whose name `runs_steps` rejects only gives the element its value.
+///
+/// # Safety
+///
+/// As for append_initial_attributes().
+#[inline(always)]
+pub(crate) unsafe fn append_initial_attributes_and_run_steps_of(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    attributes: &[ParserAttribute],
+    shared_lists: &RefCell<SharedElementDataCache>,
+    repeated_run: Option<(u32, &mut Option<RepeatedAttributes>)>,
+    runs_steps: impl Fn(&QualifiedNameImpl) -> bool,
+) {
+    // SAFETY: The caller holds the names.
+    let runs_steps = |attribute: &ParserAttribute| runs_steps(unsafe { attribute.name.as_ref() });
     let count = attributes.len();
     let core = element.element_core().expect("only an element has attributes");
     // OPTIMIZATION: Markup gives many elements the same attributes, such as the elements at the same place in each
@@ -1544,7 +1573,7 @@ pub(crate) unsafe fn append_initial_attributes(
         // Earlier steps can observe a partial list. Append one attribute at a time.
         core.data().reserve(count);
         for (index, attribute) in attributes.iter().enumerate() {
-            append_an_attribute_to_new_element(main_thread, element, attribute, index < skip);
+            append_an_attribute_to_new_element(main_thread, element, attribute, index < skip || !runs_steps(attribute));
         }
         return;
     }
@@ -1607,7 +1636,7 @@ pub(crate) unsafe fn append_initial_attributes(
         }
     }
 
-    for attribute in &attributes[skip..] {
+    for attribute in attributes[skip..].iter().filter(|attribute| runs_steps(attribute)) {
         handle_attribute_changes_of(
             main_thread,
             element,

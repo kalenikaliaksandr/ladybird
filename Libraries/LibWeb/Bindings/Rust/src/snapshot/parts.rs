@@ -1684,8 +1684,8 @@ struct SmallThings {
     /// Because a policy blocked it, or because nothing in it is valid.
     #[snapshot("style attribute has no declarations")]
     has_style_attribute_without_effect: bool,
-    #[snapshot("style attribute is exempt from policies when the element is inserted")]
-    is_detached_with_exempt_style_attribute: bool,
+    #[snapshot("policies are asked about the style attribute when the element is inserted")]
+    style_attribute_awaits_policy_check: bool,
     /// What an event told last. https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-change
     #[snapshot("content-visibility: auto state")]
     content_visibility_auto_state: Option<ContentVisibilityAutoFlags>,
@@ -1718,10 +1718,7 @@ impl NodePart for SmallThings {
                 // SAFETY: The element keeps its ElementInternals alive.
                 .map(|internals| unsafe { Gc::from_non_null(internals.cast()) }),
             has_style_attribute_without_effect: dom_snapshot::has_style_attribute_without_effect(cx, node.cell()),
-            is_detached_with_exempt_style_attribute: dom_snapshot::is_detached_with_exempt_style_attribute(
-                cx,
-                node.cell(),
-            ),
+            style_attribute_awaits_policy_check: dom_snapshot::style_attribute_awaits_policy_check(cx, node.cell()),
             content_visibility_auto_state: dom_snapshot::saved_content_visibility_auto_state(node),
         };
         let has_any = this.nonce.is_some()
@@ -1731,7 +1728,7 @@ impl NodePart for SmallThings {
             || !this.custom_states.is_empty()
             || this.attached_internals.is_some()
             || this.has_style_attribute_without_effect
-            || this.is_detached_with_exempt_style_attribute
+            || this.style_attribute_awaits_policy_check
             || this.content_visibility_auto_state.is_some();
         has_any.then_some(this)
     }
@@ -1744,8 +1741,8 @@ impl NodePart for SmallThings {
         if self.has_style_attribute_without_effect {
             dom_snapshot::drop_declarations_of_style_attribute(cx, node.cell());
         }
-        if self.is_detached_with_exempt_style_attribute {
-            dom_snapshot::exempt_style_attribute_from_policies(cx, node.cell());
+        if self.style_attribute_awaits_policy_check {
+            dom_snapshot::have_style_attribute_await_policy_check(cx, node.cell());
         }
         after_insertion(loader, Stage::Elements, move |loader| {
             let cx = on_main_thread(loader.vm());

@@ -37,7 +37,7 @@ use super::node_objects;
 use super::node_ref::NodeRef;
 use super::node_ref::NullableNodeRef;
 use super::node_ref::RawNullableNodeRef;
-use super::page_snapshot::is_loading_a_page;
+use super::page_snapshot::copies_take_over_what_policies_blocked;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
@@ -349,8 +349,7 @@ fn clone_and_append(
         if may_have_inline_style_or_nonce {
             clone_inline_style(main_thread, node, copy);
         }
-        // NB: No policy is asked while a page is loaded.
-        if is_loading_a_page() && has_style_attribute_without_effect(main_thread, node) {
+        if copies_take_over_what_policies_blocked() && has_style_attribute_without_effect(main_thread, node) {
             drop_declarations_of_style_attribute(main_thread, copy);
         }
 

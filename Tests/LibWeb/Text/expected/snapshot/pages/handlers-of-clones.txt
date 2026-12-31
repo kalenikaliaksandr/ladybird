@@ -1,0 +1,2 @@
+afterLoad, before: {"ofShape":1,"ofCopy":1,"ofListener":1}
+afterLoad, after: {"ofShape":1,"ofCopy":1,"ofListener":1}

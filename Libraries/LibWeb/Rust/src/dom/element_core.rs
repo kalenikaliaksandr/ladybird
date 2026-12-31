@@ -1471,7 +1471,7 @@ libsnapshot_rust::state_bits! {
         pub ELEMENT_STATE_OPEN_IN_PARSER = 3, quiet "DocumentLoads";
         /// The Content Security Policy check of the style attribute is made once the element is connected or script reads it.
         pub ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK = 4,
-            in_part "SmallThings: style attribute is exempt from policies when the element is inserted";
+            in_part "SmallThings: policies are asked about the style attribute when the element is inserted";
         /// Whether the proximity to the viewport of the element is determined.
         /// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
         pub(crate) ELEMENT_STATE_PROXIMITY_TO_THE_VIEWPORT_IS_DETERMINED = 5,

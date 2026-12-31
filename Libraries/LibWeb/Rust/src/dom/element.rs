@@ -406,10 +406,6 @@ fn style_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, v
 }
 
 fn style_attribute_is_blocked(main_thread: &mut MainThread<'_>, element: NodeRef, value: BorrowedString<'_>) -> bool {
-    // NB: The attribute of a saved page may have what script set through CSSOM. SmallThings has the blocked ones.
-    if super::page_snapshot::is_loading_a_page() {
-        return false;
-    }
     // OPTIMIZATION: Without a policy, nothing blocks the attribute.
     // SAFETY: The element is live.
     if !unsafe { web_dom_element_is_subject_to_content_security_policies(element) } {
@@ -1210,31 +1206,27 @@ pub(crate) fn has_style_attribute_without_effect(main_thread: &MainThread<'_>, e
     has_text && inline_style_declarations(main_thread, element).is_none_or(|block| block.is_empty())
 }
 
-/// Whether the element is in no document, and no policy is asked about its style attribute once it is.
-pub(crate) fn is_detached_with_exempt_style_attribute(element: NodeRef) -> bool {
+/// Whether the policies are asked about the style attribute of the element once it is in a document.
+pub(crate) fn style_attribute_awaits_policy_check(element: NodeRef) -> bool {
     let core = element.element_core().expect("only an element has a style attribute");
-    !element.is_connected()
-        && core.has_inline_style()
-        && !core.has_state_flag(ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK)
+    core.has_state_flag(ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK)
 }
 
-pub(crate) fn exempt_style_attribute_from_policies(element: NodeRef) {
-    element
-        .element_core()
-        .expect("only an element has a style attribute")
-        .set_state_flag(
-            ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK,
-            false,
-        );
-}
-
-pub(crate) fn drop_declarations_of_style_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn set_style_attribute_awaits_policy_check(element: NodeRef, awaits_check: bool) {
     let core = element.element_core().expect("only an element has a style attribute");
     core.set_state_flag(
         ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK,
-        false,
+        awaits_check,
     );
-    if core.has_inline_style() {
+}
+
+pub(crate) fn drop_declarations_of_style_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    set_style_attribute_awaits_policy_check(element, false);
+    if element
+        .element_core()
+        .expect("only an element has a style attribute")
+        .has_inline_style()
+    {
         drop_inline_style_declarations(main_thread, element);
     }
 }
