@@ -105,7 +105,7 @@ impl IteratorHelperClosure {
 
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "IteratorHelper")]
+#[snapshot(kind = "IteratorHelper", after = GeneratorObject::check_loaded)]
 pub struct IteratorHelper {
     base: GeneratorObject,
     #[snapshot("closure")]

@@ -28,17 +28,21 @@ use crate::runtime::temporal::abstract_operations::{
 };
 use crate::runtime::temporal::calendar::{
     CalendarFieldListOrPartial, DATE_FIELDS, ISO8601_CALENDAR, calendar_month_day_from_fields, canonicalize_calendar,
-    format_calendar_annotation, get_temporal_calendar_identifier_with_iso_default, prepare_calendar_fields,
+    check_loaded_calendar, format_calendar_annotation, get_temporal_calendar_identifier_with_iso_default,
+    prepare_calendar_fields,
 };
 use crate::runtime::temporal::iso_records::ISODate;
 use crate::runtime::temporal::iso8601::Production;
-use crate::runtime::temporal::plain_date::{create_iso_date_record, iso_date_within_limits, pad_iso_year};
+use crate::runtime::temporal::plain_date::{
+    create_iso_date_record, is_loaded_iso_date_valid, iso_date_within_limits, pad_iso_year,
+};
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 // 10 Temporal.PlainMonthDay Objects, https://tc39.es/proposal-temporal/#sec-temporal-plainmonthday-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.PlainMonthDay")]
+#[snapshot(kind = "Temporal.PlainMonthDay", after = PlainMonthDay::check_loaded)]
 pub struct PlainMonthDay {
     base: Object,
     #[gc(untraced)]
@@ -51,6 +55,14 @@ pub struct PlainMonthDay {
 define_cell!(PlainMonthDay, Object, extends: [Object]);
 
 impl PlainMonthDay {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            is_loaded_iso_date_valid(self.iso_date) && iso_date_within_limits(self.iso_date),
+            "a Temporal.PlainMonthDay is no valid one",
+        )?;
+        check_loaded_calendar(&self.calendar)
+    }
+
     fn new(
         vm: &Vm,
         realm: Gc<Realm>,

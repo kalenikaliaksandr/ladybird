@@ -35,8 +35,8 @@ use crate::runtime::temporal::abstract_operations::{
 };
 use crate::runtime::temporal::calendar::{
     CalendarFieldListOrPartial, CalendarFields, DATE_FIELDS, ISO8601_CALENDAR, TIME_FIELDS, calendar_date_add,
-    calendar_date_from_fields, calendar_date_until, calendar_equals, canonicalize_calendar, format_calendar_annotation,
-    get_temporal_calendar_identifier_with_iso_default, prepare_calendar_fields,
+    calendar_date_from_fields, calendar_date_until, calendar_equals, canonicalize_calendar, check_loaded_calendar,
+    format_calendar_annotation, get_temporal_calendar_identifier_with_iso_default, prepare_calendar_fields,
 };
 use crate::runtime::temporal::duration::{
     Duration, DurationFields, InternalDuration, add_24_hour_days_to_time_duration, adjust_date_duration_record,
@@ -47,18 +47,20 @@ use crate::runtime::temporal::duration::{
 use crate::runtime::temporal::iso_records::{ISODate, ISODateTime, Time, TimeDuration, TimeOrStartOfDay};
 use crate::runtime::temporal::iso8601::Production;
 use crate::runtime::temporal::plain_date::{
-    PlainDate, add_days_to_iso_date, compare_iso_date, create_iso_date_record, pad_iso_year,
+    PlainDate, add_days_to_iso_date, compare_iso_date, create_iso_date_record, is_loaded_iso_date_valid, pad_iso_year,
 };
 use crate::runtime::temporal::plain_time::{
-    add_time, balance_time, compare_time_record, difference_time, midnight_time_record, regulate_time, round_time,
+    add_time, balance_time, compare_time_record, difference_time, is_loaded_time_valid, midnight_time_record,
+    regulate_time, round_time,
 };
 use crate::runtime::temporal::time_zone::get_iso_date_time_for;
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.PlainDateTime")]
+#[snapshot(kind = "Temporal.PlainDateTime", after = PlainDateTime::check_loaded)]
 pub struct PlainDateTime {
     base: Object,
     #[gc(untraced)]
@@ -71,6 +73,17 @@ pub struct PlainDateTime {
 define_cell!(PlainDateTime, Object, extends: [Object]);
 
 impl PlainDateTime {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let ISODateTime { iso_date, time } = &self.iso_date_time;
+        Refusal::damaged_unless(
+            is_loaded_iso_date_valid(*iso_date)
+                && is_loaded_time_valid(time)
+                && iso_date_time_within_limits(&self.iso_date_time),
+            "a Temporal.PlainDateTime is no valid one",
+        )?;
+        check_loaded_calendar(&self.calendar)
+    }
+
     fn new(
         vm: &Vm,
         realm: Gc<Realm>,

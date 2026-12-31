@@ -41,6 +41,7 @@ use crate::runtime::temporal::plain_year_month::{
 use crate::runtime::temporal::time_zone::to_temporal_time_zone_identifier;
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
 use crate::runtime::value::PreferredType;
+use crate::snapshot::Refusal;
 use crate::unicode::calendar as unicode_calendar;
 pub use crate::unicode::calendar::{CalendarDate, MonthCode, YearWeek};
 use crate::unicode::intl as unicode_intl;
@@ -546,7 +547,19 @@ pub fn canonicalize_calendar(vm: &Vm, id: Utf16View<'_>) -> ThrowCompletionOr<Ut
         );
     }
 
-    let canonical = with_available_calendars(|calendars| {
+    if let Some(canonical) = canonical_form_of_available_calendar(id) {
+        return Ok(canonical);
+    }
+
+    vm.throw_completion(
+        ErrorKind::RangeError,
+        ErrorType::TemporalInvalidCalendarIdentifier,
+        &[&id],
+    )
+}
+
+fn canonical_form_of_available_calendar(id: Utf16View<'_>) -> Option<Utf16String> {
+    with_available_calendars(|calendars| {
         calendars
             .iter()
             .find(|calendar| Utf16View::of_string(calendar).equals_ignoring_ascii_case(id))
@@ -556,16 +569,16 @@ pub fn canonicalize_calendar(vm: &Vm, id: Utf16View<'_>) -> ThrowCompletionOr<Ut
                     Utf16View::of_string(calendar),
                 )
             })
-    });
-    if let Some(canonical) = canonical {
-        return Ok(canonical);
-    }
+    })
+}
 
-    vm.throw_completion(
-        ErrorKind::RangeError,
-        ErrorType::TemporalInvalidCalendarIdentifier,
-        &[&id],
-    )
+/// Refuses the [[Calendar]] of a Temporal object of a page snapshot if this build has no such calendar.
+pub(super) fn check_loaded_calendar(calendar: &Utf16String) -> Result<(), Refusal> {
+    let id = Utf16View::of_string(calendar);
+    let is_known = id.is_ascii() && canonical_form_of_available_calendar(id).as_ref() == Some(calendar);
+    is_known
+        .then_some(())
+        .ok_or_else(|| Refusal::new("this build does not know the [[Calendar]] of a Temporal object"))
 }
 
 std::thread_local! {

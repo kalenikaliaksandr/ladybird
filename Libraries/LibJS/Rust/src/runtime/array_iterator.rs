@@ -37,6 +37,7 @@ use crate::runtime::typed_array::{
     typed_array_length, typed_array_of_object, typed_array_record_if_valid,
 };
 use crate::runtime::typed_array_prototype;
+use crate::snapshot::{Loader, Refusal};
 
 pub(crate) fn uses_builtin_array_iterator(vm: &Vm, realm: Gc<Realm>, method: Gc<FunctionObject>) -> bool {
     method == realm.array_prototype_values_function() && realm_watchpoints::array_iterators_have_builtin_next(vm, realm)
@@ -96,7 +97,7 @@ pub(crate) fn close_array_iterator_and_throw_abstract_operation(vm: &Vm) -> Thro
 
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "ArrayIterator")]
+#[snapshot(kind = "ArrayIterator", after = ArrayIterator::check_loaded)]
 pub struct ArrayIterator {
     base: Object,
     #[snapshot("[[IteratedArrayLike]]")]
@@ -115,6 +116,14 @@ define_object_class!(ArrayIterator, extends: [Object], methods: {
 });
 
 impl ArrayIterator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let array = self.array.get();
+        Refusal::damaged_unless(
+            array.is_object() || array.is_undefined(),
+            "an array iterator goes through no object",
+        )
+    }
+
     /// The array iterator that GetIterator gets for `value` without running any code, whose next method is the builtin
     /// %ArrayIteratorPrototype%.next of `realm`: an array iterator that inherits from %ArrayIteratorPrototype% of the
     /// realm without an own @@iterator or `next`, which %IteratorPrototype%[@@iterator] returns (see

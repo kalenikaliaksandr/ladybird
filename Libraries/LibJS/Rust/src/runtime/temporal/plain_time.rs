@@ -47,12 +47,13 @@ use crate::runtime::temporal::iso8601::Production;
 use crate::runtime::temporal::plain_date_time::PlainDateTime;
 use crate::runtime::temporal::time_zone::get_iso_date_time_for;
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 // 4 Temporal.PlainTime Objects, https://tc39.es/proposal-temporal/#sec-temporal-plaintime-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.PlainTime")]
+#[snapshot(kind = "Temporal.PlainTime", after = PlainTime::check_loaded)]
 pub struct PlainTime {
     base: Object,
     #[gc(untraced)]
@@ -63,6 +64,10 @@ pub struct PlainTime {
 define_cell!(PlainTime, Object, extends: [Object]);
 
 impl PlainTime {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(is_loaded_time_valid(&self.time), "a Temporal.PlainTime is no valid one")
+    }
+
     fn new(vm: &Vm, realm: Gc<Realm>, time: Time, prototype: Gc<Object>) -> PlainTime {
         PlainTime {
             base: Object::new_with_prototype(
@@ -377,6 +382,17 @@ pub fn regulate_time(
         nanosecond,
         0.0,
     ))
+}
+
+pub(super) fn is_loaded_time_valid(time: &Time) -> bool {
+    is_valid_time(
+        f64::from(time.hour),
+        f64::from(time.minute),
+        f64::from(time.second),
+        f64::from(time.millisecond),
+        f64::from(time.microsecond),
+        f64::from(time.nanosecond),
+    )
 }
 
 // 4.5.9 IsValidTime ( hour, minute, second, millisecond, microsecond, nanosecond ), https://tc39.es/proposal-temporal/#sec-temporal-isvalidtime

@@ -28,6 +28,7 @@ use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints::{inherits_without_own_properties, sets_are_iterated_with_builtin_iterators};
 use crate::runtime::set::{ConstIterator, Set};
 use crate::runtime::set_prototype::SetPrototype;
+use crate::snapshot::{Loader, Refusal};
 
 /// Returns true if iterating a Set with iterator_method cannot be observed: iterator_method is this realm's original
 /// Set.prototype.values, and %SetIteratorPrototype%.next is still the original data property. Walking the Set's
@@ -57,7 +58,7 @@ pub fn set_iteration_is_unobservable(vm: &Vm, realm: Gc<Realm>, iterator_method:
 
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "SetIterator")]
+#[snapshot(kind = "SetIterator", after = SetIterator::check_loaded)]
 pub struct SetIterator {
     base: Object,
     #[snapshot("[[IteratedSet]]")]
@@ -77,6 +78,13 @@ define_object_class!(SetIterator, extends: [Object], methods: {
 });
 
 impl SetIterator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            self.iteration_kind != PropertyKind::Key,
+            "a Set iterator goes through keys",
+        )
+    }
+
     /// The Set iterator that GetIterator gets for `value` without running any code, whose next method is the builtin
     /// %SetIteratorPrototype%.next of `realm`: a new iterator of the values of a Set that inherits from %Set.prototype%
     /// of the realm without an own @@iterator, as %Set.prototype.values% makes it, or a Set iterator that inherits from

@@ -29,6 +29,7 @@ use crate::runtime::iterator::BuiltinIteratorStep;
 use crate::runtime::iterator_helper::IteratorHelper;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::snapshot::HasPausedFunction;
+use crate::snapshot::{Loader, Refusal};
 
 /// GeneratorObject::IterationResult: what resuming a generator produced.
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +77,7 @@ fn execute_of(class: &'static Class) -> GeneratorExecuteFunction {
 
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Generator")]
+#[snapshot(kind = "Generator", after = GeneratorObject::check_loaded)]
 pub struct GeneratorObject {
     base: Object,
     #[gc(owned = "the context is the generator's own, which only its finalizer frees, once the generator is dead")]
@@ -108,6 +109,16 @@ impl HasPausedFunction for GeneratorObject {
 }
 
 impl GeneratorObject {
+    pub(crate) fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let is_paused = self.execution_context.borrow().is_some();
+        let is_as_its_state_says = match self.generator_state.get() {
+            GeneratorState::SuspendedStart | GeneratorState::SuspendedYield => is_paused,
+            GeneratorState::Executing => false,
+            GeneratorState::Completed => true,
+        };
+        Refusal::damaged_unless(is_as_its_state_says, "a generator is not paused as its state says")
+    }
+
     pub fn create(
         vm: &Vm,
         realm: Gc<Realm>,

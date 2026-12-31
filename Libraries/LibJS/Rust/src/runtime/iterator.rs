@@ -36,6 +36,7 @@ use crate::runtime::object::{
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::utf16_formatted;
 
 pub use libjs_abi::IteratorHint;
@@ -82,7 +83,7 @@ impl IteratorRecordImpl {
 // 7.4.1 Iterator Records, https://tc39.es/ecma262/#sec-iterator-records
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "IteratorRecord")]
+#[snapshot(kind = "IteratorRecord", after = IteratorRecord::check_loaded)]
 pub struct IteratorRecord {
     header: CellHeader,
     #[snapshot("record")]
@@ -100,6 +101,10 @@ impl Deref for IteratorRecord {
 }
 
 impl IteratorRecord {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(self.iterator.get().is_some(), "an Iterator Record has no [[Iterator]]")
+    }
+
     pub fn create(vm: &Vm, iterator: Option<Gc<Object>>, next_method: Value, done: bool) -> Gc<IteratorRecord> {
         vm.heap().allocate(|_| IteratorRecord {
             header: CellHeader::for_class(Self::CLASS),

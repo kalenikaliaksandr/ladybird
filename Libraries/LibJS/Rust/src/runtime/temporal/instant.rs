@@ -50,13 +50,14 @@ use crate::runtime::temporal::time_zone::{
 };
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
 use crate::runtime::value::PreferredType;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 use num_traits::ToPrimitive;
 
 // 8 Temporal.Instant Objects, https://tc39.es/proposal-temporal/#sec-temporal-instant-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.Instant")]
+#[snapshot(kind = "Temporal.Instant", after = Instant::check_loaded)]
 pub struct Instant {
     base: Object,
     #[snapshot("[[EpochNanoseconds]]")]
@@ -66,6 +67,13 @@ pub struct Instant {
 define_cell!(Instant, Object, extends: [Object]);
 
 impl Instant {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            is_valid_epoch_nanoseconds(self.epoch_nanoseconds.big_integer()),
+            "a Temporal.Instant is no valid one",
+        )
+    }
+
     fn new(vm: &Vm, realm: Gc<Realm>, epoch_nanoseconds: Gc<BigInt>, prototype: Gc<Object>) -> Instant {
         Instant {
             base: Object::new_with_prototype(

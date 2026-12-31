@@ -25,11 +25,12 @@ use crate::runtime::native_steps::NativeClosure;
 use crate::runtime::promise::Promise;
 use crate::runtime::realm::Realm;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
+use crate::snapshot::{Loader, Refusal};
 
 // 27.2.1.1 PromiseCapability Records, https://tc39.es/ecma262/#sec-promisecapability-records
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "PromiseCapability")]
+#[snapshot(kind = "PromiseCapability", after = PromiseCapability::check_loaded)]
 pub struct PromiseCapability {
     header: CellHeader,
     #[snapshot("[[Promise]]")]
@@ -51,6 +52,17 @@ const _: () = assert!(size_of::<PromiseCapability>() == 32);
 define_cell!(PromiseCapability, Other);
 
 impl PromiseCapability {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let can_be_settled = match self.realm.get() {
+            Some(_) => self.promise().downcast::<Promise>().is_some(),
+            None => self.resolve.get().is_some() && self.reject.get().is_some(),
+        };
+        Refusal::damaged_unless(
+            can_be_settled,
+            "a PromiseCapability has nothing that settles its promise",
+        )
+    }
+
     pub fn create(
         vm: &Vm,
         promise: Gc<Object>,

@@ -47,12 +47,13 @@ use crate::runtime::temporal::iso_records::{ISODateTime, TimeDuration};
 use crate::runtime::temporal::plain_date::{PlainDate, add_days_to_iso_date};
 use crate::runtime::temporal::plain_date_time::combine_iso_date_and_time_record;
 use crate::runtime::temporal::time_zone::get_epoch_nanoseconds_for;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 // 7 Temporal.Duration Objects, https://tc39.es/proposal-temporal/#sec-temporal-duration-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.Duration")]
+#[snapshot(kind = "Temporal.Duration", after = Duration::check_loaded)]
 pub struct Duration {
     base: Object,
     #[snapshot("[[Years]]")]
@@ -141,6 +142,18 @@ fn normalize_field(value: f64) -> f64 {
 }
 
 impl Duration {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let fields = self.fields();
+        let are_integral = fields
+            .values()
+            .iter()
+            .all(|value| value.trunc() == *value && value.is_finite());
+        Refusal::damaged_unless(
+            are_integral && is_valid_duration(&fields),
+            "a Temporal.Duration is no valid one",
+        )
+    }
+
     fn new(vm: &Vm, realm: Gc<Realm>, fields: DurationFields, prototype: Gc<Object>) -> Duration {
         // NOTE: The spec stores these fields as mathematical values. VERIFY() that we have finite, integral values in them,
         //       and normalize any negative zeros caused by floating point math. This is usually done using ℝ(𝔽(value)) at

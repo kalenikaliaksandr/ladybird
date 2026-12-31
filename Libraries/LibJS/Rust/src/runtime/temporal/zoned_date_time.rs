@@ -36,7 +36,7 @@ use crate::runtime::temporal::abstract_operations::{
 };
 use crate::runtime::temporal::calendar::{
     CalendarField, CalendarFieldListOrPartial, DATE_FIELDS, ISO8601_CALENDAR, TIME_AND_ZONE_FIELDS, calendar_date_add,
-    calendar_date_until, calendar_equals, canonicalize_calendar, format_calendar_annotation,
+    calendar_date_until, calendar_equals, canonicalize_calendar, check_loaded_calendar, format_calendar_annotation,
     get_temporal_calendar_identifier_with_iso_default, prepare_calendar_fields,
 };
 use crate::runtime::temporal::duration::{
@@ -59,14 +59,15 @@ use crate::runtime::temporal::plain_time::difference_time;
 use crate::runtime::temporal::time_zone::{
     disambiguate_possible_epoch_nanoseconds, format_date_time_utc_offset_rounded, get_epoch_nanoseconds_for,
     get_iso_date_time_for, get_offset_nanoseconds_for, get_possible_epoch_nanoseconds, get_start_of_day,
-    time_zone_equals, to_temporal_time_zone_identifier_from_string,
+    is_available_time_zone_identifier, time_zone_equals, to_temporal_time_zone_identifier_from_string,
 };
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 // 6 Temporal.ZonedDateTime Objects, https://tc39.es/proposal-temporal/#sec-temporal-zoneddatetime-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.ZonedDateTime")]
+#[snapshot(kind = "Temporal.ZonedDateTime", after = ZonedDateTime::check_loaded)]
 pub struct ZonedDateTime {
     base: Object,
     #[snapshot("[[EpochNanoseconds]]")]
@@ -80,6 +81,18 @@ pub struct ZonedDateTime {
 define_cell!(ZonedDateTime, Object, extends: [Object]);
 
 impl ZonedDateTime {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            is_valid_epoch_nanoseconds(self.epoch_nanoseconds.big_integer()),
+            "a Temporal.ZonedDateTime is no valid one",
+        )?;
+        check_loaded_calendar(&self.calendar)?;
+        let is_known = is_available_time_zone_identifier(Utf16View::of_string(&self.time_zone));
+        is_known
+            .then_some(())
+            .ok_or_else(|| Refusal::new("this build does not know the [[TimeZone]] of a Temporal.ZonedDateTime"))
+    }
+
     fn new(
         vm: &Vm,
         realm: Gc<Realm>,

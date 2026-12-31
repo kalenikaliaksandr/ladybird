@@ -967,6 +967,10 @@ impl ArrayBuffer {
             // NB: Memory that can grow is not in a store that agents share.
             let (bytes, is_shared) =
                 self.with_data_block(|block| (block.copy_to_byte_buffer(0, block.size()), block.is_shared));
+            Refusal::damaged_unless(
+                bytes.len() <= capacity,
+                "a buffer is longer than its [[ArrayBufferMaxByteLength]]",
+            )?;
             let storage = OwnedBackingStore::create_zeroed_with_capacity(bytes.len(), capacity)
                 .map_err(|_| Refusal::new("there is not enough memory for a buffer to grow in"))?;
             let block = DataBlock::new(storage, is_shared);

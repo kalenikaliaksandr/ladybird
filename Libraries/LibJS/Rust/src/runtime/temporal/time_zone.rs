@@ -659,6 +659,16 @@ pub fn parse_time_zone_identifier_or_throw(
     Ok(result)
 }
 
+/// Whether an object may have the time zone in a slot: an offset, or the name of an available one.
+pub fn is_available_time_zone_identifier(identifier: Utf16View<'_>) -> bool {
+    parse_iso8601(Production::TimeZoneIdentifier, identifier)
+        .map(|parse_result| parse_time_zone_identifier_from_parse_result(&parse_result))
+        .is_some_and(|parsed| {
+            let is_available = |name| get_available_named_time_zone_identifier(Utf16View::of_string(name)).is_some();
+            parsed.name.as_ref().is_none_or(is_available)
+        })
+}
+
 // 11.1.16 ParseTimeZoneIdentifier ( identifier ), https://tc39.es/proposal-temporal/#sec-parsetimezoneidentifier
 pub fn parse_time_zone_identifier(identifier: Utf16View<'_>) -> ParsedTimeZoneIdentifier {
     let cache_key: Vec<u16> = identifier.code_units().collect();

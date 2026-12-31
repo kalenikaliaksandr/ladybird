@@ -32,8 +32,8 @@ use crate::runtime::temporal::abstract_operations::{
 use crate::runtime::temporal::calendar::{
     CalendarDate, CalendarFieldListOrPartial, DATE_FIELDS, ISO8601_CALENDAR, calendar_date_add,
     calendar_date_from_fields, calendar_date_until, calendar_equals, calendar_iso_to_date, canonicalize_calendar,
-    format_calendar_annotation, get_temporal_calendar_identifier_with_iso_default, iso_days_in_month,
-    iso8601_calendar_view, prepare_calendar_fields,
+    check_loaded_calendar, format_calendar_annotation, get_temporal_calendar_identifier_with_iso_default,
+    iso_days_in_month, iso8601_calendar_view, prepare_calendar_fields,
 };
 use crate::runtime::temporal::date_equations::{
     epoch_time_to_date, epoch_time_to_epoch_year, epoch_time_to_month_in_year,
@@ -52,12 +52,13 @@ use crate::runtime::temporal::plain_time::{midnight_time_record, noon_time_recor
 use crate::runtime::temporal::plain_year_month::balance_iso_year_month;
 use crate::runtime::temporal::time_zone::get_iso_date_time_for;
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 // 3 Temporal.PlainDate Objects, https://tc39.es/proposal-temporal/#sec-temporal-plaindate-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.PlainDate")]
+#[snapshot(kind = "Temporal.PlainDate", after = PlainDate::check_loaded)]
 pub struct PlainDate {
     base: Object,
     #[gc(untraced)]
@@ -70,6 +71,14 @@ pub struct PlainDate {
 define_cell!(PlainDate, Object, extends: [Object]);
 
 impl PlainDate {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            is_loaded_iso_date_valid(self.iso_date) && iso_date_within_limits(self.iso_date),
+            "a Temporal.PlainDate is no valid one",
+        )?;
+        check_loaded_calendar(&self.calendar)
+    }
+
     fn new(vm: &Vm, realm: Gc<Realm>, iso_date: ISODate, calendar: Utf16String, prototype: Gc<Object>) -> PlainDate {
         PlainDate {
             base: Object::new_with_prototype(
@@ -452,6 +461,14 @@ pub fn regulate_iso_date(
 
     // 3. Return CreateISODateRecord(year, month, day).
     Ok(create_iso_date_record(year, month, day))
+}
+
+pub(super) fn is_loaded_iso_date_valid(iso_date: ISODate) -> bool {
+    is_valid_iso_date(
+        f64::from(iso_date.year),
+        f64::from(iso_date.month),
+        f64::from(iso_date.day),
+    )
 }
 
 // 3.5.7 IsValidISODate ( year, month, day ), https://tc39.es/proposal-temporal/#sec-temporal-isvalidisodate

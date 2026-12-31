@@ -32,7 +32,8 @@ use crate::runtime::temporal::abstract_operations::{
 use crate::runtime::temporal::calendar::{
     CalendarField, CalendarFieldListOrPartial, ISO8601_CALENDAR, calendar_date_add, calendar_date_from_fields,
     calendar_date_until, calendar_equals, calendar_year_month_from_fields, canonicalize_calendar,
-    format_calendar_annotation, get_temporal_calendar_identifier_with_iso_default, prepare_calendar_fields,
+    check_loaded_calendar, format_calendar_annotation, get_temporal_calendar_identifier_with_iso_default,
+    prepare_calendar_fields,
 };
 use crate::runtime::temporal::duration::{
     Duration, DurationFields, adjust_date_duration_record, combine_date_and_time_duration,
@@ -41,15 +42,18 @@ use crate::runtime::temporal::duration::{
 };
 use crate::runtime::temporal::iso_records::{ISODate, ISOYearMonth, TimeDuration};
 use crate::runtime::temporal::iso8601::Production;
-use crate::runtime::temporal::plain_date::{compare_iso_date, create_iso_date_record, pad_iso_year};
+use crate::runtime::temporal::plain_date::{
+    compare_iso_date, create_iso_date_record, is_loaded_iso_date_valid, pad_iso_year,
+};
 use crate::runtime::temporal::plain_date_time::combine_iso_date_and_time_record;
 use crate::runtime::temporal::plain_time::midnight_time_record;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 // 9 Temporal.PlainYearMonth Objects, https://tc39.es/proposal-temporal/#sec-temporal-plainyearmonth-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Temporal.PlainYearMonth")]
+#[snapshot(kind = "Temporal.PlainYearMonth", after = PlainYearMonth::check_loaded)]
 pub struct PlainYearMonth {
     base: Object,
     #[gc(untraced)]
@@ -62,6 +66,14 @@ pub struct PlainYearMonth {
 define_cell!(PlainYearMonth, Object, extends: [Object]);
 
 impl PlainYearMonth {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            is_loaded_iso_date_valid(self.iso_date) && iso_year_month_within_limits(self.iso_date),
+            "a Temporal.PlainYearMonth is no valid one",
+        )?;
+        check_loaded_calendar(&self.calendar)
+    }
+
     fn new(
         vm: &Vm,
         realm: Gc<Realm>,

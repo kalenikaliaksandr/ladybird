@@ -20,13 +20,14 @@ use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJ
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::realm::Realm;
 use crate::runtime::string_prototype::code_point_at;
+use crate::snapshot::{Loader, Refusal};
 use crate::utf16::Utf16View;
 
 /// The iterator String.prototype[@@iterator] returns, which steps through the code points of `string`. `position` is
 /// the code unit offset of the next code point.
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "StringIterator")]
+#[snapshot(kind = "StringIterator", after = StringIterator::check_loaded)]
 pub struct StringIterator {
     base: Object,
     #[snapshot("string")]
@@ -43,6 +44,13 @@ define_object_class!(StringIterator, extends: [Object], methods: {
 });
 
 impl StringIterator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            self.position.get() <= Utf16View::of_string(&self.string).length_in_code_units(),
+            "a string iterator is behind the end of its string",
+        )
+    }
+
     pub fn create(vm: &Vm, realm: Gc<Realm>, string: Utf16String) -> Gc<StringIterator> {
         realm.create_object(vm, |_| StringIterator {
             base: Object::new_with_prototype(

@@ -38,6 +38,7 @@ use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 use crate::runtime::regexp_prototype::RegexCacheKey;
 use crate::runtime::value::same_value;
+use crate::snapshot::{JsLoader, Loader, Refusal};
 use crate::utf16::{MAX_STRING_LENGTH, Utf16StringBuilder, Utf16View};
 
 fn validate_flags(flags: Utf16View<'_>) -> Result<RegExpFlags, Utf16String> {
@@ -107,7 +108,7 @@ const PARAGRAPH_SEPARATOR: u16 = 0x2029;
 
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "RegExp")]
+#[snapshot(kind = "RegExp", after = RegExpObject::check_loaded)]
 pub struct RegExpObject {
     base: Object,
     /// OPTIMIZATION: The named property of most RegExp objects is "lastIndex".
@@ -154,6 +155,10 @@ impl Finalize for RegExpObject {
 pub(crate) const NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET: u32 = 0;
 
 impl RegExpObject {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(self.realm.get().is_some(), "a RegExp has no [[Realm]]")
+    }
+
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<RegExpObject> {
         realm.create_object(vm, |_| Self::new(vm, realm, realm.intrinsics().regexp_prototype(vm)))
     }

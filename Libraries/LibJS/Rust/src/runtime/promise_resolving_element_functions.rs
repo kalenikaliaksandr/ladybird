@@ -34,6 +34,7 @@ use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise_capability::PromiseCapability;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 
 #[repr(C)]
 #[derive(Trace, Snapshot)]
@@ -188,6 +189,13 @@ define_cell!(
 );
 
 impl PromiseResolvingElementFunction {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Refusal::damaged_unless(
+            self.already_called.get() || self.index() < self.values().values.borrow().len(),
+            "a function of a promise combinator has no place in the list of values",
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         realm: Gc<Realm>,
@@ -253,7 +261,7 @@ macro_rules! define_promise_resolving_element_function {
     ($type:ident, $resolve_element:path) => {
         #[repr(C)]
         #[derive(Trace, Snapshot)]
-#[snapshot(part)]
+        #[snapshot(part, after = $type::check_loaded)]
         pub struct $type {
             base: PromiseResolvingElementFunction,
         }
@@ -265,6 +273,10 @@ macro_rules! define_promise_resolving_element_function {
         );
 
         impl $type {
+            fn check_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+                self.base.check_loaded(loader)
+            }
+
             pub fn create(
                 vm: &Vm,
                 realm: Gc<Realm>,

@@ -35,6 +35,7 @@ use crate::runtime::promise_jobs::run_as_job_callback;
 use crate::runtime::promise_reaction::{PromiseReactionHandlers, PromiseReactionType, ThenFunctions};
 use crate::runtime::realm::Realm;
 use crate::snapshot::HasPausedFunction;
+use crate::snapshot::{Loader, Refusal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Trace, Snapshot)]
 pub enum AsyncGeneratorState {
@@ -48,7 +49,7 @@ pub enum AsyncGeneratorState {
 // 27.6.2 Properties of AsyncGenerator Instances, https://tc39.es/ecma262/#sec-properties-of-asyncgenerator-intances
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "AsyncGenerator")]
+#[snapshot(kind = "AsyncGenerator", after = AsyncGenerator::check_loaded)]
 pub struct AsyncGenerator {
     base: Object,
     #[snapshot("[[AsyncGeneratorState]]")]
@@ -82,6 +83,22 @@ impl HasPausedFunction for AsyncGenerator {
 }
 
 impl AsyncGenerator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let is_paused = self.async_generator_context.borrow().is_some();
+        let has_requests = !self.async_generator_queue.borrow().is_empty();
+        let is_as_its_state_says = match self.async_generator_state.get() {
+            AsyncGeneratorState::SuspendedStart | AsyncGeneratorState::SuspendedYield => is_paused,
+            // NB: It awaits something.
+            AsyncGeneratorState::Executing => is_paused && has_requests,
+            AsyncGeneratorState::DrainingQueue => has_requests,
+            AsyncGeneratorState::Completed => true,
+        };
+        Refusal::damaged_unless(
+            is_as_its_state_says,
+            "an async generator is not paused as its state says",
+        )
+    }
+
     pub fn create(
         vm: &Vm,
         realm: Gc<Realm>,

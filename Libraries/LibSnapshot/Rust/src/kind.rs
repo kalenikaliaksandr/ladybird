@@ -45,6 +45,11 @@ impl Refusal {
         Self::new(format!("the file is damaged: {what}"))
     }
 
+    /// For what the readers of a record take for granted.
+    pub fn damaged_unless(is_so: bool, what: &str) -> Result<(), Self> {
+        if is_so { Ok(()) } else { Err(Self::damaged(what)) }
+    }
+
     #[cold]
     pub fn unknown_choice(of: &str, name: &str) -> Self {
         Self::new(format!("this build has no {of} \"{name}\", or one with other fields"))
