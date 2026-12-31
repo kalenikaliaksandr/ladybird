@@ -1167,6 +1167,17 @@ pub fn has_changes(writer: &Writer<'_>, page: Gc<Object>, new: Gc<Object>) -> bo
         || !keys_that_script_added(writer.defer_gc(), page, new).is_empty()
 }
 
+/// Whether script changed a function that only the engine gives properties: as has_changes(), but these are configurable.
+pub fn is_changed_function(writer: &Writer<'_>, page: Gc<Object>, new: Gc<Object>) -> bool {
+    let has_kept = |key: &PropertyKey| {
+        let [before, now] = [new, page].map(|function| function.storage_get(writer.vm(), key));
+        before
+            .zip(now)
+            .is_some_and(|(before, now)| before.attributes == now.attributes && same_value(before.value, now.value))
+    };
+    has_changes(writer, page, new) || !keys_of(writer.defer_gc(), new).iter().all(has_kept)
+}
+
 /// Whether script may have changed an object of the embedder. has_changes() is sure, but needs a counterpart.
 pub fn may_have_changes(writer: &Writer<'_>, object: Gc<Object>) -> bool {
     let is_builtin = |prototype: Gc<Object>| writer.js().builtins.knows(prototype.upcast());

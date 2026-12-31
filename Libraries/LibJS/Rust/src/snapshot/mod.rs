@@ -39,7 +39,9 @@ pub use crate::gc::class::{Class, GcCell, block_class_pointer_at, class_of};
 pub use crate::gc::class_id::ClassId;
 use crate::layout::cell::CellHeader;
 pub use crate::runtime::error_data::SavedErrorData;
-pub use builtins::{BuiltinSlots, has_changes, may_have_changes, read_changes, wire_of_changes, write_changes};
+pub use builtins::{
+    BuiltinSlots, has_changes, is_changed_function, may_have_changes, read_changes, wire_of_changes, write_changes,
+};
 pub use code::{CodeLoader, name_of_function, place_of, write_function_code};
 pub use description::describe;
 pub use fields::{IterationKind, WeakToWhatOthersReferTo};

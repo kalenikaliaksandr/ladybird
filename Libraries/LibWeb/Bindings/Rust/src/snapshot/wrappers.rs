@@ -250,7 +250,7 @@ pub(super) fn refuse_changed_functions_of_other_origins(writer: &mut Writer<'_>)
                 });
                 let functions = functions.values();
                 let mut functions = functions.iter();
-                functions.any(|&(function, new_function)| snapshot::has_changes(writer, function, new_function))
+                functions.any(|&(function, new_function)| snapshot::is_changed_function(writer, function, new_function))
             });
             if is_changed {
                 writer.refuse("a function of a window of another origin that script changed");

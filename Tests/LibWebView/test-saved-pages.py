@@ -1903,6 +1903,41 @@ def test_documents_that_a_frame_of_another_origin_made_keep_its_origin(binary):
         assert after["domains"] == before["domains"], (before, after)
 
 
+def test_page_that_changed_a_function_of_another_origin_is_not_saved(binary):
+    changes = (
+        ("", True),
+        ("post.extra = 1;", False),
+        ("delete post.name;", False),
+        ('Object.defineProperty(post, "length", { value: 5 });', False),
+        ('Object.defineProperty(post, "name", { enumerable: true });', False),
+    )
+    for change, is_saved in changes:
+        changes_function = f"""
+            const frame = document.createElement("iframe");
+            frame.src = `http://other.site.localhost:${{location.port}}/frame`;
+            await new Promise(resolve => {{
+                frame.onload = resolve;
+                document.body.append(frame);
+            }});
+            const post = frame.contentWindow.postMessage;
+            {change}
+            new Image().src = "/report?" + encodeURIComponent(JSON.stringify({{ path: "/page", why: "changed" }}));
+            return;
+        """
+        pages = {
+            "/page": {"more": changes_function, "types_text": False},
+            "/frame": {"contents": "<!doctype html>"},
+        }
+        with running_browser(binary, pages=pages) as (browser, server):
+            page = f"http://app.site.localhost:{server.server_port}/page"
+            browser.start(page)
+            server.report("/page", "changed")
+            assert server.run("unload", f"{page}#pushed") is True
+            assert len(browser.files()) == is_saved, change
+            refusal = "a function of a window of another origin that script changed"
+            assert (refusal in browser.log.read_text(errors="replace")) is not is_saved, change
+
+
 def test_page_whose_sandboxed_frame_has_no_url_is_not_saved(binary):
     has_sandboxed_frame = """
         const frame = document.createElement("iframe");
