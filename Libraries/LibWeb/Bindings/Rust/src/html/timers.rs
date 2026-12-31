@@ -1311,12 +1311,23 @@ impl GlobalTimers {
 
     /// Sets the timers of a saved page again, each with what was left of its wait.
     pub(crate) fn restore(this: GlobalTimersRef, vm: &Vm, _: &DeferGc<'_>, saved: SavedTimers) -> Result<(), Refusal> {
+        let ids = saved.timeouts.iter().map(|timeout| timeout.timer_key);
+        let mut ids = ids.chain(saved.timers.iter().map(|timer| timer.id));
+        let mut known_ids = HashSet::new();
+        Refusal::damaged_unless(
+            saved.next_timer_id > 0 && ids.all(|id| id > 0 && known_ids.insert(id)),
+            "a timer has the ID of another one, or none",
+        )?;
         this.next_timer_id.set(saved.next_timer_id);
         for timeout in saved.timeouts {
             this.internal_timer_ids.borrow_mut().insert(timeout.timer_key);
             this.run_internal_timer(vm, timeout.timer_key, timeout.remaining, timeout.steps);
         }
         for timer in saved.timers {
+            Refusal::damaged_unless(
+                timer.remaining >= 0.0 && timer.timeout >= 0 && timer.nesting_level > 0,
+                "a timer waits for a time that no timer waits for",
+            )?;
             let handler = match (timer.function, timer.string) {
                 (Some(function), _) => TaskHandler::Function(function),
                 (None, Some(string)) => TaskHandler::String(string),
