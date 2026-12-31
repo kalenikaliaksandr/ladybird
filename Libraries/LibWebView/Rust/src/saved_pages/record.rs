@@ -73,6 +73,40 @@ pub struct EntryOfFrame {
     pub ever_populated: bool,
 }
 
+/// Something of a site that has a name.
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+pub struct OfSite {
+    #[snapshot("storage key")]
+    pub storage_key: Utf16String,
+    #[snapshot("name")]
+    pub name: Utf16String,
+}
+
+/// What happened while the page was in its file alone, which it has yet to hear.
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+pub enum MissedEvent {
+    #[snapshot("local storage changed")]
+    LocalStorageChanged {
+        #[snapshot("storage key")]
+        storage_key: Utf16String,
+        #[snapshot("key")]
+        key: Option<Utf16String>,
+        #[snapshot("old value")]
+        old_value: Option<Utf16String>,
+        #[snapshot("new value")]
+        new_value: Option<Utf16String>,
+        /// The document that wrote it.
+        #[snapshot("URL")]
+        url: Utf16String,
+    },
+    /// Of any other kind, in the form that goes between the processes of one build. No other build can read it.
+    #[snapshot("message")]
+    Message {
+        #[snapshot("message")]
+        message: Bytes,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
 #[snapshot(kind = "saved page of a tab")]
 pub struct PageRecord {
@@ -92,6 +126,8 @@ pub struct PageRecord {
     pub response_headers: Vec<ResponseHeader>,
     #[snapshot("had session cookies")]
     pub had_session_cookies: bool,
+    #[snapshot("URL")]
+    pub url: Utf16String,
     #[snapshot("storage key")]
     pub storage_key: Utf16String,
     #[snapshot("state of IndexedDB")]
@@ -102,6 +138,17 @@ pub struct PageRecord {
     pub session_storage: Vec<SessionStorageItem>,
     #[snapshot("history entries of frames")]
     pub entries_of_frames: Vec<EntryOfFrame>,
+    /// The storage keys of the local storage areas whose changes the page listens to.
+    #[snapshot("observed local storage")]
+    pub observed_local_storage: Vec<Utf16String>,
+    #[snapshot("observes cookies")]
+    pub observes_cookies: bool,
+    #[snapshot("open broadcast channels")]
+    pub open_broadcast_channels: Vec<OfSite>,
+    #[snapshot("open databases")]
+    pub open_databases: Vec<OfSite>,
+    #[snapshot("missed events")]
+    pub missed_events: Vec<MissedEvent>,
     #[snapshot("tab was visible")]
     pub was_visible: bool,
     #[snapshot("window had focus")]

@@ -77,6 +77,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // Whether the page, or a frame in it, may show what belongs to a login that ends with the session.
     bool had_session_cookies { false };
 
+    // What the document was at.
+    URL::URL url;
     // Whose shared data the page uses.
     String storage_key;
     Optional<SharedDataState> shared_data;
@@ -100,8 +102,6 @@ struct SavedPage final : public RefCounted<SavedPage> {
 
         bool operator==(OfSite const&) const = default;
     };
-    // What a page of an earlier run listens to, its record does not tell. Any change of its site may be news to it.
-    bool is_of_earlier_run { false };
     // The storage keys of the local storage areas whose changes the page listens to.
     Vector<String> observed_local_storage;
     bool observes_cookies { false };
@@ -179,15 +179,23 @@ public:
 
     // The page that an earlier run left of the tab.
     RefPtr<SavedPage> take_page_of_tab(i64 session_tab_id);
-    // Removes what earlier runs left of any other tab.
-    void keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids);
+    // Removes what earlier runs left of any other tab, and the pages whose shared data is another one by now.
+    void keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids, BrowsingSession&);
     void remove_page_of_tab(i64 session_tab_id);
     void remove_all_pages_of_earlier_runs();
     // The cookies of the last session are gone, and so are the logins that they stood for.
     void remove_pages_with_session_cookies();
     HashMap<i64, NonnullRefPtr<SavedPage>> const& pages_of_earlier_runs() const { return m_pages_of_earlier_runs; }
+    // NB: A tab that the user has not selected yet may have no view, which would hear of things for its page.
+    void note_event_for_pages_of_earlier_runs(EventsWhileAway::Event const&);
+    void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
+    void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
+    // Writes the record again if the page has something to hear, or if its shared data changed.
+    void complete_record(SavedPage&, BrowsingSession&);
+    void complete_records_of_earlier_runs(BrowsingSession&);
 
 private:
+    bool add_missed_event(SavedPage&, EventsWhileAway::Event const&);
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(SavedPage const&) const;
     void did_write_record(u64 number, bool is_written);

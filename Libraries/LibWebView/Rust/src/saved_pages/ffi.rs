@@ -11,7 +11,10 @@ use std::ffi::c_void;
 use ak::{Utf16String, Utf16View};
 
 use super::record::Bytes;
-use super::{Build, EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage, UnwrittenRecord};
+use super::{
+    Build, EntryOfFrame, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage,
+    UnwrittenRecord,
+};
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
@@ -40,6 +43,115 @@ pub struct FfiEntryOfFrame {
 }
 
 #[repr(C)]
+pub struct FfiOfSite {
+    storage_key: FfiBytes,
+    name: *const Utf16String,
+}
+
+/// # Safety
+/// The pointers must lead to what they say.
+unsafe fn to_things_of_sites(things: *const FfiOfSite, count: usize) -> Vec<OfSite> {
+    // SAFETY: Guaranteed by the caller.
+    let things = unsafe { ak::slice_from_raw_parts(things, count) };
+    let to_thing = |thing: &FfiOfSite| OfSite {
+        // SAFETY: As above.
+        storage_key: Utf16String::from_utf8(&unsafe { thing.storage_key.to_string_lossy() }),
+        // SAFETY: As above.
+        name: unsafe { (*thing.name).clone() },
+    };
+    things.iter().map(to_thing).collect()
+}
+
+/// The storage keys in the form in which they are lent, in the order of the things.
+fn storage_keys_of(things: &[OfSite]) -> Vec<String> {
+    things.iter().map(|thing| to_utf8(&thing.storage_key)).collect()
+}
+
+fn lend_things(things: &[OfSite], storage_keys: &[String]) -> Vec<FfiOfSite> {
+    let lend = |(thing, storage_key): (&OfSite, &String)| FfiOfSite {
+        storage_key: FfiBytes::from_slice(storage_key.as_bytes()),
+        name: &raw const thing.name,
+    };
+    things.iter().zip(storage_keys).map(lend).collect()
+}
+
+/// A change of local storage, or a message if that is not empty.
+#[repr(C)]
+pub struct FfiMissedEvent {
+    message: FfiBytes,
+    storage_key: FfiBytes,
+    url: FfiBytes,
+    /// Null for none, as the values.
+    key: *const Utf16String,
+    old_value: *const Utf16String,
+    new_value: *const Utf16String,
+}
+
+impl FfiMissedEvent {
+    /// # Safety
+    /// The pointers must lead to what they say.
+    unsafe fn to_event(&self) -> MissedEvent {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            let message = self.message.as_slice();
+            if !message.is_empty() {
+                return MissedEvent::Message {
+                    message: Bytes(message.to_vec()),
+                };
+            }
+            let text = |bytes: FfiBytes| Utf16String::from_utf8(&bytes.to_string_lossy());
+            MissedEvent::LocalStorageChanged {
+                storage_key: text(self.storage_key),
+                key: self.key.as_ref().cloned(),
+                old_value: self.old_value.as_ref().cloned(),
+                new_value: self.new_value.as_ref().cloned(),
+                url: text(self.url),
+            }
+        }
+    }
+
+    /// `storage_key` and `url` are those of the event.
+    fn lend(event: &MissedEvent, [storage_key, url]: &[String; 2]) -> Self {
+        let lend = |text: &Option<Utf16String>| text.as_ref().map_or(core::ptr::null(), |text| &raw const *text);
+        let nothing = FfiBytes::from_slice(&[]);
+        match event {
+            MissedEvent::LocalStorageChanged {
+                key,
+                old_value,
+                new_value,
+                ..
+            } => Self {
+                message: nothing,
+                storage_key: FfiBytes::from_slice(storage_key.as_bytes()),
+                url: FfiBytes::from_slice(url.as_bytes()),
+                key: lend(key),
+                old_value: lend(old_value),
+                new_value: lend(new_value),
+            },
+            MissedEvent::Message { message } => Self {
+                message: FfiBytes::from_slice(&message.0),
+                storage_key: nothing,
+                url: nothing,
+                key: core::ptr::null(),
+                old_value: core::ptr::null(),
+                new_value: core::ptr::null(),
+            },
+        }
+    }
+}
+
+fn storage_key_and_url_of(event: &MissedEvent) -> [String; 2] {
+    match event {
+        MissedEvent::LocalStorageChanged { storage_key, url, .. } => [to_utf8(storage_key), to_utf8(url)],
+        MissedEvent::Message { .. } => Default::default(),
+    }
+}
+
+fn to_utf8(text: &Utf16String) -> String {
+    Utf16View::from(text.as_units()).to_utf8()
+}
+
+#[repr(C)]
 pub struct FfiPageRecord {
     tab: i64,
     history_entry: *const Utf16String,
@@ -49,6 +161,7 @@ pub struct FfiPageRecord {
     response_headers: *const FfiResponseHeader,
     response_header_count: usize,
     had_session_cookies: bool,
+    url: FfiBytes,
     storage_key: FfiBytes,
     indexed_db: FfiBytes,
     local_storage: FfiBytes,
@@ -56,6 +169,15 @@ pub struct FfiPageRecord {
     session_storage_count: usize,
     entries_of_frames: *const FfiEntryOfFrame,
     entry_of_frame_count: usize,
+    observed_local_storage: *const FfiBytes,
+    observed_local_storage_count: usize,
+    observes_cookies: bool,
+    open_broadcast_channels: *const FfiOfSite,
+    open_broadcast_channel_count: usize,
+    open_databases: *const FfiOfSite,
+    open_database_count: usize,
+    missed_events: *const FfiMissedEvent,
+    missed_event_count: usize,
     was_visible: bool,
     had_system_focus: bool,
     had_user_edits: bool,
@@ -71,6 +193,8 @@ impl FfiPageRecord {
             let headers = ak::slice_from_raw_parts(self.response_headers, self.response_header_count);
             let items = ak::slice_from_raw_parts(self.session_storage, self.session_storage_count);
             let entries_of_frames = ak::slice_from_raw_parts(self.entries_of_frames, self.entry_of_frame_count);
+            let observed = ak::slice_from_raw_parts(self.observed_local_storage, self.observed_local_storage_count);
+            let missed_events = ak::slice_from_raw_parts(self.missed_events, self.missed_event_count);
             PageRecord {
                 tab: self.tab,
                 history_entry: (*self.history_entry).clone(),
@@ -85,6 +209,7 @@ impl FfiPageRecord {
                     })
                     .collect(),
                 had_session_cookies: self.had_session_cookies,
+                url: text(self.url),
                 storage_key: text(self.storage_key),
                 indexed_db: text(self.indexed_db),
                 local_storage: text(self.local_storage),
@@ -107,6 +232,14 @@ impl FfiPageRecord {
                         ever_populated: entry.ever_populated,
                     })
                     .collect(),
+                observed_local_storage: observed.iter().map(|&storage_key| text(storage_key)).collect(),
+                observes_cookies: self.observes_cookies,
+                open_broadcast_channels: to_things_of_sites(
+                    self.open_broadcast_channels,
+                    self.open_broadcast_channel_count,
+                ),
+                open_databases: to_things_of_sites(self.open_databases, self.open_database_count),
+                missed_events: missed_events.iter().map(|event| event.to_event()).collect(),
                 was_visible: self.was_visible,
                 had_system_focus: self.had_system_focus,
                 had_user_edits: self.had_user_edits,
@@ -146,10 +279,29 @@ impl FfiPageRecord {
                 ever_populated: entry.ever_populated,
             })
             .collect();
-        let texts = [&record.storage_key, &record.indexed_db, &record.local_storage]
-            .map(|text| Utf16View::from(text.as_units()).to_utf8());
-        let [storage_key, indexed_db, local_storage] =
+        let texts = [
+            &record.url,
+            &record.storage_key,
+            &record.indexed_db,
+            &record.local_storage,
+        ]
+        .map(to_utf8);
+        let [url, storage_key, indexed_db, local_storage] =
             texts.each_ref().map(|text| FfiBytes::from_slice(text.as_bytes()));
+        let observed_texts: Vec<_> = record.observed_local_storage.iter().map(to_utf8).collect();
+        let observed: Vec<_> = observed_texts
+            .iter()
+            .map(|text| FfiBytes::from_slice(text.as_bytes()))
+            .collect();
+        let keys_of_channels = storage_keys_of(&record.open_broadcast_channels);
+        let channels = lend_things(&record.open_broadcast_channels, &keys_of_channels);
+        let keys_of_databases = storage_keys_of(&record.open_databases);
+        let databases = lend_things(&record.open_databases, &keys_of_databases);
+        let texts_of_events: Vec<_> = record.missed_events.iter().map(storage_key_and_url_of).collect();
+        let events = record.missed_events.iter().zip(&texts_of_events);
+        let events: Vec<_> = events
+            .map(|(event, texts)| FfiMissedEvent::lend(event, texts))
+            .collect();
         let lent = Self {
             tab: record.tab,
             history_entry: &raw const record.history_entry,
@@ -159,6 +311,7 @@ impl FfiPageRecord {
             response_headers: headers.as_ptr(),
             response_header_count: headers.len(),
             had_session_cookies: record.had_session_cookies,
+            url,
             storage_key,
             indexed_db,
             local_storage,
@@ -166,6 +319,15 @@ impl FfiPageRecord {
             session_storage_count: items.len(),
             entries_of_frames: entries_of_frames.as_ptr(),
             entry_of_frame_count: entries_of_frames.len(),
+            observed_local_storage: observed.as_ptr(),
+            observed_local_storage_count: observed.len(),
+            observes_cookies: record.observes_cookies,
+            open_broadcast_channels: channels.as_ptr(),
+            open_broadcast_channel_count: channels.len(),
+            open_databases: databases.as_ptr(),
+            open_database_count: databases.len(),
+            missed_events: events.as_ptr(),
+            missed_event_count: events.len(),
             was_visible: record.was_visible,
             had_system_focus: record.had_system_focus,
             had_user_edits: record.had_user_edits,

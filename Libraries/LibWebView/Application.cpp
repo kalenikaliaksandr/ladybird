@@ -4622,7 +4622,7 @@ static void clear_http_memory_caches()
 void Application::session_tabs_of_last_run(Vector<i64> session_tab_ids)
 {
     if (m_saved_page_store)
-        m_saved_page_store->keep_only_pages_of_tabs(session_tab_ids);
+        m_saved_page_store->keep_only_pages_of_tabs(session_tab_ids, *m_default_session);
 }
 
 void Application::session_tab_did_close(i64 session_tab_id)
@@ -4661,7 +4661,14 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
             view.page_keeper().leave_to_next_run();
             return IterationDecision::Continue;
         });
-        m_saved_page_store->leave_to_next_run(move(on_done));
+        m_saved_page_store->leave_to_next_run([this, on_done = move(on_done)] {
+            ViewImplementation::for_each_view([](ViewImplementation& view) {
+                view.page_keeper().complete_record();
+                return IterationDecision::Continue;
+            });
+            m_saved_page_store->complete_records_of_earlier_runs(*m_default_session);
+            on_done();
+        });
     };
     leaving->timer = Core::Timer::create_single_shot(time_to_leave_pages, [leaving = leaving.ptr()] { leaving->finish(); });
     leaving->timer->start();

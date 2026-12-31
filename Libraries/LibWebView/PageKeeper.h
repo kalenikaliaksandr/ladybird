@@ -101,6 +101,8 @@ public:
     void find_page_of_earlier_run();
     // The browser quits. What the tab does from now on changes nothing about its page in the next run.
     void leave_to_next_run();
+    // Has the next run know what the page has yet to hear.
+    void complete_record();
     bool is_left_to_next_run() const { return m_is_left_to_next_run; }
     // Leaves a page that is on its way back in its file, if the next run may have it.
     bool take_back_returning_page();
@@ -158,6 +160,7 @@ private:
     void forget_copy_of_living_page(StringView why);
     bool page_may_be_stored() const;
     static bool make_room_for(SavedPage const&, Web::AfterSavingPage, u64 size_of_all_files);
+    static SavedPageStore* store_if_any();
     static bool any_page_is_in_a_file();
     // Where the event is among those that the renderer of the page was sent.
     void note_event(EventsWhileAway::Event const&, u64 number);

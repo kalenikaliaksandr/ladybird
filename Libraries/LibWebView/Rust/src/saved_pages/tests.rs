@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use ak::Utf16String;
 
 use super::record::Bytes;
-use super::{Build, EntryOfFrame, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage};
+use super::{
+    Build, EntryOfFrame, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage,
+};
 
 struct Directory(PathBuf);
 
@@ -76,6 +78,7 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
             value: Bytes(b"text/html;\xff".to_vec()),
         }],
         had_session_cookies: true,
+        url: text("https://example.com/page?query#fragment"),
         storage_key: text("https://example.com"),
         indexed_db: text(""),
         local_storage: text("a digest"),
@@ -92,6 +95,28 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
             has_policy_container: false,
             ever_populated: true,
         }],
+        observed_local_storage: vec![text("https://example.com"), text("https://frame.example")],
+        observes_cookies: true,
+        open_broadcast_channels: vec![OfSite {
+            storage_key: text("https://example.com"),
+            name: Utf16String::from_utf16(&[0x20AC, 0xDC00]),
+        }],
+        open_databases: vec![OfSite {
+            storage_key: text("https://frame.example"),
+            name: text(""),
+        }],
+        missed_events: vec![
+            MissedEvent::LocalStorageChanged {
+                storage_key: text("https://example.com"),
+                key: Some(text("key")),
+                old_value: None,
+                new_value: Some(text("")),
+                url: text("https://example.com/other"),
+            },
+            MissedEvent::Message {
+                message: Bytes(vec![1, 0, 255]),
+            },
+        ],
         was_visible: false,
         had_system_focus: true,
         had_user_edits: true,

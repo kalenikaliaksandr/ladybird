@@ -1159,6 +1159,19 @@ def test_page_that_has_something_to_hear_is_loaded_again_after_a_kill(binary):
         assert after["life"] != before["life"], after
 
 
+def test_page_hears_in_the_next_run_of_what_others_did_before(binary):
+    pages = {"/page": {"more": HEARS_OF_OTHERS}, "/teller": {"more": TELLS_OTHERS, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_and_tell(browser, server)
+        browser.stop()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = next_report(server, "/page", "heard")
+        assert after["life"] == before["life"], after
+        assert sorted(after["log"]) == sorted(what_teller_did(server)), after["log"]
+        assert "/page" not in server.requests_for_pages()
+
+
 def test_page_goes_on_after_others_wrote_what_it_does_not_listen_to(binary):
     pages = {
         "/page": {"more": "new BroadcastChannel('other news').onmessage = () => {};"},

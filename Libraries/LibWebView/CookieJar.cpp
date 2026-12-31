@@ -18,8 +18,10 @@
 #include <LibURL/PublicSuffixData.h>
 #include <LibURL/Site.h>
 #include <LibURL/URL.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace WebView {
@@ -944,6 +946,14 @@ Requests::CacheSizes CookieJar::TransientStorage::estimate_storage_size_accessed
     return sizes;
 }
 
+// Whether the document of a tab may read the cookie.
+static bool is_seen_by_document_at(URL::URL const& url, HTTP::Cookie::Cookie const& cookie)
+{
+    auto host = HTTP::Cookie::canonicalize_domain(url);
+    return host.has_value() && cookie.partition_key.is_empty()
+        && HTTP::Cookie::cookie_matches_url(cookie, url, *host, HTTP::Cookie::Source::NonHttp, HTTP::Cookie::SameSiteContext::same_site(), HTTP::Cookie::LaxAllowingUnsafe::No);
+}
+
 void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan<CookieEntry> cookies, bool inform_web_view_about_changed_domains)
 {
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
@@ -973,7 +983,7 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
             // NB: Changes go to the view's top-level document, a first-party context for its URL, which never sees the
             //     cookies set in third-party contexts. A document whose origin is opaque or not that of the URL gets
             //     none, as the URL's cookies are not its own.
-            if (document_may_use_cookies && cookie.value.partition_key.is_empty() && HTTP::Cookie::cookie_matches_url(cookie.value, view.url(), *retrieval_host_canonical, HTTP::Cookie::Source::NonHttp, HTTP::Cookie::SameSiteContext::same_site(), HTTP::Cookie::LaxAllowingUnsafe::No))
+            if (document_may_use_cookies && is_seen_by_document_at(view.url(), cookie.value))
                 page_cookies.append(cookie.value);
 
             if (cookie.value.host_only) {
@@ -987,6 +997,23 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
         view.notify_cookies_changed(changed_domains, page_cookies, host_cookies);
         return IterationDecision::Continue;
     });
+
+    if (!Application::is_initialized())
+        return;
+    // NB: The pages of earlier runs are all of the ordinary session.
+    auto const& ordinary_jar = Application::default_session().cookie_jar;
+    if (!ordinary_jar || &ordinary_jar->m_transient_storage != this)
+        return;
+    if (auto* store = Application::the().saved_page_store()) {
+        store->note_cookies_for_pages_of_earlier_runs([&](URL::URL const& url) {
+            Vector<HTTP::Cookie::Cookie> page_cookies;
+            for (auto const& cookie : cookies) {
+                if (is_seen_by_document_at(url, cookie.value))
+                    page_cookies.append(cookie.value);
+            }
+            return page_cookies;
+        });
+    }
 }
 
 ErrorOr<void> CookieJar::PersistedStorage::insert_cookie(HTTP::Cookie::Cookie const& cookie)

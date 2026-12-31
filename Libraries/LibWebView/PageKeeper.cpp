@@ -372,6 +372,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
     // NB: The page ran on since it was asked for its file. A copy of it goes on again, so the end is too late to ask.
     m_saving->refusals_at_snapshot = refusals();
     auto& saved_page = *m_saving->page;
+    saved_page.url = m_view.url();
     if (auto frames = with_restrictions(page, restricted_frames); frames.has_value())
         saved_page.restricted_frames = frames.release_value();
     else
@@ -918,6 +919,11 @@ void PageKeeper::will_tell_page_of_its_navigations()
     m_saving->page->entries_of_frames = entries_of_frames_in(m_view.page(), m_view.traversable());
 }
 
+SavedPageStore* PageKeeper::store_if_any()
+{
+    return Application::is_initialized() ? Application::the().saved_page_store() : nullptr;
+}
+
 // NB: Everybody who writes to storage or sends a message asks this, and mostly there is none.
 bool PageKeeper::any_page_is_in_a_file()
 {
@@ -926,7 +932,8 @@ bool PageKeeper::any_page_is_in_a_file()
         is_any = view.page_keeper().m_saved_page || view.page_keeper().m_saving.has_value();
         return is_any ? IterationDecision::Break : IterationDecision::Continue;
     });
-    return is_any;
+    auto const* store = store_if_any();
+    return is_any || (store && !store->pages_of_earlier_runs().is_empty());
 }
 
 void PageKeeper::storage_was_changed(StorageJar const& jar, EventsWhileAway::StorageChanged const& changed, StorageAreaListener const* writer)
@@ -941,6 +948,8 @@ void PageKeeper::storage_was_changed(StorageJar const& jar, EventsWhileAway::Sto
         view.page_keeper().note_event(changed, is_from_the_page ? 0 : view.page_keeper().number_of_last_event_sent());
         return IterationDecision::Continue;
     });
+    if (auto* store = store_if_any(); store && Application::the().default_session().storage_jar.ptr() == &jar)
+        store->note_event_for_pages_of_earlier_runs(changed);
 }
 
 void PageKeeper::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const& message, IPC::ConnectionBase const& source)
@@ -967,6 +976,8 @@ void PageKeeper::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage
             keeper.page_went_on("it sent a message"sv);
         return IterationDecision::Continue;
     });
+    if (auto* store = store_if_any())
+        store->note_event_for_pages_of_earlier_runs(posted);
 }
 
 void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)
@@ -987,6 +998,8 @@ void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key
             keeper.forget_page("a database that it has open is another one now"sv);
         return IterationDecision::Continue;
     });
+    if (auto* store = store_if_any(); store && Application::the().default_session().id() == session_id)
+        store->remove_pages_of_earlier_runs_that_have_open(storage_key, name);
 }
 
 u64 PageKeeper::number_of_last_event_sent() const
@@ -1009,12 +1022,12 @@ void PageKeeper::note_event(EventsWhileAway::Event const& event, u64 number)
         return;
     if (!m_is_to_return)
         return forget_copy_of_living_page("it heard of something since"sv);
-    if (m_saved_page->is_of_earlier_run)
-        return forget_page("its site changed since"sv);
     store().outdate_record(*m_saved_page);
     m_saved_page->events.add(event);
     if (!m_saved_page->events.are_complete())
         return forget_page("too much happened while it was away"sv);
+    if (store().is_left_to_next_run())
+        complete_record();
 }
 
 // NB: The process sent the page off to be shown and waits for the answer to that, which comes after all this. From now on
@@ -1088,8 +1101,6 @@ void PageKeeper::find_page_of_earlier_run()
         return;
     m_saved_page = move(page);
     m_is_to_return = true;
-    if (SharedDataState::of(m_view.session(), m_saved_page->storage_key) != m_saved_page->shared_data)
-        forget_page("its storage was changed after the last run"sv);
 }
 
 void PageKeeper::leave_to_next_run()
@@ -1103,6 +1114,12 @@ void PageKeeper::leave_to_next_run()
     // NB: Any other page went on after it was written.
     if (!m_is_to_return)
         forget_page("the tab showed something newer at last"sv);
+}
+
+void PageKeeper::complete_record()
+{
+    if (m_saved_page)
+        store().complete_record(*m_saved_page, m_view.session());
 }
 
 // NB: Nothing of the page has run yet, so what is in its file is still right.
