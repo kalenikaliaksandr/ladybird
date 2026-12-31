@@ -12,7 +12,7 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -794,6 +794,7 @@ impl TransferredTransport {
             channel_leftovers: RefCell::new(VecDeque::new()),
             is_closed: Cell::new(false),
             read_hook,
+            traffic: Traffic::new(),
         }
     }
 }
@@ -846,6 +847,49 @@ struct MessagePortTransport {
     channel_leftovers: RefCell<VecDeque<PortMessage>>,
     is_closed: Cell<bool>,
     read_hook: Rc<ReadHook>,
+    traffic: Traffic,
+}
+
+/// What went over a transport to and from another process, which only its two ends know of.
+struct Traffic {
+    number_of_transport: u64,
+    messages: Cell<u64>,
+}
+
+impl Traffic {
+    fn new() -> Self {
+        static LAST_NUMBER: AtomicU64 = AtomicU64::new(0);
+        Self {
+            number_of_transport: LAST_NUMBER.fetch_add(1, Ordering::Relaxed) + 1,
+            messages: Cell::new(0),
+        }
+    }
+
+    fn add(&self, messages: usize) {
+        self.messages.set(self.messages.get() + messages as u64);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn web_message_port_for_each_to_other_process(
+    context: *mut c_void,
+    callback: extern "C" fn(context: *mut c_void, number: u64, messages: u64),
+) {
+    MESSAGE_PORTS.with_borrow(|message_ports| {
+        for port in message_ports.ports.iter().filter_map(GcWeak::get) {
+            let transport = port.transport.borrow();
+            if let Some(transport) = transport
+                .as_ref()
+                .filter(|transport| transport.leads_to_other_process())
+            {
+                callback(
+                    context,
+                    transport.traffic.number_of_transport,
+                    transport.traffic.messages.get(),
+                );
+            }
+        }
+    });
 }
 
 impl MessagePortTransport {
@@ -859,11 +903,20 @@ impl MessagePortTransport {
                 port: GcWeak::null(),
                 is_pending: Arc::new(AtomicBool::new(false)),
             }),
+            traffic: Traffic::new(),
         }
     }
 
     fn is_channel(&self) -> bool {
         matches!(&*self.connection.borrow(), Connection::Channel(_))
+    }
+
+    fn leads_to_other_process(&self) -> bool {
+        match &*self.connection.borrow() {
+            Connection::Socket(socket) => !self.is_closed.get() && socket.is_open(),
+            Connection::Channel(end) => end.look(|_, peer| matches!(peer, PeerLooksLike::InOtherProcess)),
+            Connection::Released => false,
+        }
     }
 
     fn release_for_transfer(&self) -> Option<TransferredTransport> {
@@ -945,6 +998,7 @@ impl MessagePortTransport {
             ak::warnln!("Failed to post message: {error}");
             return false;
         }
+        self.traffic.add(1);
         true
     }
 
@@ -971,6 +1025,7 @@ impl MessagePortTransport {
             return false;
         };
         let (messages, peer_eof) = socket.take_incoming();
+        self.traffic.add(messages.len());
         for message in messages {
             let (bytes, attachments) = message.into_parts();
             let mut decoder = Decoder::new(bytes.as_ref(), attachments);

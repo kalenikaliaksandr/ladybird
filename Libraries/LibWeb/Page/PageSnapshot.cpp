@@ -87,7 +87,7 @@ static FlatPtr take_native_handle(IPC::File& file)
 #endif
 }
 
-static bool event_loop_is_quiet()
+bool event_loop_is_quiet()
 {
     auto& event_loop = HTML::main_thread_event_loop();
     return event_loop.microtask_queue_empty() && event_loop.task_queue().is_empty() && !event_loop.running_rendering_task();
@@ -286,6 +286,11 @@ void save_page(DOM::Document& document, IPC::File file, SavedPageKey const& key,
     auto saver = adopt_ref(*new PageSaver(document, move(file), key, move(build), after_saving, limit, move(on_done)));
     PageSaver::current() = saver;
     saver->start();
+}
+
+bool is_saving_a_page()
+{
+    return PageSaver::current();
 }
 
 void let_saved_page_go_on(Page& page)

@@ -25,6 +25,11 @@ namespace Web {
 // refused as it is. A process saves one page at a time.
 WEB_API void save_page(DOM::Document&, IPC::File, SavedPageKey const&, SavedPageBuild, AfterSavingPage, AK::Duration limit, Function<void(PageSavingResult, ReadonlySpan<RestrictedFrame>)> on_done);
 
+bool is_saving_a_page();
+
+// Whether no page of this process has anything to run.
+bool event_loop_is_quiet();
+
 // Ends the freeze of a page that was saved to be closed, or gives up on saving it.
 WEB_API void let_saved_page_go_on(Page&);
 

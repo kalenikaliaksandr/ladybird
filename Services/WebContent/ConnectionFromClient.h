@@ -98,6 +98,8 @@ public:
 private:
     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, bool enable_test_mode);
 
+    virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle(NonnullOwnPtr<IPC::Message>) override;
+
     Optional<PageClient&> page(Web::PageId index, SourceLocation = SourceLocation::current());
     Optional<PageClient const&> page(Web::PageId index, SourceLocation = SourceLocation::current()) const;
 
@@ -261,6 +263,9 @@ private:
     virtual void save_session_history_entry_states(Web::PageId page_id, IPC::Reply<> reply) override;
     virtual void save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, Web::AfterSavingPage after_saving, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply) override;
     virtual void let_saved_page_go_on(Web::PageId page_id) override;
+    virtual void come_to_rest(Web::PageId page_id, AK::Duration limit, IPC::Reply<String> reply) override;
+    virtual void look_again_at_rest(Web::PageId page_id, IPC::Reply<Web::PartAtRest> reply) override;
+    virtual void let_part_go_on(Web::PageId page_id, bool will_be_asked_again) override;
     virtual void find_traces_of_user(Web::PageId page_id, IPC::Reply<String> reply) override;
     virtual void try_to_save_frame(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit, IPC::Reply<Web::PageSavingResult> reply) override;
     virtual void start_sending_console_output(Web::PageId page_id, bool messages, bool errors) override;
@@ -447,6 +452,14 @@ private:
 
     Queue<Web::QueuedInputEvent> m_input_event_queue;
     bool m_enable_test_mode { false };
+
+    // What happened since the documents of a page came to rest.
+    struct Rest {
+        Web::PageId page_id {};
+        size_t unanswered_requests { 0 };
+        Vector<String> came {};
+    };
+    Optional<Rest> m_rest;
 };
 
 }

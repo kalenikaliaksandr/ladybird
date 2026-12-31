@@ -270,6 +270,7 @@ public:
     void tell_documents_to_freeze();
     // Holds the tasks of those documents until the thaw. Returns false if there are none.
     bool freeze_documents();
+    bool has_frozen_documents() const { return !m_frozen_documents.is_empty(); }
     void thaw_documents();
     void tell_documents_to_resume();
     // For a page that was saved with other answers to these.

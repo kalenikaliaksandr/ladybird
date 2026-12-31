@@ -1,0 +1,17 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+#include <LibWebCommon/Page/PartAtRest.h>
+
+[ExistingCpp]
+struct Web::PortToOtherProcess {
+    u64 number;
+    u64 messages;
+}
+
+[ExistingCpp]
+struct Web::PartAtRest {
+    Vector<String> came;
+    u64 messages_posted;
+    u64 messages_delivered;
+    Vector<Web::PortToOtherProcess> ports;
+}

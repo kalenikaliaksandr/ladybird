@@ -39,6 +39,7 @@
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
+#include <LibWebCommon/Page/PartAtRest.h>
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
@@ -255,6 +256,11 @@ endpoint WebContentServer routed by Web::PageId page_id
     // closed or let go on.
     save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, Web::SavedPageBuild build, Web::AfterSavingPage after_saving, AK::Duration limit) => async (Web::PageSavingResult result)
     let_saved_page_go_on(Web::PageId page_id) =|
+    // The three steps in which all processes of a tab come to a common rest. The documents stand still from the answer to
+    // the first, if it is empty, until the last. Nobody writes or closes anything for it yet.
+    come_to_rest(Web::PageId page_id, AK::Duration limit) => async (String what_keeps_it_busy)
+    look_again_at_rest(Web::PageId page_id) => async (Web::PartAtRest part)
+    let_part_go_on(Web::PageId page_id, bool will_be_asked_again) =|
     // What only their user can have left in the documents that the page has here, or nothing.
     find_traces_of_user(Web::PageId page_id) => async (String traces)
     // Writes the document of a frame, and what is inside of it here, to a file that nobody loads, to find out what of it

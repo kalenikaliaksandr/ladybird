@@ -346,6 +346,7 @@ void PageClient::request_navigation_of_navigable(Web::HTML::Navigable& navigable
 
 void PageClient::request_post_message_to_remote_navigable(Web::HTML::RemoteNavigable& navigable, Web::HTML::PostedMessageDescriptor message)
 {
+    ++m_messages_posted_to_other_processes;
     client().async_did_post_message_to_navigable(m_id, navigable.id(), move(message));
 }
 
@@ -381,6 +382,7 @@ void PageClient::request_set_opener_of_remote_navigable(Web::HTML::RemoteNavigab
 
 void PageClient::deliver_posted_message(Web::HTML::CrossProcessId navigable_id, Web::HTML::MessageDescriptor message)
 {
+    ++m_messages_delivered_from_other_processes;
     if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr()))
         navigable->deliver_posted_message_from_another_process(move(message));
 }

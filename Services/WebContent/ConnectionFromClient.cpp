@@ -81,6 +81,7 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/PageSnapshot.h>
+#include <LibWeb/Page/PartAtRest.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -3626,6 +3627,67 @@ void ConnectionFromClient::let_saved_page_go_on(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value())
         Web::let_saved_page_go_on(page->page());
+}
+
+// Whether the message leaves a page that stands still as it is, so that it can come between the moment when the page came
+// to rest and the moment when it is written. A message may only be here if its handler changes nothing that is written of
+// the page, and sends nothing to anybody. Each one that is missing costs a try, and each one that is wrong costs data.
+static bool leaves_page_at_rest_as_it_is(IPC::Message const& message)
+{
+    switch (static_cast<Messages::WebContentServer::MessageID>(message.message_id())) {
+    case Messages::WebContentServer::MessageID::LookAgainAtRest:
+        return true;
+    default:
+        return false;
+    }
+}
+
+ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromClient::handle(NonnullOwnPtr<IPC::Message> message)
+{
+    static constexpr size_t most_names_to_keep = 8;
+    if (m_rest.has_value() && m_rest->came.size() < most_names_to_keep && !leaves_page_at_rest_as_it_is(*message))
+        m_rest->came.append(MUST(String::from_utf8(message->message_name())));
+    return WebContentServerEndpoint::Stub::handle(move(message));
+}
+
+void ConnectionFromClient::come_to_rest(Web::PageId page_id, AK::Duration limit, IPC::Reply<String> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        reply("nothing, as the page is gone"_string);
+        return;
+    }
+    Web::bring_part_to_rest(page->page(), limit, [this, page_id, reply = move(reply)](String what_keeps_it_busy) mutable {
+        if (what_keeps_it_busy.is_empty())
+            m_rest = Rest { .page_id = page_id, .unanswered_requests = m_unanswered_requests.size() };
+        reply(move(what_keeps_it_busy));
+    });
+}
+
+void ConnectionFromClient::look_again_at_rest(Web::PageId page_id, IPC::Reply<Web::PartAtRest> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !m_rest.has_value() || m_rest->page_id != page_id) {
+        reply({ .came = { "nothing, as the page does not rest"_string }, .ports = {} });
+        return;
+    }
+    auto came = m_rest->came;
+    // NB: A page at rest asks for nothing, so there are fewer only if an answer came.
+    if (m_unanswered_requests.size() != m_rest->unanswered_requests)
+        came.append("an answer to a request"_string);
+    reply({
+        .came = move(came),
+        .messages_posted = page->messages_posted_to_other_processes(),
+        .messages_delivered = page->messages_delivered_from_other_processes(),
+        .ports = Web::ports_to_other_processes(),
+    });
+}
+
+void ConnectionFromClient::let_part_go_on(Web::PageId page_id, bool will_be_asked_again)
+{
+    m_rest = {};
+    if (auto page = this->page(page_id); page.has_value())
+        Web::let_part_go_on(page->page(), will_be_asked_again);
 }
 
 void ConnectionFromClient::find_traces_of_user(Web::PageId page_id, IPC::Reply<String> reply)

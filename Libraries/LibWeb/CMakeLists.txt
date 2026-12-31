@@ -210,6 +210,7 @@ set(SOURCES
     Page/Page.cpp
     Page/PageCursor.cpp
     Page/PageSnapshot.cpp
+    Page/PartAtRest.cpp
     Page/PointersExports.cpp
     Page/RenderingStats.cpp
     Painting/BoxViews.cpp
