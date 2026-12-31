@@ -748,6 +748,9 @@ struct DocumentState {
     scroll_position: (i32, i32),
     #[snapshot("focus")]
     focus: FocusState,
+    /// Never set for the document of the tab, which has the keyboard unless a frame does.
+    #[snapshot("is in the frame that has the keyboard")]
+    is_in_frame_with_keyboard: bool,
     /// In milliseconds since the Unix epoch.
     #[snapshot("time origin")]
     time_origin: f64,
@@ -909,6 +912,7 @@ impl NodePart for DocumentState {
             referrer: saved.referrer,
             scroll_position: saved.viewport_scroll_offset,
             focus: FocusState::of(writer, saved.focus),
+            is_in_frame_with_keyboard: saved.is_in_frame_with_keyboard,
             time_origin: load_timing.navigation_start_time - estimated_monotonic_time_of_the_unix_epoch(),
             load_timing: load_moments(&mut load_timing).map(|moment| *moment).to_vec(),
             previous_unload: (
@@ -955,6 +959,9 @@ impl NodePart for DocumentState {
         dom_snapshot::restore_document_flags(cx, node.cell(), self.flags);
         dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
         after_insertion(loader, Stage::Interaction, move |loader| {
+            if self.is_in_frame_with_keyboard {
+                dom_snapshot::give_keyboard_to_frame_of(on_main_thread(loader.vm()), node.cell());
+            }
             let trigger = self.focus.trigger.clone();
             match dom_snapshot::restore_focus(on_main_thread(loader.vm()), node.cell(), self.focus.into_saved(loader)) {
                 true => Ok(()),

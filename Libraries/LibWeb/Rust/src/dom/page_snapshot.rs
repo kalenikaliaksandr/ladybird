@@ -1360,6 +1360,8 @@ unsafe extern "C" {
         scroll_x: &mut i32,
         scroll_y: &mut i32,
     );
+    fn web_page_snapshot_is_in_frame_with_keyboard(document: super::node_ref::RawNodeRef) -> bool;
+    fn web_page_snapshot_give_keyboard_to_frame_of(document: super::node_ref::RawNodeRef);
     fn web_page_snapshot_restore_viewport_scroll_offset(
         document: super::node_ref::RawNodeRef,
         scroll_x: i32,
@@ -1375,6 +1377,7 @@ pub struct SavedDocument {
     /// The raw value of the scroll position of the viewport.
     pub viewport_scroll_offset: (i32, i32),
     pub focus: SavedFocus,
+    pub is_in_frame_with_keyboard: bool,
     pub flags: SavedDocumentFlags,
 }
 
@@ -1408,6 +1411,8 @@ pub fn saved_document(cx: impl OnMainThread, document: &NodeCell) -> SavedDocume
         referrer: core.referrer().to_utf16_string(),
         viewport_scroll_offset: (scroll_x, scroll_y),
         focus: focus::saved_focus(document),
+        // SAFETY: The document is live.
+        is_in_frame_with_keyboard: unsafe { web_page_snapshot_is_in_frame_with_keyboard(document) },
         flags: core.saved_flags(),
     }
 }
@@ -1561,6 +1566,12 @@ pub fn restore_viewport_scroll_offset(cx: impl OnMainThread, document: &NodeCell
     // SAFETY: The document is live.
     unsafe { web_page_snapshot_restore_viewport_scroll_offset(document, offset.0, offset.1) };
     keep_in_range_while_loading(document, document, css_pixel_point_of_raw_values(offset));
+}
+
+/// Has the keyboard input of the tab go to the frame of a loaded document, without events.
+pub fn give_keyboard_to_frame_of(cx: impl OnMainThread, document: &NodeCell) {
+    // SAFETY: The document is live.
+    unsafe { web_page_snapshot_give_keyboard_to_frame_of(node(cx, document)) };
 }
 
 /// Focuses the area that had the focus, without events. Returns false if what moved the focus is unknown.

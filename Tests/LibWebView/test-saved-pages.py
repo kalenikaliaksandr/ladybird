@@ -1110,6 +1110,9 @@ class DrivenTab:
         script = "return location.protocol === 'http:' && document.readyState === 'complete';"
         wait_until(lambda: self.run(script), "the page is loaded")
 
+    def wait_until_shown(self):
+        wait_until(lambda: self.run("return document.visibilityState;") == "visible", "the page is shown")
+
     def use_mouse(self, *actions):
         mouse = {"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": actions}
         self.ask("POST", "/actions", {"actions": [mouse]})
@@ -1117,6 +1120,16 @@ class DrivenTab:
     def type_key(self, key):
         actions = [{"type": "keyDown", "value": key}, {"type": "keyUp", "value": key}]
         self.ask("POST", "/actions", {"actions": [{"type": "key", "id": "keyboard", "actions": actions}]})
+
+    # WebDriver gives keys to the process of the page only, this gives them to the frame that has the keyboard.
+    def type_text(self, text):
+        self.run(f"internals.sendTextThroughUIProcess({json.dumps(text)});")
+
+    def run_in_frame(self, script):
+        self.ask("POST", "/frame", {"id": 0})
+        result = self.run(script)
+        self.ask("POST", "/frame", {"id": None})
+        return result
 
 
 def test_selection_in_a_text_control_comes_back(binary):
@@ -1202,6 +1215,110 @@ def test_selection_in_a_text_control_comes_back(binary):
                     tab.run("range.selectNodeContents(document.querySelector('p'));")
                     assert tab.run("return `${getSelection()}`;") == "beside it", path
                     server.run("close", path)
+
+
+def test_user_types_on_where_the_caret_was(binary):
+    style = "<style>body { margin: 0 } input, iframe { display: block; width: 200px; height: 40px; border: 0 }</style>"
+    listen = """<script>
+        const heard = [];
+        for (const type of ["focus", "blur", "focusin", "focusout", "visibilitychange"])
+            addEventListener(type, ({ target }) => heard.push([type, target.nodeName ?? "window"]), true);
+        addEventListener("keydown", ({ key }) => heard.push(["keydown", key]), true);
+    </script>"""
+    field = f'<!doctype html>{style}<input id="field">{listen}'
+    frame_of_other_site = """<iframe></iframe><script>
+        document.querySelector("iframe").src = `http://localhost:${location.port}/field`;
+    </script>"""
+    pages = {
+        "/field": {"contents": field},
+        "/page": {"contents": f'{field}<iframe src="/field"></iframe>'},
+        "/page-around-page": {"contents": f'<!doctype html>{style}<iframe src="/page"></iframe>'},
+        "/page-of-two-sites": {"contents": f"{field}{frame_of_other_site}"},
+    }
+    describe = """
+        const describe = window => {
+            const { field, heard, document, frames } = window;
+            return {
+                text: field?.value,
+                focused: document.activeElement.nodeName,
+                hasFocus: document.hasFocus(),
+                heard: heard?.splice(0),
+                frame: frames[0] && describe(frames[0]),
+            };
+        };
+        return describe(window);
+    """
+
+    def texts(state):
+        return [state["text"], *(texts(state["frame"]) if state["frame"] else [])]
+
+    def wait_for_texts(tab, expected):
+        wait_until(lambda: texts(tab.run(describe)) == expected, "the text is in its field")
+
+    def wait_for_text_in_frame(tab, expected):
+        wait_until(lambda: tab.run_in_frame("return field.value;") == expected, "the text is in the frame")
+
+    with running_browser(binary, pages=pages) as (browser, server):
+        with browser.under_webdriver() as (request, _):
+
+            def open_and_press(path, y):
+                tab = DrivenTab(request, server, path)
+                tab.use_mouse(
+                    {"type": "pointerMove", "origin": "viewport", "x": 20, "y": y},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pointerUp", "button": 0},
+                )
+                return tab
+
+            for path, y, texts_before, texts_after in (
+                ("/page", 20, ["ty", ""], ["typed", ""]),
+                ("/page", 60, ["", "ty"], ["", "typed"]),
+                ("/page-around-page", 20, [None, "ty", ""], [None, "typed", ""]),
+            ):
+                tab = open_and_press(path, y)
+                tab.type_text("ty")
+                wait_for_texts(tab, texts_before)
+                server.run("open", "/field")
+                server.run("show", path)
+                tab.wait_until_shown()
+                state_when_only_hidden = tab.run(describe)
+
+                requests = server.requests_for_pages()
+                assert server.run("unload", path) is True
+                server.run("show", path)
+                tab.wait_until_loaded()
+                assert server.requests_for_pages() == [], requests
+                state = tab.run(describe)
+                assert state == state_when_only_hidden, (path, y, state, state_when_only_hidden)
+                tab.type_text("ped")
+                wait_for_texts(tab, texts_after)
+                server.run("close", "/field")
+                server.run("close", path)
+
+            path = "/page-of-two-sites"
+            # The frame would load again, so a text in it keeps the page from being unloaded.
+            tab = open_and_press(path, 60)
+            tab.type_text("ty")
+            wait_for_text_in_frame(tab, "ty")
+            server.requests_for_pages()
+            assert server.run("unload", path) is False
+            server.run("show", path)
+            tab.wait_until_shown()
+            tab.type_text("ped")
+            wait_for_text_in_frame(tab, "typed")
+            assert server.requests_for_pages() == []
+            server.run("close", path)
+
+            # Without any text the page is loaded again, and has the keyboard.
+            tab = open_and_press(path, 60)
+            assert tab.run("return document.activeElement.nodeName;") == "IFRAME"
+            server.requests_for_pages()
+            assert server.run("unload", path) is True
+            server.run("show", path)
+            tab.wait_until_loaded()
+            assert server.requests_for_pages()[0] == path
+            tab.type_text("x")
+            wait_until(lambda: ["keydown", "x"] in tab.run("return heard;"), "the page hears the key")
 
 
 def test_mouse_leaves_a_page_before_it_is_unloaded(binary):
