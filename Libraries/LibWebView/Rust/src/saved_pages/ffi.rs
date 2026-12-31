@@ -34,6 +34,7 @@ pub struct FfiSessionStorageItem {
 #[repr(C)]
 pub struct FfiEntryOfFrame {
     id: *const Utf16String,
+    creation_url_of_document: *const Utf16String,
     request_referrer: *const Utf16String,
     request_referrer_policy: *const Utf16String,
     /// Null for none, as the URL.
@@ -439,6 +440,7 @@ impl FfiPageRecord {
                     .iter()
                     .map(|entry| EntryOfFrame {
                         id: (*entry.id).clone(),
+                        creation_url_of_document: (*entry.creation_url_of_document).clone(),
                         request_referrer: (*entry.request_referrer).clone(),
                         request_referrer_policy: (*entry.request_referrer_policy).clone(),
                         initiator_origin: entry.initiator_origin.as_ref().cloned(),
@@ -489,6 +491,7 @@ impl FfiPageRecord {
             .iter()
             .map(|entry| FfiEntryOfFrame {
                 id: &raw const entry.id,
+                creation_url_of_document: &raw const entry.creation_url_of_document,
                 request_referrer: &raw const entry.request_referrer,
                 request_referrer_policy: &raw const entry.request_referrer_policy,
                 initiator_origin: lend(&entry.initiator_origin),

@@ -3499,13 +3499,13 @@ static bool may_say_that_frame_has_saved_document(WebContentPage const& page, Ca
     return !parameters.srcdoc_of_saved_document.has_value() || Web::HTML::url_matches_about_srcdoc(parameters.target_entry.url);
 }
 
-static bool make_initial_about_blank_the_saved_document(WebContentPage const& page, CanonicalNavigable& navigable, Web::FinalizeSameDocumentNavigationHistoryOperationParameters const& parameters)
+static bool make_initial_about_blank_the_saved_document(WebContentPage const& page, CanonicalNavigable& navigable, URL::URL creation_url, Web::FinalizeSameDocumentNavigationHistoryOperationParameters const& parameters)
 {
     auto document = navigable.document_with_id(parameters.document_id);
     auto const& entry = navigable.active_session_history_entry();
     if (!document || document->host() != &page || !entry || entry->document_state->document != document)
         return false;
-    document->did_become_saved_document();
+    document->did_become_saved_document(move(creation_url));
     if (parameters.srcdoc_of_saved_document.has_value())
         entry->document_state->resource = *parameters.srcdoc_of_saved_document;
     return true;
@@ -3557,7 +3557,10 @@ void WebContentPage::request_history_operation(Web::HTML::CrossProcessId operati
                 view().page_keeper().fail_to_return("the browser process does not know the history entry of a frame"sv);
                 return;
             }
-            if (!tab_waits_for_page || !make_initial_about_blank_the_saved_document(*this, *navigable, *same_document))
+            auto creation_url = same_document->target_entry.url;
+            if (auto saved_entry = tab_waits_for_page ? view().page_keeper().entry_of_returning_frame(same_document->target_entry.navigation_api_id) : OptionalNone {}; saved_entry.has_value())
+                creation_url = saved_entry->creation_url_of_document;
+            if (!tab_waits_for_page || !make_initial_about_blank_the_saved_document(*this, *navigable, move(creation_url), *same_document))
                 navigable = {};
         }
         auto has_saved_srcdoc_document = is_of_saved_document && same_document->srcdoc_of_saved_document.has_value();

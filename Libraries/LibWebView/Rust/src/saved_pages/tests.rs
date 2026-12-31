@@ -102,6 +102,7 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
         }],
         entries_of_frames: vec![EntryOfFrame {
             id: text("an entry of a frame"),
+            creation_url_of_document: text("https://example.com/frame"),
             request_referrer: text("https://example.com/page"),
             request_referrer_policy: text("origin"),
             initiator_origin: Some(text("https://example.com")),

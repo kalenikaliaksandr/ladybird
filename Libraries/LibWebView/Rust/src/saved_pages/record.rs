@@ -58,6 +58,8 @@ pub struct EntryOfFrame {
     /// The navigation API ID of the entry.
     #[snapshot("ID")]
     pub id: Utf16String,
+    #[snapshot("creation URL of the document")]
+    pub creation_url_of_document: Utf16String,
     /// As the referrer attribute of a request has it.
     #[snapshot("request referrer")]
     pub request_referrer: Utf16String,

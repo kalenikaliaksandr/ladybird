@@ -2350,6 +2350,49 @@ def test_service_worker_navigates_a_page_that_is_away(binary):
             assert server.requests_for_pages().count("/page") == 1
 
 
+def test_service_worker_knows_the_frames_of_a_page_that_is_back(binary):
+    names_clients = """
+        onmessage = async ({ source }) => {
+            const all = await clients.matchAll();
+            source.postMessage(all.map(({ url }) => new URL(url).pathname).sort().join(" "));
+        };
+    """
+    asks_for_clients = (
+        USES_SERVICE_WORKER
+        + """
+        const frame = document.createElement("iframe");
+        const frame_is_loaded = new Promise(resolve => frame.onload = resolve);
+        frame.src = "/frame";
+        document.body.append(frame);
+        await frame_is_loaded;
+        frame.contentWindow.history.replaceState(null, "", "/later-url-of-frame");
+        document.addEventListener("resume", () => {
+            serviceWorker.addEventListener("message", ({ data }) => tell(`clients: ${data}`), { once: true });
+            serviceWorker.controller.postMessage("");
+        });
+    """
+    )
+    pages = {
+        "/page": {"more": asks_for_clients},
+        "/worker.js": service_worker(1, names_clients),
+        "/frame": {"contents": "<!doctype html><p>a frame</p>"},
+    }
+    with running_browser(binary, pages=pages) as (browser, server):
+        browser.start("/page")
+        server.wait_for_report("/page", "loaded")
+        for end in (None, browser.stop, browser.kill):
+            assert server.run("unload", "/page#pushed") is True
+            wait_until(lambda: len(browser.files("record")) == 1, "a later run may have the page")
+            if end:
+                pin_unloaded_page(browser, server)
+                end()
+                browser.start()
+                server.run("pin", "/page#pushed", pinned=False)
+            server.run("show", "/page#pushed")
+            told = server.wait_for_report_that_starts_with("/page", "clients: ")["why"]
+            assert told == "clients: /frame /page", (told, end)
+
+
 def test_page_with_a_frame_that_listens_to_service_workers_is_not_saved(binary):
     adds_frame = (
         USES_SERVICE_WORKER

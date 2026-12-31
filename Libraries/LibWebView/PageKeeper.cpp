@@ -384,6 +384,7 @@ static Vector<SavedPage::EntryOfFrame> entries_of_frames_in(WebContentPage const
         auto const& document_state = *entry->document_state;
         entries.append({
             .id = entry->navigation_api_id,
+            .creation_url_of_document = frame.active_document().creation_url(),
             .request_referrer = document_state.request_referrer,
             .request_referrer_policy = document_state.request_referrer_policy,
             .initiator_origin = document_state.initiator_origin,

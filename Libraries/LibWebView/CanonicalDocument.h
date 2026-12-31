@@ -74,8 +74,9 @@ public:
     bool is_initial_about_blank() const { return m_is_initial_about_blank == IsInitialAboutBlank::Yes; }
     // The document was made as an initial about:blank for a frame of a saved page, and is now the one that was saved.
     // Extensions are not told of the load of a saved page.
-    void did_become_saved_document()
+    void did_become_saved_document(URL::URL creation_url)
     {
+        m_creation_url = move(creation_url);
         m_is_initial_about_blank = IsInitialAboutBlank::No;
         m_has_dispatched_dom_content_loaded = true;
         m_extensions_were_told_of_completion = true;

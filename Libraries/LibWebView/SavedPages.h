@@ -104,6 +104,7 @@ struct SavedPage final : public RefCounted<SavedPage> {
     struct EntryOfFrame {
         // The navigation API ID of the entry, which it has again from the file.
         Utf16String id;
+        URL::URL creation_url_of_document;
         Web::Fetch::Infrastructure::RequestReferrerType request_referrer;
         Web::ReferrerPolicy::ReferrerPolicy request_referrer_policy;
         Optional<URL::Origin> initiator_origin;

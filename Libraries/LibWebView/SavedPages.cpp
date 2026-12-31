@@ -131,6 +131,7 @@ Web::SavedPageBuild const& SavedPageStore::build()
 
 // Those of an entry in the form in which the record has them. The referrer is as the referrer attribute of a request has it.
 struct TextsOfEntry {
+    Utf16String creation_url_of_document;
     Utf16String request_referrer;
     Utf16String request_referrer_policy;
     Optional<Utf16String> initiator_origin;
@@ -141,6 +142,7 @@ static TextsOfEntry texts_of(SavedPage::EntryOfFrame const& entry)
 {
     auto text = [](auto const& value) { return Utf16String::from_utf8(value.serialize()); };
     return {
+        .creation_url_of_document = text(entry.creation_url_of_document),
         .request_referrer = entry.request_referrer.visit(
             [&](URL::URL const& url) { return text(url); },
             [](RequestReferrer referrer) { return referrer == RequestReferrer::Client ? "about:client"_utf16 : ""_utf16; }),
@@ -163,6 +165,7 @@ static ErrorOr<SavedPage::EntryOfFrame> entry_of_frame(FFI::FfiEntryOfFrame cons
         return Error::from_string_literal("The history entry of a frame has an unknown referrer policy");
     SavedPage::EntryOfFrame entry {
         .id = *lent.id,
+        .creation_url_of_document = TRY(url_of(*lent.creation_url_of_document)),
         .request_referrer = RequestReferrer::NoReferrer,
         .request_referrer_policy = *referrer_policy,
         .initiator_origin = {},
@@ -605,6 +608,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         auto const& texts = texts_of_entries[i];
         entries_of_frames.append({
             .id = &entry.id,
+            .creation_url_of_document = &texts.creation_url_of_document,
             .request_referrer = &texts.request_referrer,
             .request_referrer_policy = &texts.request_referrer_policy,
             .initiator_origin = lend(texts.initiator_origin),
