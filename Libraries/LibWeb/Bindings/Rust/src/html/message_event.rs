@@ -293,7 +293,7 @@ impl SnapshotField for MessageEventOrigin {
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
         Ok(match SavedMessageEventOrigin::read(loader, wire)? {
             SavedMessageEventOrigin::Origin(text) => {
-                let text = crate::snapshot::to_utf8(&text);
+                let text = text.to_utf8();
                 let url = liburl_rust::basic_parse(&text, liburl_rust::BasicParseOptions::new());
                 let origin = url.map(|url| url.origin()).filter(|origin| origin.serialize() == text);
                 Self::Origin(origin.ok_or_else(|| Refusal::damaged("an origin is none"))?)

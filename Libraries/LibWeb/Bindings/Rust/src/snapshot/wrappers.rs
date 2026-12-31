@@ -30,7 +30,7 @@ use super::views::WayFromSheet;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage,
     WINDOW_PROXY as WINDOW_PROXY_KIND, WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, cells, interfaces,
-    is_of_other_world, name_of_cell, new_realm_for, nodes, realm_of_document, to_utf8, views, web_fonts,
+    is_of_other_world, name_of_cell, new_realm_for, nodes, realm_of_document, views, web_fonts,
 };
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, window_proxy_of_realm};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
@@ -488,7 +488,7 @@ impl KindByHand for WrapperKind {
             WrapperHead::Node { node } => Some(wrap_node_in_realm(realm, node.0.cell())),
             WrapperHead::Interface { cell } => interfaces::wrap_cell(vm, realm, cell.0),
             WrapperHead::WayFromWindow { way } => {
-                let way: Vec<_> = way.iter().map(to_utf8).collect();
+                let way: Vec<_> = way.iter().map(Utf16String::to_utf8).collect();
                 let object = follow(vm, realm.global_object(), &way);
                 if object.is_none() {
                     return Err(Refusal::new(format!("this build has no window.{}", way.join("."))));
@@ -496,7 +496,7 @@ impl KindByHand for WrapperKind {
                 object
             }
             WrapperHead::WayFromNode { node, attribute } => {
-                follow(vm, wrap_node_in_realm(realm, node.0.cell()), &[to_utf8(&attribute)])
+                follow(vm, wrap_node_in_realm(realm, node.0.cell()), &[attribute.to_utf8()])
             }
             WrapperHead::Attribute {
                 element,
@@ -511,7 +511,7 @@ impl KindByHand for WrapperKind {
                 attribute.find_in_realm(vm, realm)
             }
             WrapperHead::WayFromSheet { sheet, steps } => {
-                let steps: Vec<_> = steps.iter().map(to_utf8).collect();
+                let steps: Vec<_> = steps.iter().map(Utf16String::to_utf8).collect();
                 let sheet = interfaces::wrap_cell(vm, realm, sheet.0);
                 sheet.and_then(|sheet| follow(vm, sheet, &steps))
             }
@@ -683,7 +683,7 @@ impl KindByHand for WindowProxyKind {
                 navigable_container::content_window(on_main_thread(loader.vm()), frame.0.cell())
             }
             WindowProxyHead::Closed { origin } => {
-                let origin = to_utf8(&origin);
+                let origin = origin.to_utf8();
                 let document = super::document_of_page(loader);
                 // SAFETY: The document is live, and the text outlives the call.
                 unsafe { web_page_snapshot_make_closed_window(document.as_ptr(), origin.as_ptr(), origin.len()) }

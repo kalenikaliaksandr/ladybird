@@ -202,7 +202,7 @@ pub(crate) fn name_in<T: Copy + PartialEq>(names: &[(T, &'static str)], value: T
 }
 
 pub(crate) fn value_in<T: Copy>(names: &[(T, &'static str)], name: &Utf16String) -> Result<T, Refusal> {
-    let name = super::to_utf8(name);
+    let name = name.to_utf8();
     let value = names.iter().find(|(_, other)| *other == name);
     value
         .map(|(value, _)| *value)

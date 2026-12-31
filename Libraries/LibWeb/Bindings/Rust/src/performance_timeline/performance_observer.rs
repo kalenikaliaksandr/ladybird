@@ -467,7 +467,7 @@ impl SavedInterface for PerformanceObserver {
             {
                 return Err(Refusal::unknown_choice(
                     "type of performance entries",
-                    &crate::snapshot::to_utf8(unknown),
+                    &unknown.to_utf8(),
                 ));
             }
         }

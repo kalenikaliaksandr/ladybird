@@ -30,7 +30,7 @@ use super::groups::GROUPS;
 use super::nodes;
 use super::wrappers::preserved_wrappers_of_other_worlds;
 use super::{
-    Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
+    Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion,
 };
 use super::{
     as_document, before_page_is_back, document_for, document_of_page, is_of_other_world, note_loss, once_loaded,
@@ -512,7 +512,7 @@ impl NodePart for ScriptState {
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         const TYPES: [&str; 4] = ["null", "classic", "module", "importmap"];
-        let script_type = to_utf8(&self.script_type);
+        let script_type = self.script_type.to_utf8();
         let Some(script_type) = TYPES.into_iter().find(|name| *name == script_type) else {
             return Err(Refusal::unknown_choice("type of a script", &script_type));
         };
@@ -553,7 +553,7 @@ const SELECTION_DIRECTIONS: [&str; 3] = ["forward", "backward", "none"];
 
 impl TextControlState {
     fn put_into(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        let direction = to_utf8(&self.selection_direction);
+        let direction = self.selection_direction.to_utf8();
         let selection_direction = SELECTION_DIRECTIONS
             .iter()
             .position(|name| *name == direction)
@@ -770,10 +770,6 @@ impl NodePart for RegisteredObservers {
     }
 }
 
-pub(super) fn fly_to_utf8(string: &Utf16FlyString) -> String {
-    to_utf8(&Utf16String::from(string))
-}
-
 const CUSTOM_ELEMENT_STATES: [(CustomElementState, &str); 5] = [
     (CustomElementState::Undefined, "undefined"),
     (CustomElementState::Failed, "failed"),
@@ -825,7 +821,7 @@ impl NodePart for CustomElement {
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        let name = fly_to_utf8(&self.state);
+        let name = self.state.to_utf8();
         let (state, _) = CUSTOM_ELEMENT_STATES
             .iter()
             .find(|(_, other)| *other == name)
@@ -937,7 +933,7 @@ impl FocusState {
     fn into_saved(self, _: &Loader<'_>) -> SavedFocus {
         SavedFocus {
             focused_area: self.focused_area.map(|area| area.0),
-            trigger: fly_to_utf8(&self.trigger),
+            trigger: self.trigger.to_utf8(),
             last_user_focus_was_by_pointer: self.last_user_focus_was_by_pointer,
             requested_focus_visibility: self.requested_focus_visibility,
             focused_container_has_explicit_focus: self.focused_container_has_explicit_focus,
@@ -1099,7 +1095,7 @@ impl NodePart for DocumentState {
             let trigger = self.focus.trigger.clone();
             match dom_snapshot::restore_focus(on_main_thread(loader.vm()), node.cell(), self.focus.into_saved(loader)) {
                 true => Ok(()),
-                false => Err(Refusal::unknown_choice("reason for a focus", &fly_to_utf8(&trigger))),
+                false => Err(Refusal::unknown_choice("reason for a focus", &trigger.to_utf8())),
             }
         });
         Ok(())
@@ -1389,7 +1385,7 @@ impl PlaceInTreeOfUserAgent {
     pub(super) fn find(&self, vm: &Vm, host: NodeRef) -> Option<NodeRef> {
         match self {
             Self::PseudoElement { name } => {
-                dom_snapshot::element_of_pseudo_element(on_main_thread(vm), host.cell(), &to_utf8(name))
+                dom_snapshot::element_of_pseudo_element(on_main_thread(vm), host.cell(), &name.to_utf8())
             }
             Self::CloneOfUseElement { position } => {
                 let elements = dom_snapshot::elements_of_user_agent(host);

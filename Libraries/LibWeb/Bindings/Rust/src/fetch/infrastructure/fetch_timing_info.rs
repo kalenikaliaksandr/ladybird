@@ -197,7 +197,7 @@ impl CppFetchTimingInfo {
         {
             *time = to_moment(*saved);
         }
-        let protocol = crate::snapshot::to_utf8(&saved.protocol);
+        let protocol = saved.protocol.to_utf8();
         // SAFETY: LibWeb copies what it is lent, and hands over a reference to the timing info.
         unsafe {
             let this = Self::adopt(web_page_snapshot_make_fetch_timing_info(
@@ -205,7 +205,7 @@ impl CppFetchTimingInfo {
                 Span::new(protocol.as_bytes()),
             ));
             for header in &saved.server_timing_headers {
-                let header = crate::snapshot::to_utf8(header);
+                let header = header.to_utf8();
                 web_page_snapshot_add_server_timing_header(this.0.as_ptr(), Span::new(header.as_bytes()));
             }
             this

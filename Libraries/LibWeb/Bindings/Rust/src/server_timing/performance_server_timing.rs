@@ -151,10 +151,10 @@ impl SnapshotField for PerformanceServerTiming {
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
         let (metric_name, params) = <(Utf16String, Vec<(Utf16String, Utf16String)>)>::read(loader, wire)?;
         Ok(Self {
-            metric_name: to_utf8(&metric_name),
+            metric_name: metric_name.to_utf8(),
             params: params
                 .iter()
-                .map(|(name, value)| (to_utf8(name), to_utf8(value)))
+                .map(|(name, value)| (name.to_utf8(), value.to_utf8()))
                 .collect(),
         })
     }

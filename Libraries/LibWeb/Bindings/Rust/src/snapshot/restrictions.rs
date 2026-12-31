@@ -28,7 +28,7 @@ use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use super::groups::{Group, NOTHING};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
-use super::{is_page, response_of, to_utf8};
+use super::{is_page, response_of};
 use crate::bindings::environment_settings_object::on_origin;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
@@ -84,7 +84,7 @@ fn first_difference(restrictions: &[Restriction], others: &[Restriction]) -> Opt
             .any(|other| other.name == restriction.name && other.values == restriction.values)
     };
     let restriction = restrictions.iter().find(|restriction| !is_the_same(restriction))?;
-    Some(to_utf8(&restriction.name))
+    Some(restriction.name.to_utf8())
 }
 
 /// Lends the status and the headers of the response that the document of a page came with.

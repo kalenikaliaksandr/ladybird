@@ -156,7 +156,7 @@ impl SavedDecoder {
 
     pub(crate) fn to_decoder(&self) -> Result<StreamingDecoder, Refusal> {
         let encoding = encoding_for_label(self.encoding.as_units())
-            .ok_or_else(|| Refusal::unknown_choice("encoding", &crate::snapshot::to_utf8(&self.encoding)))?;
+            .ok_or_else(|| Refusal::unknown_choice("encoding", &self.encoding.to_utf8()))?;
         let mut decoder = StreamingDecoder::new(encoding, self.fatal, self.ignore_bom);
         if self.is_in_stream && !decoder.resume_stream(self.bom_seen, &self.unread_end.0) {
             return Err(Refusal::damaged("a decoder keeps bytes that it would decode"));

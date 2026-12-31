@@ -932,7 +932,7 @@ fn value_with_name(values: &[(i32, &'static [u8])], of: &str, name: &Utf16String
     let value = values.iter().find(|(_, known)| *name == Utf16String::from_ascii(known));
     value
         .map(|(value, _)| *value)
-        .ok_or_else(|| Refusal::unknown_choice(of, &to_utf8(name)))
+        .ok_or_else(|| Refusal::unknown_choice(of, &name.to_utf8()))
 }
 
 impl SavedBitmap {

@@ -932,7 +932,7 @@ impl Remote {
 /// connected_again(). Refuses if the database has another version or shape than the page knew.
 pub(crate) fn open_again(loader: &mut Loader<'_>, name: &Utf16String, version: u64) -> Result<(u64, u64), Refusal> {
     let refused =
-        |name: &Utf16String, why: &str| Refusal::new(format!("the IndexedDB database \"{}\" {why}", to_utf8(name)));
+        |name: &Utf16String, why: &str| Refusal::new(format!("the IndexedDB database \"{}\" {why}", name.to_utf8()));
     let client_id = client_for(loader.vm(), loader.realm()).ok_or_else(|| refused(name, "cannot be reached"))?;
     let question = Inspection::OpenAgain {
         database: name_from(name),

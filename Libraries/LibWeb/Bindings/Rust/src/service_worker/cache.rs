@@ -1396,7 +1396,7 @@ impl SavedInterface for Cache {
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
         let SavedCache { name, cache_id } = saved;
         if !is_in_name_to_cache_map(loader.realm(), &name, cache_id) {
-            return Err(Refusal::new(format!("the cache \"{}\" is gone", to_utf8(&name))));
+            return Err(Refusal::new(format!("the cache \"{}\" is gone", name.to_utf8())));
         }
         let units = name.to_utf16();
         // SAFETY: The settings object is live, and the name is lent for the call.

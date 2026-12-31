@@ -973,7 +973,7 @@ impl ScriptHead {
     fn read_next(loader: &mut Loader<'_>) -> Result<(Self, Url, ScriptFetchOptions), Refusal> {
         let wire = loader.head_wire();
         let head = Self::read(loader, &wire)?;
-        let base_url = basic_parse(&crate::snapshot::to_utf8(&head.base_url), BasicParseOptions::new())
+        let base_url = basic_parse(&head.base_url.to_utf8(), BasicParseOptions::new())
             .ok_or_else(|| Refusal::damaged("the base URL of a script is none"))?;
         let options = ScriptFetchOptions {
             cryptographic_nonce: head.cryptographic_nonce.clone(),

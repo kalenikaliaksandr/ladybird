@@ -507,7 +507,7 @@ impl CSSStyleSheet {
 /// Whether a number in a @counter-style rule can depend on the viewport. The parser drops descriptors whose numbers are
 /// in the wrong order, and a sheet of a saved page is parsed before its viewport has a size.
 fn has_counter_style_with_a_calculation(text: &Utf16String) -> bool {
-    let text = to_utf8(text).to_ascii_lowercase();
+    let text = text.to_utf8().to_ascii_lowercase();
     text.split("@counter-style")
         .skip(1)
         .any(|rest| rest.split('}').next().is_some_and(|rule| rule.contains('(')))

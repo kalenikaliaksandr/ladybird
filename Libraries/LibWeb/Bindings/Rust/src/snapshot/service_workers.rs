@@ -108,7 +108,7 @@ impl SavedServiceWorkers {
             ServiceWorkerContainer::of_service_worker_client(vm, realm).restore_ready_promise(vm, ready_promise);
         }
         let has_other_controller = match (self.controller, active_service_worker_of(realm)) {
-            (Some(before), Some(now)) => before.id != now.id || super::to_utf8(&before.script_url) != now.script_url,
+            (Some(before), Some(now)) => before.id != now.id || before.script_url.to_utf8() != now.script_url,
             // NB: A service worker can take over a page while that is in its file.
             (None, Some(_)) => true,
             (_, None) => false,

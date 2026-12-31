@@ -270,7 +270,7 @@ impl SavedInterface for TextDecoderStream {
     fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
         let encoding = encoding_for_label(saved.encoding.as_units());
         Ok(Self {
-            encoding: encoding.ok_or_else(|| Refusal::unknown_choice("encoding", &to_utf8(&saved.encoding)))?,
+            encoding: encoding.ok_or_else(|| Refusal::unknown_choice("encoding", &saved.encoding.to_utf8()))?,
             fatal: saved.fatal,
             ignore_bom: saved.ignore_bom,
             transform: saved.transform,

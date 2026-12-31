@@ -893,7 +893,7 @@ impl SavedInterface for EventSource {
             final_url_origin: RefCell::new(None),
             request: OnceCell::from(request),
             reconnection_time: Cell::new(Duration::from_millis(saved.reconnection_time_in_milliseconds)),
-            last_event_id: RefCell::new(to_utf8(&saved.last_event_id)),
+            last_event_id: RefCell::new(saved.last_event_id.to_utf8()),
             event_type: RefCell::new(String::new()),
             data: RefCell::new(String::new()),
             last_event_id_buffer: RefCell::new(String::new()),

@@ -149,7 +149,7 @@ impl LiveCollection {
 
     /// The collection, for an object that is a NodeList or an HTMLCollection.
     pub(crate) fn to_collection(&self, loader: &mut Loader<'_>, is_of_nodes: bool) -> Result<Collection, Refusal> {
-        let made_by = to_utf8(&self.made_by);
+        let made_by = self.made_by.to_utf8();
         let unknown = || Refusal::unknown_choice("way to make a collection", &made_by);
         let saved = SavedCollection {
             root: self.root.0,

@@ -16,7 +16,7 @@ use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSvgAnimation, S
 
 use super::groups::{Group, NOTHING, RealmOfObjects, all_of, object};
 use super::interfaces::{interface, wrappers_in_every_world};
-use super::parts::{NodePart, fly_to_utf8, part};
+use super::parts::{NodePart, part};
 use super::prelude::*;
 use super::restore_css_animations_later;
 use crate::animations::animation::Animation;
@@ -242,7 +242,7 @@ impl CssAnimations {
         for transition in self.transitions {
             let mut events_to_come = Vec::with_capacity(transition.events_to_come.len());
             for event in transition.events_to_come {
-                let name = fly_to_utf8(&event.r#type);
+                let name = event.r#type.to_utf8();
                 let name = animation_snapshot::transition_event_of_name(&name)
                     .ok_or_else(|| Refusal::unknown_choice("event of a transition", &name))?;
                 events_to_come.push((name, event.elapsed_time.0));

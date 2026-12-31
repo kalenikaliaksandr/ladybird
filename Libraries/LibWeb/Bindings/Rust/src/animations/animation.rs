@@ -1388,7 +1388,7 @@ impl SavedInterface for Animation {
         }
         let record = AnimationRecordRef::new_script_animation();
         record.set_dom_id(&saved.id);
-        let replace_state = crate::snapshot::to_utf8(&saved.replace_state);
+        let replace_state = saved.replace_state.to_utf8();
         let (replace_state, _) = REPLACE_STATES
             .iter()
             .find(|(_, name)| *name == replace_state)
@@ -1415,7 +1415,7 @@ impl SavedInterface for Animation {
                 continue;
             };
             let name = edge.name.map(|name| {
-                let name = crate::snapshot::to_utf8(&name);
+                let name = name.to_utf8();
                 timeline_range_name_from_string(&name).ok_or_else(|| Refusal::unknown_choice("timeline range", &name))
             });
             let edge = AttachmentRangeEdgeValue {

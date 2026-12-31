@@ -919,7 +919,7 @@ impl StateOfCell for SavedFunction {
                 return code.restore_to(vm, loader.defer_gc(), function, ty).map_err(as_damaged);
             }
             Self::Builtin { set, name } => {
-                let (set, name) = (to_utf8(&set), to_utf8(&name));
+                let (set, name) = (set.to_utf8(), name.to_utf8());
                 crate::web_assembly::builtins::builtin_function_with_name(vm, &set, &name)
                     .ok_or_else(|| Refusal::new(format!("this build has no WebAssembly builtin {set}/{name}")))?
             }

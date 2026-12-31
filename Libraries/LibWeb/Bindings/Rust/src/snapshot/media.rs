@@ -18,7 +18,7 @@ use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedMedia, SavedSou
 
 use super::groups::{Group, NOTHING, object};
 use super::interfaces::{self, interface, interface_by_hand, wrappers_in_every_world};
-use super::parts::{EventTargetState, NodePart, fly_to_utf8, page_listens_for, part};
+use super::parts::{EventTargetState, NodePart, page_listens_for, part};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
 use super::{document_for, nodes};
@@ -329,7 +329,7 @@ impl NodePart for MediaState {
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         let state_of = |name: &Utf16FlyString| {
-            let name = fly_to_utf8(name);
+            let name = name.to_utf8();
             media_state_of_name(&name).ok_or_else(|| Refusal::unknown_choice("state of a media element", &name))
         };
         let saved = SavedMedia {

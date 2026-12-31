@@ -699,7 +699,7 @@ impl SavedInterface for PerformanceResourceTiming {
                 decoded_size: saved.decoded_size,
                 content_type: saved.content_type,
             },
-            cache_mode: match crate::snapshot::to_utf8(&saved.cache_mode).as_str() {
+            cache_mode: match saved.cache_mode.to_utf8().as_str() {
                 "" => None,
                 "local" => Some(CacheState::Local),
                 "validated" => Some(CacheState::Validated),

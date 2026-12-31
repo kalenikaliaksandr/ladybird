@@ -549,14 +549,14 @@ fn event_targets_of_window(writer: &mut Writer<'_>) -> Vec<OwnedEventTarget> {
             });
         }
     }
-    saved.sort_by_key(|target| target.way.iter().map(super::to_utf8).collect::<Vec<_>>());
+    saved.sort_by_key(|target| target.way.iter().map(Utf16String::to_utf8).collect::<Vec<_>>());
     saved
 }
 
 fn restore_event_targets(loader: &mut Loader<'_>, saved: Vec<OwnedEventTarget>) -> Result<(), Refusal> {
     let mut owners = Vec::with_capacity(saved.len());
     for target in saved {
-        let way: Vec<String> = target.way.iter().map(super::to_utf8).collect();
+        let way: Vec<String> = target.way.iter().map(Utf16String::to_utf8).collect();
         let owner = follow(loader.vm(), loader.realm().global_object(), &way)
             .and_then(cell_behind)
             .ok_or_else(|| Refusal::new(format!("this build has no {}", way.join("."))))?;

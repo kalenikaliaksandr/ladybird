@@ -286,7 +286,7 @@ impl SavedInterface for PerformanceNavigationTiming {
             document: crate::snapshot::document_of_page(loader),
             redirect_count: u16::try_from(saved.redirect_count)
                 .map_err(|_| Refusal::damaged("a redirect count is too large"))?,
-            navigation_type: match crate::snapshot::to_utf8(&saved.navigation_type).as_str() {
+            navigation_type: match saved.navigation_type.to_utf8().as_str() {
                 "navigate" => NavigationTimingType::Navigate,
                 "reload" => NavigationTimingType::Reload,
                 "back_forward" => NavigationTimingType::BackForward,

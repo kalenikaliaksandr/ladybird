@@ -2871,10 +2871,9 @@ impl MediaDevices {
     /// Restores what the page has learned. The devices themselves are asked for again, and the page hears if there are
     /// others now.
     pub(crate) fn restore(&self, saved: SavedMediaDevices) {
-        self.group_id_salt
-            .replace(crate::snapshot::to_utf8(&saved.group_id_salt));
+        self.group_id_salt.replace(saved.group_id_salt.to_utf8());
         if let Some(salt) = saved.fallback_device_id_salt {
-            let _ = self.fallback_device_id_salt.set(crate::snapshot::to_utf8(&salt));
+            let _ = self.fallback_device_id_salt.set(salt.to_utf8());
         }
         self.devices_accessible_map
             .replace(saved.devices_accessible_map.into_iter().collect());

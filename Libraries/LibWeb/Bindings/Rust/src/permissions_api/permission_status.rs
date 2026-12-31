@@ -209,7 +209,7 @@ impl SavedInterface for PermissionStatus {
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
         let permission_name = PermissionName::from_name(&saved.name)
-            .ok_or_else(|| Refusal::unknown_choice("permission", &crate::snapshot::to_utf8(&saved.name)))?;
+            .ok_or_else(|| Refusal::unknown_choice("permission", &saved.name.to_utf8()))?;
         Ok(Self {
             event_target: saved.event_target,
             realm: loader.realm(),

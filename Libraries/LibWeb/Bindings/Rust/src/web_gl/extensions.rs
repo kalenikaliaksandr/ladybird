@@ -436,7 +436,7 @@ fn extension_named(name: &Utf16String) -> Result<&'static Extension, Refusal> {
     let known = AVAILABLE_WEBGL_EXTENSIONS
         .iter()
         .find(|extension| *name == Utf16String::from_ascii(extension.name.as_bytes()));
-    known.ok_or_else(|| Refusal::unknown_choice("WebGL extension", &crate::snapshot::to_utf8(name)))
+    known.ok_or_else(|| Refusal::unknown_choice("WebGL extension", &name.to_utf8()))
 }
 
 impl ContextState {

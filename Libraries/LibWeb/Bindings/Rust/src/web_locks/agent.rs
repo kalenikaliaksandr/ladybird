@@ -21,7 +21,6 @@ use crate::bindings::Exception;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::world::{StoredPromise, with_call_context};
-use crate::snapshot::to_utf8;
 use crate::web_locks::abstract_operations::queue_web_locks_callback_task;
 use crate::web_locks::lock::LockDataRef;
 use crate::web_locks::lock_manager::{LockInfo, LockManager, LockManagerSnapshot, LockMode};
@@ -103,7 +102,7 @@ fn waited_for() -> MutexGuard<'static, Vec<(ThreadId, String)>> {
 
 /// Whether another agent of the process waits for a lock of this name as well. Nothing says which of them asked first.
 pub(crate) fn is_waited_for_by_another_agent(name: &Utf16String) -> bool {
-    let name = to_utf8(name);
+    let name = name.to_utf8();
     let this_thread = std::thread::current().id();
     waited_for()
         .iter()
@@ -111,7 +110,7 @@ pub(crate) fn is_waited_for_by_another_agent(name: &Utf16String) -> bool {
 }
 
 fn forget_request(request: LockRequestRef) {
-    let name = to_utf8(&request.name);
+    let name = request.name.to_utf8();
     let this_thread = std::thread::current().id();
     let mut waited_for = waited_for();
     if let Some(index) = waited_for
@@ -123,7 +122,7 @@ fn forget_request(request: LockRequestRef) {
 }
 
 pub(crate) fn keep_request(vm: &Vm, id: EntryId, request: LockRequestRef) {
-    waited_for().push((std::thread::current().id(), to_utf8(&request.name)));
+    waited_for().push((std::thread::current().id(), request.name.to_utf8()));
     agent_objects(vm).requests.borrow_mut(vm).insert(id, request);
 }
 

@@ -252,7 +252,7 @@ impl SavedInterface for CanvasPattern {
 
     fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
         let repetition = parse_repetition(&saved.repetition)
-            .ok_or_else(|| Refusal::unknown_choice("repetition", &to_utf8(&saved.repetition)))?;
+            .ok_or_else(|| Refusal::unknown_choice("repetition", &saved.repetition.to_utf8()))?;
         Ok(Self {
             image: saved.image.map(SavedBitmap::into_frame).transpose()?,
             repetition,

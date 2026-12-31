@@ -1208,7 +1208,7 @@ impl FontFace {
             .urls
             .borrow()
             .iter()
-            .map(|source| to_utf8(&source.to_text()))
+            .map(|source| source.to_text().to_utf8())
             .collect();
         Some(FaceOfRule {
             family: Utf16String::from(values.family()),
@@ -1473,7 +1473,7 @@ impl SavedInterface for FontFace {
             writer.refuse("FontFace: one whose font must not be stored");
         }
         let values = values.borrow();
-        let texts_of_urls: Vec<_> = urls.iter().map(|source| to_utf8(&source.to_text())).collect();
+        let texts_of_urls: Vec<_> = urls.iter().map(|source| source.to_text().to_utf8()).collect();
         SavedFontFace {
             status,
             font_status_promise: font_status_promise.get(),
@@ -1502,7 +1502,7 @@ impl SavedInterface for FontFace {
             .borrow_mut()
             .set_family(Utf16FlyString::from_utf16_string(&saved.family));
         for (name, text) in &saved.descriptors {
-            let name = to_utf8(name);
+            let name = name.to_utf8();
             let descriptor = FontFaceDescriptor::ALL
                 .into_iter()
                 .find(|descriptor| descriptor.name() == name);

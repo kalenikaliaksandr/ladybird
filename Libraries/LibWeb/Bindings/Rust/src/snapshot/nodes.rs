@@ -24,7 +24,6 @@ use libweb_rust::dom::page_snapshot::{
 use libweb_rust::dom::slots::ShadowRootFlags;
 
 use super::fields::{SavedDocumentRef, SavedElementRef, SavedName, SavedTemplateRef, SavedUrl};
-use super::parts::fly_to_utf8;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, NODE as NODE_KIND, Refusal, Snapshot, SnapshotField, Wire, Writer,
     document_for, document_of_page, frame_with_realm, navigations, page_loader, page_writer, parts, realm_of_document,
@@ -516,7 +515,7 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
     let collects_children = !is_element && has_children;
     // NB: What is made next is parsed as the mode of its document says.
     let with_mode = |document: NodeRef, mode: &Utf16FlyString| {
-        let mode = fly_to_utf8(mode);
+        let mode = mode.to_utf8();
         dom_snapshot::set_mode_of_document(cx, document.cell(), &mode)
             .then_some(document)
             .ok_or_else(|| Refusal::unknown_choice("mode of a document", &mode))

@@ -252,7 +252,7 @@ impl KindByHand for RequestKind {
         let lent = LentRequest::of(request);
         let image_data = request.image_data();
         let saved = image_data.and_then(|image_data| {
-            let parse = |url: &Utf16String| basic_parse(&to_utf8(url), BasicParseOptions::new()).map(SavedUrl);
+            let parse = |url: &Utf16String| basic_parse(&url.to_utf8(), BasicParseOptions::new()).map(SavedUrl);
             Some(SavedRequest {
                 url: parse(&lent.url)?,
                 mode: match lent.mode {

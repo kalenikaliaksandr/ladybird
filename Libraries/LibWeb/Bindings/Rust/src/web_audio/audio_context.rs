@@ -910,7 +910,7 @@ impl KindByHand for AudioParamKind {
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         let context = context_of_head(loader)?;
-        let name = to_utf8(&loader.read_text()?);
+        let name = loader.read_text()?.to_utf8();
         let position = PARAMS_OF_LISTENER.iter().position(|other| *other == name);
         let position = position.ok_or_else(|| Refusal::unknown_choice("parameter of an AudioListener", &name))?;
         Ok(context.context.listener_value().params()[position].upcast())

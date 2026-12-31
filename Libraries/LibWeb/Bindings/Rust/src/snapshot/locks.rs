@@ -81,7 +81,7 @@ impl SavedLocks {
             if !agent::hold_again(loader.vm(), lock) {
                 return Err(Refusal::new(format!(
                     "the lock \"{}\", which another page has now",
-                    to_utf8(&lock.name)
+                    lock.name.to_utf8()
                 )));
             }
         }

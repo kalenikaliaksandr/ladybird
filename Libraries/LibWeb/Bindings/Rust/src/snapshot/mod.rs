@@ -116,7 +116,7 @@ pub(crate) mod prelude {
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor,
         WeakToWhatOthersReferTo, Wire, Writer, after_insertion, document_of_page, note_loss, once_loaded, page_loader,
-        page_writer, to_utf8,
+        page_writer,
     };
 }
 
@@ -792,7 +792,7 @@ fn world_to_compare_with(vm: &Vm, other_world: Option<&ak::Utf16String>) -> Wrap
 }
 
 fn name_of_world_to_compare_with(other_world: Option<&ak::Utf16String>) -> ak::Utf16String {
-    let of = other_world.map_or_else(String::new, |name| format!(" of {}", to_utf8(name)));
+    let of = other_world.map_or_else(String::new, |name| format!(" of {}", name.to_utf8()));
     ak::Utf16String::from_utf8(&format!("page snapshots{of}"))
 }
 
@@ -1216,10 +1216,6 @@ fn run_steps(
             steps(vm, state.defer_gc);
         }
     });
-}
-
-pub(crate) fn to_utf8(string: &ak::Utf16String) -> String {
-    libjs_rust::api::Utf16View::of_string(string).to_utf8()
 }
 
 /// Frees what no script can reach before a page or a worker is written.

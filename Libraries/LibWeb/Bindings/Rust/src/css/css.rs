@@ -22,7 +22,6 @@ use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::CppDocument;
 use crate::snapshot::prelude::*;
-use crate::snapshot::to_utf8;
 
 // https://drafts.css-houdini.org/css-properties-values-api-1/#dictdef-propertydefinition
 pub(crate) struct PropertyDefinition {
@@ -83,7 +82,7 @@ impl SavedRegisteredProperty {
         CSS::register_property(cx, self.definition()).map_err(|_| {
             Refusal::new(format!(
                 "the custom property {} cannot be registered again",
-                to_utf8(&self.name)
+                self.name.to_utf8()
             ))
         })
     }

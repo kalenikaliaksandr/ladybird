@@ -283,7 +283,7 @@ impl SavedFilterEntry {
                 ..plain(FfiFilterFunctionKind::DropShadow, blur_radius)
             },
             Self::Color { name, amount } => {
-                let name = to_utf8(&name);
+                let name = name.to_utf8();
                 let known = COLOR_FUNCTIONS.iter().find(|(_, known)| *known == name);
                 FfiFilterFunction {
                     color_operation: known
@@ -511,7 +511,7 @@ impl SavedDrawingState {
     /// The drawing state, and what it does not have yet: the paths that it clips more, and its font.
     fn into_state(self) -> Result<(DrawingState, Vec<SavedClip>, Option<Utf16String>), Refusal> {
         let operator = composite_operation_named(&self.global_composite_operation).ok_or_else(|| {
-            Refusal::unknown_choice("globalCompositeOperation", &to_utf8(&self.global_composite_operation))
+            Refusal::unknown_choice("globalCompositeOperation", &self.global_composite_operation.to_utf8())
         })?;
         let (mut filter, mut filter_operations, mut filter_string) = (None, None, None);
         if let Some(saved) = self.filter {
@@ -648,8 +648,8 @@ impl ContextState {
                 .canvas
                 .parse_font(&font)
                 .and_then(|parsed| self.canvas.resolve_font(&parsed, selection))
-                .filter(|resolved| font_text_without_loss(&resolved.value) == font)
-                .ok_or_else(|| Refusal::new(format!("this build reads another font in \"{}\"", to_utf8(&font))))?;
+            .filter(|resolved| font_text_without_loss(&resolved.value) == font)
+            .ok_or_else(|| Refusal::new(format!("this build reads another font in \"{}\"", font.to_utf8())))?;
             self.states.borrow_mut(loader.vm())[index].font = Some(resolved);
         }
         Ok(())

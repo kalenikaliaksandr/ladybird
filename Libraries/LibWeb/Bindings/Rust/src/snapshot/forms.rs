@@ -14,7 +14,7 @@ use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedDateTimeFields, SelectFlags};
 
 use super::groups::{Group, NOTHING};
-use super::parts::{NodePart, fly_to_utf8, part};
+use super::parts::{NodePart, part};
 use super::prelude::*;
 use crate::bindings::world::on_main_thread;
 
@@ -152,7 +152,7 @@ impl NodePart for DateTimeFields {
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
         let mut numbers = Vec::new();
         for (name, number) in self.numbers {
-            let name = fly_to_utf8(&name);
+            let name = name.to_utf8();
             let known = DATE_TIME_FIELDS.iter().find(|known| **known == name);
             let known = known.ok_or_else(|| Refusal::unknown_choice("field of a date and time input", &name))?;
             numbers.push((*known, number));

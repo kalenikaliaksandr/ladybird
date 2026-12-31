@@ -293,7 +293,7 @@ impl NodePart for EditingState {
         // NB: The selection is there by then. A change of it unsets the overrides.
         after_insertion(loader, Stage::Observers, move |_| {
             dom_snapshot::restore_command_overrides(node, &overrides)
-                .map_err(|name| Refusal::unknown_choice("editing command", &to_utf8(&name)))
+                .map_err(|name| Refusal::unknown_choice("editing command", &name.to_utf8()))
         });
         Ok(())
     }

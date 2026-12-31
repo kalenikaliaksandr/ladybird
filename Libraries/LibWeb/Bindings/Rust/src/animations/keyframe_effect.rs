@@ -1529,7 +1529,7 @@ impl<T: Copy + PartialEq> NamesOf<T> {
     }
 
     fn value(&self, name: &Utf16String) -> Result<T, Refusal> {
-        let name = crate::snapshot::to_utf8(name);
+        let name = name.to_utf8();
         let value = self.1.iter().find(|(_, other)| *other == name);
         value
             .map(|(value, _)| *value)
@@ -1679,7 +1679,7 @@ impl SavedKeyframe {
 
     fn into_keyframe(self) -> Result<ProcessedKeyframe, Refusal> {
         let named_range_offset = self.named_range_offset.map(|(name, percentage)| {
-            let name = crate::snapshot::to_utf8(&name);
+            let name = name.to_utf8();
             let range = timeline_range_name_from_string(&name);
             let range = range.ok_or_else(|| Refusal::unknown_choice("timeline range", &name))?;
             Ok::<_, Refusal>((range, percentage.0))

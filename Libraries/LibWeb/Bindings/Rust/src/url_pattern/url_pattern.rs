@@ -347,7 +347,7 @@ impl SnapshotField for URLPattern {
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
         let (strings, ignore_case) = <(Vec<Utf16String>, bool)>::read(loader, wire)?;
-        let strings: Vec<String> = strings.iter().map(crate::snapshot::to_utf8).collect();
+        let strings: Vec<String> = strings.iter().map(Utf16String::to_utf8).collect();
         let pattern = pattern_of_strings(&strings, ignore_case)
             .ok_or_else(|| Refusal::new("this build reads a URLPattern otherwise"))?;
         Ok(Self { pattern, ignore_case })

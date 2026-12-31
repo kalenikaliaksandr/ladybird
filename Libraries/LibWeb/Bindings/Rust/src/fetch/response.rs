@@ -593,7 +593,7 @@ impl SavedResponseFields {
             timing_allow_passed: self.timing_allow_passed,
             redirect_taint: value_in(REDIRECT_TAINTS, &self.redirect_taint)?,
             padding: self.padding,
-            network_error_message: self.network_error_message.as_ref().map(to_utf8),
+            network_error_message: self.network_error_message.as_ref().map(Utf16String::to_utf8),
             internal_response: None,
         })
     }
