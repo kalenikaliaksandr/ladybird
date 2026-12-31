@@ -46,6 +46,8 @@ pub(crate) struct ResourceOfSavedPage {
     /// Whether the element plays on, of which the page has had the playing event.
     plays_on: Cell<bool>,
     page_has_sought: Cell<bool>,
+    /// The size of the newest frame that was shown on the way back to where the element was.
+    video_dimensions_on_the_way: Cell<Option<(u32, u32)>>,
     /// Whether the element is where it was, so that only the end of the download is no news.
     is_back: Cell<bool>,
 }
@@ -112,6 +114,23 @@ pub(crate) fn page_knows_duration(element: &NodeRef, duration: f64) -> bool {
         .is_some_and(|resource| !resource.is_back.get() || resource.duration.replace(duration) == duration)
 }
 
+/// The resource of a video that has the size that it had for the page, until it is where it was.
+fn resource_of_video_with_known_dimensions(video: &NodeRef) -> Option<Rc<ResourceOfSavedPage>> {
+    resource_that_is_not_back(video).filter(|resource| resource.ready_state >= HAVE_METADATA)
+}
+
+pub(super) fn keeps_video_dimensions_for_page(video: &NodeRef) -> bool {
+    resource_of_video_with_known_dimensions(video).is_some()
+}
+
+/// Notes the size of a frame that is shown. A video can have frames of several sizes, and may show others before that of
+/// the position where it was.
+pub(super) fn note_dimensions_of_shown_frame(video: &NodeRef, dimensions: Option<(u32, u32)>) {
+    if let Some(resource) = resource_of_video_with_known_dimensions(video) {
+        resource.video_dimensions_on_the_way.set(dimensions);
+    }
+}
+
 /// Notes that the element does not simply play on: it was paused, or the page has been told that it plays.
 pub(crate) fn note_end_of_playing_on(element: NodeRef) {
     if let Some(resource) = resource_of_saved_page(&element) {
@@ -166,6 +185,9 @@ pub(crate) fn look_whether_resource_is_back(main_thread: &mut MainThread<'_>, el
             queue_firing_an_event(main_thread, element, ak::fly_string_raw!("durationchange"));
         }
         if resource.is_back.get() {
+            if let Some(dimensions) = resource.video_dimensions_on_the_way.take() {
+                html_video_element::set_intrinsic_video_dimensions(main_thread, element, Some(dimensions));
+            }
             // NB: The controls follow the events that the page is spared.
             update_media_controls(main_thread, element);
         }
@@ -437,6 +459,7 @@ pub(crate) fn restore_media(main_thread: &mut MainThread<'_>, element: NodeRef, 
             has_ended: Cell::new(saved.ended),
             plays_on: Cell::new(!saved.paused && saved.has_fired_playing),
             page_has_sought: Cell::new(false),
+            video_dimensions_on_the_way: Cell::new(None),
             is_back: Cell::new(false),
         })));
     if !saved.paused {

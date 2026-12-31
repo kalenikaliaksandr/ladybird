@@ -74,7 +74,7 @@ use crate::html::media_presentation::{
     hold_presented_video_frame_for_callbacks, push_video_paint_facts, release_presented_video_frame_held_for_callbacks,
     sync_video_sink_ticking, video_frame_counts, video_frame_counts_since_last_load, video_sink_ticking_inputs_changed,
 };
-use crate::html::media_snapshot::ready_state_for_page;
+use crate::html::media_snapshot::{keeps_video_dimensions_for_page, ready_state_for_page};
 use crate::html::presentational_hints::attribute;
 use crate::layout::used_values::OptionalCssPixels;
 use crate::page;
@@ -334,6 +334,10 @@ pub(crate) fn set_intrinsic_video_dimensions(
     video: NodeRef,
     dimensions: Option<(u32, u32)>,
 ) {
+    if dimensions.is_some() && keeps_video_dimensions_for_page(&video) {
+        return;
+    }
+
     let core = video_core(&video);
     if core.intrinsic_video_dimensions.get() == dimensions {
         return;

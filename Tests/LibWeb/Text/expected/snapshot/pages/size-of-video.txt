@@ -1,0 +1,10 @@
+rightBeforeSave: {"size":"640x480","width":640,"sizes":["640x480"]}
+afterLoad, size: "640x480"
+afterLoad, width: 640
+afterLoad, sizes: []
+later, size: "640x480"
+later, width: 640
+later, sizes: []
+evenLater, size: "320x240"
+evenLater, width: 320
+evenLater, sizes: ["320x240"]

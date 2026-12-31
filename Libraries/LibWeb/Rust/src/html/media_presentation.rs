@@ -41,6 +41,7 @@ use crate::html::media::{
 };
 use crate::html::media_controls;
 use crate::html::media_data::ops;
+use crate::html::media_snapshot::note_dimensions_of_shown_frame;
 use crate::painting::paint_changes::{poster_frame_paint_facts, set_video_paint_facts};
 use crate::painting::replaced_paint_facts::{VideoFrameFacts, VideoPaintFacts};
 use crate::stage::MainThread;
@@ -103,6 +104,7 @@ pub(crate) fn attach_selected_video_track_sink(
             Some(Rc::new(move |size| {
                 weak.with_live(|main_thread, video| {
                     let dimensions = Some((size.width(), size.height()));
+                    note_dimensions_of_shown_frame(&video, dimensions);
                     html_video_element::set_intrinsic_video_dimensions(main_thread, video, dimensions);
                 });
             })),
