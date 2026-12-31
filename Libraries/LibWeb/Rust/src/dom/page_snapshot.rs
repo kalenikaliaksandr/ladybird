@@ -1219,10 +1219,7 @@ pub struct SavedDocument {
     pub referrer: Utf16String,
     /// The raw value of the scroll position of the viewport.
     pub viewport_scroll_offset: (i32, i32),
-    pub focused_area: Option<NodeRef>,
-    /// What moved the focus last.
-    pub focus_trigger: &'static str,
-    pub autofocus_is_processed: bool,
+    pub focus: SavedFocus,
     pub flags: SavedDocumentFlags,
 }
 
@@ -1241,9 +1238,7 @@ pub fn saved_document(cx: impl OnMainThread, document: &NodeCell) -> SavedDocume
         encoding: Utf16String::from_utf8(document.document_object().encoding_or_default()),
         referrer: core.referrer().to_utf16_string(),
         viewport_scroll_offset: (scroll_x, scroll_y),
-        focused_area: core.focused_area(),
-        focus_trigger: focus::last_focus_trigger_name(document),
-        autofocus_is_processed: focus::autofocus_is_processed(document),
+        focus: focus::saved_focus(document),
         flags: core.saved_flags(),
     }
 }
@@ -1387,11 +1382,7 @@ pub fn restore_place_in_document(cx: impl OnMainThread, document: &NodeCell, sav
 /// Gives the document of a loaded page its mode, which the nodes that are made next depend on.
 pub use super::node_core::SavedDocumentFlags;
 
-/// Keeps the elements with autofocus that are inserted from now on from taking the focus.
-pub fn restore_autofocus_processed_flag(cx: impl OnMainThread, document: &NodeCell) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
-    focus::restore_autofocus_processed_flag(&mut main_thread, document);
-}
+pub use crate::html::focus::SavedFocus;
 
 pub fn restore_document_flags(cx: impl OnMainThread, document: &NodeCell, flags: SavedDocumentFlags) {
     node(cx, document).document_core().restore_flags(flags);
@@ -1408,11 +1399,10 @@ pub fn restore_document(cx: impl OnMainThread, document: &NodeCell, mode: &str, 
     true
 }
 
-/// Focuses the element that had the focus, without events.
-pub fn restore_focus(cx: impl OnMainThread, document: &NodeCell, focused_area: NodeRef, trigger: &str) -> bool {
+/// Focuses the area that had the focus, without events. Returns false if what moved the focus is unknown.
+pub fn restore_focus(cx: impl OnMainThread, document: &NodeCell, saved: SavedFocus) -> bool {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
-    focus::set_focused_area(&mut main_thread, document, Some(focused_area), true);
-    focus::restore_last_focus_trigger(&mut main_thread, document, trigger)
+    focus::restore_focus(&mut main_thread, document, saved)
 }
 
 fn css_pixel_point_of_raw_values((x, y): (i32, i32)) -> CssPixelPoint {

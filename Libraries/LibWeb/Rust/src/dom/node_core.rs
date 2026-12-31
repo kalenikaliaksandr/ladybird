@@ -1156,7 +1156,7 @@ pub struct DocumentCore {
     custom_element_registry: CustomElementRegistryMember,
     /// The focused area of the document, or null where its viewport is focused, see html/focus.rs.
     /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
-    #[snapshot(in_part = "DocumentState: focused area")]
+    #[snapshot(in_part = "FocusState: focused area")]
     focused_area: NodeMember,
     /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
     #[snapshot(in_part = "PlaceInDocument: sequential focus navigation starting point")]

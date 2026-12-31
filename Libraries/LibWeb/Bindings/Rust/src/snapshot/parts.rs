@@ -17,7 +17,7 @@ use libweb_rust::dom::element::CustomElementState;
 use libweb_rust::dom::event_handlers::{SavedEventHandler, SavedEventHandlerValue};
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
-    self as dom_snapshot, LazyLoadResumptionSteps, SavedDocumentMetadata, SavedEventTarget, SavedScript,
+    self as dom_snapshot, LazyLoadResumptionSteps, SavedDocumentMetadata, SavedEventTarget, SavedFocus, SavedScript,
     SavedTextControl,
 };
 
@@ -720,7 +720,7 @@ impl NodePart for CustomElement {
 
 /// https://dom.spec.whatwg.org/#document, without what DocumentMetadata, the groups `interaction` and `restrictions`, and
 /// the parts of its window have.
-#[derive(Snapshot)]
+#[derive(Snapshot, Trace)]
 struct DocumentState {
     #[snapshot("mode")]
     mode: Utf16FlyString,
@@ -731,12 +731,8 @@ struct DocumentState {
     /// In units of 1/64 CSS pixel.
     #[snapshot("scroll position")]
     scroll_position: (i32, i32),
-    #[snapshot("focused area")]
-    focused_area: Option<SavedNodeRef>,
-    #[snapshot("what moved the focus last")]
-    focus_trigger: Utf16FlyString,
-    #[snapshot("autofocus processed flag")]
-    autofocus_is_processed: bool,
+    #[snapshot("focus")]
+    focus: FocusState,
     /// In milliseconds since the Unix epoch.
     #[snapshot("time origin")]
     time_origin: f64,
@@ -744,9 +740,63 @@ struct DocumentState {
     #[snapshot("load timing info")]
     load_timing: Vec<f64>,
     #[snapshot("URL")]
+    #[gc(untraced)]
     url: SavedUrl,
     #[snapshot("flags")]
+    #[gc(untraced)]
     flags: SavedDocumentFlags,
+}
+
+#[derive(Snapshot, Trace)]
+struct FocusState {
+    #[snapshot("focused area")]
+    focused_area: Option<SavedNodeRef>,
+    #[snapshot("what moved it last")]
+    trigger: Utf16FlyString,
+    #[snapshot("the user moved it with a pointer last")]
+    last_user_focus_was_by_pointer: bool,
+    #[snapshot("focusVisible option")]
+    requested_focus_visibility: Option<bool>,
+    #[snapshot("the container was focused itself")]
+    focused_container_has_explicit_focus: bool,
+    #[snapshot("autofocus processed flag")]
+    autofocus_is_processed: bool,
+    #[snapshot("autofocus candidates")]
+    autofocus_candidates: Vec<SavedNodeRef>,
+}
+
+impl FocusState {
+    fn of(writer: &mut Writer<'_>, saved: SavedFocus) -> Self {
+        let focused_area = saved.focused_area.filter(|area| {
+            let is_of_user_agent = dom_snapshot::is_user_agent_shadow_root(area.root());
+            if is_of_user_agent {
+                writer.refuse("focus inside a shadow tree of the user agent");
+            }
+            !is_of_user_agent
+        });
+        Self {
+            focused_area: focused_area.map(SavedNodeRef),
+            trigger: Utf16FlyString::from_utf8(&saved.trigger),
+            last_user_focus_was_by_pointer: saved.last_user_focus_was_by_pointer,
+            requested_focus_visibility: saved.requested_focus_visibility,
+            focused_container_has_explicit_focus: saved.focused_container_has_explicit_focus,
+            autofocus_is_processed: saved.autofocus_is_processed,
+            autofocus_candidates: saved.autofocus_candidates.into_iter().map(SavedNodeRef).collect(),
+        }
+    }
+
+    /// NB: Nothing collects the nodes in the lists while there is a loader.
+    fn into_saved(self, _: &Loader<'_>) -> SavedFocus {
+        SavedFocus {
+            focused_area: self.focused_area.map(|area| area.0),
+            trigger: fly_to_utf8(&self.trigger),
+            last_user_focus_was_by_pointer: self.last_user_focus_was_by_pointer,
+            requested_focus_visibility: self.requested_focus_visibility,
+            focused_container_has_explicit_focus: self.focused_container_has_explicit_focus,
+            autofocus_is_processed: self.autofocus_is_processed,
+            autofocus_candidates: self.autofocus_candidates.into_iter().map(|node| node.0).collect(),
+        }
+    }
 }
 
 pub(super) fn is_document_of_window(writer: &mut Writer<'_>, document: NodeRef) -> bool {
@@ -808,22 +858,13 @@ impl NodePart for DocumentState {
             return None;
         }
         let saved = dom_snapshot::saved_document(on_main_thread(writer.vm()), node.cell());
-        let focused_area = saved.focused_area.filter(|area| {
-            let is_of_user_agent = dom_snapshot::is_user_agent_shadow_root(area.root());
-            if is_of_user_agent {
-                writer.refuse("focus inside a shadow tree of the user agent");
-            }
-            !is_of_user_agent
-        });
         let mut load_timing = dom_bindings::document_load_timing_info(on_main_thread(writer.vm()), node.cell());
         Some(Self {
             mode: Utf16FlyString::from_utf8(saved.mode),
             encoding: saved.encoding,
             referrer: saved.referrer,
             scroll_position: saved.viewport_scroll_offset,
-            focused_area: focused_area.map(SavedNodeRef),
-            focus_trigger: Utf16FlyString::from_utf8(saved.focus_trigger),
-            autofocus_is_processed: saved.autofocus_is_processed,
+            focus: FocusState::of(writer, saved.focus),
             time_origin: load_timing.navigation_start_time - estimated_monotonic_time_of_the_unix_epoch(),
             load_timing: load_moments(&mut load_timing).map(|moment| *moment).to_vec(),
             url: SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone()),
@@ -857,20 +898,14 @@ impl NodePart for DocumentState {
             });
         }
         dom_snapshot::restore_document_flags(cx, node.cell(), self.flags);
-        if self.autofocus_is_processed {
-            dom_snapshot::restore_autofocus_processed_flag(cx, node.cell());
-        }
         dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
-        if let Some(focused_area) = self.focused_area {
-            let trigger = fly_to_utf8(&self.focus_trigger);
-            after_insertion(loader, Stage::Interaction, move |loader| {
-                let cx = on_main_thread(loader.vm());
-                if !dom_snapshot::restore_focus(cx, node.cell(), focused_area.0, &trigger) {
-                    return Err(Refusal::unknown_choice("reason for a focus", &trigger));
-                }
-                Ok(())
-            });
-        }
+        after_insertion(loader, Stage::Interaction, move |loader| {
+            let trigger = self.focus.trigger.clone();
+            match dom_snapshot::restore_focus(on_main_thread(loader.vm()), node.cell(), self.focus.into_saved(loader)) {
+                true => Ok(()),
+                false => Err(Refusal::unknown_choice("reason for a focus", &fly_to_utf8(&trigger))),
+            }
+        });
         Ok(())
     }
 }

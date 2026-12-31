@@ -605,18 +605,6 @@ fn clear_autofocus_candidates_of_top_document(main_thread: &mut MainThread<'_>, 
     focus.autofocus_processed_flag.set(true);
 }
 
-/// Whether no element with autofocus may take the focus in `top_document` any more.
-/// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-processed-flag
-pub(crate) fn autofocus_is_processed(top_document: NodeRef) -> bool {
-    document_focus(top_document).is_some_and(|focus| focus.autofocus_processed_flag.get())
-}
-
-pub(crate) fn restore_autofocus_processed_flag(main_thread: &mut MainThread<'_>, top_document: NodeRef) {
-    ensure_document_focus(main_thread, top_document)
-        .autofocus_processed_flag
-        .set(true);
-}
-
 /// Runs the focusing steps for `new_focus_target`, without a fallback target, focus trigger or options.
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
 pub(crate) fn run_focusing_steps_for(main_thread: &mut MainThread<'_>, new_focus_target: NodeRef) {
@@ -1421,27 +1409,27 @@ pub extern "C" fn rust_html_active_element(document: EntryNode<'_>) -> RawNullab
 struct DocumentFocus {
     /// Whether the focused area of the document is a navigable container that was focused itself rather than through
     /// focus in its contents.
-    #[snapshot(lost = "whether a frame itself or its contents have the focus")]
+    #[snapshot(in_part = "FocusState: the container was focused itself")]
     focused_container_has_explicit_focus: Cell<bool>,
     #[snapshot(quiet = "StepRuns FocusUpdate")]
     blurring_for_navigable_change: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-processed-flag
-    #[snapshot(in_part = "DocumentState: autofocus processed flag")]
+    #[snapshot(in_part = "FocusState: autofocus processed flag")]
     autofocus_processed_flag: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-candidates
-    #[snapshot(lost = "the elements with autofocus of a page that was not shown yet")]
+    #[snapshot(in_part = "FocusState: autofocus candidates")]
     autofocus_candidates: NodeListField,
     /// What last moved focus in the document.
-    #[snapshot(in_part = "DocumentState: what moved the focus last")]
+    #[snapshot(in_part = "FocusState: what moved it last")]
     last_focus_trigger: Cell<FocusTrigger>,
     /// Whether the user last moved focus with a pointing device and hasn't used the keyboard since.
-    #[snapshot(lost = "whether the focus that script moved is shown")]
+    #[snapshot(in_part = "FocusState: the user moved it with a pointer last")]
     last_user_focus_was_by_pointer: Cell<bool>,
     /// The element that the last focus move focused, if that was a focus() call with a focusVisible option.
-    #[snapshot(lost = "whether the focus that script moved is shown")]
+    #[snapshot(in_part = "FocusState: focusVisible option")]
     focus_visibility_request_target: NodeMember,
     /// The focusVisible option of that focus() call.
-    #[snapshot(lost = "whether the focus that script moved is shown")]
+    #[snapshot(in_part = "FocusState: focusVisible option")]
     requested_focus_visibility: Cell<bool>,
 }
 
@@ -3423,19 +3411,65 @@ const FOCUS_TRIGGER_NAMES: [(FocusTrigger, &str); 4] = [
     (FocusTrigger::Other, "other"),
 ];
 
-/// What moved focus last in the document, by a name for page snapshots.
-pub(crate) fn last_focus_trigger_name(document: NodeRef) -> &'static str {
-    let trigger = document_focus(document).map_or(FocusTrigger::Other, |focus| focus.last_focus_trigger.get());
-    let name = FOCUS_TRIGGER_NAMES.iter().find(|(value, _)| *value == trigger);
-    name.expect("every trigger has a name").1
+/// The focus of a document, for a page snapshot.
+pub struct SavedFocus {
+    pub focused_area: Option<NodeRef>,
+    /// What moved the focus last, one of FOCUS_TRIGGER_NAMES.
+    pub trigger: String,
+    pub last_user_focus_was_by_pointer: bool,
+    /// The focusVisible option of the focus() call that focused the area, if it had one.
+    pub requested_focus_visibility: Option<bool>,
+    pub focused_container_has_explicit_focus: bool,
+    pub autofocus_is_processed: bool,
+    pub autofocus_candidates: Vec<NodeRef>,
 }
 
-pub(crate) fn restore_last_focus_trigger(main_thread: &mut MainThread<'_>, document: NodeRef, name: &str) -> bool {
-    let Some((trigger, _)) = FOCUS_TRIGGER_NAMES.iter().find(|(_, other)| *other == name) else {
+pub(crate) fn saved_focus(document: NodeRef) -> SavedFocus {
+    let nothing_yet = DocumentFocus::default();
+    let focus = document_focus(document).unwrap_or(&nothing_yet);
+    let focused_area = focused_area(document);
+    let has_request =
+        focused_area.is_some_and(|area| focus.focus_visibility_request_target.get() == Some(area.pointer()));
+    let trigger = FOCUS_TRIGGER_NAMES
+        .iter()
+        .find(|(value, _)| *value == focus.last_focus_trigger.get());
+    SavedFocus {
+        focused_area,
+        trigger: trigger.expect("every trigger has a name").1.to_string(),
+        last_user_focus_was_by_pointer: focus.last_user_focus_was_by_pointer.get(),
+        requested_focus_visibility: has_request.then(|| focus.requested_focus_visibility.get()),
+        focused_container_has_explicit_focus: focus.focused_container_has_explicit_focus.get(),
+        autofocus_is_processed: focus.autofocus_processed_flag.get(),
+        autofocus_candidates: (0..focus.autofocus_candidates.len())
+            .map(|index| focus.autofocus_candidates.get(index))
+            .collect(),
+    }
+}
+
+/// Focuses the area that had the focus, without events. Returns false if the trigger is none.
+pub(crate) fn restore_focus(main_thread: &mut MainThread<'_>, document: NodeRef, saved: SavedFocus) -> bool {
+    let Some((trigger, _)) = FOCUS_TRIGGER_NAMES.iter().find(|(_, name)| *name == saved.trigger) else {
         return false;
     };
-    ensure_document_focus(main_thread, document)
-        .last_focus_trigger
-        .set(*trigger);
+    if saved.focused_area.is_some() {
+        set_focused_area(main_thread, document, saved.focused_area, true);
+    }
+    let focus = ensure_document_focus(main_thread, document);
+    focus.last_focus_trigger.set(*trigger);
+    focus
+        .last_user_focus_was_by_pointer
+        .set(saved.last_user_focus_was_by_pointer);
+    if let (Some(area), Some(is_visible)) = (saved.focused_area, saved.requested_focus_visibility) {
+        focus.focus_visibility_request_target.set(Some(area.pointer()));
+        focus.requested_focus_visibility.set(is_visible);
+    }
+    focus
+        .focused_container_has_explicit_focus
+        .set(saved.focused_container_has_explicit_focus);
+    focus.autofocus_processed_flag.set(saved.autofocus_is_processed);
+    focus.autofocus_candidates.free();
+    for candidate in saved.autofocus_candidates {
+        focus.autofocus_candidates.push(candidate);
+    }
     true
 }
