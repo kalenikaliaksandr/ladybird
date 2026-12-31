@@ -1546,11 +1546,21 @@ pub extern "C" fn rust_html_note_keyboard_interaction(document: EntryNode<'_>) {
     }
 }
 
-/// Runs the steps for `element` as it becomes the focused area of its document, where `has_focus`, or stops being it.
-fn run_focus_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef, has_focus: bool) {
+/// What a change of the focused area of a document is for an element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FocusChange {
+    Received,
+    /// The element had the focus when its page was saved, and shows it. What receiving it did to the selection, and told
+    /// the browser process, is over.
+    Restored,
+    Lost,
+}
+
+/// Runs the steps for `element` as it becomes the focused area of its document, or stops being it.
+fn run_focus_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef, change: FocusChange) {
     match element_steps(element.class_id()).focus_change_steps {
-        Some(focus_change_steps) => focus_change_steps(main_thread, element, has_focus),
-        None => editing_host_focus_changed(main_thread, element, has_focus),
+        Some(focus_change_steps) => focus_change_steps(main_thread, element, change),
+        None => editing_host_focus_changed(main_thread, element, change),
     }
 }
 
@@ -1666,6 +1676,24 @@ pub(crate) fn set_focused_area(
     focused_area: Option<NodeRef>,
     invalidate_focus_pseudo_classes: bool,
 ) {
+    let change = FocusChange::Received;
+    change_focused_area(
+        main_thread,
+        document,
+        focused_area,
+        change,
+        invalidate_focus_pseudo_classes,
+    );
+}
+
+/// `change` is what it is for the new focused area.
+fn change_focused_area(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    focused_area: Option<NodeRef>,
+    change: FocusChange,
+    invalidate_focus_pseudo_classes: bool,
+) {
     let old_focused_area = self::focused_area(document);
     if old_focused_area == focused_area {
         return;
@@ -1680,7 +1708,7 @@ pub(crate) fn set_focused_area(
     }
 
     if let Some(old_focused_area) = old_focused_area.filter(|area| area.is_element()) {
-        run_focus_change_steps(main_thread, old_focused_area, false);
+        run_focus_change_steps(main_thread, old_focused_area, FocusChange::Lost);
     }
 
     if invalidate_focus_pseudo_classes {
@@ -1707,7 +1735,7 @@ pub(crate) fn set_focused_area(
         .document_core()
         .add_highlight_flags(DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE);
     if let Some(focused_element) = focused_area.filter(|area| area.is_element()) {
-        run_focus_change_steps(main_thread, focused_element, true);
+        run_focus_change_steps(main_thread, focused_element, change);
     }
 
     document.document_core().reset_cursor_blink_cycle();
@@ -3452,7 +3480,7 @@ pub(crate) fn restore_focus(main_thread: &mut MainThread<'_>, document: NodeRef,
         return false;
     };
     if saved.focused_area.is_some() {
-        set_focused_area(main_thread, document, saved.focused_area, true);
+        change_focused_area(main_thread, document, saved.focused_area, FocusChange::Restored, true);
     }
     let focus = ensure_document_focus(main_thread, document);
     focus.last_focus_trigger.set(*trigger);

@@ -110,10 +110,6 @@ pub(crate) fn web_authentication_field_received_focus(
     control: NodeRef,
     given_by_user: bool,
 ) {
-    // NB: The control of a saved page still knows what the user did since it got the focus.
-    if crate::dom::page_snapshot::is_loading_a_page() {
-        return;
-    }
     text_control_core(&control).set(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS, false);
     // NB: A page can focus a control without the user, such as with autofocus.
     if given_by_user {

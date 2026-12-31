@@ -32,7 +32,7 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::html::data_list_suggestions::close_data_list_suggestions;
 use crate::html::date_time_fields;
-use crate::html::focus::{FocusTrigger, last_focus_trigger};
+use crate::html::focus::{FocusChange, FocusTrigger, last_focus_trigger};
 use crate::html::input_interaction::commit_changes_that_lost_focus;
 use crate::html::input_shadow_tree::ensure_text_node;
 use crate::html::input_state;
@@ -158,11 +158,13 @@ pub(crate) fn moving_steps(
     update_radio_button_group_registration_if_needed(main_thread, input);
 }
 
-pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, input: NodeRef, has_focus: bool) {
-    if has_focus {
-        did_receive_focus(main_thread, input);
-    } else {
-        did_lose_focus(main_thread, input);
+pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, input: NodeRef, change: FocusChange) {
+    match change {
+        FocusChange::Received => did_receive_focus(main_thread, input),
+        FocusChange::Restored => {
+            show_focus(main_thread, input);
+        }
+        FocusChange::Lost => did_lose_focus(main_thread, input),
     }
 }
 
@@ -172,19 +174,7 @@ fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
     let given_by_keyboard = last_focus_trigger(document) == FocusTrigger::Key;
     web_authentication_field_received_focus(main_thread, input, given_by_pointer || given_by_keyboard);
 
-    let facts = facts(type_state(input));
-    if facts & INPUT_FACT_HAS_DATE_PICKER != 0 {
-        date_time_fields::focus_changed(main_thread, input, true, given_by_pointer);
-    }
-
-    // NB: The caret of a focused input is painted in its text node, which an input with no value has not made yet.
-    if ensure_text_node(main_thread, input).is_none() {
-        return;
-    }
-    repaint_text(main_thread, input);
-
-    // NB: The document of a saved page has the selection that it had.
-    if facts & INPUT_FACT_HAS_SELECTABLE_TEXT != 0 && !crate::dom::page_snapshot::is_loading_a_page() {
+    if show_focus(main_thread, input) && facts(type_state(input)) & INPUT_FACT_HAS_SELECTABLE_TEXT != 0 {
         if given_by_keyboard {
             set_the_selection_range(
                 main_thread,
@@ -198,6 +188,21 @@ fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
             remove_all_ranges_of(main_thread, document);
         }
     }
+}
+
+/// Has `input` show that it has the focus. Returns whether it has a text node for the caret.
+fn show_focus(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
+    if facts(type_state(input)) & INPUT_FACT_HAS_DATE_PICKER != 0 {
+        let given_by_pointer = last_focus_trigger(input.document()) == FocusTrigger::Click;
+        date_time_fields::focus_changed(main_thread, input, true, given_by_pointer);
+    }
+
+    // NB: The caret of a focused input is painted in its text node, which an input with no value has not made yet.
+    if ensure_text_node(main_thread, input).is_none() {
+        return false;
+    }
+    repaint_text(main_thread, input);
+    true
 }
 
 fn did_lose_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
