@@ -85,6 +85,7 @@ public:
     ViewImplementation& view() const;
     // The view, or nothing for a page that has none yet or whose view is gone already.
     ViewImplementation* view_if_exists() const;
+    PageKeeper* page_keeper_if_any() const;
     bool displays_tab() const;
     String dump_process_tree() const;
     Optional<CanonicalNavigable&> hosted_navigable(Web::HTML::CrossProcessId) const;

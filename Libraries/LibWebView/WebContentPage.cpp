@@ -316,6 +316,12 @@ ViewImplementation* WebContentPage::view_if_exists() const
     return nullptr;
 }
 
+PageKeeper* WebContentPage::page_keeper_if_any() const
+{
+    auto* view = view_if_exists();
+    return view ? &view->page_keeper() : nullptr;
+}
+
 bool WebContentPage::displays_tab() const
 {
     return traversable().display_page() == this;
@@ -1476,8 +1482,8 @@ bool WebContentPage::did_load_saved_page(Web::HTML::CrossProcessId document_id, 
 
 void WebContentPage::did_edit_saved_page()
 {
-    if (auto* view = view_if_exists())
-        view->page_keeper().page_went_on("the user edited it"sv);
+    if (auto* page_keeper = page_keeper_if_any())
+        page_keeper->page_went_on("the user edited it"sv);
 }
 
 void WebContentPage::did_save_session_history_entry_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state)
@@ -1497,8 +1503,8 @@ static constexpr auto transient_activation_duration = AK::Duration::from_seconds
 void WebContentPage::give_user_activation()
 {
     m_last_user_activation = MonotonicTime::now();
-    if (auto* view = view_if_exists())
-        view->page_keeper().page_went_on("the user did something in the page"sv);
+    if (auto* page_keeper = page_keeper_if_any())
+        page_keeper->page_went_on("the user did something in the page"sv);
 }
 
 void WebContentPage::give_sticky_activation_to_window_of(Web::HTML::CrossProcessId document_id)
@@ -5422,8 +5428,8 @@ void WebContentPage::did_request_service_worker_ready(Web::HTML::EnvironmentId e
 
 void WebContentPage::did_send_to_server()
 {
-    if (auto* view = view_if_exists())
-        view->page_keeper().page_acted("it sent something to a server"sv);
+    if (auto* page_keeper = page_keeper_if_any())
+        page_keeper->page_acted("it sent something to a server"sv);
 }
 
 void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message)
@@ -5435,8 +5441,8 @@ void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::Serv
         client().did_misbehave("did_post_message_to_service_worker"sv, "a page sent a message from a client that is not a window"sv);
         return;
     }
-    if (auto* view = view_if_exists())
-        view->page_keeper().page_acted("it sent its service worker a message"sv);
+    if (auto* page_keeper = page_keeper_if_any())
+        page_keeper->page_acted("it sent its service worker a message"sv);
     if (auto navigable = navigable_of_hosted_environment(source.id); FrameReport::is_on() && navigable.has_value())
         FrameReport::note_message(navigable->active_document(), "service worker"sv, message);
     ServiceWorkerClientEnvironment client_environment {
@@ -5458,8 +5464,8 @@ void WebContentPage::did_request_cache_storage_operation(Web::HTML::EnvironmentI
         .connection = ServiceWorkerClientConnection { client() },
         .settings = *settings,
     };
-    if (auto* view = view_if_exists(); view && PageKeeper::writes_to_caches(request))
-        view->page_keeper().page_acted("it wrote to its caches"sv);
+    if (auto* page_keeper = page_keeper_if_any(); page_keeper && PageKeeper::writes_to_caches(request))
+        page_keeper->page_acted("it wrote to its caches"sv);
     client().session().service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 
@@ -5730,8 +5736,8 @@ Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentPage
     auto* store = client().session().file_system_store.ptr();
     if (!canonical_key.has_value() || !store)
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
-    if (auto* view = view_if_exists(); view && PageKeeper::writes_to_private_files(request))
-        view->page_keeper().page_went_on("it wrote to its private files"sv);
+    if (auto* page_keeper = page_keeper_if_any(); page_keeper && PageKeeper::writes_to_private_files(request))
+        page_keeper->page_went_on("it wrote to its private files"sv);
     return store->handle_request(*canonical_key, bit_cast<FlatPtr>(&client()), environment_id, request);
 }
 
@@ -5752,12 +5758,12 @@ Messages::WebContentClient::DidBringBackBlobUrlEntryResponse WebContentPage::did
     if (!document.has_value())
         return { false, false, 0 };
 
-    auto* view = view_if_exists();
-    if (view && view->page_keeper().returning_page_has_lost_blob_url(url))
+    auto* page_keeper = page_keeper_if_any();
+    if (page_keeper && page_keeper->returning_page_has_lost_blob_url(url))
         return { true, true, 0 };
 
     auto added_by_local_file_content = client().may_read_local_files() ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    auto added_entry = client().session().blob_url_store->bring_back_an_entry(move(url), move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor(), view ? view->page_keeper().blob_urls_of_returning_page() : nullptr);
+    auto added_entry = client().session().blob_url_store->bring_back_an_entry(move(url), move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor(), page_keeper ? page_keeper->blob_urls_of_returning_page() : nullptr);
     if (!added_entry.has_value())
         return { false, false, 0 };
     return { true, false, added_entry->token };
