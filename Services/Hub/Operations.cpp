@@ -84,10 +84,7 @@ void hub_quit()
 {
     // NB: The UI is gone. Unless it crashed, it closed its tabs before, or said which ones the next run has. A crash leaves
     //     tabs that the user did not close and may want back.
-    auto* store = Application::the().saved_page_store();
-    if (!store)
-        return Core::EventLoop::current().quit(0);
-    store->leave_to_next_run([] { Core::EventLoop::current().quit(0); });
+    Application::the().leave_pages_that_are_away_to_next_run([] { Core::EventLoop::current().quit(0); });
 }
 
 bool hub_view_accepts_input(View const* view)

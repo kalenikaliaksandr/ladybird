@@ -95,6 +95,8 @@ int hub_execute_application(Process* process, Service const* service)
     }
 
     auto exit_code = process->application->execute();
+    // NB: The pages have heard of everything by now, and their tabs go with the application.
+    process->application->write_records_of_pages_for_next_run();
     if (exit_code.is_error()) {
         process->error = exit_code.release_error();
         return 1;

@@ -1198,7 +1198,7 @@ void WorkerAgentManager::save_shared_worker(WorkerAgent& agent)
         return save_in_a_while(agent);
     }
     auto saved_file = move(file.value().saved);
-    auto started = SavedPageReceiver::start(move(file.value().file), limits->size_of_a_file, [this, agent_id = agent.id](ErrorOr<u64> size) {
+    auto started = SavedPageReceiver::start(move(file.value().file), limits->size_of_a_file, store->waits_for_disk(), [this, agent_id = agent.id](ErrorOr<u64> size) {
         // NB: The receiver goes with the save that it is for.
         m_agents.find(agent_id)->value.being_saved->size_of_file = move(size);
         answer_saved_worker_once_complete(agent_id);

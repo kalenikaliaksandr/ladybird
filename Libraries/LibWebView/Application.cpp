@@ -16,6 +16,7 @@
 #include <AK/StringBuilder.h>
 #include <AK/TemporaryChange.h>
 #include <AK/Time.h>
+#include <AK/Weakable.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/Directory.h>
@@ -4642,9 +4643,11 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
         return on_done();
     // NB: The user sees no windows any more, and may start the browser anew while this one still writes its pages.
     m_browser_process->stop_taking_launches();
+    m_saved_page_store->stop_waiting_for_disk();
 
     // NB: Each tab holds this until its page is saved, or until the tab is gone.
-    struct Leaving : public RefCounted<Leaving> {
+    struct Leaving : public RefCounted<Leaving>
+        , public Weakable<Leaving> {
         ~Leaving() { finish(); }
 
         void finish()
@@ -4662,16 +4665,15 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
     leaving->on_done = [this, on_done = move(on_done)] mutable {
         ViewImplementation::for_each_view([](ViewImplementation& view) {
             view.page_keeper().leave_to_next_run();
+            view.page_keeper().forget_older_page();
             return IterationDecision::Continue;
         });
-        m_saved_page_store->leave_to_next_run([this, on_done = move(on_done)] {
-            ViewImplementation::for_each_view([](ViewImplementation& view) {
-                view.page_keeper().complete_record();
-                return IterationDecision::Continue;
-            });
-            m_saved_page_store->complete_records_of_earlier_runs(*m_default_session);
-            on_done();
-        });
+        m_saved_page_store->leave_to_next_run(*m_default_session);
+        on_done();
+    };
+    m_stop_waiting_for_pages_to_leave = [weak_leaving = leaving->make_weak_ptr()] {
+        if (auto leaving = weak_leaving.strong_ref())
+            leaving->finish();
     };
     leaving->timer = Core::Timer::create_single_shot(time_to_leave_pages, [leaving = leaving.ptr()] { leaving->finish(); });
     leaving->timer->start();
@@ -4702,6 +4704,27 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
         }
         view.leave_page_to_next_run([shared_workers_are_next] { });
     }
+}
+
+void Application::leave_pages_that_are_away_to_next_run(Function<void()> on_done)
+{
+    if (!m_saved_page_store)
+        return on_done();
+    m_saved_page_store->stop_waiting_for_disk();
+    if (auto stop_waiting = move(m_stop_waiting_for_pages_to_leave))
+        stop_waiting();
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.page_keeper().leave_to_next_run();
+        return IterationDecision::Continue;
+    });
+    m_saved_page_store->leave_to_next_run(*m_default_session);
+    m_saved_page_store->run_once_no_record_is_being_written(move(on_done));
+}
+
+void Application::write_records_of_pages_for_next_run()
+{
+    if (m_saved_page_store && m_saved_page_store->is_left_to_next_run())
+        m_saved_page_store->write_records_for_next_run(*m_default_session);
 }
 
 NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsingDataOptions const& options)

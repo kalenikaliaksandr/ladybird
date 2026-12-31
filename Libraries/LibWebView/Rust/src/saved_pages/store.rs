@@ -109,17 +109,20 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes a file that is there as a whole or not at all.
-fn write_whole(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+/// Writes a file that is there as a whole or not at all. If that is to last through a power failure, it can take a while.
+fn write_whole(path: &Path, waits_for_disk: bool, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let temporary = path.with_extension("partial");
     remove_file(&temporary)?;
     let mut file = create_new_file(&temporary)?;
-    let written = write(&mut file).and_then(|()| file.sync_all());
+    let written = write(&mut file).and_then(|()| if waits_for_disk { file.sync_all() } else { Ok(()) });
     drop(file);
     written
         .and_then(|()| std::fs::rename(&temporary, path))
         .inspect_err(|_| drop(std::fs::remove_file(&temporary)))?;
-    sync_directory(path.parent().unwrap_or(Path::new(".")))
+    if waits_for_disk {
+        sync_directory(path.parent().unwrap_or(Path::new(".")))?;
+    }
+    Ok(())
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
@@ -143,7 +146,7 @@ fn secret_of_profile(path: &Path) -> io::Result<[u8; SECRET_SIZE]> {
         return Ok(secret);
     }
     let secret = random();
-    write_whole(path, |file| file.write_all(&secret))?;
+    write_whole(path, true, |file| file.write_all(&secret))?;
     Ok(secret)
 }
 
@@ -160,9 +163,9 @@ pub struct UnwrittenRecord {
 }
 
 impl UnwrittenRecord {
-    /// Has the record on the disk once this returns, which can take the disk a while.
-    pub fn write(&self) -> io::Result<()> {
-        write_whole(&self.path, |file| {
+    /// A record that a power failure cuts off can't be read, so its page is not used.
+    pub fn write(&self, waits_for_disk: bool) -> io::Result<()> {
+        write_whole(&self.path, waits_for_disk, |file| {
             container::write(file, &self.key, &self.header, |output| output.push(&self.body))
                 .map_err(|error| failed(&error))
         })

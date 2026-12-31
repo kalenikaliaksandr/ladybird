@@ -157,7 +157,7 @@ fn port() -> StoredPort {
 const PAGE: &[u8] = b"a sealed page";
 
 fn write_record<T: RecordOfFile>(store: &mut Store, number: u8, record: &T) {
-    store.record_of(&name(number), record).unwrap().write().unwrap();
+    store.record_of(&name(number), record).unwrap().write(false).unwrap();
     store.did_write_record(&name(number));
 }
 

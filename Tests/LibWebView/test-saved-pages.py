@@ -4149,6 +4149,154 @@ def test_page_whose_shared_worker_knew_a_login_that_ended_is_loaded_again(binary
             assert reports[path]["life"] != before[path]["life"], (before, reports)
 
 
+# This page can't be saved, so it goes on for as long as a browser does that quits.
+ACTS_UNTIL_THE_END = {
+    "more": HOLDS_WHAT_NO_FILE_HAS
+    + """
+        document.addEventListener("freeze", async () => {
+            for (let number = 1; ; ++number) {
+                localStorage.setItem("number", number);
+                await new Promise(resolve => setTimeout(resolve));
+            }
+        });
+    """,
+    "types_text": False,
+}
+
+
+def test_next_run_knows_what_others_did_while_the_browser_quit(binary):
+    listens = 'addEventListener("storage", ({ newValue }) => last_number = newValue);'
+    tells_later = """
+        let last_number = null;
+        window.describe_worker = () => ({ last_number, stored_number: localStorage.getItem("number") });
+        document.addEventListener("resume", () => setTimeout(() => tell("later"), 500));
+    """
+    for more in (tells_later, tells_later + listens):
+        with running_browser(binary, "/page", pages={"/page": {"more": more}, "/acts": ACTS_UNTIL_THE_END}) as (
+            browser,
+            server,
+        ):
+            before = unload_for_next_run(browser, server)
+            server.run("open", "/acts")
+            server.wait_for_report("/acts", "loaded")
+            # The user does not come back to the page in the second run.
+            for _ in range(2):
+                browser.stop()
+                assert len(browser.files("record")) == 1
+                browser.start()
+                server.wait_for_report("/acts", "loaded")
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "later")
+            assert after["life"] == before["life"], after
+            assert int(after["stored_number"]) > 0, after
+            assert after["last_number"] == (after["stored_number"] if listens in more else None), after
+
+
+COUNTS_WITHOUT_A_REST = {
+    "more": HOLDS_WHAT_NO_FILE_HAS
+    + """
+        const channel = new BroadcastChannel("numbers");
+        (async () => {
+            for (let number = Number(localStorage.getItem("number")) + 1; ; ++number) {
+                localStorage.setItem("number", number);
+                channel.postMessage({ number, writer: life });
+                document.cookie = `number=${number}; max-age=1000`;
+                await new Promise(resolve => setTimeout(resolve));
+            }
+        })();
+    """,
+    "types_text": False,
+}
+
+HEARS_EACH_NUMBER = """
+    const numbers = { storage: [], channel: [], cookie: [] };
+    const writers = [];
+    addEventListener("storage", ({ newValue }) => numbers.storage.push(Number(newValue)));
+    cookieStore.addEventListener("change", ({ changed }) => numbers.cookie.push(...changed.map(({ value }) => Number(value))));
+    new BroadcastChannel("numbers").onmessage = ({ data: { number, writer } }) => {
+        numbers.channel.push(number);
+        if (writers.at(-1)?.life !== writer)
+            writers.push({ life: writer, first_number: number });
+    };
+    const ranges_of = numbers => {
+        const ranges = [];
+        for (const number of numbers) {
+            if (ranges.at(-1)?.[1] === number - 1)
+                ranges.at(-1)[1] = number;
+            else
+                ranges.push([number, number]);
+        }
+        return ranges;
+    };
+    window.describe_worker = () => ({
+        ranges: Object.fromEntries(Object.entries(numbers).map(([kind, heard]) => [kind, ranges_of(heard)])),
+        first_numbers_of_writers: writers.map(writer => writer.first_number),
+    });
+    document.addEventListener("resume", () => setTimeout(() => tell("later"), 300));
+"""
+
+
+def numbers_in(ranges):
+    return [number for first, last in ranges for number in range(first, last + 1)]
+
+
+def test_page_hears_everything_once_and_in_order_while_another_tab_never_rests(binary):
+    listener = {"more": HEARS_EACH_NUMBER, "types_text": False}
+    pages = {"/page": listener, "/awake": listener, "/counts": COUNTS_WITHOUT_A_REST}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        lives = {"/page": server.report("/page", "loaded")["life"]}
+        server.run("open", "/awake")
+        lives["/awake"] = server.wait_for_report("/awake", "loaded")["life"]
+        server.run("pin", "/awake#pushed")
+        server.run("open", "/counts")
+        server.wait_for_report("/counts", "loaded")
+        counts = {"storage": 0, "channel": 0, "cookie": 0}
+
+        def check_what_pages_heard():
+            page = server.wait_for_report("/page", "later")
+            server.run("show", "/awake#pushed")
+            awake = server.wait_for_report("/awake", "shown")
+            server.run("show", "/counts#pushed")
+            assert {"/page": page["life"], "/awake": awake["life"]} == lives
+            for kind, count in counts.items():
+                heard, heard_awake = (numbers_in(report["ranges"][kind]) for report in (page, awake))
+                assert len(heard) > count, (kind, count, len(heard))
+                counts[kind] = len(heard)
+                assert heard == heard_awake[: len(heard)], (kind, page["ranges"][kind], awake["ranges"][kind])
+                # What a page still posts or sets once a browser that quits has closed it reaches nobody, so there can be a gap
+                # before the first number of the next run.
+                gaps = [number for last, number in zip([0, *heard], heard) if number != last + 1]
+                assert set(gaps) <= set(() if kind == "storage" else page["first_numbers_of_writers"]), (kind, gaps)
+
+        for _ in range(3):
+            assert server.run("unload", "/page#pushed") is True
+            server.run("show", "/page#pushed")
+            check_what_pages_heard()
+        assert server.run("unload", "/page#pushed") is True
+        pin_unloaded_page(browser, server)
+        for _ in range(3):
+            browser.stop()
+            assert len(browser.files("record")) == 2
+            browser.start()
+            check_what_pages_heard()
+
+
+def test_page_that_has_something_to_hear_goes_on_after_the_ui_crashed(binary):
+    pages = {"/page": {"more": HEARS_OF_OTHERS}, "/teller": {"more": TELLS_OTHERS, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_and_tell(browser, server)
+        assert browser.process
+        browser.process.kill()
+        browser.process.wait()
+        browser.check_that_no_process_crashed()
+        assert not browser.pid_file.exists(), "the browser did not end in order"
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = next_report(server, "/page", "heard")
+        assert after["life"] == before["life"], after
+        assert sorted(after["log"]) == sorted(what_teller_did(server)), after["log"]
+
+
 def test_page_goes_on_after_a_quit(binary):
     with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
         before = server.report("/page", "loaded")

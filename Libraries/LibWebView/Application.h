@@ -313,6 +313,11 @@ public:
     // Saves the pages of the tabs, by their numbers in the session, for the next run, and gives up on those that take too
     // long. The pages are closed then.
     void leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Function<void()> on_done);
+    // Leaves the pages that are away by now, and gives up on those that are still being saved. Copies of pages that went on
+    // stay too, since the UI may have crashed.
+    void leave_pages_that_are_away_to_next_run(Function<void()> on_done);
+    // Once the event loop has ended.
+    void write_records_of_pages_for_next_run();
     // The system theme of the browser's windows, as the UI gave it last, which the pages that no window shows have too,
     // so that they see the colors and the color scheme that the user sees.
     Core::AnonymousBuffer const& browser_system_theme() const { return m_browser_system_theme; }
@@ -1129,6 +1134,7 @@ private:
     OwnPtr<ProcessManager> m_process_manager;
     OwnPtr<TabDiscarder> m_tab_discarder;
     OwnPtr<SavedPageStore> m_saved_page_store;
+    Function<void()> m_stop_waiting_for_pages_to_leave;
 
     Web::CSS::PreferredColorScheme m_color_scheme { Web::CSS::PreferredColorScheme::Auto };
     Core::AnonymousBuffer m_browser_system_theme;

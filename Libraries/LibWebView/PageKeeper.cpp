@@ -321,7 +321,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     page->may_outlive_the_run = page_may_be_stored();
 
     auto generation = ++m_generation;
-    auto started = SavedPageReceiver::start(move(new_page.value().file), limits->size_of_a_file, [weak_this = make_weak_ptr(), generation](ErrorOr<u64> size) {
+    auto started = SavedPageReceiver::start(move(new_page.value().file), limits->size_of_a_file, store().waits_for_disk(), [weak_this = make_weak_ptr(), generation](ErrorOr<u64> size) {
         if (weak_this && generation == weak_this->m_generation)
             weak_this->did_receive_file(move(size));
     });
@@ -1554,6 +1554,22 @@ void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies
         note_event(EventsWhileAway::share(EventsWhileAway::CookiesChanged { Vector<HTTP::Cookie::Cookie> { cookies } }), number_of_last_event_sent());
 }
 
+void PageKeeper::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
+{
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto& keeper = view.page_keeper();
+        if (view.is_private() == IsPrivate::Yes || !keeper.has_page_to_return_to())
+            return IterationDecision::Continue;
+        if (view.traversable().active_document().relevant_global_object().relevant_settings_object().id() == keeper.m_saved_page->environment_id)
+            return IterationDecision::Continue;
+        if (auto cookies = cookies_for(keeper.m_saved_page->url); !cookies.is_empty())
+            keeper.cookies_were_changed(cookies);
+        return IterationDecision::Continue;
+    });
+    if (auto* store = store_if_any())
+        store->note_cookies_for_pages_of_earlier_runs(cookies_for);
+}
+
 void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name)
 {
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
@@ -1601,8 +1617,6 @@ void PageKeeper::note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> co
     m_saved_page->events.add(event);
     if (!m_saved_page->events.are_complete())
         return forget_page("too much happened while it was away"sv);
-    if (store().is_left_to_next_run())
-        return complete_record();
     if (m_saved_page->events.take_half_of_the_room())
         PageWaker::the().wake(m_view);
 }
@@ -1759,15 +1773,17 @@ void PageKeeper::leave_to_next_run()
         ++m_generation;
         finish_saving(SavingOutcome::IsRefused, "the browser quits"sv);
     }
-    // NB: Any other page went on after it was written.
-    if (!m_is_to_return)
-        forget_page("the tab showed something newer at last"sv);
+    if (m_saved_page && m_is_to_return && store().may_outlive_the_run(*m_saved_page))
+        store().take_over_page_of_tab(m_saved_page.release_nonnull(), move(m_ports));
 }
 
 void PageKeeper::complete_record()
 {
-    if (m_saved_page)
-        store().complete_record(*m_saved_page, m_view.session());
+    if (!m_saved_page)
+        return;
+    store().complete_record(*m_saved_page, m_view.session(), [] {
+        Application::the().did_keep_page_of_session_tab();
+    });
 }
 
 // NB: Nothing of the page has run yet, so what is in its file is still right.

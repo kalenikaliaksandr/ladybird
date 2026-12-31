@@ -456,18 +456,24 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
     if (!store)
         return Error::from_string_literal("The store cannot be opened");
     auto pages_store = adopt_own(*new SavedPageStore(move(directory), store));
-    for (auto& [tab, page] : left.pages) {
-        page->ports_of_earlier_run->set_on_too_much([store = pages_store.ptr(), tab] {
-            dbgln("The saved page of a tab of an earlier run is gone: too much waits for it");
-            store->remove_page_of_tab(tab);
-        });
-        page->ports_of_earlier_run->set_on_half_full([tab] {
-            PageWaker::the().wake_tab_of_earlier_run(tab);
-        });
-    }
+    for (auto& [tab, page] : left.pages)
+        pages_store->have_ports_tell_of_their_page(page);
     pages_store->m_pages_of_earlier_runs = move(left.pages);
     pages_store->m_shared_workers_of_earlier_runs = move(left.shared_workers);
     return pages_store;
+}
+
+void SavedPageStore::have_ports_tell_of_their_page(SavedPage const& page)
+{
+    if (!page.ports_of_earlier_run)
+        return;
+    page.ports_of_earlier_run->set_on_too_much([this, tab = *page.session_tab_id] {
+        dbgln("The saved page of a tab of an earlier run is gone: too much waits for it");
+        remove_page_of_tab(tab);
+    });
+    page.ports_of_earlier_run->set_on_half_full([tab = *page.session_tab_id] {
+        PageWaker::the().wake_tab_of_earlier_run(tab);
+    });
 }
 
 ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::create_temporary(ByteString directory)
@@ -623,9 +629,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     Vector<ByteString> blob_urls;
     for (auto const& url : page->usable_blob_urls)
         blob_urls.append(url.to_utf8().to_byte_string());
-    Vector<FFI::FfiBytes> lent_blob_urls;
-    for (auto const& url : blob_urls)
-        lent_blob_urls.append(ffi_bytes(url));
+    auto lent_blob_urls = all_ffi_bytes(blob_urls);
     auto channels = lend_things_of_sites(page->open_broadcast_channels);
     auto channels_of_workers = lend_things_of_sites(page->open_broadcast_channels_of_workers);
     auto databases = lend_things_of_sites(page->open_databases);
@@ -692,13 +696,12 @@ void SavedPageStore::write_record(RecordBeingWritten record, FFI::UnwrittenRecor
 {
     auto number = ++m_number_of_last_record;
     m_records_being_written.set(number, move(record));
-    // NB: Nobody waits for another thread any more once the browser quits.
-    if (m_is_left_to_the_next_run)
-        return did_write_record(number, FFI::saved_pages_write_record(unwritten_record));
+    if (m_event_loop_has_ended)
+        return did_write_record(number, FFI::saved_pages_write_record(unwritten_record, m_waits_for_disk));
     // NB: It takes the disk some milliseconds to have the record for sure. The other thread only gets the number, as nothing
     //     of a page is counted atomically.
-    Threading::ThreadPool::the().submit([unwritten_record, number, event_loop = Core::EventLoop::current_weak()] {
-        auto is_written = FFI::saved_pages_write_record(unwritten_record);
+    Threading::ThreadPool::the().submit([unwritten_record, number, waits_for_disk = m_waits_for_disk, event_loop = Core::EventLoop::current_weak()] {
+        auto is_written = FFI::saved_pages_write_record(unwritten_record, waits_for_disk);
         event_loop->deferred_invoke([number, is_written] {
             if (auto* store = Application::the().saved_page_store())
                 store->did_write_record(number, is_written);
@@ -731,13 +734,35 @@ void SavedPageStore::did_write_record(u64 number, bool is_written)
         exchange(m_on_last_record_written, {})();
 }
 
-void SavedPageStore::leave_to_next_run(Function<void()> on_done)
+void SavedPageStore::take_over_page_of_tab(NonnullRefPtr<SavedPage> page, OwnPtr<ParkedPorts> ports)
 {
-    m_is_left_to_the_next_run = true;
+    page->ports_of_earlier_run = move(ports);
+    have_ports_tell_of_their_page(page);
+    m_pages_of_earlier_runs.set(*page->session_tab_id, move(page));
+}
+
+void SavedPageStore::run_once_no_record_is_being_written(Function<void()> steps)
+{
     if (m_records_being_written.is_empty())
-        return on_done();
-    // NB: A record that is being written may be that of a page that has to go.
-    m_on_last_record_written = move(on_done);
+        return steps();
+    m_on_last_record_written = move(steps);
+}
+
+void SavedPageStore::leave_to_next_run(BrowsingSession& session)
+{
+    for (auto& page : m_pages_of_earlier_runs)
+        complete_record(page.value, session);
+    m_is_left_to_the_next_run = true;
+}
+
+void SavedPageStore::write_records_for_next_run(BrowsingSession& session)
+{
+    m_event_loop_has_ended = true;
+    for (auto& [tab, page] : m_pages_of_earlier_runs) {
+        complete_record(page, session);
+        if (!page->has_record)
+            remove_page(page);
+    }
 }
 
 void SavedPageStore::outdate_record(SavedPage& page)
@@ -817,6 +842,8 @@ RefPtr<SavedPage> SavedPageStore::take_page_of_tab(i64 session_tab_id)
 void SavedPageStore::let_go_of_page_of_earlier_run(SavedPage& page)
 {
     Application::the().default_session().service_worker_registry->page_will_not_come_back(page.environment_id);
+    // NB: The next run may not have it either, also if the browser quits already.
+    outdate_record(page);
     WorkerAgentManager::the().forget_owner_that_is_away(page);
     remove_page(page);
 }
@@ -851,7 +878,6 @@ void SavedPageStore::note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWh
     m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
         if (page->has_worker_that_hears_of(event->event)) {
             dbgln("A saved page of an earlier run is gone: a worker of it would have heard of something");
-            outdate_record(page);
             let_go_of_page_of_earlier_run(page);
             return true;
         }
@@ -897,6 +923,9 @@ void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& s
 
 void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session, Function<void()> on_kept)
 {
+    // NB: Others may go on for a while, and each of their steps would have it written again.
+    if (m_is_left_to_the_next_run && !m_event_loop_has_ended)
+        return;
     // NB: A page that asked nothing before it was saved waits for nothing, whoever its service worker works for by now.
     if (page.may_get_answer_of_service_worker) {
         page.may_get_answer_of_service_worker = session.service_worker_registry->clients_may_get_answer(page.storage_key);
@@ -911,12 +940,6 @@ void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session, 
         if (is_kept && on_kept)
             on_kept();
     });
-}
-
-void SavedPageStore::complete_records_of_earlier_runs(BrowsingSession& session)
-{
-    for (auto& page : m_pages_of_earlier_runs)
-        complete_record(page.value, session);
 }
 
 void SavedPageStore::remove_page_of_tab(i64 session_tab_id)

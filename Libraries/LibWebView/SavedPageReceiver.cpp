@@ -45,10 +45,11 @@ static ErrorOr<void> sync_to_disk(Core::File& file)
 // What the thread works with. It outlives the receiver by the moment that the thread needs to stop.
 class SavedPageReceiver::Transfer final : public AtomicRefCounted<Transfer> {
 public:
-    Transfer(NonnullOwnPtr<Core::File> pipe, NonnullOwnPtr<Core::File> file, u64 limit_in_bytes)
+    Transfer(NonnullOwnPtr<Core::File> pipe, NonnullOwnPtr<Core::File> file, u64 limit_in_bytes, bool waits_for_disk)
         : m_pipe(move(pipe))
         , m_file(move(file))
         , m_limit_in_bytes(limit_in_bytes)
+        , m_waits_for_disk(waits_for_disk)
     {
     }
 
@@ -94,14 +95,15 @@ public:
     SavedPageReceiver* receiver { nullptr };
 
 private:
-    // Returns whether that was the end, with all of the file on the disk.
+    // Returns whether that was the end.
     ErrorOr<bool> receive_some()
     {
         if (m_buffer.is_empty())
             m_buffer = TRY(ByteBuffer::create_uninitialized(256 * KiB));
         auto received = TRY(m_pipe->read_some(m_buffer));
         if (received.is_empty()) {
-            TRY(sync_to_disk(*m_file));
+            if (m_waits_for_disk)
+                TRY(sync_to_disk(*m_file));
             return true;
         }
         if (received.size() > m_limit_in_bytes - m_size)
@@ -115,6 +117,7 @@ private:
     OwnPtr<Core::File> m_file;
     ByteBuffer m_buffer;
     u64 m_limit_in_bytes { 0 };
+    bool m_waits_for_disk { true };
     u64 m_size { 0 };
 
     Mutex m_mutex;
@@ -135,12 +138,12 @@ SavedPageReceiver::~SavedPageReceiver()
     m_transfer->stop();
 }
 
-ErrorOr<SavedPageReceiver::Started> SavedPageReceiver::start(NonnullOwnPtr<Core::File> file, u64 limit_in_bytes, OnDone on_done)
+ErrorOr<SavedPageReceiver::Started> SavedPageReceiver::start(NonnullOwnPtr<Core::File> file, u64 limit_in_bytes, bool waits_for_disk, OnDone on_done)
 {
     auto ends = TRY(Core::System::pipe2(O_CLOEXEC));
     auto end_for_renderer = IPC::File::adopt_handle(move(ends[1]));
     auto pipe = TRY(Core::File::adopt_handle(move(ends[0]), Core::File::OpenMode::Read));
-    auto transfer = adopt_ref(*new Transfer(move(pipe), move(file), limit_in_bytes));
+    auto transfer = adopt_ref(*new Transfer(move(pipe), move(file), limit_in_bytes, waits_for_disk));
     auto receiver = adopt_own(*new SavedPageReceiver(transfer, move(on_done)));
 
     auto thread = Threading::Thread::construct("Saved page"sv, [transfer, event_loop = Core::EventLoop::current_weak()]() -> intptr_t {

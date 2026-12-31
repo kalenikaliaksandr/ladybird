@@ -131,6 +131,8 @@ public:
     static void service_worker_ended_at_work();
     static void service_worker_took_over_page(Web::HTML::EnvironmentId const& client_id);
     void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
+    // The tabs of these pages do not have the URLs yet that say which cookies are theirs.
+    static void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     // A page that has the database open would have been asked to let go of it before it was upgraded or deleted. Without a
     // name, it is about every database of the storage key.
     static void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
@@ -164,8 +166,8 @@ public:
     void find_page_of_earlier_run();
     // The browser quits. What the tab does from now on changes nothing about its page in the next run.
     void leave_to_next_run();
-    // Has the next run know what the page has yet to hear.
-    void complete_record();
+    // The file of a page that went on shows an earlier moment.
+    void forget_older_page();
     bool is_left_to_next_run() const { return m_is_left_to_next_run; }
     // Leaves a page that is on its way back in its file, if the next run may have it.
     bool take_back_returning_page();
@@ -236,7 +238,7 @@ private:
     void keep_page_once_complete();
     void did_keep_page(bool is_kept);
     void finish_saving(SavingOutcome, StringView report);
-    void forget_older_page();
+    void complete_record();
     void stop_returning(PageIsBack);
     struct InputBesideEvents {
         Function<void()> hand_to_page;

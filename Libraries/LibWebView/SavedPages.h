@@ -242,9 +242,18 @@ public:
     bool outlives_the_run(SavedPage const&) const;
     // Whether it does once nothing goes on any more that has something to do with it.
     bool may_outlive_the_run(SavedPage const&) const;
-    // The browser quits. The tabs that close from now on have their pages in the next run.
-    void leave_to_next_run(Function<void()> on_done);
+    // The browser quits, and nobody is to wait for the disk for that. The system writes the files soon after. One that a power
+    // failure cuts off is refused, as it is sealed.
+    void stop_waiting_for_disk() { m_waits_for_disk = false; }
+    bool waits_for_disk() const { return m_waits_for_disk; }
+    // The tabs that close from now on have their pages in the next run, which knows what these have heard of so far.
+    void leave_to_next_run(BrowsingSession&);
     bool is_left_to_next_run() const { return m_is_left_to_the_next_run; }
+    // Takes the page of a tab that may close from now on. It hears of things as those of tabs without a view do.
+    void take_over_page_of_tab(NonnullRefPtr<SavedPage>, OwnPtr<ParkedPorts>);
+    void run_once_no_record_is_being_written(Function<void()>);
+    // Writes those again that are outdated since, once nothing can happen any more that a page would have to hear of.
+    void write_records_for_next_run(BrowsingSession&);
     // This run knows something of the page that its record does not have, so that no later run may bring it back.
     void outdate_record(SavedPage&);
     // If the browser ends while a page is on its way back, the page may be why, and no later run tries it again.
@@ -266,7 +275,6 @@ public:
     void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
     // Writes the record again if the page has something to hear, or if its shared data changed.
     void complete_record(SavedPage&, BrowsingSession&, Function<void()> on_kept = {});
-    void complete_records_of_earlier_runs(BrowsingSession&);
 
     // Has a later run find the worker, if it finds one of its pages. Returns false if it finds none, or an older record.
     bool keep_shared_worker(SavedSharedWorker const&, ReadonlySpan<ByteString> names_of_pages, ReadonlySpan<StoredPort>);
@@ -283,6 +291,7 @@ public:
     void remove_page_of_earlier_run(SavedPage const&);
 
 private:
+    void have_ports_tell_of_their_page(SavedPage const&);
     bool add_missed_event(i64 session_tab_id, SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(ByteString const& name) const;
@@ -307,6 +316,8 @@ private:
     HashMap<u64, RecordBeingWritten> m_records_being_written;
     u64 m_number_of_last_record { 0 };
     Function<void()> m_on_last_record_written;
+    bool m_waits_for_disk { true };
+    bool m_event_loop_has_ended { false };
     Vector<SharedWorkerOfEarlierRun> m_shared_workers_of_earlier_runs;
     bool m_is_left_to_the_next_run { false };
 };

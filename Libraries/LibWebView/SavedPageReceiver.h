@@ -28,15 +28,15 @@ class WEBVIEW_API SavedPageReceiver {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    // Gets the size of the file once all that came is on the disk, or "TooLarge". The end of the pipe says nothing about
-    // whether the page is whole, as it also comes when the renderer dies.
+    // Gets the size of the file once all that came is written, and on the disk if that is waited for, or "TooLarge". The end
+    // of the pipe says nothing about whether the page is whole, as it also comes when the renderer dies.
     using OnDone = Function<void(ErrorOr<u64>)>;
 
     struct Started {
         NonnullOwnPtr<SavedPageReceiver> receiver;
         IPC::File end_for_renderer;
     };
-    static ErrorOr<Started> start(NonnullOwnPtr<Core::File>, u64 limit_in_bytes, OnDone);
+    static ErrorOr<Started> start(NonnullOwnPtr<Core::File>, u64 limit_in_bytes, bool waits_for_disk, OnDone);
 
     // Ends the writing, whatever the renderer does, without a call of on_done. Whoever owns the file removes it.
     ~SavedPageReceiver();

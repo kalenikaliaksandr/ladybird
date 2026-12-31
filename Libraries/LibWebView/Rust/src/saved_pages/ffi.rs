@@ -701,12 +701,12 @@ fn record_of<T: RecordOfFile>(store: &Store, name: &str, record: &T) -> *mut Unw
 /// # Safety
 /// `record` must come from one of these two, and not be used again.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn saved_pages_write_record(record: *mut UnwrittenRecord) -> bool {
+pub unsafe extern "C" fn saved_pages_write_record(record: *mut UnwrittenRecord, waits_for_disk: bool) -> bool {
     abort_on_panic(|| {
         // SAFETY: Guaranteed by the caller.
         let record = unsafe { Box::from_raw(record) };
         record
-            .write()
+            .write(waits_for_disk)
             .inspect_err(|error| ak::dbgln!("Unable to keep a saved page beyond this run: {error}"))
             .is_ok()
     })
