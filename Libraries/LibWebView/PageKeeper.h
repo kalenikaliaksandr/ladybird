@@ -60,7 +60,7 @@ public:
     void let_page_go_on();
     void did_take_snapshot(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>, Web::EventsThatPageListensTo, u64 number_of_received_events);
     // NB: The processes of the tab stay out of the background for as long as this is so.
-    bool needs_processes_of_tab() const { return is_saving() || m_rests_for_testing; }
+    bool needs_processes_of_tab() const;
 
     // Ends early once the user comes back to the tab. There is no answer if the tab closes.
     void bring_parts_to_rest_for_testing(RestsForTesting::Options, Function<void(String report)> on_done);

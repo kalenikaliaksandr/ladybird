@@ -1255,6 +1255,11 @@ void PageKeeper::find_page_of_earlier_run()
     m_is_to_return = true;
 }
 
+bool PageKeeper::needs_processes_of_tab() const
+{
+    return is_saving() || m_rests_for_testing || m_view.discard_requested();
+}
+
 void PageKeeper::leave_to_next_run()
 {
     (void)take_back_returning_page();

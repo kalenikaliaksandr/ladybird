@@ -1150,6 +1150,7 @@ void ViewImplementation::end_discard_request()
     ++m_discard_generation;
     m_discard_requested = false;
     m_documents_to_discard.clear();
+    did_change_activity();
     // NB: A page that was closed no longer needs to.
     if (!has_discarded_document())
         m_page_keeper->let_page_go_on();
@@ -1167,6 +1168,7 @@ void ViewImplementation::request_discard(DiscardReason reason, Function<void()> 
     m_on_discard_complete = move(on_complete);
     ++m_discard_generation;
     m_documents_to_discard = traversable().active_document_ids();
+    did_change_activity();
     if (supports_discarding())
         return did_request_discard(m_discard_generation);
     save_history_for_discard();
