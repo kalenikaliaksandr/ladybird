@@ -4631,6 +4631,67 @@ def test_copy_with_typed_text_is_renewed_once_the_page_did_something(binary):
             assert server.orders == ([1] if "/orders" in acts else [])
 
 
+# The only file is that of the page beside it.
+NEVER_SAVED = {"more": HOLDS_WHAT_NO_FILE_HAS, "types_text": False}
+
+
+def test_copy_with_typed_text_goes_once_the_user_sees_what_the_page_does(binary):
+    writes = 'localStorage.setItem("number", number);'
+    for prepares, acts in (
+        ("", 'fetch("/orders", { method: "POST", body: number });'),
+        ("", writes),
+        ('addEventListener("storage", () => {});', writes),
+        ("", 'new BroadcastChannel("news").postMessage(number);'),
+    ):
+        for hides_it_again in (False, True):
+            # A page that came back from before it did so would do it once more.
+            acts_once = f"""
+                {prepares}
+                let number = 0, was_hidden = false;
+                window.describe_worker = () => ({{ number }});
+                document.addEventListener("visibilitychange", () => {{
+                    was_hidden ||= document.hidden;
+                    if (document.hidden || !was_hidden || number)
+                        return;
+                    ++number;
+                    {acts}
+                    tell("acted");
+                }});
+                {USER_TYPED["more"]}
+            """
+            pages = {"/page": {"more": acts_once}, "/other": NEVER_SAVED}
+            with running_browser(binary, "/page", pages=pages) as (browser, server):
+                before = hide_page_and_wait_for_its_copy(browser, server)
+                server.run("show", "/page#pushed")
+                server.wait_for_report("/page", "acted")
+                wait_until(lambda: browser.files() == browser.files("record") == [], f"the copy is gone after {acts}")
+                if hides_it_again:
+                    server.run("show", "/other#pushed")
+                    browser.wait_for_record()
+                    assert kill_and_get_page_back(browser, server, before)["number"] == 1
+                else:
+                    browser.wait_for_session("/page#pushed", "pinned")
+                    browser.kill()
+                    server.lives_that_reported()
+                    browser.start()
+                    server.run("show", "/page#pushed")
+                    after = server.wait_for_report("/page", "loaded")
+                    assert (after["life"] != before["life"], after["number"]) == (True, 0), (before, after)
+                assert server.orders == ([1] if "/orders" in acts else [])
+
+
+def test_copy_with_typed_text_stays_while_the_user_only_looks_at_the_page(binary):
+    pages = {"/page": USER_TYPED, "/other": NEVER_SAVED}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = hide_page_and_wait_for_its_copy(browser, server)
+        copy = browser.files("record")
+        server.run("show", "/page#pushed")
+        server.wait_for_report("/page", "shown")
+        time.sleep(3)
+        assert browser.files("record") == copy
+        kill_and_get_page_back(browser, server, before)
+
+
 def test_copy_with_typed_text_does_not_get_old(binary):
     pages = {"/page": USER_TYPED, "/other": {"types_text": False}}
     with running_browser(binary, pages=pages) as (browser, server):

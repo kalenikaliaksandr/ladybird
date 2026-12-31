@@ -1371,10 +1371,19 @@ void PageKeeper::page_acted(StringView why)
 
 void PageKeeper::copy_lacks_what_page_did()
 {
-    if (m_saving.has_value() && m_saving->snapshot_is_taken)
+    // NB: What the user typed is worth such a copy for as long as a newer one takes its place soon. The page of a visible tab
+    //     gets none.
+    auto gets_newer_copy = m_view.hidden_since().has_value();
+    if (m_saving.has_value() && m_saving->snapshot_is_taken) {
         m_saving->page->living_page_acted_at = MonotonicTime::now();
-    if (m_saved_page && !m_is_to_return)
+        m_saving->is_outdated |= !gets_newer_copy && m_saving->after_saving == Web::AfterSavingPage::GoOn;
+    }
+    if (!m_saved_page || m_is_to_return)
+        return;
+    if (gets_newer_copy)
         m_saved_page->living_page_acted_at = MonotonicTime::now();
+    else
+        forget_copy_of_living_page("the page went on"sv);
 }
 
 // NB: A newer one that is being saved meanwhile is not the worse for it.
