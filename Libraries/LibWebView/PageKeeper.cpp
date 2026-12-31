@@ -457,7 +457,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
     // NB: The page did not hear yet of what was still on its way to the renderer. It never will if it stays in its file, so
     //     it has to be told with all that happens from now on.
     auto const& earlier = m_saving->events_before_snapshot;
-    m_saving->has_to_start_over = !earlier.are_complete();
+    m_saving->has_to_start_over = !earlier.are_complete() || m_saving->number_of_last_event_that_hands_something_over > number_of_received_events;
     for (size_t i = 0; i < earlier.events().size(); ++i) {
         auto const& event = earlier.events()[i];
         auto page_missed_it = m_saving->numbers_of_events_before_snapshot[i] > number_of_received_events && saved_page.hears_of(event->event);
@@ -1214,25 +1214,40 @@ void PageKeeper::service_worker_message_was_posted(Web::HTML::EnvironmentId cons
 {
     if (!any_page_is_in_a_file())
         return;
-    // NB: What a message hands over lives in the process that gets it.
-    auto can_wait = message.transfer_data_holders.is_empty() && message.shared_buffers.is_empty() && message.shared_blob_bytes.is_empty();
-    if (auto* store = store_if_any(); store && can_wait)
-        store->note_event_for_pages_of_earlier_runs(EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())) }));
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         auto& keeper = view.page_keeper();
         auto is_for = [&](RefPtr<SavedPage const> page) { return page && page->environment_id == client_id; };
         if (!is_for(keeper.m_saved_page) && !(keeper.m_saving.has_value() && is_for(keeper.m_saving->page)))
             return IterationDecision::Continue;
-        if (can_wait) {
-            keeper.note_event(EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())) }), keeper.number_of_last_event_sent() + 1);
-            return IterationDecision::Break;
+        auto number = keeper.number_of_last_event_sent() + 1;
+        // NB: The process of the page gets what the message hands over, so the page can only go on there.
+        if (EventsWhileAway::hands_something_over(message)) {
+            if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken)
+                keeper.m_saving->is_outdated = true;
+            else if (keeper.m_saving.has_value())
+                keeper.m_saving->number_of_last_event_that_hands_something_over = number;
+            if (keeper.m_saved_page && keeper.m_is_to_return)
+                keeper.forget_page("a service worker handed something over to it"sv);
+            else if (keeper.m_saved_page)
+                keeper.forget_copy_of_living_page("a service worker handed something over to it"sv);
+        } else {
+            keeper.note_event(EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())), nullptr }), number);
         }
-        if (keeper.m_saving.has_value())
-            keeper.m_saving->is_outdated = true;
-        if (keeper.m_saved_page)
-            keeper.forget_page("a service worker handed something over to it"sv);
         return IterationDecision::Break;
     });
+}
+
+void PageKeeper::service_worker_message_waits_for_page(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord message)
+{
+    auto serialized_message = MUST(ByteBuffer::copy(message.serialized.data.span()));
+    auto event = EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, move(serialized_message), EventsWhileAway::HandedOver::take_from(message) });
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        // NB: No process gets it, so no page has heard of it.
+        view.page_keeper().note_event(event, NumericLimits<u64>::max());
+        return IterationDecision::Continue;
+    });
+    if (auto* store = store_if_any())
+        store->note_event_for_pages_of_earlier_runs(event);
 }
 
 void PageKeeper::service_worker_has_no_more_to_answer()
@@ -1458,15 +1473,11 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
             [&](EventsWhileAway::ServiceWorkerMessagePosted const& posted) {
                 IPC::MessageDataType serialized_message;
                 serialized_message.append(posted.serialized_message.data(), posted.serialized_message.size());
+                Web::HTML::SerializedTransferRecord message { .serialized = Web::HTML::IPCSerializationRecord { move(serialized_message) }, .transfer_data_holders = {}, .shared_buffers = {}, .shared_blob_bytes = {}, .shared_store_lifeline = {} };
+                if (posted.handed_over)
+                    posted.handed_over->give_to(message);
                 client.will_send_event();
-                client.async_service_worker_message_to_client(environment_id_of(m_view.traversable().active_document()), posted.source, posted.origin,
-                    Web::HTML::SerializedTransferRecord {
-                        .serialized = Web::HTML::IPCSerializationRecord { move(serialized_message) },
-                        .transfer_data_holders = {},
-                        .shared_buffers = {},
-                        .shared_blob_bytes = {},
-                        .shared_store_lifeline = {},
-                    });
+                client.async_service_worker_message_to_client(environment_id_of(m_view.traversable().active_document()), posted.source, posted.origin, move(message));
             });
     }
     // NB: A page that has no listener for them was told of no change, and reads its own copy of what is stored.

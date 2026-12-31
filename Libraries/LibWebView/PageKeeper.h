@@ -121,8 +121,10 @@ public:
     // NB: These are called right after the pages that are awake were sent the event.
     static void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
     static void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
+    // To a page that hears of it by itself, or to one that is away or on its way back.
     // NB: This one is called right before.
     static void service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord const&);
+    static void service_worker_message_waits_for_page(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord);
     static void service_worker_has_no_more_to_answer();
     static void service_worker_ended_at_work();
     static void service_worker_took_over_page(Web::HTML::EnvironmentId const& client_id);
@@ -189,6 +191,7 @@ private:
         // Each with its number among those that the renderer was sent.
         EventsWhileAway events_before_snapshot;
         Vector<u64> numbers_of_events_before_snapshot {};
+        u64 number_of_last_event_that_hands_something_over { 0 };
         bool has_to_start_over { false };
         bool renderer_miscounts { false };
         bool renderer_names_what_it_does_not_host { false };

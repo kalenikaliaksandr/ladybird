@@ -14,23 +14,71 @@
 namespace WebView {
 
 static constexpr size_t maximum_size_of_waiting_messages = 16 * MiB;
+static constexpr size_t maximum_attachment_count = 64;
 // What a message takes besides its contents.
 static constexpr size_t size_of_empty_message = sizeof(EventsWhileAway::Event);
 
-bool RoomForWaitingMessages::add(size_t size)
+bool RoomForWaitingMessages::add(size_t size, size_t attachment_count)
 {
     m_size += size_of_empty_message + size;
-    return m_size <= maximum_size_of_waiting_messages;
+    m_attachment_count += attachment_count;
+    return m_size <= maximum_size_of_waiting_messages && m_attachment_count <= maximum_attachment_count;
 }
 
 bool RoomForWaitingMessages::is_half_full() const
 {
-    return m_size > maximum_size_of_waiting_messages / 2;
+    return m_size > maximum_size_of_waiting_messages / 2 || m_attachment_count > maximum_attachment_count / 2;
 }
 
 static size_t size_of(Optional<Utf16String> const& string)
 {
     return string.has_value() ? string->length_in_code_units() * sizeof(char16_t) : 0;
+}
+
+bool EventsWhileAway::hands_something_over(Web::HTML::SerializedTransferRecord const& message)
+{
+    return !message.transfer_data_holders.is_empty() || !message.shared_buffers.is_empty() || !message.shared_blob_bytes.is_empty();
+}
+
+RefPtr<EventsWhileAway::HandedOver> EventsWhileAway::HandedOver::take_from(Web::HTML::SerializedTransferRecord& message)
+{
+    if (!hands_something_over(message))
+        return nullptr;
+    auto handed_over = make_ref_counted<HandedOver>();
+    handed_over->transfer_data_holders = move(message.transfer_data_holders);
+    handed_over->shared_buffers = move(message.shared_buffers);
+    handed_over->shared_blob_bytes = move(message.shared_blob_bytes);
+    handed_over->shared_store_lifeline = move(message.shared_store_lifeline);
+    return handed_over;
+}
+
+void EventsWhileAway::HandedOver::give_to(Web::HTML::SerializedTransferRecord& message)
+{
+    message.transfer_data_holders = move(transfer_data_holders);
+    message.shared_buffers = move(shared_buffers);
+    message.shared_blob_bytes = move(shared_blob_bytes);
+    message.shared_store_lifeline = move(shared_store_lifeline);
+}
+
+size_t EventsWhileAway::HandedOver::size() const
+{
+    size_t size = 0;
+    for (auto const& holder : transfer_data_holders)
+        size += holder.buffer().data().size();
+    for (auto const& buffer : shared_buffers)
+        size += buffer.size();
+    for (auto const& bytes : shared_blob_bytes)
+        size += bytes.size();
+    return size;
+}
+
+// NB: Large bytes of a Blob are in shared memory as well.
+size_t EventsWhileAway::HandedOver::attachment_count() const
+{
+    auto count = shared_buffers.size() + shared_blob_bytes.size() + (shared_store_lifeline.handle.is_valid() ? 1 : 0);
+    for (auto const& holder : transfer_data_holders)
+        count += holder.buffer().attachments().size();
+    return count;
 }
 
 NonnullRefPtr<EventsWhileAway::SharedEvent const> EventsWhileAway::share(Event event)
@@ -56,7 +104,12 @@ void EventsWhileAway::add(NonnullRefPtr<SharedEvent const> event)
                 size += sizeof(cookie) + cookie.name.bytes().size() + cookie.value.bytes().size();
             return m_room.add(size);
         },
-        [&](auto const& message) { return m_room.add(message.serialized_message.size()); });
+        [&](BroadcastMessagePosted const& message) { return m_room.add(message.serialized_message.size()); },
+        [&](ServiceWorkerMessagePosted const& message) {
+            if (!message.handed_over)
+                return m_room.add(message.serialized_message.size());
+            return m_room.add(message.serialized_message.size() + message.handed_over->size(), message.handed_over->attachment_count());
+        });
     if (has_room)
         return m_events.append(move(event));
     m_are_complete = false;
@@ -86,6 +139,8 @@ ErrorOr<ByteBuffer> EventsWhileAway::encode(Message const& message)
             return encoder.encode(posted.serialized_message);
         },
         [&](ServiceWorkerMessagePosted const& posted) -> ErrorOr<void> {
+            if (posted.handed_over)
+                return Error::from_string_literal("A service worker handed something over to it");
             TRY(encoder.encode(posted.client_id));
             TRY(encoder.encode(posted.source));
             TRY(encoder.encode(posted.origin));
@@ -115,6 +170,7 @@ ErrorOr<EventsWhileAway::Event> EventsWhileAway::decode(ReadonlyBytes bytes)
             .source = TRY(decoder.decode<Web::ServiceWorker::ServiceWorkerDescriptor>()),
             .origin = TRY(decoder.decode<URL::Origin>()),
             .serialized_message = TRY(decoder.decode<ByteBuffer>()),
+            .handed_over = nullptr,
         };
     }
     return Error::from_string_literal("A message of another kind");

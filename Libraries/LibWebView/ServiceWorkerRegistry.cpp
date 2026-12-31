@@ -2478,12 +2478,17 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
     // 4.5. Add a task that runs the following steps to destination's client message queue:
     // NB: The target client's process adds the task.
     auto source = ServiceWorkerDescriptor { .id = service_worker->id, .script_url = service_worker->script_url, .state = service_worker->state };
-    PageKeeper::service_worker_message_was_posted(*target_client, source, service_worker->partition.storage_key.origin, message);
+    auto const& origin = service_worker->partition.storage_key.origin;
+    auto is_away = true;
     target_connection->visit_open_connection([&](auto& client) {
+        is_away = false;
+        PageKeeper::service_worker_message_was_posted(*target_client, source, origin, message);
         if constexpr (IsSame<RemoveCVReference<decltype(client)>, WebContentClient>)
             client.will_send_event();
-        client.async_service_worker_message_to_client(*target_client, source, service_worker->partition.storage_key.origin, move(message));
+        client.async_service_worker_message_to_client(*target_client, source, origin, move(message));
     });
+    if (is_away)
+        PageKeeper::service_worker_message_waits_for_page(*target_client, source, origin, move(message));
 }
 
 void ServiceWorkerRegistry::start_heartbeat(ServiceWorkerRecord& worker)

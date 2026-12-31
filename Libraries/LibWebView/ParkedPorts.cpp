@@ -15,8 +15,6 @@
 
 namespace WebView {
 
-static constexpr size_t maximum_attachment_count = 64;
-
 // What a parked end sends to the other one last, which no port ever gets to see.
 static ReadonlyBytes last_message()
 {
@@ -156,13 +154,12 @@ void ParkedPorts::read(Port& port)
 
 void ParkedPorts::add(Port& port, Web::HTML::TransferDataEncoder message)
 {
-    auto has_room = m_room.add(message.buffer().data().size());
-    m_attachment_count += message.buffer().attachments().size();
+    auto has_room = m_room.add(message.buffer().data().size(), message.buffer().attachments().size());
     port.messages.append(move(message));
-    if (m_on_half_full && (m_room.is_half_full() || m_attachment_count > maximum_attachment_count / 2))
+    if (m_on_half_full && m_room.is_half_full())
         m_on_half_full();
 
-    if (m_has_too_much || (has_room && m_attachment_count <= maximum_attachment_count))
+    if (m_has_too_much || has_room)
         return;
     m_has_too_much = true;
     // NB: This can be inside of the read hook of a transport, which goes with the ports.

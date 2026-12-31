@@ -10,6 +10,7 @@
 #include <AK/Error.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefCounted.h>
+#include <AK/RefPtr.h>
 #include <AK/String.h>
 #include <AK/Types.h>
 #include <AK/Utf16FlyString.h>
@@ -18,6 +19,7 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/HTML/SerializationRecords.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebView/StorageJar.h>
@@ -28,12 +30,13 @@ namespace WebView {
 // and going through all of it once the user comes back.
 class RoomForWaitingMessages {
 public:
-    // Returns whether there was room for the message.
-    bool add(size_t size);
+    // Returns whether there was room for the message. An attachment is a descriptor that this process holds until then.
+    bool add(size_t size, size_t attachment_count = 0);
     bool is_half_full() const;
 
 private:
     size_t m_size { 0 };
+    size_t m_attachment_count { 0 };
 };
 
 // What the others of its site did while a page was in a file, in the order in which it happened. The page hears of it once
@@ -56,12 +59,26 @@ public:
         // NB: Not an IPC::MessageDataType, which takes a kilobyte for the smallest message.
         ByteBuffer serialized_message;
     };
+    // The ports, Blobs and buffers of a message to one page, which gets them once. No later run can have them.
+    struct HandedOver final : public RefCounted<HandedOver> {
+        // Null if the message has none.
+        static RefPtr<HandedOver> take_from(Web::HTML::SerializedTransferRecord&);
+        void give_to(Web::HTML::SerializedTransferRecord&);
+        size_t size() const;
+        size_t attachment_count() const;
+
+        Vector<Web::HTML::TransferDataEncoder> transfer_data_holders;
+        Vector<Core::AnonymousBuffer> shared_buffers;
+        Vector<Core::ImmutableBytes> shared_blob_bytes;
+        Web::HTML::SharedStoreLifeline shared_store_lifeline;
+    };
     struct ServiceWorkerMessagePosted {
         // The page's environment, which has the same ID once the page is back.
         Web::HTML::EnvironmentId client_id;
         Web::ServiceWorker::ServiceWorkerDescriptor source;
         URL::Origin origin;
         ByteBuffer serialized_message;
+        RefPtr<HandedOver> handed_over;
     };
     using Event = Variant<StorageChanged, CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted>;
     // Those with contents that only a process of the same build can read.
@@ -77,6 +94,7 @@ public:
         Event const event;
     };
     static NonnullRefPtr<SharedEvent const> share(Event);
+    static bool hands_something_over(Web::HTML::SerializedTransferRecord const&);
 
     // The form that goes between processes.
     static ErrorOr<ByteBuffer> encode(Message const&);

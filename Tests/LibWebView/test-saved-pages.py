@@ -2213,6 +2213,113 @@ def test_page_hears_of_what_its_service_worker_sent_in_the_next_run(binary):
             assert messages == ['{"url":"/page","state":"hidden"} from the controller'] * 2, messages
 
 
+def test_page_gets_what_its_service_worker_handed_over_while_it_was_away(binary):
+    hands_over = """
+        onmessage = event => event.waitUntil((async () => {
+            const page = (await clients.matchAll()).find(({ url }) => new URL(url).pathname === "/page");
+            const { port1, port2 } = new MessageChannel();
+            const answer = new Promise(resolve => port1.onmessage = ({ data }) => resolve(data));
+            page.postMessage({ blob: new Blob(["text of a blob"]) });
+            page.postMessage({ text: "a port" }, [port2]);
+            await send({ why: "handed over" });
+            await send({ why: "answer", answer: await answer });
+        })());
+    """
+    takes = """
+        const texts = [];
+        navigator.serviceWorker.onmessage = async ({ data: { blob, text }, ports: [port] }) => {
+            texts.push(blob?.text() ?? text);
+            port?.postMessage(await Promise.all(texts));
+        };
+    """
+    with browser_with_service_worker(binary, USES_SERVICE_WORKER + takes, hands_over) as (browser, server, before, _):
+        server.add_page("/asks", **ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE)
+        assert server.run("unload", "/page#pushed") is True
+        server.run("open", "/asks")
+        server.wait_for_report("/worker.js", "handed over")
+        assert len(browser.files()) == 1
+        assert browser.files("record") == [], "no later run can have what a process handed over"
+        server.run("show", "/page#pushed")
+        answer = server.wait_for_report("/worker.js", "answer")["answer"]
+        assert answer == ["text of a blob", "a port"], answer
+
+
+def test_page_is_handed_something_just_before_its_snapshot(binary):
+    hands_over = """
+        onmessage = event => event.waitUntil((async () => {
+            const page = (await clients.matchAll()).find(({ url }) => new URL(url).pathname === "/page");
+            const { port1, port2 } = new MessageChannel();
+            const answer = new Promise(resolve => port1.onmessage = ({ data }) => resolve(data));
+            page.postMessage("a port", [port2]);
+            // The browser process has heard of all once it has answered.
+            await clients.matchAll();
+            await send({ why: "handed over" });
+            await send({ why: "answer", answer: await answer });
+        })());
+    """
+    stands_still_until_told = """
+        navigator.serviceWorker.onmessage = ({ data, ports: [port] }) => port.postMessage(`${data} for ${life}`);
+        document.addEventListener("freeze", () => {
+            const request = new XMLHttpRequest();
+            request.open("GET", "/held-while-it-freezes", false);
+            request.send();
+        });
+    """
+    with browser_with_service_worker(binary, USES_SERVICE_WORKER + stands_still_until_told, hands_over) as (
+        browser,
+        server,
+        before,
+        _,
+    ):
+        asks_when_told = 'fetch("/act").then(() => navigator.serviceWorker.controller.postMessage("a question"));'
+        server.add_page("/asks", more=asks_when_told, types_text=False)
+        server.add_page("/held-while-it-freezes", contents="now")
+        may_freeze = server.held_paths["/held-while-it-freezes"] = threading.Event()
+        may_freeze.set()
+        server.run("open", "/asks")
+        server.wait_for_report("/asks", "loaded")
+        browser.wait_for_record()
+        may_freeze.clear()
+        server.requests_for_pages()
+        server.commands.put({"name": "unload", "path": "/page#pushed"})
+        assert server.requests.get(timeout=TIMEOUT) == "/held-while-it-freezes"
+        server.permissions_to_act.put(None)
+        server.wait_for_report("/worker.js", "handed over")
+        may_freeze.set()
+        assert server.answers.get(timeout=TIMEOUT) is True
+        server.run("show", "/page#pushed")
+        answer = server.wait_for_report("/worker.js", "answer")["answer"]
+        assert answer == f"a port for {before['life']}", answer
+
+
+def test_ports_that_a_service_worker_hands_over_do_not_pile_up(binary):
+    hands_over = """
+        const ports = [];
+        onmessage = event => event.waitUntil((async () => {
+            const page = (await clients.matchAll()).find(({ url }) => new URL(url).pathname === "/page");
+            for (let i = 0; i < NUMBER; ++i) {
+                const { port1, port2 } = new MessageChannel();
+                ports.push(port1);
+                page.postMessage("a port", [port2]);
+            }
+            await send({ why: "handed over" });
+        })());
+    """
+    for number, stays in ((10, True), (40, False), (200, False)):
+        worker = hands_over.replace("NUMBER", str(number))
+        with browser_with_service_worker(binary, USES_SERVICE_WORKER, worker) as (browser, server, _, _):
+            server.add_page("/asks", **ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE)
+            assert server.run("unload", "/page#pushed") is True
+            files = browser.files()
+            server.run("open", "/asks")
+            server.wait_for_report("/worker.js", "handed over")
+            if stays:
+                time.sleep(1)
+                assert browser.files() == files
+            else:
+                wait_until(lambda files=files: browser.files() != files, f"{number} ports are too many to wait")
+
+
 def test_page_with_a_frame_that_listens_to_service_workers_is_not_saved(binary):
     adds_frame = (
         USES_SERVICE_WORKER

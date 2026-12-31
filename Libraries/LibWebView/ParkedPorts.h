@@ -93,7 +93,6 @@ private:
     Function<void()> m_on_too_much;
     Function<void()> m_on_half_full;
     RoomForWaitingMessages m_room;
-    size_t m_attachment_count { 0 };
     bool m_has_too_much { false };
 };
 
