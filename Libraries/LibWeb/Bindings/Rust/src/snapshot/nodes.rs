@@ -464,6 +464,8 @@ struct Tree {
 #[derive(Default)]
 pub(super) struct NodeLoader {
     trees: Vec<Tree>,
+    /// The elements that are the root of a tree, whose nodes are linked as they are made.
+    elements_that_are_roots: Vec<NodeRef>,
     /// The nodes that wait for children, and how many. The first is the root of the tree.
     open: Vec<(NodeRef, u64)>,
     made_in_tree: Vec<NodeRef>,
@@ -591,6 +593,8 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
                 root: node,
                 children: Vec::new(),
             });
+        } else if child_count != 0 {
+            nodes.elements_that_are_roots.push(node);
         }
     } else {
         if collects_children {
@@ -629,6 +633,7 @@ pub(super) fn insert_all(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     if !nodes.open.is_empty() {
         return Err(Refusal::damaged("a node has fewer children than it says"));
     }
+    let elements_that_are_roots = core::mem::take(&mut nodes.elements_that_are_roots);
     let (documents, others): (Vec<_>, Vec<_>) = core::mem::take(&mut nodes.trees)
         .into_iter()
         .partition(|tree| tree.root.is_document());
@@ -641,6 +646,9 @@ pub(super) fn insert_all(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         .filter_map(|window| window.document.as_ref());
     for document in documents_of_frames {
         dom_snapshot::remove_all_children(cx, document.cell());
+    }
+    for root in elements_that_are_roots {
+        dom_snapshot::run_insertion_steps_of_descendants(cx, root.cell());
     }
     for tree in others.iter().chain(&of_frames).chain(&of_page) {
         dom_snapshot::insert_children(cx, tree.root.cell(), &tree.children);

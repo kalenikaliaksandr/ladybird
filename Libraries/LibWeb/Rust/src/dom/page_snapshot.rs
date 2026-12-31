@@ -29,6 +29,7 @@ use super::element::{
 use super::element_core::{ElementCore, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
+use super::element_steps::run_insertion_steps;
 use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_event_handlers};
 use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
 use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
@@ -529,6 +530,16 @@ pub fn finish_elements(nodes: &[NodeRef]) {
 pub fn insert_children(cx: impl OnMainThread, parent: &NodeCell, children: &[NodeRef]) {
     let (mut main_thread, parent) = main_thread_and_node(cx, parent);
     while_loading_a_page(|| insert_as_children_of_unobservable_fragment(&mut main_thread, children, parent));
+}
+
+/// Runs the insertion steps of the nodes below `root`, an element without a parent, which append_child() left out.
+pub fn run_insertion_steps_of_descendants(cx: impl OnMainThread, root: &NodeCell) {
+    let (mut main_thread, root) = main_thread_and_node(cx, root);
+    while_loading_a_page(|| {
+        for node in root.inclusive_descendants().skip(1) {
+            run_insertion_steps(&mut main_thread, node, None);
+        }
+    });
 }
 
 /// The custom element state, and whether the element's registry is the global one of its document.
