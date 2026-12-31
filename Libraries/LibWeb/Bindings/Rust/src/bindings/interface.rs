@@ -53,7 +53,7 @@ use crate::bindings::services::{
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world_realms::{realm_of_world_for_window, window_of_realm};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
-use crate::bindings::wrapper_world::WrapperWorld;
+use crate::bindings::wrapper_world::{WrapperWorld, wrappers_in_other_worlds};
 use crate::html::environments::{
     clean_up_after_running_a_callback, clean_up_after_running_script, prepare_to_run_a_callback, prepare_to_run_script,
     realm_execution_context_of_raw_settings_object, run_in_realm_of_world,
@@ -185,9 +185,11 @@ impl<T: Trace> Wrapped<T> {
     }
 }
 
-/// Runs `fill`, which gives the cell of an object of a page snapshot its value. Script of the page may know the object
+/// Runs `fill`, which gives the cell of an object of a page snapshot its value. Script of each world may know the object
 /// already by a wrapper, which was made before the object had a value, and so without the EventTarget that it owns.
 pub(crate) fn fill_object_of_snapshot<T: Interface, E>(
+    vm: &Vm,
+    defer_gc: &DeferGc<'_>,
     object: Ref<T>,
     fill: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
@@ -197,6 +199,15 @@ pub(crate) fn fill_object_of_snapshot<T: Interface, E>(
         object.main_world_wrapper.set(Some(wrapper));
         // SAFETY: The EventTarget is live, as the object owns it.
         unsafe { wrapper.wrappable.set(object.cpp_parent()) };
+    }
+    if let Some(cpp_parent) = object.cpp_parent() {
+        for wrapper in wrappers_in_other_worlds(vm, defer_gc, object.upcast()) {
+            let wrapper = wrapper
+                .downcast::<HostObject>()
+                .expect("the wrapper of an object of an interface is an object of the host");
+            // SAFETY: As above.
+            unsafe { wrapper.wrappable.set(Some(cpp_parent)) };
+        }
     }
     Ok(())
 }

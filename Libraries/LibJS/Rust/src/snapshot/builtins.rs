@@ -20,7 +20,7 @@ use ak::Utf16FlyString;
 use foldhash::fast::RandomState;
 
 use super::Wire;
-use super::kinds::{Kind, Part, header, hidden_objects_of_embedder};
+use super::kinds::{Kind, Part, embedder, header, hidden_objects_of_embedder};
 use super::writer::describe_key;
 use super::{Loader, Refusal, Writer};
 use crate::console::Console;
@@ -965,6 +965,9 @@ pub fn finish_patches(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     let (vm, defer_gc) = (loader.vm(), loader.defer_gc());
     for (object, patch) in loader.js_mut().builtin_patches.drain() {
         patch.apply(vm, defer_gc, object)?;
+        if let Some(embedder) = embedder() {
+            (embedder.keep_changed_builtin)(vm, object);
+        }
     }
     Ok(())
 }

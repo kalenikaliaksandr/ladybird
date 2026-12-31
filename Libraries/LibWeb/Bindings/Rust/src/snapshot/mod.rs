@@ -83,6 +83,7 @@ use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::on_main_thread;
 use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_window, realms_in_worlds_of_type};
+use crate::bindings::wrapper::preserve_wrapper_and_allow_cached_additions;
 use crate::bindings::wrapper_world::{
     WrapperWorld, WrapperWorldType, forget_world_with_name, name_of_world, world_with_name,
 };
@@ -110,7 +111,7 @@ pub(crate) mod prelude {
         object_of_one_of, refused_field, value_in,
     };
     pub(crate) use super::interfaces::{
-        SavedInterface, for_each_embedder_cell, for_each_object, is_same_object, refer_to_wrapper, saved_by_its_fields,
+        SavedInterface, for_each_embedder_cell, for_each_object, is_same_object, refer_to_wrappers, saved_by_its_fields,
     };
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor,
@@ -827,6 +828,7 @@ static EMBEDDER: Embedder = Embedder {
     describe_realm,
     wire_of_realm: RealmHead::wire,
     make_realm,
+    keep_changed_builtin: preserve_wrapper_and_allow_cached_additions,
     start_loading: |loader| {
         if window::is_worker(loader.realm()) {
             workers::check_kinds(loader)?;

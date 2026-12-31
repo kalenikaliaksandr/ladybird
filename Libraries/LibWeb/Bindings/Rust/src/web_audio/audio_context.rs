@@ -753,11 +753,11 @@ impl KindByHand for AudioContextKind {
         if !listener.params().iter().all(|param| param.is_as_new_one_of_listener()) {
             writer.refuse(MOVED_LISTENER);
         }
-        interfaces::refer_to_wrapper(&**context, writer);
-        interfaces::refer_to_wrapper(&**destination, writer);
-        interfaces::refer_to_wrapper(&**listener, writer);
+        interfaces::refer_to_wrappers(context, writer);
+        interfaces::refer_to_wrappers(destination, writer);
+        interfaces::refer_to_wrappers(listener, writer);
         for param in listener.params() {
-            interfaces::refer_to_wrapper(&**param, writer);
+            interfaces::refer_to_wrappers(param, writer);
         }
     }
 

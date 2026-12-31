@@ -8,14 +8,14 @@
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::snapshot::GcCell;
-use libjs_rust::api::{EmbedderCell, Realm};
+use libjs_rust::api::{DeferGc, EmbedderCell, Realm, Vm};
 use libweb_rust::animation_snapshot::{self, SavedCssAnimations};
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedSvgAnimation, SavedSvgTimeline};
 
 use super::groups::{Group, NOTHING, RealmOfObjects, all_of, object};
-use super::interfaces::interface;
+use super::interfaces::{interface, wrappers_in_every_world};
 use super::parts::{NodePart, fly_to_utf8, part};
 use super::prelude::*;
 use super::restore_css_animations_later;
@@ -25,7 +25,7 @@ use crate::animations::document_timeline::DocumentTimeline;
 use crate::animations::keyframe_effect::KeyframeEffect;
 use crate::animations::scroll_timeline::ScrollTimeline;
 use crate::animations::view_timeline::ViewTimeline;
-use crate::bindings::interface::{Interface, Wrapped};
+use crate::bindings::interface::{Interface, Ref, Wrapped};
 use crate::bindings::world::on_main_thread;
 use crate::css::css_animation::CSSAnimation;
 use crate::css::css_transition::CSSTransition;
@@ -77,17 +77,17 @@ pub(super) const GROUP: Group = Group {
         ("CSSAnimation", |cell| {
             let animation = object::<CSSAnimation>(cell);
             let lost = animation.what_would_be_lost_with_css_animation();
-            lost.or_else(|| properties_of_script(&**animation)).map(str::to_string)
+            lost.or_else(|| properties_of_script(animation)).map(str::to_string)
         }),
         ("CSSTransition", |cell| {
             let transition = object::<CSSTransition>(cell);
             let lost = transition.what_would_be_lost_with_css_animation();
-            lost.or_else(|| properties_of_script(&**transition)).map(str::to_string)
+            lost.or_else(|| properties_of_script(transition)).map(str::to_string)
         }),
         ("KeyframeEffect", |cell| {
             let effect = object::<KeyframeEffect>(cell);
             let lost = (!effect.is_of_css()).then_some("a KeyframeEffect that nothing refers to");
-            lost.or_else(|| properties_of_script(&**effect)).map(str::to_string)
+            lost.or_else(|| properties_of_script(effect)).map(str::to_string)
         }),
     ],
     ..NOTHING
@@ -102,9 +102,13 @@ fn realm_of_timeline(timeline: &AnimationTimeline) -> Gc<Realm> {
 
 /// Whether script gave an object that goes with a CSS animation properties of its own, which it finds again by
 /// getAnimations().
-fn properties_of_script<T: Interface>(object: &Wrapped<T>) -> Option<&'static str> {
-    let object = object.main_world_wrapper()?;
-    (object.shape().property_count() > 0).then_some("own properties of the object of a CSS animation or transition")
+fn properties_of_script<T: Interface>(object: Ref<T>) -> Option<&'static str> {
+    let vm = Vm::of_this_thread();
+    let has_properties = DeferGc::scope(vm, |defer_gc| {
+        let wrappers = wrappers_in_every_world(vm, defer_gc, object);
+        wrappers.iter().any(|wrapper| wrapper.shape().property_count() > 0)
+    });
+    has_properties.then_some("own properties of the object of a CSS animation or transition")
 }
 
 /// The CSS animations and transitions of an element. Its style makes the animations again, one with an end at its end and

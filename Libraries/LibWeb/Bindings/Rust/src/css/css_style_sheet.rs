@@ -563,7 +563,7 @@ impl KindByHand for StyleSheetKind {
         if native.flag(NativeStyleSheetFlag::DisallowModification) {
             writer.refuse("CSSStyleSheet: replace() is still under way");
         }
-        refer_to_wrapper(&**sheet, writer);
+        refer_to_wrappers(sheet, writer);
         let constructor_document = is_constructed.then(|| {
             let document = realm_window_associated_document(writer.realm());
             SavedDocumentRef::from(SavedNodeRef::of_node(document.cell()))

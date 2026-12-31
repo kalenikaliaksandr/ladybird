@@ -271,6 +271,8 @@ pub struct Embedder {
     /// Runs before the first cell of a file is made, and once all have their state.
     pub start_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
     pub finish_loading: fn(&mut Loader<'_>) -> Result<(), Refusal>,
+    /// Runs for each built-in object that has again what script did to it, which the realm may make anew otherwise.
+    pub keep_changed_builtin: fn(&Vm, Gc<Object>),
 }
 
 /// The names of the kinds of cells that the embedder has in the [[HostDefined]] of a Script Record, a Source Text Module

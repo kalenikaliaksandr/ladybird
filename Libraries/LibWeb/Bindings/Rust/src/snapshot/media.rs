@@ -17,7 +17,7 @@ use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedMedia, SavedSourceSelection, media_state_of_name};
 
 use super::groups::{Group, NOTHING, object};
-use super::interfaces::{self, interface, interface_by_hand};
+use super::interfaces::{self, interface, interface_by_hand, wrappers_in_every_world};
 use super::parts::{EventTargetState, NodePart, fly_to_utf8, page_listens_for, part};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
@@ -589,7 +589,10 @@ fn list_of<L: TrackList>(element: NodeRef) -> Option<Ref<L>> {
 fn list_that_is_not_as_new<L: TrackList>(writer: &mut Writer<'_>, element: NodeRef) -> Option<Ref<L>> {
     let list = list_of::<L>(element)?;
     let has_listeners = EventTargetState::of_target(writer, TrackList::event_target(&***list).cell()).is_some();
-    (has_listeners || !TrackList::is_as_new(&***list) || list.main_world_wrapper().is_some()).then_some(list)
+    (has_listeners
+        || !TrackList::is_as_new(&***list)
+        || !wrappers_in_every_world(writer.vm(), writer.defer_gc(), list).is_empty())
+    .then_some(list)
 }
 
 /// The list of tracks of a video or audio element, which has it from the start.
@@ -624,7 +627,7 @@ impl<L: TrackList> KindByHand for TrackListKind<L> {
         TrackList::to_saved(&***list, writer).write(writer);
         writer.enter_field("event target");
         EventTargetState::of_target(writer, TrackList::event_target(&***list).cell()).write(writer);
-        interfaces::refer_to_wrapper(&**list, writer);
+        interfaces::refer_to_wrappers(list, writer);
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {

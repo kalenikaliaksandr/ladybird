@@ -25,6 +25,8 @@ use libweb_rust::dom::page_snapshot::{
 use super::fields::SavedUrl;
 use super::fields::{SavedElementRef, SavedEventTargetRef, SavedFormRef, SavedNodeRef};
 use super::groups::GROUPS;
+use super::nodes;
+use super::wrappers::preserved_wrappers_of_other_worlds;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
 };
@@ -118,6 +120,7 @@ pub(super) const PARTS: &[Part] = &[
     part::<EventTargetState>(),
     part::<FileOfUseElement>(),
     part::<KeptWrapper>(),
+    part::<KeptWrappersOfOtherWorlds>(),
     part::<LazyFrame>(),
     part::<OtherDocumentState>(),
     part::<RegisteredObservers>(),
@@ -374,13 +377,43 @@ impl NodePart for KeptWrapper {
     }
 
     fn restore(self, loader: &mut Loader<'_>, _: NodeRef) -> Result<(), Refusal> {
-        let object = self.object.raw_for_snapshot();
-        if !object.is_object() {
-            return Err(Refusal::damaged("what script knows a node by is not an object"));
-        }
-        preserve_wrapper_and_allow_cached_additions(loader.vm(), object.as_object());
-        Ok(())
+        preserve_object_of_script(loader, &self.object)
     }
+}
+
+/// The objects that the scripts of worlds other than the main one know the node by, likewise.
+#[derive(Snapshot, Trace)]
+struct KeptWrappersOfOtherWorlds {
+    #[snapshot("objects")]
+    objects: Vec<StoredValue>,
+}
+
+impl NodePart for KeptWrappersOfOtherWorlds {
+    const NAME: &'static str = "objects of script of other worlds";
+    const CLASS: NodeClassId = NodeClassId::Node;
+    const ABSENT_BEFORE: Option<&'static str> = Some("no page with a script of another world was saved");
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        let objects = preserved_wrappers_of_other_worlds(writer, nodes::cell_of(node.cell()));
+        let values = objects.into_iter().map(|object| Value::from_object(object).into());
+        let objects: Vec<StoredValue> = values.collect();
+        (!objects.is_empty()).then_some(Self { objects })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, _: NodeRef) -> Result<(), Refusal> {
+        self.objects
+            .iter()
+            .try_for_each(|object| preserve_object_of_script(loader, object))
+    }
+}
+
+fn preserve_object_of_script(loader: &mut Loader<'_>, object: &StoredValue) -> Result<(), Refusal> {
+    let object = object.raw_for_snapshot();
+    if !object.is_object() {
+        return Err(Refusal::damaged("what script knows a node by is not an object"));
+    }
+    preserve_wrapper_and_allow_cached_additions(loader.vm(), object.as_object());
+    Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model

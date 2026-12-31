@@ -36,8 +36,8 @@ use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{implementation_if_wrapper, with_temporary_execution_context};
 use crate::bindings::world::{on_main_thread, with_call_context};
-use crate::bindings::wrapper::preserve_wrapper_and_allow_cached_additions;
-use crate::bindings::wrapper_world::main_world;
+use crate::bindings::wrapper::{preserve_wrapper_and_allow_cached_additions, wrapper_is_preserved};
+use crate::bindings::wrapper_world::{main_world, wrappers_in_other_worlds};
 use crate::dom::element::get_attribute_node_ns;
 use crate::html::cross_origin::cross_origin_functions_of_scripts;
 use crate::html::location::Location;
@@ -89,6 +89,14 @@ impl AttributeOfElement {
                 .map(|attribute| wrap_node_in_realm(realm, attribute.cell()))
         })
     }
+}
+
+/// The objects that the scripts of worlds other than the main one know a cell of C++ by, and that script gave something to
+/// keep.
+pub(super) fn preserved_wrappers_of_other_worlds(writer: &Writer<'_>, cell: Gc<CellHeader>) -> Vec<Gc<Object>> {
+    let mut wrappers = wrappers_in_other_worlds(writer.vm(), writer.defer_gc(), cell);
+    wrappers.retain(|wrapper| wrapper_is_preserved(writer.vm(), *wrapper));
+    wrappers
 }
 
 /// The object itself, or the cell behind it, as an address that tells objects of any world apart.
@@ -207,12 +215,7 @@ pub(super) fn refuse_changed_objects_that_were_not_met(writer: &mut Writer<'_>) 
     let realms = writer.js().realms.clone();
     for realm in realms {
         for (object, subject) in objects_that_may_have_changes(writer, realm) {
-            if writer.met(object.upcast()).is_some() {
-                continue;
-            }
-            // NB: The record of a node has its object in the main world.
-            // FIXME: Those in other worlds, and of objects with a kind, have no place in their records yet.
-            if matches!(subject, Some(Subject::Node(_))) && !is_of_other_world(realm) {
+            if writer.met(object.upcast()).is_some() || matches!(subject, Some(Subject::Node(_))) {
                 continue;
             }
             let new_realm = new_realm_for(writer, realm);

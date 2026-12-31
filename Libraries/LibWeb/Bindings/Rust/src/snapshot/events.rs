@@ -13,9 +13,10 @@ use libjs_rust::api::{EmbedderCell, Object};
 use libweb_rust::dom::bindings::EventTargetCell;
 
 use super::groups::{Group, KeptByStandard, NOTHING, object};
-use super::interfaces::{InterfaceKind, cpp_interface, interface, interface_by_fields, refer_to_wrapper};
+use super::interfaces::{InterfaceKind, cpp_interface, interface, interface_by_fields};
 use super::parts::EventTargetState;
 use super::prelude::*;
+use super::wrappers::preserved_wrappers_of_other_worlds;
 use crate::bindings::interface::Wrapped;
 use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper_and_allow_cached_additions, wrapper_is_preserved};
 use crate::dom::event::read_event;
@@ -48,7 +49,6 @@ macro_rules! interfaces_by_fields {
 
                 fn write(&self, writer: &mut Writer<'_>) {
                     <$type as SnapshotField>::write(self, writer);
-                    refer_to_wrapper(self, writer);
                 }
 
                 fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
@@ -178,11 +178,15 @@ pub(super) struct EventTargetKind;
 
 impl KindByHand for EventTargetKind {
     const NAME: &'static str = "EventTarget";
-    const FIELD_COUNT: usize = 2;
+    const FIELD_COUNT: usize = 3;
 
     fn fields(fields: &mut Vec<Field>) {
         fields.push(Field::new("event target", Wire::optional(EventTargetState::wire())));
         fields.push(Field::new("object of script", Wire::optional(Wire::Reference)));
+        fields.push(
+            Field::new("objects of script of other worlds", Vec::<Gc<Object>>::wire())
+                .absent_before("no page with a script of another world was saved"),
+        );
     }
 
     fn write(writer: &mut Writer<'_>, cell: Gc<CellHeader>) {
@@ -196,6 +200,8 @@ impl KindByHand for EventTargetKind {
         object
             .filter(|object| wrapper_is_preserved(writer.vm(), *object))
             .write(writer);
+        writer.enter_field("objects of script of other worlds");
+        preserved_wrappers_of_other_worlds(writer, cell).write(writer);
     }
 
     fn make(_: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
@@ -204,8 +210,12 @@ impl KindByHand for EventTargetKind {
     }
 
     fn read_field(cell: Gc<CellHeader>, index: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
-        if index == 1 {
-            if let Some(object) = Option::<Gc<Object>>::read(loader, wire)? {
+        if index != 0 {
+            let objects = match index {
+                1 => Option::<Gc<Object>>::read(loader, wire)?.into_iter().collect(),
+                _ => Vec::<Gc<Object>>::read(loader, wire)?,
+            };
+            for object in objects {
                 preserve_wrapper_and_allow_cached_additions(loader.vm(), object);
             }
             return Ok(());

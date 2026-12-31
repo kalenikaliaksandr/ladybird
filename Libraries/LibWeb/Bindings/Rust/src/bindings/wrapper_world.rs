@@ -11,7 +11,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, Trace, Vm};
+use libjs_rust::api::{CellHeader, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, Object, Trace, Vm};
 use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
 
@@ -169,6 +169,21 @@ pub(crate) fn name_of_world(vm: &Vm, world: WrapperWorld) -> Option<Utf16String>
         .iter()
         .find(|(_, other)| **other == world)
         .map(|(name, _)| name.clone())
+}
+
+/// The wrappers that the worlds other than the main one remember for the cell, by the names of the worlds, but for those
+/// that only page snapshots look at.
+pub(crate) fn wrappers_in_other_worlds(vm: &Vm, _: &DeferGc<'_>, cell: Gc<CellHeader>) -> Vec<Gc<Object>> {
+    let agent_data = agent_data(vm);
+    let worlds = agent_data.other_worlds.borrow();
+    let worlds = worlds
+        .iter()
+        .filter(|(_, world)| world.r#type() != WrapperWorldType::PageSnapshot);
+    let mut wrappers: Vec<_> = worlds
+        .filter_map(|(name, world)| Some((name, world.wrappers().wrapper_for(cell)?)))
+        .collect();
+    wrappers.sort_by_key(|(name, _)| *name);
+    wrappers.into_iter().map(|(_, wrapper)| wrapper).collect()
 }
 
 /// Has the next world_with_name() with the name make another world.

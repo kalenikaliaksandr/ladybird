@@ -9,7 +9,7 @@
 use libjs_rust::api::snapshot::{
     Answers, AnyCell, Class, GcCell, Part, class_of, header, kind_by_hand, kind_of_embedder_cell,
 };
-use libjs_rust::api::{CellHeader, EmbedderCell, EmbedderValue, Gc, Object, Realm, Value, Vm};
+use libjs_rust::api::{CellHeader, DeferGc, EmbedderCell, EmbedderValue, Gc, Object, Realm, Value, Vm};
 use libweb_rust::dom::page_snapshot::is_loading_a_page;
 
 use super::cells;
@@ -20,6 +20,7 @@ use super::{
 use crate::bindings::interface::{Interface, Ref, Wrapped, fill_object_of_snapshot, wrap, wrap_object_without_value};
 use crate::bindings::world::{StoredValue, with_call_context};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
+use crate::bindings::wrapper_world::wrappers_in_other_worlds;
 
 pub(crate) struct InterfaceKind {
     pub(super) kind: Kind,
@@ -183,7 +184,6 @@ impl<T: SavedInterface> SnapshotField for Wrapped<T> {
 
     fn write(&self, writer: &mut Writer<'_>) {
         T::to_saved(self, writer).write(writer);
-        refer_to_wrapper(self, writer);
     }
 
     fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
@@ -197,13 +197,24 @@ pub(crate) fn is_same_object<T: Interface>(object: &T, other: &T) -> bool {
     core::ptr::eq(object, other)
 }
 
-/// Has the walk go on to the object that script knows an object of an interface by, as it may have properties of its own
-/// although nothing else refers to it. Its record says what it is about.
-pub(crate) fn refer_to_wrapper<T: Interface>(object: &Wrapped<T>, writer: &mut Writer<'_>) {
-    if let Some(wrapper) = object.main_world_wrapper() {
+/// Has the walk go on to the objects that the scripts of each world know an object of an interface by, as they may have
+/// properties of their own although nothing else refers to them. Their records say what they are about.
+pub(crate) fn refer_to_wrappers<T: Interface>(object: Ref<T>, writer: &mut Writer<'_>) {
+    for wrapper in wrappers_in_every_world(writer.vm(), writer.defer_gc(), object) {
         writer.enter_field("object of script");
         writer.reference(wrapper.upcast());
     }
+}
+
+/// The objects that the scripts of each world know an object of an interface by.
+pub(super) fn wrappers_in_every_world<T: Interface>(
+    vm: &Vm,
+    defer_gc: &DeferGc<'_>,
+    object: Ref<T>,
+) -> Vec<Gc<Object>> {
+    let mut wrappers = wrappers_in_other_worlds(vm, defer_gc, object.upcast());
+    wrappers.extend(object.main_world_wrapper());
+    wrappers
 }
 
 type AfterLoad = fn(AnyCell, &mut Loader<'_>) -> Result<(), Refusal>;
@@ -217,12 +228,22 @@ where
             parts: const {
                 let part = kind_of_embedder_cell::<Wrapped<T>>("", |_, _| Ok(())).parts[0];
                 &[Part {
+                    write: |cell, writer| {
+                        let part = const { kind_of_embedder_cell::<Wrapped<T>>("", |_, _| Ok(())).parts[0] };
+                        (part.write)(cell, writer);
+                        // SAFETY: The kind has cells of the class only.
+                        refer_to_wrappers::<T>(unsafe { header(cell).cast_unchecked() }, writer);
+                    },
                     read_field: |cell, index, loader, wire| {
                         let part = const { kind_of_embedder_cell::<Wrapped<T>>("", |_, _| Ok(())).parts[0] };
+                        let (vm, defer_gc) = (loader.vm(), loader.defer_gc());
                         // SAFETY: The kind has cells of the class only, and the caller reads each field once.
-                        fill_object_of_snapshot::<T, _>(unsafe { header(cell).cast_unchecked() }, || unsafe {
-                            (part.read_field)(cell, index, loader, wire)
-                        })
+                        fill_object_of_snapshot::<T, _>(
+                            vm,
+                            defer_gc,
+                            unsafe { header(cell).cast_unchecked() },
+                            || unsafe { (part.read_field)(cell, index, loader, wire) },
+                        )
                     },
                     ..part
                 }]

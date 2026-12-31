@@ -556,7 +556,7 @@ impl KindByHand for SelectionKind {
                 end: end.into(),
             })
             .write(writer);
-        refer_to_wrapper(&**selection, writer);
+        refer_to_wrappers(selection, writer);
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {

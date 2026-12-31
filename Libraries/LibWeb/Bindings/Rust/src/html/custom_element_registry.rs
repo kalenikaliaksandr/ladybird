@@ -982,7 +982,7 @@ impl KindByHand for RegistryKind {
             name.write(writer);
             promise.write(writer);
         }
-        refer_to_wrapper(&**registry, writer);
+        refer_to_wrappers(registry, writer);
     }
 
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
