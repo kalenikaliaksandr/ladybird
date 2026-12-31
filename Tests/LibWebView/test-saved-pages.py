@@ -10,9 +10,11 @@ An extension unloads and selects the tabs, as WebDriver can't share a profile wi
 of the test how they are.
 """
 
+import base64
 import contextlib
 import ctypes
 import functools
+import hashlib
 import http.server
 import importlib
 import itertools
@@ -341,6 +343,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/report?"):
             self.answer(204)
             return server.reports.put(json.loads(urllib.parse.unquote(self.path.partition("?")[2])))
+        if self.path.startswith("/numbers?"):
+            return self.send_numbers(after=int(self.path.partition("?")[2]))
         if self.path.partition("?")[0] == "/act":
             server.requests_to_act.put(self.path)
             server.permissions_to_act.get()
@@ -352,6 +356,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path in server.held_paths:
             server.held_paths[self.path].wait(timeout=TIMEOUT)
         self.answer(200, page.encode(), headers)
+
+    # Over a WebSocket, for as long as it is open.
+    def send_numbers(self, after):
+        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+        self.end_headers()
+        self.close_connection = True
+        with contextlib.suppress(OSError):
+            for number in itertools.count(after + 1):
+                text = str(number).encode()
+                self.wfile.write(bytes([0x81, len(text)]) + text)
+                time.sleep(0.02)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -1076,6 +1095,113 @@ def test_page_hears_what_its_shared_worker_sent_while_it_was_away(binary):
             time.sleep(0.5)
             show_and_check(server, before, "/page", "/other")
         assert server.requests_for_pages() == []
+
+
+LISTENS_TO_SERVER = """
+    const listen_to_server = on_number => {
+        const socket = new WebSocket(`ws://${location.host}/numbers?${listen_to_server.last_number}`);
+        socket.onopen = () => ++listen_to_server.connection_count;
+        socket.onmessage = ({ data }) => on_number(listen_to_server.last_number = Number(data));
+        socket.onclose = () => setTimeout(() => listen_to_server(on_number), 50);
+    };
+    listen_to_server.last_number = 0;
+    listen_to_server.connection_count = 0;
+"""
+
+HEARS_FROM_SERVER_ITSELF_AND_THROUGH_SHARED_WORKER = {
+    "more": LISTENS_TO_SERVER
+    + """
+        const numbers = { page: [], worker: [] };
+        let connection_count_of_worker, worker_life;
+        let is_heard = () => {};
+        const hear = (name, number) => {
+            numbers[name].push(number);
+            is_heard();
+        };
+        const wait_for_more = async count => {
+            const counts = Object.values(numbers).map(list => list.length + count);
+            while (!Object.values(numbers).every((list, index) => list.length >= counts[index]))
+                await new Promise(resolve => { is_heard = resolve; });
+        };
+        listen_to_server(number => hear("page", number));
+        new SharedWorker("/worker.js").port.onmessage = ({ data }) => {
+            ({ connection_count: connection_count_of_worker, life: worker_life } = data);
+            hear("worker", data.number);
+        };
+        const all_follow = list => list.every((number, index) => !index || number === list[index - 1] + 1);
+        window.describe_worker = () => ({
+            count: numbers.page.length,
+            count_of_worker: numbers.worker.length,
+            is_in_order: Object.values(numbers).every(all_follow),
+            connection_count: listen_to_server.connection_count,
+            connection_count_of_worker,
+            worker_life,
+        });
+        for (const name of ["resume", "visibilitychange"]) {
+            document.addEventListener(name, async () => {
+                if (document.visibilityState !== "visible")
+                    return;
+                await wait_for_more(20);
+                tell("hears more");
+            });
+        }
+        await wait_for_more(5);
+    """,
+}
+
+PASSES_ON_WHAT_SERVER_SAYS = {
+    "contents": LISTENS_TO_SERVER
+    + """
+        const life = Math.random();
+        const ports = [];
+        onconnect = ({ ports: [port] }) => ports.push(port);
+        listen_to_server(number => {
+            for (const port of ports)
+                port.postMessage({ number, life, connection_count: listen_to_server.connection_count });
+        });
+    """,
+    "content_type": "text/javascript",
+}
+
+
+def test_page_whose_shared_worker_listens_to_the_server_comes_back(binary):
+    page = HEARS_FROM_SERVER_ITSELF_AND_THROUGH_SHARED_WORKER
+    pages = {"/page": page, "/other": page, "/worker.js": PASSES_ON_WHAT_SERVER_SAYS}
+    for has_other_tab in (False, True):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = server.report("/page", "loaded")
+            if has_other_tab:
+                server.run("open", "/other")
+                other = server.wait_for_report("/other", "loaded")
+                assert other["worker_life"] == before["worker_life"], (before, other)
+
+            def check_that_page_came_back():
+                nonlocal before
+                after = server.wait_for_report("/page", "hears more")
+                check_that_page_and_worker_went_on(before, after)
+                assert after["text"] == "typed by the user", after
+                assert after["connection_count"] == before["connection_count"] + 1, (before, after)
+                before = after
+
+            for _ in range(2):
+                connection_count_of_worker = before["connection_count_of_worker"]
+                if has_other_tab:
+                    assert server.run("unload", "/page#pushed") is True
+                else:
+                    unload_pages_and_wait_for_worker(browser, server, "/page")
+                server.run("show", "/page#pushed")
+                check_that_page_came_back()
+                # The worker goes on for the other tab, and so does its connection.
+                assert before["connection_count_of_worker"] == connection_count_of_worker + (not has_other_tab), before
+                if has_other_tab:
+                    server.run("show", "/other#pushed")
+            pin_unloaded_page(browser, server)
+            for _ in range(2):
+                browser.stop()
+                browser.start()
+                server.run("show", "/page#pushed")
+                check_that_page_came_back()
+            assert server.requests_for_pages() == ["/page", "/worker.js", *(["/other"] if has_other_tab else [])]
 
 
 def count_of_saved_shared_workers(browser):
