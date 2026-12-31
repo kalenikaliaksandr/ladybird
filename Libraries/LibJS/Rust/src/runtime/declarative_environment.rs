@@ -384,6 +384,11 @@ impl DeclarativeEnvironment {
         self.find_binding(name).is_some()
     }
 
+    pub(crate) fn has_binding_that_can_be_read_and_set(&self, name: &Utf16FlyString) -> bool {
+        self.binding_index(name)
+            .is_some_and(|index| self.binding_is_initialized(index) && self.binding_is_mutable(index))
+    }
+
     pub(crate) fn add_described_binding(&self, vm: &Vm, binding: &BindingDescription) {
         self.append_binding(&binding.name, binding.flags);
         self.increment_environment_serial_number(vm);
