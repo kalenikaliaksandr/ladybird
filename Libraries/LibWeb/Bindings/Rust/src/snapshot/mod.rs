@@ -30,6 +30,7 @@ pub(crate) mod fetch;
 pub(crate) mod fields;
 mod groups;
 mod images;
+mod interaction;
 pub(crate) mod interfaces;
 mod leftovers;
 mod locks;

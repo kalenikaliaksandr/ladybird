@@ -769,6 +769,10 @@ impl Window {
         self.system_clipboard_data_being_pasted.replace(data)
     }
 
+    pub(crate) fn close_watcher_manager(&self) -> &CloseWatcherManager {
+        &self.close_watcher_manager
+    }
+
     pub(crate) fn has_dispatched_scroll_event(&self) -> bool {
         self.window.core().has_dispatched_scroll_event()
     }

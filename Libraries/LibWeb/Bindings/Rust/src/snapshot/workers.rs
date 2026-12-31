@@ -837,6 +837,7 @@ const PARTS_AS_OF_WINDOWS: &[&str] = &[
 /// The parts of a window that a worker has none of, or has in another way, see PARTS.
 const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "animation frame callbacks",
+    "close watcher manager",
     "event target",
     "event timing",
     "fullscreen and pointer lock",

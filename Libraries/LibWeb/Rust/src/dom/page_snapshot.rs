@@ -90,6 +90,8 @@ use libsnapshot_rust::bits::FlagsOf;
 use liburl_rust::{RustUrl, Url};
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
+pub use crate::html::close_watcher::SavedCloseWatchers;
+pub use crate::html::dialog::SavedDialog;
 pub use crate::html::image::{SavedImageElement, SavedImageRequest};
 pub use crate::html::media_snapshot::{SavedMedia, media_state_of_name};
 
@@ -1242,8 +1244,8 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
         return lacks;
     }
     if class == Class::HTMLDialogElement {
-        if crate::html::dialog::is_modal(node) || !crate::html::dialog::return_value(node).is_empty() {
-            lacks.push("a dialog that is modal or has a return value");
+        if crate::html::dialog::is_modal(node) {
+            lacks.push("a dialog that is modal");
         }
     } else if class == Class::HTMLOutputElement {
         if crate::html::output::has_default_value_override(node) {
@@ -1258,6 +1260,36 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<&'st
     }
     let _ = main_thread;
     lacks
+}
+
+pub fn is_dialog(node: NodeRef) -> bool {
+    node.class_id() == NodeClassId::HTMLDialogElement
+}
+
+/// The state of a dialog element, unless it is that of a new one.
+pub fn saved_dialog(element: NodeRef) -> Option<SavedDialog> {
+    let saved = is_dialog(element).then(|| crate::html::dialog::saved_dialog(element));
+    saved.filter(|saved| *saved != SavedDialog::default())
+}
+
+/// The element has to be a dialog element, see is_dialog().
+pub fn restore_dialog(element: NodeRef, saved: SavedDialog) {
+    crate::html::dialog::restore_dialog(element, saved);
+}
+
+/// The open dialogs list and the dialog pointerdown target of a document.
+pub fn saved_open_dialogs(document: NodeRef) -> (Vec<NodeRef>, Option<NodeRef>) {
+    crate::html::dialog::saved_open_dialogs(document)
+}
+
+pub fn restore_open_dialogs(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    open_dialogs: &[NodeRef],
+    pointerdown_target: Option<NodeRef>,
+) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    crate::html::dialog::restore_open_dialogs(&mut main_thread, document, open_dialogs, pointerdown_target);
 }
 
 pub fn is_template(node: NodeRef) -> bool {

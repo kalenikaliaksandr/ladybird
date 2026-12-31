@@ -204,6 +204,84 @@ fn ensure_dialog_lists<'a>(main_thread: &mut MainThread<'_>, document: NodeRef) 
         })
 }
 
+/// What a page snapshot has of a dialog element that is not modal.
+#[derive(Default, PartialEq)]
+pub struct SavedDialog {
+    pub return_value: ak::Utf16String,
+    pub request_close_return_value: Option<ak::Utf16String>,
+    pub request_close_source_element: Option<NodeRef>,
+    pub previously_focused_element: Option<NodeRef>,
+    pub has_close_watcher: bool,
+}
+
+pub(crate) fn saved_dialog(dialog: NodeRef) -> SavedDialog {
+    let DialogCore {
+        request_close_source_element,
+        previously_focused_element,
+        has_close_watcher,
+        // NB: Style says it again.
+        hidden_by_content_blocker: _,
+        // NB: It is only true while requestClose() runs.
+        enable_close_watcher_for_request_close: _,
+        return_value: _,
+        request_close_return_value,
+        // NB: A page with a task that is still to run is not saved.
+        toggle_task_tracker: _,
+    } = dialog_core(&dialog);
+    // SAFETY: The dialog keeps the elements alive, and nothing writes its strings while they are copied.
+    unsafe {
+        SavedDialog {
+            return_value: return_value(dialog),
+            request_close_return_value: (*request_close_return_value.get()).clone(),
+            request_close_source_element: NodeRef::from_member(request_close_source_element),
+            previously_focused_element: NodeRef::from_member(previously_focused_element),
+            has_close_watcher: has_close_watcher.get(),
+        }
+    }
+}
+
+pub(crate) fn restore_dialog(dialog: NodeRef, saved: SavedDialog) {
+    let core = dialog_core(&dialog);
+    core.request_close_source_element
+        .set(saved.request_close_source_element.map(NodeRef::pointer));
+    core.previously_focused_element
+        .set(saved.previously_focused_element.map(NodeRef::pointer));
+    core.has_close_watcher.set(saved.has_close_watcher);
+    set_return_value(dialog, saved.return_value);
+    set_request_close_return_value(core, saved.request_close_return_value);
+}
+
+/// The open dialogs list and the dialog pointerdown target of `document`.
+pub(crate) fn saved_open_dialogs(document: NodeRef) -> (Vec<NodeRef>, Option<NodeRef>) {
+    let Some(DialogLists {
+        open_dialogs_list,
+        dialog_pointerdown_target,
+    }) = dialog_lists(document)
+    else {
+        return Default::default();
+    };
+    let open_dialogs = (0..open_dialogs_list.len()).map(|index| open_dialogs_list.get(index));
+    // SAFETY: The document keeps the dialog alive.
+    let pointerdown_target = unsafe { NodeRef::from_member(dialog_pointerdown_target) };
+    (open_dialogs.collect(), pointerdown_target)
+}
+
+/// Restores the lists of a document whose dialogs were inserted without the dialog setup steps.
+pub(crate) fn restore_open_dialogs(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    open_dialogs: &[NodeRef],
+    pointerdown_target: Option<NodeRef>,
+) {
+    let lists = ensure_dialog_lists(main_thread, document);
+    for dialog in open_dialogs {
+        lists.open_dialogs_list.push(*dialog);
+    }
+    lists
+        .dialog_pointerdown_target
+        .set(pointerdown_target.map(NodeRef::pointer));
+}
+
 /// The is modal flag of `dialog`, a dialog element.
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#is-modal
 #[inline(always)]

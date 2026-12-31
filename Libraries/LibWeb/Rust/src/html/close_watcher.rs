@@ -174,6 +174,58 @@ impl CloseWatcherManager {
     }
 }
 
+/// What a page snapshot has of a close watcher manager. All close watchers are those of dialog elements.
+#[derive(PartialEq)]
+pub struct SavedCloseWatchers {
+    pub groups: Vec<Vec<NodeRef>>,
+    pub allowed_number_of_groups: u32,
+    pub next_user_interaction_allows_a_new_group: bool,
+}
+
+impl CloseWatcherManager {
+    /// What a page snapshot has of the manager, or what of it a file has no place for.
+    pub fn saved(&self) -> Result<SavedCloseWatchers, &'static str> {
+        let Self {
+            groups: _,
+            allowed_number_of_groups,
+            next_user_interaction_allows_a_new_group,
+            // NB: Only the algorithms here hold ids, while they run.
+            next_id: _,
+        } = self;
+        let dialog_of = |close_watcher: &CloseWatcher| match close_watcher.action.hold() {
+            HeldAction::Dialog(dialog) => Ok(dialog),
+            HeldAction::Popover(_) => Err("a popover that is open"),
+            HeldAction::Script(_) => Err("a CloseWatcher that is active"),
+        };
+        let groups = self.groups().iter().map(|group| group.iter().map(dialog_of).collect());
+        Ok(SavedCloseWatchers {
+            groups: groups.collect::<Result<_, _>>()?,
+            allowed_number_of_groups: allowed_number_of_groups.get(),
+            next_user_interaction_allows_a_new_group: next_user_interaction_allows_a_new_group.get(),
+        })
+    }
+
+    pub fn restore(&self, saved: SavedCloseWatchers) {
+        let close_watcher_of = |dialog: NodeRef| {
+            let id = CloseWatcherId(self.next_id.get());
+            self.next_id.set(id.0 + 1);
+            let member = NodeMember::null();
+            member.set(Some(dialog.pointer()));
+            CloseWatcher {
+                id,
+                action: CloseWatcherAction::Dialog(member),
+                is_running_cancel_action: Cell::new(false),
+            }
+        };
+        let groups = saved.groups.into_iter();
+        let groups = groups.map(|group| group.into_iter().map(close_watcher_of).collect());
+        *self.groups_mut() = groups.collect();
+        self.allowed_number_of_groups.set(saved.allowed_number_of_groups);
+        self.next_user_interaction_allows_a_new_group
+            .set(saved.next_user_interaction_allows_a_new_group);
+    }
+}
+
 // SAFETY: Visits the elements and objects of the close watchers in place, in the groups the window owns, which only the
 //         algorithms here grow, write and free while it lives, never a finalizer or sweep callback.
 unsafe impl Trace for CloseWatcherManager {
