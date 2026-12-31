@@ -11,7 +11,9 @@
 //!
 //! The file never gives a frame any right. A frame that had just those that loading gives it by its attributes gets them that
 //! way. Any other frame gets them from the browser process, which kept what it created the document of the frame with.
-//! Whatever the document got since then has no such record, so a frame that has any of that is refused.
+//! Whatever the document got since then has no such record, so a frame that has any of that is refused. Only the policies of
+//! meta elements come back by themselves, with the elements: they are refused if the elements are not in the document as
+//! they were, for the page itself too.
 
 use core::ffi::c_void;
 
@@ -26,7 +28,7 @@ use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use super::groups::{Group, NOTHING};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
-use super::{response_of, to_utf8};
+use super::{is_page, response_of, to_utf8};
 use crate::bindings::environment_settings_object::on_origin;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
@@ -35,7 +37,16 @@ pub(super) const GROUP: Group = Group {
     window_parts: &[WindowPart {
         name: "restrictions",
         wire: Vec::<Restriction>::wire,
-        write: |writer, _| restrictions_of(&window_of(writer.realm()).associated_document()).write(writer),
+        write: |writer, _| {
+            let document = window_of(writer.realm()).associated_document();
+            let restrictions = restrictions_of(&document);
+            if is_page(writer, &document)
+                && let Some(name) = first_difference(&policies_of_loaded_page(&document), &restrictions)
+            {
+                writer.refuse(format!("a page whose {name} loading would not give back"));
+            }
+            restrictions.write(writer);
+        },
         read: |loader, wire| {
             let saved = Vec::<Restriction>::read(loader, wire)?;
             after_insertion(loader, Stage::Observers, move |loader| {
@@ -76,13 +87,8 @@ fn first_difference(restrictions: &[Restriction], others: &[Restriction]) -> Opt
     Some(to_utf8(&restriction.name))
 }
 
-/// What a frame is restricted by that the frame which loading makes in its place would not be, or the other way round.
-pub(super) fn what_a_new_frame_has_otherwise(
-    document: &CppDocument,
-    frame: Option<NodeRef>,
-    document_around_it: &CppDocument,
-    document_of_page: &CppDocument,
-) -> Option<String> {
+/// Lends the status and the headers of the response that the document of a page came with.
+fn with_response_of<R>(document_of_page: &CppDocument, f: impl FnOnce(u16, Span<'_, LentHeader<'_>>) -> R) -> R {
     let response = response_of(document_of_page).unwrap_or_default();
     let mut lines = response.lines();
     let status = lines.next().and_then(|status| status.parse().ok()).unwrap_or(200);
@@ -93,9 +99,37 @@ pub(super) fn what_a_new_frame_has_otherwise(
             value: Span::new(value.as_bytes()),
         })
         .collect();
+    f(status, Span::new(&headers))
+}
+
+/// The policies that a page has after loading: a policy of a meta element that is gone, or that changed, is not among them.
+fn policies_of_loaded_page(document: &CppDocument) -> Vec<Restriction> {
+    let mut policies = Vec::new();
+    with_response_of(document, |status, headers| {
+        // SAFETY: The document is live, and everything is lent for the call.
+        unsafe {
+            web_page_snapshot_policies_of_loaded_page(
+                document.as_ptr(),
+                status,
+                headers,
+                (&raw mut policies).cast(),
+                append,
+            );
+        }
+    });
+    policies
+}
+
+/// What a frame is restricted by that the frame which loading makes in its place would not be, or the other way round.
+pub(super) fn what_a_new_frame_has_otherwise(
+    document: &CppDocument,
+    frame: Option<NodeRef>,
+    document_around_it: &CppDocument,
+    document_of_page: &CppDocument,
+) -> Option<String> {
     let mut of_new_frame = Vec::new();
     // SAFETY: The documents are live, and everything is lent for the call.
-    unsafe {
+    with_response_of(document_of_page, |status, headers| unsafe {
         web_page_snapshot_restrictions_of_new_frame(
             document.as_ptr(),
             frame
@@ -104,15 +138,15 @@ pub(super) fn what_a_new_frame_has_otherwise(
             document_around_it.as_ptr(),
             document_of_page.as_ptr(),
             status,
-            Span::new(&headers),
+            headers,
             (&raw mut of_new_frame).cast(),
             append,
         );
-    }
+    });
     first_difference(&of_new_frame, &restrictions_of(document))
 }
 
-/// What a document has otherwise than the browser process created it with.
+/// What a document has otherwise than the browser process created it with. Its own meta elements may have added to that.
 pub(super) fn what_is_not_as_created(document: &CppDocument, in_the_browser_process: &[Restriction]) -> Option<String> {
     first_difference(in_the_browser_process, &restrictions_of(document))
 }
@@ -174,6 +208,14 @@ unsafe extern "C" {
     ) -> bool;
     fn web_page_snapshot_restrictions_in_the_browser_process(
         restrictions: &OpaqueRestrictions,
+        document: *mut c_void,
+        context: *mut c_void,
+        on_restriction: OnRestriction,
+    );
+    fn web_page_snapshot_policies_of_loaded_page(
+        document: *mut c_void,
+        status: u16,
+        headers: Span<'_, LentHeader<'_>>,
         context: *mut c_void,
         on_restriction: OnRestriction,
     );
@@ -200,11 +242,22 @@ unsafe extern "C" fn append(restrictions: *mut c_void, restriction: LentRestrict
     });
 }
 
-pub(super) fn restrictions_in_the_browser_process(of_document: &OpaqueRestrictions) -> Vec<Restriction> {
+/// # Safety
+///
+/// The document must be a live one.
+pub(super) unsafe fn restrictions_in_the_browser_process(
+    of_document: &OpaqueRestrictions,
+    document: *mut c_void,
+) -> Vec<Restriction> {
     let mut restrictions = Vec::new();
-    // SAFETY: The list is lent for the call.
+    // SAFETY: Guaranteed by the caller, and the list is lent for the call.
     unsafe {
-        web_page_snapshot_restrictions_in_the_browser_process(of_document, (&raw mut restrictions).cast(), append);
+        web_page_snapshot_restrictions_in_the_browser_process(
+            of_document,
+            document,
+            (&raw mut restrictions).cast(),
+            append,
+        );
     };
     restrictions
 }

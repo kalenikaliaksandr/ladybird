@@ -1119,9 +1119,9 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
         document_state.request_referrer_policy = entry->request_referrer_policy;
         document_state.about_base_url = entry->about_base_url;
         document_state.ever_populated = entry->ever_populated;
-        // NB: These are those that it had, since no page is saved whose frames have other policies than new ones would.
+        // NB: A frame that comes back without rights of its own had those that a new one here gets.
         if (entry->has_policy_container)
-            document_state.history_policy_container = container.node_document_policy_container();
+            document_state.history_policy_container = restrictions_when_saved.has_value() ? restrictions_when_saved->policy_container : container.node_document_policy_container();
     }
 
     traversable.insert(*this, *parent_navigable, frame_id, move(container), move(hosted_state), initial_entry.release_value(), move(document), operation_id);

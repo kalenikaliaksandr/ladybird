@@ -1300,7 +1300,7 @@ enum class PlaceOfRemoteWindow : u8 {
 };
 PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow const&);
 HTML::WindowProxy* web_page_snapshot_make_closed_window(DOM::Document&, u8 const* origin, size_t origin_length);
-bool web_page_snapshot_ask_for_navigations(DOM::Document&, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id), void (*on_restrictions)(void* context, HTML::CrossProcessId const& navigable, HTML::DocumentRestrictions const&));
+bool web_page_snapshot_ask_for_navigations(DOM::Document&, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id), void (*on_restrictions)(void* context, HTML::CrossProcessId const& navigable, DOM::Document const&, HTML::DocumentRestrictions const&));
 void web_page_snapshot_for_each_cell(void* context, void (*callback)(void* context, GC::Cell&));
 void web_page_snapshot_for_each_way_to(void* context, bool (*is_target)(void* context, GC::Cell const&), void (*callback)(void* context, GC::Cell const&, u8 const* way, size_t length));
 void web_page_snapshot_update_layout(DOM::Document&);
@@ -2264,7 +2264,7 @@ PlaceOfRemoteWindow web_page_snapshot_place_of_remote_window(HTML::RemoteWindow 
 }
 
 // Asks the browser process, which hears of the navigations of all frames. Returns false if it does not answer in time.
-bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id), void (*on_restrictions)(void* context, HTML::CrossProcessId const& navigable, HTML::DocumentRestrictions const&))
+bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_after_unhandled_messages, bool& has_pending_history_steps, void* context, void (*callback)(void* context, HTML::CrossProcessId const& navigable, bool is_navigating, bool active_document_was_requested_by_post, Utf16String const& navigation_api_id), void (*on_restrictions)(void* context, HTML::CrossProcessId const& navigable, DOM::Document const&, HTML::DocumentRestrictions const&))
 {
     // NB: Both processes would wait for ever if the browser process ever asked this one synchronously at the same time.
     constexpr auto limit = AK::Duration::from_seconds(2);
@@ -2283,7 +2283,7 @@ bool web_page_snapshot_ask_for_navigations(DOM::Document& document, bool& came_a
         auto local_navigable = restrictions.has_value() ? HTML::local_navigable_with_id(navigable.id) : nullptr;
         auto active_document = local_navigable ? local_navigable->active_document() : nullptr;
         if (active_document && active_document->id() == restrictions->document_id)
-            on_restrictions(context, navigable.id, *restrictions);
+            on_restrictions(context, navigable.id, *active_document, *restrictions);
     }
     return true;
 }

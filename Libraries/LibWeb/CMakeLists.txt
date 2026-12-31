@@ -130,6 +130,7 @@ set(SOURCES
     HTML/OffscreenCanvas.cpp
     HTML/Parser/HTMLParser.cpp
     HTML/Parser/TokenDump.cpp
+    HTML/PoliciesOfMetaElements.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
     HTML/RemoteNavigable.cpp

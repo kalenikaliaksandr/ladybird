@@ -62,6 +62,7 @@
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
+#include <LibWeb/HTML/PoliciesOfMetaElements.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -85,7 +86,6 @@
 #include <LibWeb/SVG/TagNames.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
-#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SelectTypeAhead.h>
@@ -981,28 +981,8 @@ public:
     {
         auto content = Utf16String::from_raw(raw_content);
 
-        // 4. Let value be the value of element's content attribute, converted to ASCII lowercase.
-        auto value = content.utf16_view();
-
-        // 5. If value is one of the values given in the first column of the following table, then set value to the value given in the second column:
-        ReferrerPolicy::ReferrerPolicy policy;
-        if (value.equals_ignoring_ascii_case(u"never"sv))
-            policy = ReferrerPolicy::ReferrerPolicy::NoReferrer;
-        else if (value.equals_ignoring_ascii_case(u"default"sv))
-            policy = ReferrerPolicy::DEFAULT_REFERRER_POLICY;
-        else if (value.equals_ignoring_ascii_case(u"always"sv))
-            policy = ReferrerPolicy::ReferrerPolicy::UnsafeURL;
-        else if (value.equals_ignoring_ascii_case(u"origin-when-crossorigin"sv))
-            policy = ReferrerPolicy::ReferrerPolicy::OriginWhenCrossOrigin;
-        // 6. If value is a referrer policy, then...
-        else if (auto parsed_policy = ReferrerPolicy::from_string(value); parsed_policy.has_value())
-            policy = *parsed_policy;
-        else
-            return;
-
-        // 6. ...set element's node document's policy container's referrer policy to policy.
         auto& node_document = as<Document>(*document);
-        node_document.policy_container()->referrer_policy = policy;
+        HTML::set_referrer_policy_from_meta_content(*node_document.policy_container(), content);
 
         // NB: A process hosting a child navigable reads its container's node document's policy container from the
         //     container's state.
@@ -1025,24 +1005,10 @@ public:
         auto& document = as<Document>(*document_node);
         auto input = Utf16String::from_raw(raw_input);
 
-        // 3. Let policy be the result of executing Content Security Policy's parse a serialized Content Security
-        //    Policy algorithm on the meta element's content attribute's value, with a source of "meta", and a
-        //    disposition of "enforce".
-        auto policy = ContentSecurityPolicy::Policy::parse_a_serialized_csp(input, ContentSecurityPolicy::Policy::Source::Meta, ContentSecurityPolicy::Policy::Disposition::Enforce);
-
-        // 4. Remove all occurrences of the report-uri, frame-ancestors, and sandbox directives from policy.
-        policy->remove_directive(ContentSecurityPolicy::Directives::Names::ReportUri);
-        policy->remove_directive(ContentSecurityPolicy::Directives::Names::FrameAncestors);
-        policy->remove_directive(ContentSecurityPolicy::Directives::Names::Sandbox);
-
-        // FIXME: File spec issue stating the policy's self origin isn't set here.
-        policy->set_self_origin(document.origin());
-
-        // 5. Enforce the policy policy.
         // NB: This goes in the document's own policy container, which for a document with a browsing context is
         //     its settings object's too. A document without one, e.g. from DOMParser, shares its relevant settings
         //     object with the document that created it, which a policy in its markup must never reach.
-        document.policy_container()->csp_list.enforce_policy(policy);
+        HTML::enforce_meta_content_security_policy(*document.policy_container(), document.origin(), input);
 
         // NB: A process hosting a child navigable reads its container's node document's policy container from the
         //     container's state.

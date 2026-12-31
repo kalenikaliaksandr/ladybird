@@ -6,6 +6,8 @@
 
 //! The meta element, https://html.spec.whatwg.org/multipage/semantics.html#the-meta-element
 
+use core::ffi::c_void;
+
 use ak::{Utf16FlyString, Utf16StringUnits};
 
 use super::declarative_refresh::shared_declarative_refresh_steps;
@@ -23,6 +25,7 @@ use crate::css::style_value::StyleValueData;
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::cssom_view::{document_element, forced_read};
 use crate::dom::element::as_element;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
@@ -206,22 +209,24 @@ fn obtain_theme_color(main_thread: &mut MainThread<'_>, document: NodeRef) {
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
 fn update_referrer_policy(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    if let Some(content) = content_with_referrer_policy(main_thread, element) {
+        // NB: The document's policy container takes steps 4 to 6.
+        hooks::set_referrer_policy_from_meta_content(main_thread, element.document(), &content);
+    }
+}
+
+/// Steps 1 and 3 of updating the referrer policy with a meta element that is named referrer.
+fn content_with_referrer_policy(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ak::Utf16String> {
     // 1. If element is not in a document tree, then return.
     if !is_in_a_document_tree(element) {
-        return;
+        return None;
     }
 
     // 3. If element does not have a content attribute, or that attribute's value is the empty string, then return.
-    let content = {
-        let element = as_element(main_thread, element);
-        match attribute_in_no_namespace(element, ak::fly_string_raw!("content")) {
-            Some(content) if !content.is_empty() => content.to_utf16_string(),
-            _ => return,
-        }
-    };
-
-    // NB: The document's policy container takes steps 4 to 6.
-    hooks::set_referrer_policy_from_meta_content(main_thread, element.document(), &content);
+    let element = as_element(main_thread, element);
+    attribute_in_no_namespace(element, ak::fly_string_raw!("content"))
+        .filter(|content| !content.is_empty())
+        .map(StringField::to_utf16_string)
 }
 
 /// `value` as a value of the property `property`, if it is one.
@@ -285,12 +290,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
         return;
     }
 
-    let http_equiv = {
-        let element = as_element(main_thread, inserted_node);
-        attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv"))
-            .and_then(|http_equiv| HttpEquivAttributeState::from_units(http_equiv.units()))
-    };
-    let Some(http_equiv) = http_equiv else {
+    let Some(http_equiv) = http_equiv_state(main_thread, inserted_node) else {
         return;
     };
 
@@ -358,17 +358,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
         HttpEquivAttributeState::ContentSecurityPolicy => {
             // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
             // This pragma enforces a Content Security Policy on a Document. [CSP]
-            // 1. If the meta element is not a child of a head element, return.
-            if !inserted_node
-                .parent()
-                .is_some_and(|parent| parent.class_id().is_a(NodeClassId::HTMLHeadElement))
-            {
-                return;
-            }
-
-            // 2. If the meta element has no content attribute, or if that attribute's value is the empty string, then
-            //    return.
-            let Some(input) = content_attribute(main_thread, inserted_node).filter(|input| !input.is_empty()) else {
+            let Some(input) = content_with_security_policy(main_thread, inserted_node) else {
                 return;
             };
 
@@ -377,6 +367,55 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
         }
         HttpEquivAttributeState::DefaultStyle => {
             // FIXME: Implement the Default style state.
+        }
+    }
+}
+
+fn http_equiv_state(main_thread: &MainThread<'_>, element: NodeRef) -> Option<HttpEquivAttributeState> {
+    let element = as_element(main_thread, element);
+    attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv"))
+        .and_then(|http_equiv| HttpEquivAttributeState::from_units(http_equiv.units()))
+}
+
+/// Steps 1 and 2 of a meta element in the Content security policy state.
+fn content_with_security_policy(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ak::Utf16String> {
+    // 1. If the meta element is not a child of a head element, return.
+    element
+        .parent()
+        .filter(|parent| parent.class_id().is_a(NodeClassId::HTMLHeadElement))?;
+
+    // 2. If the meta element has no content attribute, or if that attribute's value is the empty string, then return.
+    content_attribute(main_thread, element).filter(|input| !input.is_empty())
+}
+
+/// Calls back with the content of each meta element that is in `document` now and gives it a policy, in tree order. Each
+/// is lent for the call, which must leave the tree as it is.
+///
+/// # Safety
+///
+/// `callback` must accept `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_for_each_policy_of_meta_elements(
+    document: EntryNode<'_>,
+    context: *mut c_void,
+    callback: unsafe extern "C" fn(context: *mut c_void, is_referrer_policy: bool, content: usize),
+) {
+    let (main_thread, document) = document.enter();
+    let meta_elements = document
+        .descendants()
+        .filter(|node| node.class_id() == NodeClassId::HTMLMetaElement);
+    for element in meta_elements {
+        if metadata_name(&main_thread, element) == Some(MetadataName::Referrer)
+            && let Some(content) = content_with_referrer_policy(&main_thread, element)
+        {
+            // SAFETY: Guaranteed by the caller.
+            unsafe { callback(context, true, content.raw_identity()) };
+        }
+        if http_equiv_state(&main_thread, element) == Some(HttpEquivAttributeState::ContentSecurityPolicy)
+            && let Some(content) = content_with_security_policy(&main_thread, element)
+        {
+            // SAFETY: Guaranteed by the caller.
+            unsafe { callback(context, false, content.raw_identity()) };
         }
     }
 }

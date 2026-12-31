@@ -15,6 +15,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/NavigableContainerInlines.h>
+#include <LibWeb/HTML/PoliciesOfMetaElements.h>
 #include <LibWeb/HTML/PolicyContainerFromFetchResponse.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
@@ -220,7 +221,8 @@ struct LentHeader {
 
 extern "C" {
 void web_page_snapshot_restrictions(Document&, void* context, Restrictions::Callback);
-void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestrictions const&, void* context, Restrictions::Callback);
+void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestrictions const&, Document const&, void* context, Restrictions::Callback);
+void web_page_snapshot_policies_of_loaded_page(Document&, u16 status, ReadonlySpan<LentHeader>, void* context, Restrictions::Callback);
 void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Element const* container, Document& container_document, Document& document_of_page, u16 status, ReadonlySpan<LentHeader>, void* context, Restrictions::Callback);
 }
 
@@ -248,11 +250,35 @@ void web_page_snapshot_restrictions(Document& document, void* context, Restricti
             Restrictions::yes_or_no(settings.cross_origin_isolated_capability() == HTML::CanUseCrossOriginIsolatedAPIs::Yes) });
 }
 
-void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestrictions const& of_document, void* context, Restrictions::Callback callback)
+static NonnullRefPtr<HTML::PolicyContainer> policy_container_of_response(Document& document_of_page, u16 status, ReadonlySpan<LentHeader> headers)
 {
+    auto header_list = HTTP::HeaderList::create();
+    for (auto const& header : headers)
+        header_list->append({ ByteString { header.name }, ByteString { header.value } });
+    auto response = Fetch::Infrastructure::Response::create();
+    response->set_url_list({ document_of_page.url() });
+    response->set_status(status);
+    response->set_header_list(move(header_list));
+    return HTML::create_a_policy_container_from_a_fetch_response(Fetch::Infrastructure::ResponseView::create(response, nullptr), document_of_page.relevant_settings_object());
+}
+
+// What the page would have after loading: the policies of its response, which has the headers, and those of the meta elements that are in it now.
+void web_page_snapshot_policies_of_loaded_page(Document& document, u16 status, ReadonlySpan<LentHeader> headers, void* context, Restrictions::Callback callback)
+{
+    auto policy_container = policy_container_of_response(document, status, headers);
+    HTML::apply_policies_of_meta_elements(policy_container, document);
+    Restrictions { context, callback }.add_policy_container(policy_container);
+}
+
+// What the browser process created the document with, and what the meta elements that are in the document now add to it.
+void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestrictions const& of_document, Document const& document, void* context, Restrictions::Callback callback)
+{
+    auto policy_container = HTML::create_a_policy_container_from_serialized_policy_container(of_document.policy_container);
+    HTML::apply_policies_of_meta_elements(policy_container, document);
+
     Restrictions restrictions { context, callback };
     restrictions.add_sandboxing_flags("sandboxing flags"sv, of_document.sandboxing_flags);
-    restrictions.add_policy_container(HTML::create_a_policy_container_from_serialized_policy_container(of_document.policy_container));
+    restrictions.add_policy_container(policy_container);
     restrictions.add_permissions_policy(of_document.permissions_policy);
     restrictions.add_origin(of_document.origin);
 }
@@ -266,15 +292,10 @@ void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, El
         sandboxing_flags |= HTML::iframe_sandboxing_flag_set(*iframe);
     restrictions.add_sandboxing_flags("sandboxing flags"sv, sandboxing_flags);
 
-    auto header_list = HTTP::HeaderList::create();
-    for (auto const& header : headers)
-        header_list->append({ ByteString { header.name }, ByteString { header.value } });
-    auto response = Fetch::Infrastructure::Response::create();
-    response->set_url_list({ document_of_page.url() });
-    response->set_status(status);
-    response->set_header_list(move(header_list));
-    // NB: The frames are made before the meta elements of the page are in it.
-    restrictions.add_policy_container(HTML::create_a_policy_container_from_a_fetch_response(Fetch::Infrastructure::ResponseView::create(response, nullptr), document_of_page.relevant_settings_object()));
+    // NB: The frames are made before the meta elements of the page are in it. Those of the frame come later.
+    auto policy_container = policy_container_of_response(document_of_page, status, headers);
+    HTML::apply_policies_of_meta_elements(policy_container, document_of_frame);
+    restrictions.add_policy_container(policy_container);
 
     if (auto const* navigable_container = as_if<HTML::NavigableContainer>(container)) {
         restrictions.add_permissions_policy(HTML::create_a_permissions_policy(*navigable_container, document_of_frame.origin()));

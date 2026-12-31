@@ -24,7 +24,7 @@ unsafe extern "C" {
         has_pending_history_steps: &mut bool,
         context: *mut c_void,
         callback: unsafe extern "C" fn(*mut c_void, &CrossProcessId, bool, bool, &Utf16String),
-        on_restrictions: unsafe extern "C" fn(*mut c_void, &CrossProcessId, &OpaqueRestrictions),
+        on_restrictions: unsafe extern "C" fn(*mut c_void, &CrossProcessId, *mut c_void, &OpaqueRestrictions),
     ) -> bool;
 }
 
@@ -68,11 +68,14 @@ impl Navigations {
         unsafe extern "C" fn add_restrictions(
             context: *mut c_void,
             id: &CrossProcessId,
+            document: *mut c_void,
             restrictions: &OpaqueRestrictions,
         ) {
-            // SAFETY: The context is the state below.
-            let navigations = unsafe { &mut *context.cast::<Navigations>() };
-            let restrictions = restrictions::restrictions_in_the_browser_process(restrictions);
+            // SAFETY: The context is the state below, and the document is live.
+            let (navigations, restrictions) = unsafe {
+                let restrictions = restrictions::restrictions_in_the_browser_process(restrictions, document);
+                (&mut *context.cast::<Navigations>(), restrictions)
+            };
             navigations.restrictions.insert(key(*id), restrictions);
         }
 
@@ -116,7 +119,8 @@ impl Navigations {
         self.navigation_api_ids_of_active_entries.get(&key(navigable)) == Some(navigation_api_id)
     }
 
-    /// What the document that the navigable shows in this process was created with. None for the page itself.
+    /// What the document that the navigable shows in this process was created with, and what the meta elements that it
+    /// has now add to that. None for the page itself.
     pub(super) fn restrictions_of(&self, navigable: CrossProcessId) -> Option<&[Restriction]> {
         self.restrictions.get(&key(navigable)).map(Vec::as_slice)
     }

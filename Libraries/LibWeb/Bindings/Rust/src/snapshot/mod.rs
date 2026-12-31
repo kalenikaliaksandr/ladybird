@@ -418,6 +418,12 @@ fn has_to_be_restricted_by_the_browser_process(
         .map_or(Ok(true), |name| Err(would_not_be_given_back(&name)))
 }
 
+/// Whether the document is that of the page itself, and not one of a frame.
+fn is_page(writer: &mut Writer<'_>, document: &CppDocument) -> bool {
+    let page = page_writer(writer).windows[0].document.as_ref();
+    page.is_some_and(|page| core::ptr::eq(page.cell(), document.cell()))
+}
+
 fn would_not_be_given_back(name: &str) -> String {
     format!("a frame whose {name} loading would not give back")
 }
