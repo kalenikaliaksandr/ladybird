@@ -588,7 +588,10 @@ impl Procedures<'_> {
 
             // 2. If synchronously notify is true, cancel any queued microtask to run the finish notification steps for
             //    this animation, and run the finish notification steps immediately.
-            if synchronously_notify == SynchronouslyNotify::Yes {
+            // OPTIMIZATION: Script never sees the animation of an SVG animation element, so nobody hears of its finish
+            //               and it needs no task for it.
+            let script_can_hear = !matches!(self.animation.borrow().kind(), AnimationKind::Smil { .. });
+            if synchronously_notify == SynchronouslyNotify::Yes || !script_can_hear {
                 self.emit(HostEffectKind::CancelFinishNotificationTask);
                 self.finish_notification_steps();
             }
