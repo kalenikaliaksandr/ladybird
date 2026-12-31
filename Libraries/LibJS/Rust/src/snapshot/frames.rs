@@ -19,6 +19,7 @@
 
 use crate::snapshot::{Field, JsLoader, JsWriter};
 use libjs_abi::{SuspendKind, register};
+use libsnapshot_rust::made_again;
 use std::sync::Arc;
 
 use super::Wire;
@@ -486,7 +487,34 @@ impl SnapshotField for OwnedExecutionContext {
 
     fn write(&self, writer: &mut Writer<'_>) {
         let context: &ExecutionContext = self;
-        let Some(function) = context.function.get() else {
+        let ExecutionContext {
+            function,
+            realm_without_function: made_again!("the frame has a function, whose realm it runs in"),
+            script_or_module_without_function: made_again!("the frame has a function, which says it"),
+            lexical_environment,
+            variable_environment_in_frame: made_again!("written if the frame keeps its own"),
+            private_environment_in_frame: made_again!("written if the frame keeps its own"),
+            frame_id: made_again!("the debugger gives a frame a number when it asks for one"),
+            program_counter: made_again!("the instruction that the frame goes on at"),
+            caller_is_construct: made_again!("goes on without a caller in the interpreter"),
+            frame_initialized,
+            suspend_kind,
+            yield_continuation,
+            this_value,
+            executable: made_again!("the head of the cell has the code"),
+            caller_frame: made_again!("goes on without a caller in the interpreter"),
+            passed_argument_count,
+            caller_return_pc: made_again!("goes on without a caller in the interpreter"),
+            caller_dst_raw: made_again!("goes on without a caller in the interpreter"),
+            registers_and_constants_and_locals_and_arguments_count: made_again!("the code and the arguments say it"),
+            argument_count: made_again!("the number of arguments"),
+            returns_to_native_caller: made_again!("goes on without a caller in the interpreter"),
+            runs_jit_code: made_again!("nothing runs a paused frame"),
+            caller_is_derived_construct: made_again!("goes on without a caller in the interpreter"),
+            returns_promise_to_caller: made_again!("the first await returned the promise"),
+            new_target,
+        } = context;
+        let Some(function) = function.get() else {
             return writer.refuse("a paused execution context without a function");
         };
         writer.enter_field("the running function");
@@ -498,7 +526,7 @@ impl SnapshotField for OwnedExecutionContext {
         let mut instruction = 0;
         let mut place = None;
         if let Some(executable) = &executable {
-            if !context.frame_initialized.get() || !context.is_suspended() {
+            if !frame_initialized.get() || !context.is_suspended() {
                 return writer.refuse("a function that is not paused at an instruction");
             }
             if context.register(register::EXCEPTION).get() != Value::EMPTY {
@@ -507,7 +535,7 @@ impl SnapshotField for OwnedExecutionContext {
             let Some(code) = described_code_of(function, executable) else {
                 return writer.refuse("a paused top-level await of a module");
             };
-            let offset = context.yield_continuation.get();
+            let offset = yield_continuation.get();
             instruction = code
                 .instruction_at(offset)
                 .expect("a paused function goes on at an instruction");
@@ -518,14 +546,14 @@ impl SnapshotField for OwnedExecutionContext {
                 executable: *executable,
                 code: &code,
                 instruction,
-                suspend_kind: context.suspend_kind.get(),
+                suspend_kind: suspend_kind.get(),
                 registers: &registers,
-                lexical_environment: context.lexical_environment.get(),
+                lexical_environment: lexical_environment.get(),
                 variable_environment: context
                     .keeps_variable_environment()
                     .then(|| context.variable_environment()),
                 argument_count: context.arguments().len(),
-                passed_argument_count: context.passed_argument_count.get() as usize,
+                passed_argument_count: passed_argument_count.get() as usize,
             };
             contents = match frame.check() {
                 Ok(contents) => contents,
@@ -540,15 +568,15 @@ impl SnapshotField for OwnedExecutionContext {
         writer.write_unsigned(place.as_ref().map_or(0, |place| place.start.line.into()));
         writer.write_unsigned(place.as_ref().map_or(0, |place| place.start.column.into()));
         if executable.is_some() {
-            PausedBy(context.suspend_kind.get()).write(writer);
+            PausedBy(suspend_kind.get()).write(writer);
         } else {
             PausedBy(SuspendKind::Yield).write(writer);
         }
         writer.enter_field("the this value of a paused function");
-        writer.write_binding_value(context.this_value.get());
-        writer.write_value(context.new_target.get());
+        writer.write_binding_value(this_value.get());
+        writer.write_value(new_target.get());
         writer.enter_field("the LexicalEnvironment of a paused function");
-        context.lexical_environment.get().write(writer);
+        lexical_environment.get().write(writer);
         let keeps_own = context.keeps_variable_environment();
         writer.write_boolean(keeps_own);
         if keeps_own {
@@ -559,7 +587,7 @@ impl SnapshotField for OwnedExecutionContext {
         if keeps_own {
             context.private_environment().write(writer);
         }
-        writer.write_unsigned(u64::from(context.passed_argument_count.get()));
+        writer.write_unsigned(u64::from(passed_argument_count.get()));
         writer.enter_field("a register of a paused function");
         writer.write_unsigned(registers.len() as u64);
         for ((slot, value), content) in registers.into_iter().zip(contents) {
