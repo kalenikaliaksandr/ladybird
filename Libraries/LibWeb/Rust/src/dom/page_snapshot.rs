@@ -672,7 +672,7 @@ pub fn make_shadow_root(cx: impl OnMainThread, host: &NodeCell, saved: &SavedSha
 
 /// What the document is in the middle of, by name, that a file has no room for.
 pub fn what_keeps_document_from_a_snapshot(cx: impl OnMainThread, document: &NodeCell) -> Option<&'static str> {
-    let document = node(cx, document);
+    let (main_thread, document) = main_thread_and_node(cx, document);
     let core = document.document_core();
     if !core.custom_element_registry_is_global() {
         return Some("a document with a scoped custom element registry");
@@ -692,6 +692,15 @@ pub fn what_keeps_document_from_a_snapshot(cx: impl OnMainThread, document: &Nod
     }
     if super::document_highlights::has_highlight_registry(document) {
         return Some("the custom highlights of CSS.highlights");
+    }
+    let has_box_at_fallback_position_option =
+        cssom_view::document_and_host(&main_thread, document).is_some_and(|host| {
+            host.ask(cssom_view::forced_read(), |state| {
+                state.arena_mut().has_box_at_fallback_position_option()
+            })
+        });
+    if has_box_at_fallback_position_option {
+        return Some("a box at a fallback position of position-try-fallbacks");
     }
     None
 }

@@ -6665,6 +6665,16 @@ impl LayoutNodeArena {
         !self.position_options_in_use.is_empty() || !self.style_node_tables.last_successful_position_options.is_empty()
     }
 
+    /// Whether a box is at another position option than its base styles, which a new layout would try first.
+    pub(crate) fn has_box_at_fallback_position_option(&self) -> bool {
+        let last_successful = self.style_node_tables.last_successful_position_options.iter();
+        let in_use = self.position_options_in_use.iter();
+        last_successful
+            .map(|(_, choice)| choice)
+            .chain(in_use.map(|(_, choice)| choice))
+            .any(|choice| choice.option != 0)
+    }
+
     /// https://drafts.csswg.org/css-anchor-position-1/#record-the-last-successful-position-option
     /// Set the last successful position option of each box with position options to the one it is now using.
     pub(crate) fn record_last_successful_position_options(&mut self) {
