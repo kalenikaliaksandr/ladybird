@@ -439,7 +439,7 @@ saved_by_its_fields!(#[derive(Trace)] ReadableStreamDefaultReader as SavedReadab
     generic: ReadableStreamGenericReader = "ReadableStreamGenericReader",
     read_requests: GcRefCell<VecDeque<ReadRequest>> = "[[readRequests]]",
     pipe_to: RecordedCell<Option<PipeToRef>> = "pipe",
-});
+} refused if |reader| reader.generic.is_not_set_up());
 
 /// https://streams.spec.whatwg.org/#read-loop for script, which has a promise of the result.
 #[derive(Snapshot)]

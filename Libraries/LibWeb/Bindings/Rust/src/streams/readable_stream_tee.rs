@@ -20,6 +20,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
+use crate::snapshot::interfaces::SetUpBySteps;
 use crate::snapshot::prelude::*;
 use crate::streams::abstract_operations::{clone_as_uint8_array, structured_clone};
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, StartAlgorithm};
@@ -857,6 +858,49 @@ impl ByteTeeBYOBReadRequest {
     pub(crate) fn error_steps(&self, _: &Vm, _: Value) {
         // 1. Set reading to false.
         self.state.reading.set(false);
+    }
+}
+
+fn is_default_stream(stream: &ReadableStream) -> bool {
+    let controller = stream.controller();
+    matches!(
+        controller,
+        Some(ReadableStreamController::ReadableStreamDefaultController(_))
+    )
+}
+
+fn is_byte_stream(stream: &ReadableStream) -> bool {
+    let controller = stream.controller();
+    matches!(
+        controller,
+        Some(ReadableStreamController::ReadableByteStreamController(_))
+    )
+}
+
+impl CommonTeeState {
+    fn has_branches(&self, is_of_kind: fn(&ReadableStream) -> bool) -> bool {
+        [&self.branch1, &self.branch2]
+            .iter()
+            .all(|branch| branch.get().is_some_and(|branch| is_of_kind(&branch)))
+    }
+}
+
+impl SetUpBySteps for DefaultTeeState {
+    fn is_not_set_up(&self) -> Option<&'static str> {
+        (!self.has_branches(is_default_stream)).then_some("a tee without its two default streams")
+    }
+}
+
+impl SetUpBySteps for ByteTeeState {
+    fn is_not_set_up(&self) -> Option<&'static str> {
+        (!self.has_branches(is_byte_stream)).then_some("a tee without its two byte streams")
+    }
+}
+
+impl SetUpBySteps for ByteTeeBYOBReadRequest {
+    fn is_not_set_up(&self) -> Option<&'static str> {
+        let are_byte_streams = is_byte_stream(&self.byob_branch) && is_byte_stream(&self.other_branch);
+        (!are_byte_streams).then_some("a request of a tee whose branches are no byte streams")
     }
 }
 

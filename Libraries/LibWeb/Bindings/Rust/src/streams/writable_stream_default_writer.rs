@@ -452,4 +452,13 @@ saved_by_its_fields!(WritableStreamDefaultWriter as SavedWritableStreamDefaultWr
     closed_promise: RecordedCell<Option<StoredPromise>> = "[[closedPromise]]",
     ready_promise: RecordedCell<Option<StoredPromise>> = "[[readyPromise]]",
     stream: RecordedCell<Option<Ref<WritableStream>>> = "[[stream]]",
+} refused if |writer| {
+    if writer.closed_promise.get().is_none() || writer.ready_promise.get().is_none() {
+        return Some("a writer without its promises");
+    }
+    let is_released = writer.stream().is_some_and(|stream| {
+        let writer_of_stream = stream.writer();
+        !writer_of_stream.is_some_and(|other| is_same_object::<WritableStreamDefaultWriter>(&other, writer))
+    });
+    is_released.then_some("a writer of a stream that has another one")
 });

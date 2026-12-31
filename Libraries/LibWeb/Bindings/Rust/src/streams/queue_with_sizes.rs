@@ -62,6 +62,16 @@ impl QueueWithSizes {
         self.queue.borrow().is_empty()
     }
 
+    pub(crate) fn count(&self, is_counted: impl Fn(Value) -> bool) -> usize {
+        let queue = self.queue.borrow();
+        queue.iter().filter(|entry| is_counted(entry.value.raw())).count()
+    }
+
+    pub(crate) fn ends_with(&self, is_searched: impl Fn(Value) -> bool) -> bool {
+        let queue = self.queue.borrow();
+        queue.back().is_some_and(|entry| is_searched(entry.value.raw()))
+    }
+
     pub(crate) fn total_size(&self) -> f64 {
         self.queue_total_size.get()
     }

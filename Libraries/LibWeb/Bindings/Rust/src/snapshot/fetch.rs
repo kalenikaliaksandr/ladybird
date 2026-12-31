@@ -16,7 +16,7 @@ use libjs_rust::api::snapshot::{GcCell, HiddenObject};
 use libjs_rust::api::{DeferGc, EmbedderCell};
 
 use super::groups::{Group, KeptByStandard, NOTHING, object};
-use super::interfaces::{host_data, interface, internal};
+use super::interfaces::{host_data, interface, internal, internal_and_set_up};
 use super::name_of_cell;
 use super::prelude::*;
 use super::window::WindowPart;
@@ -132,13 +132,13 @@ pub(super) const GROUP: Group = Group {
         internal::<crate::streams::readable_stream_pipe_to::PipeTo>("pipe of ReadableStreamPipeTo"),
         internal::<crate::streams::readable_stream_default_reader::ReadLoop>("read-loop"),
         internal::<crate::streams::readable_byte_stream_controller::PullIntoDescriptor>("pull-into descriptor"),
-        internal::<crate::streams::readable_stream_tee::ByteTeeBYOBReadRequest>(
+        internal_and_set_up::<crate::streams::readable_stream_tee::ByteTeeBYOBReadRequest>(
             "read-into request of ReadableByteStreamTee",
         ),
         interface::<crate::streams::readable_byte_stream_controller::ReadableByteStreamController>(
             "ReadableByteStreamController",
         ),
-        internal::<crate::streams::readable_stream_tee::ByteTeeState>("ReadableByteStreamTee"),
+        internal_and_set_up::<crate::streams::readable_stream_tee::ByteTeeState>("ReadableByteStreamTee"),
         #[cfg(web_idl_bindings)]
         host_data::<DefaultAsyncIterator<crate::streams::readable_stream::ReadableStream>>(
             "ReadableStream async iterator",
@@ -154,7 +154,7 @@ pub(super) const GROUP: Group = Group {
         interface::<crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader>(
             "ReadableStreamDefaultReader",
         ),
-        internal::<crate::streams::readable_stream_tee::DefaultTeeState>("ReadableStreamDefaultTee"),
+        internal_and_set_up::<crate::streams::readable_stream_tee::DefaultTeeState>("ReadableStreamDefaultTee"),
         interface::<crate::fetch::request::Request>("Request"),
         interface::<crate::fetch::response::Response>("Response"),
         interface::<crate::encoding::text_decoder_stream::TextDecoderStream>("TextDecoderStream"),

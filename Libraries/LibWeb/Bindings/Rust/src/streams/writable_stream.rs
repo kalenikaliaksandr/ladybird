@@ -154,6 +154,31 @@ impl WritableStream {
         self.stored_error.get().raw()
     }
 
+    pub(crate) fn has_close_in_flight(&self) -> bool {
+        self.in_flight_close_request.get().is_some()
+    }
+
+    pub(crate) fn count_of_unfinished_writes(&self) -> usize {
+        self.write_requests.borrow().len() + usize::from(self.in_flight_write_request.get().is_some())
+    }
+
+    pub(crate) fn is_to_close(&self) -> bool {
+        self.close_request.get().is_some()
+    }
+
+    fn has_requests_that_its_state_does_not_have(&self) -> bool {
+        let is_writing = self.in_flight_write_request.get().is_some();
+        let is_closing = self.has_close_in_flight();
+        let has_two_in_flight = is_closing && (is_writing || self.is_to_close());
+        match self.state() {
+            WritableStreamState::Writable => {
+                has_two_in_flight || self.pending_abort_request.get().is_some() || !self.stored_error().is_undefined()
+            }
+            WritableStreamState::Erroring => has_two_in_flight,
+            WritableStreamState::Closed | WritableStreamState::Errored => is_writing || is_closing,
+        }
+    }
+
     pub(crate) fn writer(&self) -> Option<Ref<WritableStreamDefaultWriter>> {
         self.writer.get()
     }
@@ -1128,4 +1153,16 @@ saved_by_its_fields!(#[derive(Trace)] WritableStream as SavedWritableStream {
     stored_error: RecordedCell<StoredValue> = "[[storedError]]",
     writer: RecordedCell<Option<Ref<WritableStreamDefaultWriter>>> = "[[writer]]",
     write_requests: GcRefCell<VecDeque<StoredPromise>> = "[[writeRequests]]",
+} refused if |stream| {
+    if stream.controller().is_none() {
+        return Some("a writable stream without a controller");
+    }
+    if stream.has_requests_that_its_state_does_not_have() {
+        return Some("a writable stream with requests that its [[state]] does not have");
+    }
+    let is_written_by_another = stream.writer().is_some_and(|writer| {
+        let stream_of_writer = writer.stream();
+        !stream_of_writer.is_some_and(|other| is_same_object::<WritableStream>(&other, stream))
+    });
+    is_written_by_another.then_some("a writable stream with the writer of another one")
 });

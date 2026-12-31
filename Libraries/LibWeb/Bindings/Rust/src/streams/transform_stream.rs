@@ -997,4 +997,29 @@ saved_by_its_fields!(TransformStream as SavedTransformStream {
     detached: Cell<bool> = "[[Detached]]",
     readable: RecordedCell<Option<Ref<ReadableStream>>> = "[[readable]]",
     writable: RecordedCell<Option<Ref<WritableStream>>> = "[[writable]]",
+} refused if |stream| {
+    let is_set_up = stream.controller.get().is_some()
+        && stream.readable.get().is_some()
+        && stream.writable.get().is_some()
+        && stream.backpressure.get().is_some()
+        && stream.backpressure_change_promise.get().is_some();
+    if !is_set_up {
+        return Some("a transform stream that is not set up");
+    }
+    (!stream.is_what_its_two_sides_go_through()).then_some("a transform stream whose two sides are not its own")
 });
+
+impl TransformStream {
+    fn is_what_its_two_sides_go_through(&self) -> bool {
+        let readable_controller = self.readable.get().and_then(|readable| readable.controller());
+        let writable_controller = self.writable.get().and_then(|writable| writable.controller());
+        let (Some(ReadableStreamController::ReadableStreamDefaultController(readable)), Some(writable)) =
+            (readable_controller, writable_controller)
+        else {
+            return false;
+        };
+        // NB: A pull ends the backpressure, and is over only once there is some again.
+        let has_backpressure_to_end = self.backpressure.get() == Some(true) || !readable.is_ready_to_pull();
+        readable.can_only_pull_from(self) && writable.can_only_write_to(self) && has_backpressure_to_end
+    }
+}

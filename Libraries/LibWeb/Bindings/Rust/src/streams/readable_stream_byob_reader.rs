@@ -311,4 +311,12 @@ pub(crate) fn set_up_readable_stream_byob_reader(
 saved_by_its_fields!(#[derive(Trace)] ReadableStreamBYOBReader as SavedReadableStreamBYOBReader {
     generic: ReadableStreamGenericReader = "ReadableStreamGenericReader",
     read_into_requests: GcRefCell<VecDeque<ReadIntoRequest>> = "[[readIntoRequests]]",
+} refused if |reader| {
+    let is_of_a_byte_stream = reader.generic.stream().is_none_or(|stream| {
+        matches!(stream.controller(), Some(ReadableStreamController::ReadableByteStreamController(_)))
+    });
+    if !is_of_a_byte_stream {
+        return Some("a BYOB reader of a stream that is not of bytes");
+    }
+    reader.generic.is_not_set_up()
 });

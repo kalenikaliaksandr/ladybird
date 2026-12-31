@@ -20,6 +20,7 @@ use crate::dom::abort_signal::AbortSignal;
 use crate::snapshot::prelude::*;
 use crate::streams::algorithms::{AbortAlgorithm, CloseAlgorithm, SizeAlgorithm, StartAlgorithm, WriteAlgorithm};
 use crate::streams::queue_with_sizes::QueueWithSizes;
+use crate::streams::transform_stream::TransformStream;
 use crate::streams::underlying_sink::UnderlyingSink;
 use crate::streams::writable_stream::{
     WritableStream, WritableStreamState, writable_stream_close_queued_or_in_flight,
@@ -711,6 +712,47 @@ saved_by_its_fields!(#[derive(Trace)] WritableStreamDefaultController as SavedWr
     stream: RecordedCell<Option<Ref<WritableStream>>> = "[[stream]]",
     write_algorithm: GcRefCell<Option<WriteAlgorithm>> = "[[writeAlgorithm]]",
 } refused if |controller| {
-    matches!(&*controller.write_algorithm.borrow(), Some(WriteAlgorithm::CrossRealm(_)))
-        .then_some("a stream that goes to another realm")
+    if matches!(&*controller.write_algorithm.borrow(), Some(WriteAlgorithm::CrossRealm(_))) {
+        return Some("a stream that goes to another realm");
+    }
+    let (Some(stream), Some(_)) = (controller.stream.get(), *controller.signal.borrow()) else {
+        return Some("a controller without a stream or a signal");
+    };
+    let has_algorithms = controller.abort_algorithm.borrow().is_some()
+        && controller.close_algorithm.borrow().is_some()
+        && controller.strategy_size_algorithm.borrow().is_some()
+        && controller.write_algorithm.borrow().is_some();
+    let needs_algorithms = stream.state() == WritableStreamState::Writable && !stream.has_close_in_flight();
+    if needs_algorithms && !has_algorithms {
+        return Some("a writable stream whose controller has no algorithms");
+    }
+    controller
+        .is_out_of_step_with(&stream)
+        .then_some("a writable stream whose requests are not those in the queue of its controller")
 });
+
+impl WritableStreamDefaultController {
+    /// Every value in [[queue]] has a request of the stream until that errors, and a chunk stays there while its write
+    /// is in flight.
+    fn is_out_of_step_with(&self, stream: &WritableStream) -> bool {
+        let count_of_chunks = self.queue.count(|value| !is_close_sentinel(value));
+        let count_of_close_sentinels = self.queue.count(is_close_sentinel);
+        match stream.state() {
+            WritableStreamState::Writable => {
+                count_of_chunks != stream.count_of_unfinished_writes()
+                    || count_of_close_sentinels != usize::from(stream.is_to_close())
+                    || self.queue.ends_with(is_close_sentinel) != stream.is_to_close()
+            }
+            WritableStreamState::Erroring => count_of_chunks == 0 && stream.in_flight_write_request().is_some(),
+            WritableStreamState::Closed | WritableStreamState::Errored => !self.started.get(),
+        }
+    }
+
+    pub(crate) fn can_only_write_to(&self, transform_stream: &TransformStream) -> bool {
+        match &*self.write_algorithm.borrow() {
+            Some(WriteAlgorithm::TransformStream(other)) => is_same_object::<TransformStream>(other, transform_stream),
+            Some(_) => false,
+            None => true,
+        }
+    }
+}

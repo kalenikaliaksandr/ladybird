@@ -1556,6 +1556,17 @@ pub(crate) struct SavedReadableStream {
 }
 
 impl ReadableStream {
+    fn is_not_set_up(&self) -> Option<&'static str> {
+        if self.controller().is_none() {
+            return Some("a readable stream without a controller");
+        }
+        let is_read_by_another = self.reader().is_some_and(|reader| {
+            let stream = reader.generic().stream();
+            !stream.is_some_and(|stream| is_same_object::<Self>(&stream, self))
+        });
+        is_read_by_another.then_some("a readable stream with the reader of another one")
+    }
+
     /// For whom the next chunk of the stream is, if somebody waits for one.
     pub(crate) fn next_chunk_is_for(&self) -> Option<ChunkIsFor> {
         if self.state() != ReadableStreamState::Readable {
@@ -1608,6 +1619,9 @@ impl SavedInterface for ReadableStream {
             state,
             stored_error,
         } = self;
+        if let Some(what) = self.is_not_set_up() {
+            writer.refuse(what);
+        }
         SavedReadableStream {
             realm: realm.get(),
             controller: controller.get(),
@@ -1634,6 +1648,9 @@ impl SavedInterface for ReadableStream {
     }
 
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        if let Some(what) = this.is_not_set_up() {
+            return Err(Refusal::damaged(what));
+        }
         SavedAbortStepsOfFetch::restore_for_next_stream(loader, this);
         Ok(())
     }

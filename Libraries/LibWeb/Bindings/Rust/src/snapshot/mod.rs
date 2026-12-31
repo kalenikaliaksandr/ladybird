@@ -106,7 +106,7 @@ pub(crate) mod prelude {
         object_of_one_of, refused_field, value_in,
     };
     pub(crate) use super::interfaces::{
-        SavedInterface, for_each_embedder_cell, for_each_object, refer_to_wrapper, saved_by_its_fields,
+        SavedInterface, for_each_embedder_cell, for_each_object, is_same_object, refer_to_wrapper, saved_by_its_fields,
     };
     pub(crate) use super::{
         Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage, StandsFor,

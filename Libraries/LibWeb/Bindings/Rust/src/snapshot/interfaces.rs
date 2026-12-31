@@ -56,6 +56,24 @@ pub(crate) const fn internal<T: EmbedderValue + SnapshotField>(name: &'static st
     }
 }
 
+/// As internal(), for a cell whose operations rely on what `is_not_set_up` looks for once everything in the file has its
+/// state.
+pub(crate) const fn internal_and_set_up<T: SetUpBySteps>(name: &'static str) -> InterfaceKind {
+    InterfaceKind {
+        kind: kind_of_embedder_cell::<T>(name, |cell, _| {
+            // SAFETY: The kind has cells of the class only.
+            let cell = unsafe { header(cell).cast_unchecked::<EmbedderCell<T>>() };
+            cell.is_not_set_up().map_or(Ok(()), |what| Err(Refusal::damaged(what)))
+        }),
+        ..internal::<T>(name)
+    }
+}
+
+pub(crate) trait SetUpBySteps: EmbedderValue + SnapshotField {
+    /// What is missing that the steps which set the cell up always leave there.
+    fn is_not_set_up(&self) -> Option<&'static str>;
+}
+
 /// A cell that is the host data of an object of script, although it is of no interface, such as an iterator.
 pub(crate) trait HostDataOfObject: EmbedderValue + SnapshotField {
     /// A new object for the cell. The cell does not know its object, so there must not be one yet.
@@ -94,8 +112,15 @@ pub(crate) trait SavedInterface: Interface {
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal>;
 }
 
-/// Says that the fields of the implementation of an interface are its state, each by the name of the standard.
+/// Says that the fields of the implementation of an interface are its state, each by the name of the standard. What is
+/// `refused if` is not written, and not taken from a file either.
 macro_rules! saved_by_its_fields {
+    (@refusal) => {
+        |_| None
+    };
+    (@refusal $refusal:expr) => {
+        $refusal
+    };
     (
         $(#[$attribute:meta])*
         $interface:ident as $saved:ident {
@@ -115,12 +140,11 @@ macro_rules! saved_by_its_fields {
             type Saved = $saved;
 
             fn to_saved(&self, writer: &mut $crate::snapshot::Writer<'_>) -> Self::Saved {
-                $(
-                    let refusal: fn(&Self) -> Option<&'static str> = $refusal;
-                    if let Some(what) = refusal(self) {
-                        writer.refuse(what);
-                    }
-                )?
+                let refusal: fn(&Self) -> Option<&'static str> =
+                    $crate::snapshot::interfaces::saved_by_its_fields!(@refusal $($refusal)?);
+                if let Some(what) = refusal(self) {
+                    writer.refuse(what);
+                }
                 let Self { $($field),+ } = self;
                 $saved {
                     $($field: $crate::snapshot::fields::CopyOfField::copy_of_field($field, writer.defer_gc()),)+
@@ -135,12 +159,14 @@ macro_rules! saved_by_its_fields {
                 Ok(Self { $($field),+ })
             }
 
+            // NB: Nothing else knows of a new one.
             fn after_load(
-                _: $crate::bindings::interface::Ref<Self>,
+                this: $crate::bindings::interface::Ref<Self>,
                 _: &mut $crate::snapshot::Loader<'_>,
             ) -> Result<(), $crate::snapshot::Refusal> {
-                // NB: Nothing else knows of a new one.
-                Ok(())
+                let refusal: fn(&Self) -> Option<&'static str> =
+                    $crate::snapshot::interfaces::saved_by_its_fields!(@refusal $($refusal)?);
+                refusal(&this).map_or(Ok(()), |what| Err($crate::snapshot::Refusal::damaged(what)))
             }
         }
     };
@@ -164,6 +190,11 @@ impl<T: SavedInterface> SnapshotField for Wrapped<T> {
         let saved = T::Saved::read(loader, wire)?;
         Ok(Self::of_snapshot(T::from_saved(saved, loader)?))
     }
+}
+
+/// For links between two objects that have to be the same from both ends.
+pub(crate) fn is_same_object<T: Interface>(object: &T, other: &T) -> bool {
+    core::ptr::eq(object, other)
 }
 
 /// Has the walk go on to the object that script knows an object of an interface by, as it may have properties of its own

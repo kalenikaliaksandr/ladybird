@@ -36,6 +36,18 @@ pub(crate) struct ReadableStreamGenericReader {
 }
 
 impl ReadableStreamGenericReader {
+    /// For what a page snapshot takes for granted.
+    pub(crate) fn is_not_set_up(&self) -> Option<&'static str> {
+        if self.closed_promise().is_none() {
+            return Some("a reader without a [[closedPromise]]");
+        }
+        let is_released = self.stream().is_some_and(|stream| {
+            let reader = stream.reader();
+            !reader.is_some_and(|reader| core::ptr::eq(reader.generic(), self))
+        });
+        is_released.then_some("a reader of a stream that has another one")
+    }
+
     pub(crate) fn closed_promise(&self) -> Option<StoredPromise> {
         self.closed_promise.get()
     }

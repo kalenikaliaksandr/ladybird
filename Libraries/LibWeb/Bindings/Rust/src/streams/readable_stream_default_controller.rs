@@ -25,6 +25,7 @@ use crate::streams::readable_stream::{
     readable_stream_add_read_request, readable_stream_close, readable_stream_error,
     readable_stream_fulfill_read_request, readable_stream_get_num_read_requests,
 };
+use crate::streams::transform_stream::TransformStream;
 use crate::streams::underlying_source::{ReadableStreamController, UnderlyingSource};
 
 // https://streams.spec.whatwg.org/#readablestreamdefaultcontroller
@@ -661,6 +662,45 @@ saved_by_its_fields!(#[derive(Trace)] ReadableStreamDefaultController as SavedRe
     stream: RecordedCell<Option<Ref<ReadableStream>>> = "[[stream]]",
 } refused if |controller| {
     // FIXME: The port has handlers of the engine, which only setting up the transform adds.
-    matches!(&*controller.pull_algorithm.borrow(), Some(PullAlgorithm::CrossRealm(_)))
-        .then_some("a stream that came from another realm")
+    if matches!(&*controller.pull_algorithm.borrow(), Some(PullAlgorithm::CrossRealm(_))) {
+        return Some("a stream that came from another realm");
+    }
+    controller.is_not_set_up()
 });
+
+impl ReadableStreamDefaultController {
+    pub(crate) fn can_only_pull_from(&self, transform_stream: &TransformStream) -> bool {
+        match &*self.pull_algorithm.borrow() {
+            Some(PullAlgorithm::TransformStream(other)) => is_same_object::<TransformStream>(other, transform_stream),
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_ready_to_pull(&self) -> bool {
+        self.pull_algorithm.borrow().is_some() && !self.close_requested.get() && !self.pulling.get()
+    }
+
+    fn is_not_set_up(&self) -> Option<&'static str> {
+        let Some(stream) = self.stream.get() else {
+            return Some("a controller without a stream");
+        };
+        let is_of_its_stream = matches!(
+            stream.controller(),
+            Some(ReadableStreamController::ReadableStreamDefaultController(controller))
+                if is_same_object::<Self>(&controller, self)
+        );
+        if !is_of_its_stream {
+            return Some("a controller of a stream that has another one");
+        }
+        let has_algorithms = self.cancel_algorithm.borrow().is_some()
+            && self.pull_algorithm.borrow().is_some()
+            && self.strategy_size_algorithm.borrow().is_some();
+        if stream.state() == ReadableStreamState::Readable && !has_algorithms {
+            return Some("a readable stream whose controller has no algorithms");
+        }
+        let pulls_in_order =
+            (self.started.get() || !self.pulling.get()) && (self.pulling.get() || !self.pull_again.get());
+        (!pulls_in_order).then_some("a controller that pulls out of order")
+    }
+}

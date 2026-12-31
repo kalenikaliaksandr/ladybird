@@ -194,6 +194,12 @@ impl ReadableByteStreamController {
         self.queue_total_size.set(0.0);
     }
 
+    pub(crate) fn has_byob_request(&self, request: &ReadableStreamBYOBRequest) -> bool {
+        self.byob_request
+            .get()
+            .is_some_and(|own| is_same_object::<ReadableStreamBYOBRequest>(&own, request))
+    }
+
     // https://streams.spec.whatwg.org/#rbs-controller-byob-request
     pub(crate) fn byob_request(
         this: &Ref<Self>,
@@ -2103,7 +2109,65 @@ pub(crate) struct SavedReadableByteStreamController {
     end_of_transmission: Option<EndOfTransmission>,
 }
 
+impl PullIntoDescriptor {
+    fn is_in_its_buffer(&self) -> bool {
+        let buffer = self.buffer.get();
+        let end = self.byte_offset.get().checked_add(self.byte_length.get());
+        // NB: Script can have taken the memory of the buffer through the view of the BYOB request.
+        let has_its_memory = buffer.is_detached() || buffer.byte_length() as u64 == self.buffer_byte_length.get();
+        has_its_memory
+            && end.is_some_and(|end| end <= self.buffer_byte_length.get())
+            && self.bytes_filled.get() < self.minimum_fill.get()
+            && self.minimum_fill.get() <= self.byte_length.get()
+            && self.element_size.get() > 0
+    }
+}
+
 impl ReadableByteStreamController {
+    fn is_not_set_up(&self) -> Option<&'static str> {
+        let Some(stream) = self.stream.get() else {
+            return Some("a controller without a stream");
+        };
+        let is_of_its_stream = matches!(
+            stream.controller(),
+            Some(ReadableStreamController::ReadableByteStreamController(controller))
+                if is_same_object::<Self>(&controller, self)
+        );
+        if !is_of_its_stream {
+            return Some("a controller of a stream that has another one");
+        }
+        let has_algorithms = self.cancel_algorithm.borrow().is_some() && self.pull_algorithm.borrow().is_some();
+        if stream.state() == ReadableStreamState::Readable && !has_algorithms {
+            return Some("a readable stream whose controller has no algorithms");
+        }
+        let pulls_in_order =
+            (self.started.get() || !self.pulling.get()) && (self.pulling.get() || !self.pull_again.get());
+        if !pulls_in_order {
+            return Some("a controller that pulls out of order");
+        }
+        if self.auto_allocate_chunk_size.get() == Some(0) {
+            return Some("a controller that allocates empty chunks");
+        }
+        let queue = self.queue.borrow();
+        let is_in_its_buffer = |entry: &ReadableByteStreamQueueEntry| {
+            let end = entry.byte_offset.checked_add(entry.byte_length);
+            end.is_some_and(|end| end <= entry.buffer.byte_length() as u64)
+        };
+        let size = queue.iter().map(|entry| entry.byte_length as f64).sum::<f64>();
+        if !queue.iter().all(is_in_its_buffer) || size != self.queue_total_size.get() {
+            return Some("a queue of bytes that are not there");
+        }
+        let pull_intos = self.pending_pull_intos.borrow();
+        if !pull_intos.iter().all(|pull_into| pull_into.is_in_its_buffer()) {
+            return Some("a pull into memory that is not there");
+        }
+        let has_request_for_nothing = self
+            .byob_request
+            .get()
+            .is_some_and(|request| pull_intos.is_empty() || !request.has_view());
+        has_request_for_nothing.then_some("a BYOB request without a place for its bytes")
+    }
+
     fn saved_queue(&self, _: &DeferGc<'_>) -> Vec<SavedQueueEntry> {
         let entries = self.queue.borrow();
         let saved = entries.iter().map(|entry| SavedQueueEntry::Entry {
@@ -2196,6 +2260,9 @@ impl SavedInterface for ReadableByteStreamController {
             strategy_hwm,
             stream,
         } = self;
+        if let Some(what) = self.is_not_set_up() {
+            writer.refuse(what);
+        }
         let mut saved = SavedReadableByteStreamController {
             auto_allocate_chunk_size: auto_allocate_chunk_size.get(),
             byob_request: byob_request.get(),
@@ -2288,9 +2355,9 @@ impl SavedInterface for ReadableByteStreamController {
         })
     }
 
-    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+    fn after_load(this: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
         // NB: Nothing else knows of a new one.
-        Ok(())
+        this.is_not_set_up().map_or(Ok(()), |what| Err(Refusal::damaged(what)))
     }
 }
 

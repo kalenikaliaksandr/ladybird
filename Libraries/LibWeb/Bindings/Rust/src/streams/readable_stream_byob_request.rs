@@ -48,6 +48,10 @@ impl ReadableStreamBYOBRequest {
         self.controller.set(controller);
     }
 
+    pub(crate) fn has_view(&self) -> bool {
+        self.view.get().is_some()
+    }
+
     /// The request's [[view]], a Uint8Array.
     pub(crate) fn current_view(&self) -> Option<Gc<TypedArrayBase>> {
         self.view.get().map(|view| {
@@ -136,4 +140,19 @@ impl ReadableStreamBYOBRequest {
 saved_by_its_fields!(ReadableStreamBYOBRequest as SavedReadableStreamBYOBRequest {
     controller: RecordedCell<Option<Ref<ReadableByteStreamController>>> = "[[controller]]",
     view: RecordedCell<Option<StoredValue>> = "[[view]]",
+} refused if |request| {
+    let view = request.view.get().map(StoredValue::raw);
+    if view.is_some_and(|view| !view.is_object() || view.as_object().downcast::<TypedArrayBase>().is_none()) {
+        return Some("a BYOB request with a [[view]] that is none");
+    }
+    let (Some(controller), Some(view)) = (request.controller(), request.current_view()) else {
+        let is_half_set_up = request.has_view() || request.controller().is_some();
+        return is_half_set_up.then_some("a BYOB request with only one of its controller and its view");
+    };
+    if !controller.has_byob_request(request) {
+        return Some("a BYOB request of a controller that has another one");
+    }
+    let has_no_room =
+        !view.viewed_array_buffer().is_detached() && BufferSource::TypedArray(view).extent().byte_length == 0;
+    has_no_room.then_some("a BYOB request without room for bytes")
 });

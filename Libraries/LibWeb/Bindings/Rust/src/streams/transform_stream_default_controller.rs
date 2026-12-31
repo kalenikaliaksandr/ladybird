@@ -380,4 +380,6 @@ saved_by_its_fields!(TransformStreamDefaultController as SavedTransformStreamDef
     flush_algorithm: GcRefCell<Option<FlushAlgorithm>> = "[[flushAlgorithm]]",
     transform_algorithm: GcRefCell<Option<TransformAlgorithm>> = "[[transformAlgorithm]]",
     stream: RecordedCell<Option<Ref<TransformStream>>> = "[[stream]]",
+} refused if |controller| {
+    controller.stream.get().is_none().then_some("a controller without a stream")
 });
