@@ -130,6 +130,19 @@ const COMMANDS: [(&str, EditingCommand); 37] = [
     ("useCSS", EditingCommand::UseCSS),
 ];
 
+/// The name of `command`, an inline formatting command.
+pub(super) fn name_of_inline_formatting_command(command: Command) -> &'static str {
+    let mut commands = COMMANDS.iter();
+    let (name, _) = commands
+        .find(|(_, editing_command)| editing_command.inline_formatting_command() == Some(command))
+        .expect("every inline formatting command has a name");
+    name
+}
+
+pub(super) fn inline_formatting_command_named(name: Utf16StringUnits<'_>) -> Option<Command> {
+    EditingCommand::named(name)?.inline_formatting_command()
+}
+
 impl EditingCommand {
     /// The command whose name is an ASCII case-insensitive match for `name`, if there is one.
     pub(super) fn named(name: Utf16StringUnits<'_>) -> Option<Self> {

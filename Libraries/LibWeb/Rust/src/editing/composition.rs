@@ -65,6 +65,10 @@ pub(crate) struct Composition {
 }
 
 impl Composition {
+    pub(crate) fn is_in_progress(&self) -> bool {
+        self.is_in_progress.get() || self.marked.borrow().is_some()
+    }
+
     /// Visits both containers of the marked text.
     ///
     /// # Safety

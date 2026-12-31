@@ -63,6 +63,7 @@ use crate::dom::remove::remove;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal, units_slice};
 use crate::dom::trace::WrappableMember;
+use crate::editing::command_table::{inline_formatting_command_named, name_of_inline_formatting_command};
 use crate::editing::command_values::Command;
 use crate::editing::formatting::attribute_value;
 use crate::html::html_text_area_element;
@@ -1725,6 +1726,55 @@ pub(crate) fn set_value_override(document: NodeRef, command: Command, value: Opt
         }
     }
     note_command_overrides(document, &overrides);
+}
+
+/// What a page snapshot has of the editing state of a document.
+#[derive(Default)]
+pub struct SavedCommandOverrides {
+    pub states: Vec<(ak::Utf16String, bool)>,
+    pub values: Vec<(ak::Utf16String, ak::Utf16String)>,
+}
+
+pub(crate) fn saved_command_overrides(document: NodeRef) -> SavedCommandOverrides {
+    let Some(history) = history_of(&document) else {
+        return SavedCommandOverrides::default();
+    };
+    let CommandOverrides { states, values } = &*history.overrides.borrow();
+    let name_of = |command: &Command| ak::Utf16String::from_utf8(name_of_inline_formatting_command(*command));
+    SavedCommandOverrides {
+        states: states
+            .iter()
+            .map(|(command, state)| (name_of(command), *state))
+            .collect(),
+        values: values
+            .iter()
+            .map(|(command, value)| (name_of(command), value.clone()))
+            .collect(),
+    }
+}
+
+/// Restores the overrides of `document`, or answers the name of a command that does not exist.
+pub(crate) fn restore_command_overrides(
+    document: NodeRef,
+    saved: &SavedCommandOverrides,
+) -> Result<(), ak::Utf16String> {
+    let command_of =
+        |name: &ak::Utf16String| inline_formatting_command_named(name.as_units()).ok_or_else(|| name.clone());
+    for (name, state) in &saved.states {
+        set_state_override(document, command_of(name)?, Some(*state));
+    }
+    for (name, value) in &saved.values {
+        set_value_override(document, command_of(name)?, Some(value));
+    }
+    Ok(())
+}
+
+/// Whether the user could undo or redo something in `document`.
+pub(crate) fn has_steps(document: NodeRef) -> bool {
+    history_of(&document).is_some_and(|history| {
+        let mut state = history.state.borrow_mut();
+        state.next_step(HistoryAction::Undo).is_some() || state.next_step(HistoryAction::Redo).is_some()
+    })
 }
 
 /// Unsets the state override and the value override of `document` for every command.

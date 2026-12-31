@@ -56,6 +56,8 @@ pub(super) const GROUP: Group = Group {
         "ImageContinuation",
         "NamedNodeMap",
         "NodeList",
+        // Where the caret was painted last.
+        "Position",
         "RustEventTarget",
         "SVGAnimatedLength",
         "SVGAnimatedString",

@@ -92,6 +92,7 @@ use libsnapshot_rust::bits::FlagsOf;
 use liburl_rust::{RustUrl, Url};
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
+pub use crate::editing::history::SavedCommandOverrides;
 pub use crate::html::close_watcher::SavedCloseWatchers;
 pub use crate::html::dialog::SavedDialog;
 pub use crate::html::image::{SavedImageElement, SavedImageRequest};
@@ -659,6 +660,13 @@ pub fn what_keeps_document_from_a_snapshot(cx: impl OnMainThread, document: &Nod
     if core.flags() & super::node_core::DOCUMENT_IS_HTML_DOCUMENT == 0 {
         return Some("a document of XML");
     }
+    if core
+        .editing()
+        .get()
+        .is_some_and(|editing| editing.composition.is_in_progress())
+    {
+        return Some("text that an input method is composing");
+    }
     None
 }
 
@@ -1169,6 +1177,30 @@ pub fn restore_text_fragment_ranges(cx: impl OnMainThread, document: &NodeCell, 
         .map(|range| FoundRange::new(NonNull::from(*range)))
         .collect();
     crate::html::fragment_scrolling::restore_text_fragment_ranges(&mut main_thread, document, &ranges);
+}
+
+/// Whether design mode is enabled in the document.
+pub fn is_in_design_mode(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    super::bindings::document_design_mode_enabled(cx, document)
+}
+
+pub fn restore_design_mode(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    super::editability::set_design_mode_enabled(&mut main_thread, document, true);
+}
+
+pub fn saved_command_overrides(document: NodeRef) -> SavedCommandOverrides {
+    crate::editing::history::saved_command_overrides(document)
+}
+
+/// Restores the overrides, or answers the name of a command that this build does not have.
+pub fn restore_command_overrides(document: NodeRef, saved: &SavedCommandOverrides) -> Result<(), Utf16String> {
+    crate::editing::history::restore_command_overrides(document, saved)
+}
+
+/// Whether the user could undo or redo something in the document.
+pub fn has_undo_history(document: NodeRef) -> bool {
+    crate::editing::history::has_steps(document)
 }
 
 /// Where the user is in a document of a window.

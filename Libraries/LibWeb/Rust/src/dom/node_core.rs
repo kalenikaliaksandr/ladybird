@@ -727,7 +727,7 @@ libsnapshot_rust::state_bits! {
         pub DOCUMENT_IS_HTML_DOCUMENT = 5, refused "a document of XML";
         /// Whether the document has an editing history, which hears of every mutation in it. C++ sets it as it makes the
         /// history, which lives as long as the document.
-        pub DOCUMENT_HAS_EDITING_HISTORY = 6, made_again "from the editing history";
+        pub DOCUMENT_HAS_EDITING_HISTORY = 6, made_again "the history begins again";
         /// Whether replacing the data of a node in the document with the same data keeps the offsets of the document's
         /// selection, which C++ sets while it dispatches the input event of an editing command.
         pub DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT = 7,

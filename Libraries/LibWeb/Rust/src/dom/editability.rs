@@ -288,7 +288,7 @@ pub(super) fn set_design_mode(main_thread: &mut MainThread<'_>, document: NodeRe
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#design-mode-enabled
-fn set_design_mode_enabled(main_thread: &mut MainThread<'_>, document: NodeRef, enabled: bool) {
+pub(crate) fn set_design_mode_enabled(main_thread: &mut MainThread<'_>, document: NodeRef, enabled: bool) {
     if is_in_editable_subtree(main_thread, document) == enabled {
         return;
     }

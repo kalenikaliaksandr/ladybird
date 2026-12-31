@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! What the user and the page are in the middle of: where in the document the user is, dialogs that are open, and what
-//! closes them.
+//! What the user and the page are in the middle of: where in the document the user is, how text is edited there,
+//! dialogs that are open, and what closes them.
 
 use libjs_rust::api::{DeferGc, Trace};
 use libweb_rust::dom::node_ref::NodeRef;
-use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedCloseWatchers, SavedDialog, SavedPlaceInDocument};
+use libweb_rust::dom::page_snapshot::{
+    self as dom_snapshot, SavedCloseWatchers, SavedCommandOverrides, SavedDialog, SavedPlaceInDocument,
+};
 
 use super::groups::{Group, NOTHING};
 use super::parts::{NodePart, is_document_of_window, part};
@@ -23,7 +25,12 @@ use crate::html::window::SavedUserActivation;
 use crate::selection::selection::object_of_range;
 
 pub(super) const GROUP: Group = Group {
-    node_parts: &[part::<DialogState>(), part::<OpenDialogs>(), part::<PlaceInDocument>()],
+    node_parts: &[
+        part::<DialogState>(),
+        part::<EditingState>(),
+        part::<OpenDialogs>(),
+        part::<PlaceInDocument>(),
+    ],
     window_parts: &[
         WindowPart {
             name: "close watcher manager",
@@ -243,6 +250,58 @@ impl NodePart for PlaceInDocument {
             let ranges: Vec<_> = self.text_fragment_ranges.iter().map(cell_of_range).collect();
             dom_snapshot::restore_text_fragment_ranges(cx, node.cell(), &ranges);
             Ok(())
+        });
+        Ok(())
+    }
+}
+
+#[derive(Snapshot)]
+struct EditingState {
+    /// https://html.spec.whatwg.org/multipage/interaction.html#design-mode-enabled
+    #[snapshot("design mode enabled")]
+    is_in_design_mode: bool,
+    /// By the names of commands. https://w3c.github.io/editing/docs/execCommand/#state-override
+    #[snapshot("state overrides")]
+    state_overrides: Vec<(ak::Utf16String, bool)>,
+    /// By the names of commands. https://w3c.github.io/editing/docs/execCommand/#value-override
+    #[snapshot("value overrides")]
+    value_overrides: Vec<(ak::Utf16String, ak::Utf16String)>,
+}
+
+impl NodePart for EditingState {
+    const NAME: &'static str = "editing";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() {
+            return None;
+        }
+        if dom_snapshot::has_undo_history(node) {
+            note_loss("what the user could undo and redo in the text of a document");
+        }
+        let overrides = dom_snapshot::saved_command_overrides(node);
+        let this = Self {
+            is_in_design_mode: dom_snapshot::is_in_design_mode(on_main_thread(writer.vm()), node.cell()),
+            state_overrides: overrides.states,
+            value_overrides: overrides.values,
+        };
+        (this.is_in_design_mode || !this.state_overrides.is_empty() || !this.value_overrides.is_empty()).then_some(this)
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if self.is_in_design_mode {
+            after_insertion(loader, Stage::Elements, move |loader| {
+                dom_snapshot::restore_design_mode(on_main_thread(loader.vm()), node.cell());
+                Ok(())
+            });
+        }
+        let overrides = SavedCommandOverrides {
+            states: self.state_overrides,
+            values: self.value_overrides,
+        };
+        // NB: The selection is there by then. A change of it unsets the overrides.
+        after_insertion(loader, Stage::Observers, move |_| {
+            dom_snapshot::restore_command_overrides(node, &overrides)
+                .map_err(|name| Refusal::unknown_choice("editing command", &to_utf8(&name)))
         });
         Ok(())
     }
