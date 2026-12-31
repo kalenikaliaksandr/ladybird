@@ -193,6 +193,22 @@ struct HostClassRootShape {
     root: Gc<Shape>,
 }
 
+trait IntrinsicSlot {
+    const HOLDS_AN_OBJECT: bool;
+}
+
+impl<T: GcCell> IntrinsicSlot for NullableMember<T> {
+    const HOLDS_AN_OBJECT: bool = T::CLASS.object_methods.is_some();
+}
+
+impl IntrinsicSlot for Cell<u32> {
+    const HOLDS_AN_OBJECT: bool = false;
+}
+
+impl IntrinsicSlot for GcRefCell<Vec<HostClassRootShape>> {
+    const HOLDS_AN_OBJECT: bool = false;
+}
+
 /// Declares the intrinsics' slots, which all start out empty.
 macro_rules! define_intrinsics {
     ($($slot:ident: $type:ty,)*) => {
@@ -205,6 +221,10 @@ macro_rules! define_intrinsics {
         }
 
         impl Intrinsics {
+            /// The names of the slots, and whether each is for an object.
+            pub(crate) const SLOTS: &[(&str, bool)] =
+                &[$((stringify!($slot), <$type as IntrinsicSlot>::HOLDS_AN_OBJECT)),*];
+
             #[cfg_attr(
                 ladybird_gc_lints,
                 expect(gc_container_on_stack, reason = "new intrinsics have no root shapes of host classes yet")

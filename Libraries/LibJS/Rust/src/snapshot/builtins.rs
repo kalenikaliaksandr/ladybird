@@ -16,7 +16,7 @@ use core::ops::ControlFlow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use ak::Utf16FlyString;
+use ak::{Utf16FlyString, const_str_eq};
 use foldhash::fast::RandomState;
 
 use super::Wire;
@@ -38,6 +38,7 @@ use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::console_object::ConsoleObject;
 use crate::runtime::indexed_properties::ValueAndAttributes;
+use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::UnmadeProperty;
@@ -64,6 +65,12 @@ macro_rules! intrinsic_roots {
                 realm.intrinsics().throw_type_error_accessor().getter(vm)
                     .expect("%ThrowTypeError% is the getter of its accessor").upcast()
             }),
+        ];
+
+        const SLOTS_OF_ROOTS: &[&str] = &[
+            $(stringify!($constructor), stringify!($prototype),)*
+            $(stringify!($created),)*
+            $(stringify!($lazy),)*
         ];
     };
 }
@@ -193,6 +200,43 @@ intrinsic_roots! {
         "%Array.prototype.some%" => some_array_prototype_function;
     }
 }
+
+/// Whether only the engine calls the function, or uses the object.
+const fn is_out_of_reach_of_script(slot: &str) -> bool {
+    const ABSTRACT_OPERATION: &str = "_abstract_operation_function";
+    let is_abstract_operation = slot.len() > ABSTRACT_OPERATION.len()
+        && const_str_eq(
+            slot.split_at(slot.len() - ABSTRACT_OPERATION.len()).1,
+            ABSTRACT_OPERATION,
+        );
+    is_abstract_operation || const_str_eq(slot, "default_collator")
+}
+
+const fn is_root(slot: &str) -> bool {
+    let mut i = 0;
+    while i < SLOTS_OF_ROOTS.len() {
+        if const_str_eq(slot, SLOTS_OF_ROOTS[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// NB: Script can change an intrinsic while nothing else that the page has leads to it.
+const _: () = {
+    let mut i = 0;
+    while i < Intrinsics::SLOTS.len() {
+        let (slot_missing_in_intrinsic_roots, holds_an_object) = Intrinsics::SLOTS[i];
+        if holds_an_object
+            && !is_root(slot_missing_in_intrinsic_roots)
+            && !is_out_of_reach_of_script(slot_missing_in_intrinsic_roots)
+        {
+            panic!("{}", slot_missing_in_intrinsic_roots);
+        }
+        i += 1;
+    }
+};
 
 /// One step on the way from a root to a built-in object.
 #[derive(Clone, PartialEq, Eq)]
