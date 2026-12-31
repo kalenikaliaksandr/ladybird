@@ -1634,6 +1634,23 @@ def test_page_that_starts_a_worker_before_it_rests_is_not_saved(binary):
     check_that_hidden_page_is_not_saved(binary, has_worker_while_it_rests, "HasWorkers")
 
 
+def test_page_whose_import_would_give_another_module_by_now_is_not_saved(binary):
+    imports = 'await import("/module.js");'
+    leads_import_elsewhere = """
+        const import_map = document.createElement("script");
+        import_map.type = "importmap";
+        import_map.textContent = '{"imports": {"/": "/other/"}}';
+        document.body.append(import_map);
+    """
+    module = {"contents": "export {};", "content_type": "text/javascript"}
+    for more, is_saved in ((imports, True), (imports + leads_import_elsewhere, False)):
+        pages = {"/page": {"more": more, "types_text": False}, "/module.js": module}
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            server.report("/page", "loaded")
+            assert server.run("unload", "/page#pushed") is True
+            assert len(browser.files()) == is_saved, more
+
+
 def unload_for_next_run(browser, server):
     before = server.report("/page", "loaded")
     assert server.run("unload", "/page#pushed") is True

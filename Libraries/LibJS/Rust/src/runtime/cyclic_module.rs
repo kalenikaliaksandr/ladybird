@@ -123,8 +123,11 @@ impl CyclicModule {
         self.status.set(ModuleStatus::Evaluated);
     }
 
-    pub(crate) fn imported_module_if_loaded(&self, request: &ModuleRequest) -> Option<Gc<Module>> {
-        self.find_record_in_loaded_modules(request)
+    pub(crate) fn has_loaded_every_requested_module(&self) -> bool {
+        let loaded_modules = self.loaded_modules.borrow();
+        self.requested_modules
+            .iter()
+            .all(|request| loaded_modules.contains_key(request))
     }
 
     /// A cyclic module of `realm`, for `class`, which extends CyclicModule.

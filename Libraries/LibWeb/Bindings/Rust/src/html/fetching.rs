@@ -613,6 +613,34 @@ pub(crate) fn resolve_a_module_specifier(
     specifier: Utf16View<'_>,
     world_realm: Option<Gc<Realm>>,
 ) -> Result<Url, Utf16String> {
+    resolve_a_module_specifier_for(
+        vm,
+        referring_script,
+        specifier,
+        world_realm,
+        PurposeOfResolution::NewModule,
+    )
+}
+
+/// The URL of a module that the script of a page snapshot has imported.
+pub(crate) fn url_of_resolved_module(vm: &Vm, script: NonNull<c_void>, specifier: Utf16View<'_>) -> Option<Url> {
+    let purpose = PurposeOfResolution::ModuleInTheResolvedModuleSet;
+    resolve_a_module_specifier_for(vm, Some(script), specifier, None, purpose).ok()
+}
+
+#[derive(PartialEq)]
+enum PurposeOfResolution {
+    NewModule,
+    ModuleInTheResolvedModuleSet,
+}
+
+fn resolve_a_module_specifier_for(
+    vm: &Vm,
+    referring_script: Option<NonNull<c_void>>,
+    specifier: Utf16View<'_>,
+    world_realm: Option<Gc<Realm>>,
+    purpose: PurposeOfResolution,
+) -> Result<Url, Utf16String> {
     // 1. Let settingsObject and baseURL be null.
     let (settings_object, base_url) = match referring_script {
         // 2. If referringScript is not null, then:
@@ -701,7 +729,7 @@ pub(crate) fn resolve_a_module_specifier(
     // 13. If result is not null, then:
     if let Some(result) = result {
         // 1. Add module to resolved module set given settingsObject, serializedBaseURL, normalizedSpecifier, and asURL.
-        if !is_of_another_world {
+        if !is_of_another_world && purpose == PurposeOfResolution::NewModule {
             add_module_to_resolved_module_set(
                 vm,
                 &settings_object,

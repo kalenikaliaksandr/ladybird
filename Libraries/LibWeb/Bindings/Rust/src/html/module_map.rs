@@ -6,16 +6,21 @@
  */
 
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{DeferGc, Gc, Realm, Root, Trace, Vm};
+use libjs_rust::api::{DeferGc, Gc, Module, ModuleRequest, Realm, Root, Trace, Utf16View, Vm};
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::realm_data::realm_data;
-use crate::html::fetching::OnFetchScriptComplete;
-use crate::html::scripts::{ReferenceToModuleScript, has_module_that_is_yet_to_be_evaluated, realm_of_script};
+use crate::html::fetching::{OnFetchScriptComplete, settings_object_of_script, url_of_resolved_module};
+use crate::html::module_loading::module_type_from_module_request;
+use crate::html::scripts::{
+    ReferenceToModuleScript, has_module_that_is_yet_to_be_evaluated, javascript_state_of, realm_of_script,
+};
 use crate::snapshot::prelude::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, Trace)]
@@ -145,4 +150,24 @@ pub(crate) fn restore_module_map(_: &DeferGc<'_>, module_map: &mut ModuleMap, sa
             module_map.insert(location, ModuleMapEntry::ModuleScript(script));
         }
     }
+}
+
+/// Whether the script gets the module if it imports what is requested.
+pub(crate) fn module_map_has_loaded_module(
+    vm: &Vm,
+    script: Option<NonNull<c_void>>,
+    module_request: &ModuleRequest,
+    module: Gc<Module>,
+) -> bool {
+    let module_of_map = |script| {
+        let specifier = Utf16View::of_fly_string(&module_request.module_specifier);
+        let location = ModuleLocationTuple {
+            url: url_of_resolved_module(vm, script, specifier)?,
+            module_type: module_type_from_module_request(module_request),
+        };
+        let realm = settings_object_of_script(script).realm();
+        let module_script = module_script_in_module_map(vm, realm, &location)?;
+        javascript_state_of(module_script.non_null()).module_record()
+    };
+    script.and_then(module_of_map).is_some_and(|other| other == module)
 }

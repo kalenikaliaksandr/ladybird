@@ -649,6 +649,7 @@ static EMBEDDER: Embedder = Embedder {
         module: crate::html::scripts::ModuleScriptKind::NAME,
         job_callback: crate::html::microtask_queue::JOB_CALLBACK_HOST_DEFINED.kind.name,
     },
+    loads_module_again: crate::html::module_map::module_map_has_loaded_module,
     hidden_objects,
     has_no_class: |cell| nodes::as_node(cell).is_some() || is_cpp_cell(cell),
     decide,

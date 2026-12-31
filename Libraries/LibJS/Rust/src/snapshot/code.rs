@@ -20,6 +20,8 @@ use libsnapshot_rust::kind::no_head;
 use libsnapshot_rust::loader::OwnTable;
 use libsnapshot_rust::wire::write_table;
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -29,7 +31,7 @@ use libjs_parser::columns::function_flag;
 use libjs_parser::scopes::{ScopeKind, SourceScope};
 
 use super::Wire;
-use super::kinds::{self, Kind, Part, header, make_cell};
+use super::kinds::{self, Kind, Part, embedder, header, make_cell};
 use super::loader::check_class_of;
 use super::stream::{ByteReader, ByteWriter};
 use super::{Loader, Refusal, SnapshotField, SnapshotState, Writer};
@@ -40,6 +42,8 @@ use crate::bytecode::executable_data::EnvironmentLayout;
 use crate::compile::{SourceContext, recompile_source, scopes_of_recompiled_source};
 use crate::gc::class::class_of;
 use crate::gc::defer_gc::{DeferGc, Deferred};
+use crate::gc::gc_ref_cell::GcRefCell;
+use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::environment::{
     BINDING_FLAG_CAN_BE_DELETED, BINDING_FLAG_INITIALIZED_TO_UNDEFINED, BINDING_FLAG_MUTABLE, BINDING_FLAG_STRICT,
@@ -59,7 +63,7 @@ use crate::runtime::ecmascript_function_object::{
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::module::Module;
 use crate::runtime::module_environment::ModuleEnvironment;
-use crate::runtime::module_request::SavedModules;
+use crate::runtime::module_request::{LoadedModules, SavedModules};
 use crate::runtime::object_environment::ObjectEnvironment;
 use crate::runtime::private_environment::PrivateName;
 use crate::runtime::source_text_module::{EvaluatedModule, SourceTextModule};
@@ -1866,6 +1870,7 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
                 Ok(state) => state.write(writer),
                 Err(why) => writer.refuse(why),
             }
+            refuse_imports_of_other_modules_by_now(writer, module.host_defined(), module.loaded_modules());
             writer.enter_field("[[HostDefined]]");
             writer.write_optional_reference(cell_kept_for_embedder(module.host_defined()));
         },
@@ -1880,7 +1885,11 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
             }
             let state = EvaluatedModule::read(loader, wire)?;
             module.set_evaluated_state(loader.vm(), loader.defer_gc(), state);
-            Ok(())
+            // NB: Finding an import goes on through the modules that export it from others.
+            Refusal::damaged_unless(
+                module.has_loaded_every_requested_module(),
+                "a module that did not load all that it imports",
+            )
         },
         set_initial: |_, _, _| {},
     }],
@@ -1888,6 +1897,7 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
     after_load: |cell, loader| {
         let cell = header(cell);
         let module: Gc<SourceTextModule> = cell.downcast().expect("the kind is that of modules");
+        check_loaded_modules(loader, module.host_defined(), module.loaded_modules())?;
         module.find_imports_again(loader.vm(), loader.defer_gc())
     },
 };
@@ -2072,6 +2082,7 @@ pub const SCRIPT: Kind = Kind {
             }
             writer.enter_field("[[LoadedModules]]");
             SavedModules(script.loaded_modules().borrow().clone()).write(writer);
+            refuse_imports_of_other_modules_by_now(writer, script.host_defined(), script.loaded_modules());
             writer.enter_field("[[HostDefined]]");
             writer.write_optional_reference(cell_kept_for_embedder(script.host_defined()));
         },
@@ -2088,8 +2099,48 @@ pub const SCRIPT: Kind = Kind {
         set_initial: |_, _, _| {},
     }],
     make: kinds::with_code,
-    after_load: |_, _| Ok(()),
+    after_load: |cell, loader| {
+        let cell = header(cell);
+        let script: Gc<Script> = cell.downcast().expect("the kind is that of scripts");
+        check_loaded_modules(loader, script.host_defined(), script.loaded_modules())
+    },
 };
+
+/// Importing a module again asserts that the host loads the one of the first import.
+fn every_import_gives_its_module_again(
+    vm: &Vm,
+    host_defined: Option<NonNull<c_void>>,
+    loaded_modules: &GcRefCell<LoadedModules>,
+) -> bool {
+    let loaded_modules = loaded_modules.borrow();
+    embedder().is_none_or(|embedder| {
+        loaded_modules
+            .iter()
+            .all(|(request, module)| (embedder.loads_module_again)(vm, host_defined, request, *module))
+    })
+}
+
+fn check_loaded_modules(
+    loader: &Loader<'_>,
+    host_defined: Option<NonNull<c_void>>,
+    loaded_modules: &GcRefCell<LoadedModules>,
+) -> Result<(), Refusal> {
+    Refusal::damaged_unless(
+        every_import_gives_its_module_again(loader.vm(), host_defined, loaded_modules),
+        "a script imported another module than the module map has",
+    )
+}
+
+/// An import map that the page got after an import can change what the specifier leads to.
+fn refuse_imports_of_other_modules_by_now(
+    writer: &mut Writer<'_>,
+    host_defined: Option<NonNull<c_void>>,
+    loaded_modules: &GcRefCell<LoadedModules>,
+) {
+    if !every_import_gives_its_module_again(writer.vm(), host_defined, loaded_modules) {
+        writer.refuse("an import that would give another module by now");
+    }
+}
 
 /// The cell in the [[HostDefined]] of a cell of the language.
 pub fn cell_kept_for_embedder(cell: Option<core::ptr::NonNull<core::ffi::c_void>>) -> Option<Gc<CellHeader>> {

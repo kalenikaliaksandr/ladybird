@@ -6,7 +6,9 @@
 
 //! The kinds of cells a file has, and the decision for every class of cells.
 
+use core::ffi::c_void;
 use core::marker::PhantomData;
+use core::ptr::NonNull;
 use std::sync::OnceLock;
 
 use super::{Answers, Field, FieldAnswer, JsLoader, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
@@ -18,6 +20,8 @@ use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::runtime::array_buffer::ArrayBuffer;
+use crate::runtime::module::Module;
+use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_steps::KINDS_OF_STEPS;
 use libgc_api::capi::GCPrimitiveStorageHandle;
 use libsnapshot_rust::kind::{PlaceOf, no_head};
@@ -234,12 +238,17 @@ pub const fn kind_by_hand<K: KindByHand>() -> Kind {
     }
 }
 
+/// Takes the [[HostDefined]] of the script or module that imports.
+type LoadsModuleAgain = fn(&Vm, Option<NonNull<c_void>>, &ModuleRequest, Gc<Module>) -> bool;
+
 /// What an embedder adds to page snapshots: the kinds of its own cells, and what it says about cells that the language
 /// does not know.
 pub struct Embedder {
     /// In the order in which their cells are made.
     pub kinds: fn() -> Vec<&'static Kind>,
     pub kinds_in_host_defined: KindsInHostDefined,
+    /// Whether a script or module with the [[HostDefined]] that imports what is requested gets the module.
+    pub loads_module_again: LoadsModuleAgain,
     pub hidden_objects: fn() -> Vec<HiddenObject>,
     /// Whether the cell is one that the embedder allocates without telling LibGC a class of this library.
     pub has_no_class: fn(Gc<CellHeader>) -> bool,

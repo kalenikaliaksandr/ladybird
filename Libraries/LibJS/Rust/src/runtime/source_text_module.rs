@@ -173,9 +173,8 @@ impl SourceTextModule {
                     self.filename()
                 ))
             };
-            let imported_module = self
-                .imported_module_if_loaded(&self.requested_modules()[import_entry.module_request_index])
-                .ok_or_else(not_found)?;
+            let imported_module =
+                self.get_imported_module(&self.requested_modules()[import_entry.module_request_index]);
             let Some(import_name) = &import_entry.import_name else {
                 let namespace = imported_module.get_module_namespace(vm);
                 imported_bindings.push(ImportedBinding::Resolved(ExportTarget::Namespace(namespace)));
@@ -190,7 +189,12 @@ impl SourceTextModule {
                 imported_bindings.push(ImportedBinding::Resolved(ExportTarget::Namespace(namespace)));
                 continue;
             }
-            environment.ok_or_else(not_found)?.create_import_binding(
+            let environment = environment.ok_or_else(not_found)?;
+            Refusal::damaged_unless(
+                environment.find_binding(&import_entry.local_name).is_none(),
+                "the [[Environment]] of a module has something else in place of an import",
+            )?;
+            environment.create_import_binding(
                 vm,
                 import_entry.local_name.clone(),
                 module,
