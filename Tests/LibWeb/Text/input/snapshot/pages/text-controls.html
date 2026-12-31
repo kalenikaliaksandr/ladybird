@@ -1,0 +1,86 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Text that the user selects in controls</title>
+        <style>
+            .control {
+                display: block;
+                box-sizing: border-box;
+                width: 400px;
+                height: 40px;
+                font: 20px monospace;
+            }
+        </style>
+    </head>
+    <body>
+        <input class="control" value="written before" />
+        <textarea class="control">written before</textarea>
+        <div class="control" contenteditable>written before</div>
+        <script src="../../include.js"></script>
+        <script>
+            const SHIFT = "\uE008";
+            const ARROW_LEFT = "\uE012";
+            const press = key => ({ type: "keyDown", value: key });
+            const release = key => ({ type: "keyUp", value: key });
+            const useKeyboard = (...actions) =>
+                internals.performActions(JSON.stringify({ actions: [{ type: "key", id: "keyboard", actions }] }));
+            const dragMouse = (from, to, y) =>
+                internals.performActions(
+                    JSON.stringify({
+                        actions: [
+                            {
+                                type: "pointer",
+                                id: "mouse",
+                                parameters: { pointerType: "mouse" },
+                                actions: [
+                                    { type: "pointerMove", x: from, y },
+                                    { type: "pointerDown", button: 0 },
+                                    { type: "pointerMove", x: to, y },
+                                    { type: "pointerUp", button: 0 },
+                                ],
+                            },
+                        ],
+                    })
+                );
+            const unloadAndLoadPage = () =>
+                new Promise(resolve => {
+                    document.addEventListener("resume", resolve, { once: true });
+                    internals.unloadAndLoadThroughUIProcess();
+                });
+
+            function describe(control) {
+                const { anchorOffset, focusOffset } = getSelection();
+                const { selectionStart, selectionEnd, selectionDirection } = control;
+                return JSON.stringify({
+                    hasFocus: document.activeElement === control,
+                    text: control.value ?? control.textContent,
+                    selectedText: getSelection().toString(),
+                    selection:
+                        control.value === undefined
+                            ? [anchorOffset, focusOffset]
+                            : [selectionStart, selectionEnd, selectionDirection],
+                });
+            }
+
+            promiseTest(async () => {
+                for (const control of [...document.querySelectorAll(".control")]) {
+                    println(control.localName);
+                    const { left, right, top } = control.getBoundingClientRect();
+                    const lineOfText = Math.round(top) + 15;
+                    await dragMouse(Math.round(left) + 1, Math.round(right) - 5, lineOfText);
+                    println(`dragged over: ${describe(control)}`);
+                    const extendBackwards = Array(7)
+                        .fill([press(ARROW_LEFT), release(ARROW_LEFT)])
+                        .flat();
+                    await useKeyboard(press(SHIFT), ...extendBackwards, release(SHIFT));
+                    println(`unloaded: ${describe(control)}`);
+                    await unloadAndLoadPage();
+                    println(`loaded: ${describe(control)}`);
+                    await useKeyboard(press("!"), release("!"));
+                    println(`typed on: ${describe(control)}`);
+                }
+            });
+        </script>
+    </body>
+</html>

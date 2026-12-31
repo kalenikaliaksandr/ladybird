@@ -1,0 +1,15 @@
+input
+dragged over: {"hasFocus":true,"text":"written before","selectedText":"written before","selection":[0,14,"forward"]}
+unloaded: {"hasFocus":true,"text":"written before","selectedText":"written","selection":[0,7,"forward"]}
+loaded: {"hasFocus":true,"text":"written before","selectedText":"written","selection":[0,7,"forward"]}
+typed on: {"hasFocus":true,"text":"! before","selectedText":"","selection":[1,1,"none"]}
+textarea
+dragged over: {"hasFocus":true,"text":"written before","selectedText":"written before","selection":[0,14,"forward"]}
+unloaded: {"hasFocus":true,"text":"written before","selectedText":"written","selection":[0,7,"forward"]}
+loaded: {"hasFocus":true,"text":"written before","selectedText":"written","selection":[0,7,"forward"]}
+typed on: {"hasFocus":true,"text":"! before","selectedText":"","selection":[1,1,"none"]}
+div
+dragged over: {"hasFocus":true,"text":"written before","selectedText":"written before","selection":[0,14]}
+unloaded: {"hasFocus":true,"text":"written before","selectedText":"written","selection":[0,7]}
+loaded: {"hasFocus":true,"text":"written before","selectedText":"written","selection":[0,7]}
+typed on: {"hasFocus":true,"text":"! before","selectedText":"","selection":[1,1]}
