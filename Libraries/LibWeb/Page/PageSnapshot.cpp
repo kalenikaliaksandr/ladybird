@@ -365,6 +365,8 @@ private:
         VERIFY(outcome != LoadOutcome::TooEarly);
         auto is_loaded = outcome == LoadOutcome::Loaded;
         auto& page = m_document->page();
+        if (is_loaded)
+            report_frames_again(*m_document);
         page.client().page_did_load_saved_page(m_document->id(), is_loaded, report.to_string_without_validation());
         // NB: The process ends with a page that can't be loaded.
         if (!is_loaded)
@@ -375,6 +377,16 @@ private:
         page.tell_documents_to_resume();
         page.tell_of_change_of_system_focus_since(m_saved_page.had_system_focus);
         page.tell_documents_of_visibility_state();
+    }
+
+    // Each frame was made before its element was in the document, and a script in another process sees only frames whose
+    // elements are.
+    static void report_frames_again(DOM::Document& document_of_tab)
+    {
+        for (auto const& navigable : document_of_tab.navigable()->hosted_inclusive_descendant_navigables()) {
+            if (auto document = navigable->active_document())
+                document->report_container_state_of_child_navigables();
+        }
     }
 
     GC::Root<DOM::Document> m_document;

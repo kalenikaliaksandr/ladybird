@@ -1321,6 +1321,46 @@ def test_user_types_on_where_the_caret_was(binary):
             wait_until(lambda: ["keydown", "x"] in tab.run("return heard;"), "the page hears the key")
 
 
+def test_frame_that_loads_again_sees_the_frames_around_it(binary):
+    page = """<!doctype html>
+        <iframe name="first"></iframe>
+        <iframe id="other"></iframe>
+        <iframe srcdoc="text"></iframe>
+        <iframe src="/own-frame"></iframe>
+        <iframe name="last"></iframe>
+        <script>
+            other.src = `http://localhost:${location.port}/frame-of-other-site`;
+            addEventListener("load", () => setTimeout(() => document.title = "loaded"));
+        </script>
+    """
+    look_around = """<!doctype html><script>
+        const frames_around = Array.from({ length: parent.length }, (_, index) => parent[index]);
+        const has_all = [self, parent.first, parent.last].every(frame => frames_around.includes(frame));
+        const report = { path: location.pathname, why: "loaded", count: parent.length, has_all };
+        const tell = () => new Image().src = `/report?${encodeURIComponent(JSON.stringify(report))}`;
+        addEventListener("load", () => setTimeout(tell));
+    </script>"""
+    pages = {
+        "/page": {"contents": page},
+        "/own-frame": {"contents": "<!doctype html>"},
+        "/frame-of-other-site": {"contents": look_around},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+
+        def check_what_the_frame_sees():
+            report = server.report("/frame-of-other-site", "loaded")
+            assert (report["count"], report["has_all"]) == (5, True), report
+
+        check_what_the_frame_sees()
+        server.run("wait_for_title", "/page", title="loaded")
+        assert sorted(server.requests_for_pages()) == ["/frame-of-other-site", "/own-frame", "/page"]
+        for _ in range(3):
+            assert server.run("unload", "/page") is True
+            server.run("show", "/page")
+            check_what_the_frame_sees()
+            assert not {"/page", "/own-frame"} & set(server.requests_for_pages())
+
+
 def test_mouse_leaves_a_page_before_it_is_unloaded(binary):
     menu = """<!doctype html>
         <style>body { margin: 0 } #menu { width: 200px; height: 100px }</style>
