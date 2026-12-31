@@ -13,7 +13,7 @@ use libjs_rust::api::snapshot::{
     Answers, AnyCell, Class, GcCell, Part, class_of, header, kind_by_hand, kind_of_embedder_cell,
 };
 use libjs_rust::api::{CellHeader, DeferGc, EmbedderCell, EmbedderValue, Gc, Object, Realm, Value, Vm};
-use libweb_rust::dom::page_snapshot::is_loading_a_page;
+use libweb_rust::dom::page_snapshot::objects_are_made_before_they_have_their_state;
 
 use super::cells;
 use super::groups::GROUPS;
@@ -251,8 +251,7 @@ where
         wrap: Some(|vm, realm, cell| {
             // SAFETY: As above.
             let object: Ref<T> = unsafe { cell.cast_unchecked() };
-            if is_loading_a_page() {
-                // NB: Objects are made before the first of them has its state.
+            if objects_are_made_before_they_have_their_state() {
                 return Value::from_object(wrap_object_without_value(vm, realm, object)).into();
             }
             Value::from_object(with_call_context(vm, realm, |cx| wrap(cx, object))).into()

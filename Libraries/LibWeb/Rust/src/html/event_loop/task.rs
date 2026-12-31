@@ -101,7 +101,7 @@ impl Drop for UniqueTaskSource {
 /// Whether the task must not be queued, because a saved page is being loaded: what the steps that make its nodes would
 /// queue has happened to the page already.
 fn note_task_of_loading(node: NodeRef) -> bool {
-    let is_loading = crate::dom::page_snapshot::is_loading_a_page();
+    let is_loading = crate::dom::page_snapshot::what_nodes_would_queue_has_happened();
     if is_loading && std::env::var_os("LADYBIRD_TRACE_PAGE_LOADING").is_some() {
         eprintln!(
             "PAGE SNAPSHOT: dropped a task for a node of class {}",

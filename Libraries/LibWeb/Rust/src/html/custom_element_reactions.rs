@@ -406,8 +406,7 @@ fn enqueue_a_custom_element_callback_reaction_with_arguments(
     callback_name: LifecycleCallback,
     arguments: CallbackReactionArguments,
 ) {
-    // NB: An element of a saved page had its reactions.
-    if crate::dom::page_snapshot::is_loading_a_page() {
+    if !crate::dom::page_snapshot::custom_elements_get_reactions() {
         return;
     }
 

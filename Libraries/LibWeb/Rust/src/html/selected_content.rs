@@ -18,7 +18,7 @@ use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::create_document_fragment;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::page_snapshot::is_loading_a_page;
+use crate::dom::page_snapshot::selects_copy_the_options_that_get_selected;
 use crate::dom::replace::replace_all_collecting;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::html::option;
@@ -165,8 +165,7 @@ fn first_selectedcontent_descendant(select: NodeRef) -> Option<NodeRef> {
 fn a_selects_enabled_selectedcontent(main_thread: &MainThread<'_>, select: NodeRef) -> Option<NodeRef> {
     // To get a select's enabled selectedcontent given a select element select:
 
-    // NB: The file of a page has the children of selectedcontent elements, and options are selected one after another.
-    if is_loading_a_page() {
+    if !selects_copy_the_options_that_get_selected() {
         return None;
     }
 

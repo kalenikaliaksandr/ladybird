@@ -342,11 +342,6 @@ fn process_the_iframe_attributes(
     iframe: NodeRef,
     initial_insertion: InitialInsertion,
 ) {
-    // NB: What the frame shows is in the file of the page.
-    if crate::dom::page_snapshot::is_loading_a_page() {
-        return;
-    }
-
     if content_navigable(iframe).is_none() {
         return;
     }

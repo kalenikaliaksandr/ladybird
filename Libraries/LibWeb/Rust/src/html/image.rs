@@ -2029,8 +2029,7 @@ pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> u
 /// IMAGE_CONTINUATION_* `flags`.
 /// https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
 pub(super) fn update_the_image_data_for_relevant_mutation(main_thread: &mut MainThread<'_>, img: NodeRef, flags: u8) {
-    // NB: What a page changes itself, it hears of.
-    if !crate::dom::page_snapshot::is_loading_a_page() {
+    if crate::dom::page_snapshot::pages_hear_of_images_with_new_sources() {
         let core = image_of(img).core;
         core.set(IMAGE_LOADS_AGAIN_IN_SILENCE, false);
         core.set(IMAGE_STILL_WAITS_FOR_LAZY_LOADING, false);
@@ -2072,9 +2071,7 @@ pub(crate) fn attribute_change_steps(
                 // 2. If resumptionSteps is null, then return.
                 // 4. Invoke resumptionSteps.
                 invoke_lazy_load_resumption_steps(main_thread, image);
-                if !crate::dom::page_snapshot::is_loading_a_page() {
-                    image.core.set(IMAGE_STILL_WAITS_FOR_LAZY_LOADING, false);
-                }
+                image.core.set(IMAGE_STILL_WAITS_FOR_LAZY_LOADING, false);
             }
         }
         // https://html.spec.whatwg.org/multipage/images.html#relevant-mutations

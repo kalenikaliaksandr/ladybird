@@ -9,8 +9,8 @@
 //!
 //! The algorithms of the DOM standard fetch, prepare scripts, upgrade custom elements and queue events, which has all
 //! happened to a saved page already. So the loader inserts its nodes as InsertionKind::LoadedPage, for which each class
-//! of elements says in element_steps.rs what it does in place of its insertion steps. While a page is loaded,
-//! is_loading_a_page() is true, which the other algorithms ask that would do something a second time.
+//! of elements says in element_steps.rs what it does in place of its insertion steps, and which attributes it gets without
+//! their steps. The few algorithms that still have to know that a page is being loaded ask a function here that says why.
 
 use core::cell::Cell;
 use core::ptr::NonNull;
@@ -118,10 +118,44 @@ thread_local! {
     static IS_LOADING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether a saved page is being loaded.
+/// Whether a saved page is being loaded. Those who do something else then say why by a function of their own here.
 #[inline]
-pub fn is_loading_a_page() -> bool {
+fn is_loading_a_page() -> bool {
     IS_LOADING.get()
+}
+
+/// Whether a style that is not like the one before starts transitions. The elements of a saved page had their styles, and
+/// the file has the transitions that these started.
+pub(crate) fn new_styles_start_transitions() -> bool {
+    !is_loading_a_page()
+}
+
+/// Whether what happens to a custom element is a reaction of it. That of a saved page has had its reactions.
+pub(crate) fn custom_elements_get_reactions() -> bool {
+    !is_loading_a_page()
+}
+
+/// Whether the page hears of the image that an element loads because it got another source. An element of a saved page
+/// gets the source that it had.
+pub(crate) fn pages_hear_of_images_with_new_sources() -> bool {
+    !is_loading_a_page()
+}
+
+/// Whether a select element shows a copy of an option in its selectedcontent element once it is selected. The file has the
+/// children of that element, and the options of a saved page are selected one after the other.
+pub(crate) fn selects_copy_the_options_that_get_selected() -> bool {
+    !is_loading_a_page()
+}
+
+/// Whether the tasks that the nodes would queue have run already.
+pub(crate) fn what_nodes_would_queue_has_happened() -> bool {
+    is_loading_a_page()
+}
+
+/// Whether an object is made, and gets its wrapper, before it has its state. All those of a file are, as they refer to
+/// each other.
+pub fn objects_are_made_before_they_have_their_state() -> bool {
+    is_loading_a_page()
 }
 
 /// Whether the copy of an element whose style attribute a policy blocked has none of its declarations either, without
