@@ -12,7 +12,9 @@ use libjs_rust::api::{CellHeader, EmbedderCell, Gc, Realm};
 use super::interfaces::InterfaceKind;
 use super::parts::Part;
 use super::window::WindowPart;
-use super::{animations, browser, canvas, channels, databases, elements, events, fetch, images, media, observers};
+use super::{
+    animations, browser, canvas, channels, databases, elements, events, fetch, images, locks, media, observers,
+};
 use super::{performance, restrictions, small_objects, styles, web_assembly, web_fonts};
 use crate::bindings::interface::{Interface, Ref, Wrapped};
 
@@ -49,7 +51,7 @@ pub(super) const NOTHING: Group = Group {
 };
 
 // NB: A static, as the address of a kind says which one it is.
-pub(super) static GROUPS: [Group; 19] = [
+pub(super) static GROUPS: [Group; 20] = [
     animations::GROUP,
     browser::GROUP,
     canvas::GROUP,
@@ -61,6 +63,7 @@ pub(super) static GROUPS: [Group; 19] = [
     events::SMALL_OBJECTS,
     fetch::GROUP,
     images::GROUP,
+    locks::GROUP,
     media::GROUP,
     observers::GROUP,
     performance::GROUP,

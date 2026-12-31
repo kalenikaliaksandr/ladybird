@@ -7,8 +7,8 @@
 use core::cell::Cell;
 
 use ak::{Utf16String, Utf16StringUnits};
-use libjs_rust::api::native_steps::{NativeClosure, PromiseSteps};
-use libjs_rust::api::{Gc, NativeFunction, PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm};
+use libjs_rust::api::native_steps::PromiseSteps;
+use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
 
 use crate::bindings::callback::PromiseCallbackFunction;
 #[cfg(web_idl_bindings)]
@@ -32,6 +32,11 @@ pub(crate) enum LockMode {
     #[default]
     Exclusive,
 }
+
+named_values!(LockMode {
+    LockMode::Shared => "shared",
+    LockMode::Exclusive => "exclusive",
+});
 
 #[derive(Default)]
 pub(crate) struct LockOptions {
@@ -195,7 +200,6 @@ impl LockManager {
             vm,
             realm,
             promise,
-            Utf16String::from_utf8(&environment.id()),
             manager,
             callback,
             name,
@@ -259,7 +263,6 @@ impl LockManager {
         vm: &Vm,
         realm: Gc<Realm>,
         promise: StoredPromise,
-        client_id: Utf16String,
         manager: CppEnvironmentSettingsObject,
         callback: PromiseCallbackFunction,
         name: Utf16String,
@@ -271,7 +274,7 @@ impl LockManager {
         // 1. Let request be a new lock request (agent, clientId, manager, name, mode, callback, promise, signal).
         let request = LOCK_REQUEST_CLASS.allocate(vm, |_| LockRequest {
             id: next_entry_id(),
-            client_id,
+            is_answered_at_once: if_available || steal,
             environment: manager,
             realm,
             name,
@@ -284,21 +287,10 @@ impl LockManager {
 
         // 2. If signal is present, then add the algorithm signal to abort the request request with signal to signal.
         if let Some(signal) = &request.signal {
-            let algorithm = NativeFunction::create_closure(
-                vm,
-                SignalOfLockRequest {
-                    request,
-                    signal: *signal,
-                },
-                0,
-                const { &PropertyKey::from_constant_string("") },
-                Some(realm),
-                None,
-            );
             request.abort_algorithm_id.set(AbortSignal::add_abort_algorithm(
                 *signal,
                 vm,
-                AbortAlgorithm::Rust(algorithm),
+                AbortAlgorithm::AbortLockRequest(SignalOfLockRequest { request }),
             ));
         }
 
@@ -327,7 +319,7 @@ impl LockManager {
         let manager = request.environment.clone();
 
         // 5. Let clientId be request’s clientId.
-        let client_id = request.client_id.clone();
+        // NB: This is the id of the manager's environment.
 
         // 6. Let name be request’s name.
         let name = request.name.clone();
@@ -352,7 +344,6 @@ impl LockManager {
         //     released promise p, and waiting promise waiting.
         let lock = LOCK_DATA_CLASS.allocate(vm, |_| LockData {
             id: request.id,
-            client_id,
             environment: manager,
             realm,
             name,
@@ -432,16 +423,8 @@ impl<'p> PromiseSteps<BrandedCallContext<'p>, world::Value<'p>, Exception> for W
 }
 
 /// Signal to abort the request, https://w3c.github.io/web-locks/#signal-to-abort-the-request
-#[derive(Trace)]
+#[derive(Clone, Trace, Snapshot)]
 pub(crate) struct SignalOfLockRequest {
-    request: LockRequestRef,
-    signal: Ref<AbortSignal>,
-}
-
-impl NativeClosure for SignalOfLockRequest {
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        let Self { request, signal } = self;
-        LockRequest::signal_to_abort_request(*request, vm, signal);
-        Ok(Value::UNDEFINED)
-    }
+    #[snapshot("request")]
+    pub(crate) request: LockRequestRef,
 }

@@ -824,6 +824,7 @@ fn global_scope_of(realm: Gc<Realm>) -> WorkerGlobalScopeRef {
 const PARTS_AS_OF_WINDOWS: &[&str] = &[
     "event targets of the window",
     "fetch() calls whose connection is lost",
+    "locks",
     "module map",
     "performance entries",
     "service workers",

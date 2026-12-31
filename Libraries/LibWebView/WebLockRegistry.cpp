@@ -61,20 +61,36 @@ void WebLockClient::end_web_lock_environment(Web::HTML::EnvironmentId const& env
     remove_web_locks(environment);
 }
 
+static Optional<WebLockRegistry::Key> lock_manager_key(BrowsingSession const& session, CanonicalEnvironmentSettingsObject const& environment)
+{
+    auto key = obtain_a_storage_key(environment);
+    auto site = network_isolation_top_level_site(environment);
+    if (!key.has_value() || !site.has_value())
+        return {};
+    // Storage maps opaque file origins to a shared bucket. Locks keep the actual origin's nonce.
+    if (environment.origin().is_opaque_file_origin())
+        key->origin = environment.origin();
+    return WebLockRegistry::Key { session.id(), key.release_value(), site.release_value() };
+}
+
 void WebLockClient::submit_web_lock_command(BrowsingSession const& session, CanonicalEnvironmentSettingsObject const& environment, Command command)
 {
     if (m_ended || environment.id() != command.environment_id)
         return;
     if (command.operation == Operation::TerminateWorker)
         return remove_web_locks(environment.id(), command.id);
-    auto key = obtain_a_storage_key(environment);
-    auto site = network_isolation_top_level_site(environment);
-    if (!key.has_value() || !site.has_value())
+    auto key = lock_manager_key(session, environment);
+    if (!key.has_value())
         return send_web_lock_notice({ command.id, Outcome::Refused });
-    // Storage maps opaque file origins to a shared bucket. Locks keep the actual origin's nonce.
-    if (environment.origin().is_opaque_file_origin())
-        key->origin = environment.origin();
-    WebLockRegistry::the().handle(*this, { session.id(), key.release_value(), site.release_value() }, move(command));
+    WebLockRegistry::the().handle(*this, *key, move(command));
+}
+
+bool WebLockClient::hold_again(BrowsingSession const& session, CanonicalEnvironmentSettingsObject const& environment, Command request)
+{
+    if (m_ended || environment.id() != request.environment_id)
+        return false;
+    auto key = lock_manager_key(session, environment);
+    return key.has_value() && WebLockRegistry::the().hold_again(*this, *key, move(request));
 }
 
 // https://w3c.github.io/web-locks/#grantable
@@ -158,17 +174,40 @@ void WebLockRegistry::Manager::handle(WebLockClient& client, Command command)
     process_queue(name);
 }
 
+bool WebLockRegistry::Manager::hold_again(WebLockClient& client, Command request)
+{
+    LockInfo lock { request.name, request.environment_id, request.shared, true };
+    if (request.id == 0 || lock.name.utf16_view().starts_with(u'-') || !can_share_with_holders(lock) || any_of(pending, [&](auto const& entry) { return entry.info.name == lock.name; }))
+        return false;
+    held.append({ &client, request.id, move(lock) });
+    return true;
+}
+
+size_t WebLockRegistry::ensure_manager(Key const& key)
+{
+    if (auto index = m_managers.find_first_index_if([&](auto const& manager) { return manager.key == key; }); index.has_value())
+        return *index;
+    m_managers.append({ key, {}, {} });
+    return m_managers.size() - 1;
+}
+
 void WebLockRegistry::handle(WebLockClient& client, Key const& key, Command command)
 {
-    auto index = m_managers.find_first_index_if([&](auto const& manager) { return manager.key == key; });
-    if (!index.has_value()) {
-        index = m_managers.size();
-        m_managers.append({ key, {}, {} });
-    }
-    auto& manager = m_managers[*index];
+    auto index = ensure_manager(key);
+    auto& manager = m_managers[index];
     manager.handle(client, move(command));
     if (manager.is_empty())
-        m_managers.remove(*index);
+        m_managers.remove(index);
+}
+
+bool WebLockRegistry::hold_again(WebLockClient& client, Key const& key, Command request)
+{
+    auto index = ensure_manager(key);
+    auto& manager = m_managers[index];
+    auto is_held = manager.hold_again(client, move(request));
+    if (manager.is_empty())
+        m_managers.remove(index);
+    return is_held;
 }
 
 void WebLockRegistry::remove(WebLockClient& client, Optional<Web::HTML::EnvironmentId> const& environment)

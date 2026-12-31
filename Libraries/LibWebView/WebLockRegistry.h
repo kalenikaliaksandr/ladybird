@@ -20,6 +20,7 @@ public:
     virtual void send_web_lock_notice(Web::WebLocks::Notice) = 0;
 
     void submit_web_lock_command(BrowsingSession const&, CanonicalEnvironmentSettingsObject const&, Web::WebLocks::Command);
+    bool hold_again(BrowsingSession const&, CanonicalEnvironmentSettingsObject const&, Web::WebLocks::Command);
     void add_dedicated_worker(Web::HTML::EnvironmentId const&, u64 token, WebWorkerClient&);
     void end_web_lock_client();
     void end_web_lock_environment(Web::HTML::EnvironmentId const&);
@@ -47,6 +48,11 @@ public:
     };
 
     void handle(WebLockClient&, Key const&, Web::WebLocks::Command);
+
+    // Grants a page that is loaded from a file a lock that it held when it was saved. Returns false if another client
+    // holds the lock or waits for it.
+    bool hold_again(WebLockClient&, Key const&, Web::WebLocks::Command);
+
     void remove(WebLockClient&, Optional<Web::HTML::EnvironmentId> const&);
     // Whether the client holds or waits for a lock.
     bool has_locks(WebLockClient const&) const;
@@ -65,8 +71,11 @@ private:
         bool can_share_with_holders(Web::WebLocks::LockInfo const&) const;
         void process_queue(Utf16String const&);
         void handle(WebLockClient&, Web::WebLocks::Command);
+        bool hold_again(WebLockClient&, Web::WebLocks::Command);
         bool is_empty() const { return held.is_empty() && pending.is_empty(); }
     };
+    size_t ensure_manager(Key const&);
+
     Vector<Manager> m_managers;
 };
 

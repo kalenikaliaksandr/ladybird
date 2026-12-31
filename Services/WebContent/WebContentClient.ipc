@@ -206,6 +206,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     indexed_db_inspect(u64 client_id, ByteBuffer inspection) => (ByteBuffer result)
     did_update_indexed_database(Web::PageId page_id, String update) =|
     web_lock_command(Web::PageId page_id, Web::WebLocks::Command command) =|
+    [NotRouted] hold_web_lock_again(Web::PageId page_id, Web::WebLocks::Command request) => (bool is_held)
     did_post_broadcast_channel_message(Web::PageId page_id, Web::HTML::PostedBroadcastChannelMessage message) =|
     did_schedule_service_worker_job(Web::PageId page_id, Web::ServiceWorker::ServiceWorkerJobRequest request) => async (Web::ServiceWorker::ServiceWorkerJobResult result)
     did_request_service_worker_registration(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, URL::URL client_url) => async (Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations)

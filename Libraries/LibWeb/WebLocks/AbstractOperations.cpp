@@ -25,6 +25,7 @@ void web_locks_request(HTML::EnvironmentSettingsObject*, u64, FlatPtr name, bool
 void web_locks_query(HTML::EnvironmentSettingsObject*, u64);
 void web_locks_abort(HTML::EnvironmentSettingsObject*, u64);
 void web_locks_release(HTML::EnvironmentSettingsObject*, u64);
+bool web_locks_hold_again(HTML::EnvironmentSettingsObject*, u64, FlatPtr name, bool shared);
 void web_locks_read_snapshot(Notice const&, void*, void (*)(void*, FlatPtr, FlatPtr, bool, bool));
 
 void web_rust_web_locks_granted(u64);
@@ -80,6 +81,11 @@ void web_locks_abort(HTML::EnvironmentSettingsObject* settings, u64 id)
 void web_locks_release(HTML::EnvironmentSettingsObject* settings, u64 id)
 {
     settings->page().client().send_web_lock_command({ settings->id(), Operation::Release, id });
+}
+
+bool web_locks_hold_again(HTML::EnvironmentSettingsObject* settings, u64 id, FlatPtr name, bool shared)
+{
+    return settings->page().client().hold_web_lock_again({ settings->id(), Operation::Request, id, Utf16String::from_raw(name), shared });
 }
 
 void web_locks_read_snapshot(Notice const& notice, void* context, void (*append)(void*, FlatPtr, FlatPtr, bool, bool))

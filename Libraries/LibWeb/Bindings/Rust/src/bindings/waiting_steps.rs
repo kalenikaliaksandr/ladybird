@@ -120,7 +120,7 @@ libjs_rust::api::native_steps! {
     "wasm-jspi/suspended call" = crate::web_assembly::promise_integration::SuspendedCallFulfilled: refused "SuspendedWebAssemblyCall";
     "wasm-jspi/suspended call/rejected" = crate::web_assembly::promise_integration::SuspendedCallRejected: refused "SuspendedWebAssemblyCall";
     "web-locks/lock/waiting promise" = crate::web_locks::lock_manager::WaitingPromiseOfLock: written world_reaction;
-    "web-locks/signal to abort the request" = crate::web_locks::lock_manager::SignalOfLockRequest: made_again "LockRequest";
+    "web-locks/signal to abort the request" = crate::web_locks::lock_manager::SignalOfLockRequest: part_of "AbortSignal";
     "webauthn/signal of a ceremony" = crate::web_authentication::ceremony::AbortCeremony: made_again "PendingCeremony";
     "webdriver-bidi/emit a script message" = crate::webdriver::bidi::ChannelProperties: refused "WebDriverSession";
     "webdriver-bidi/script.evaluate" = crate::webdriver::bidi::EvaluationSettled: refused "WebDriverSession";

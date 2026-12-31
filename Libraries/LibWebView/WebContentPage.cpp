@@ -5239,6 +5239,12 @@ void WebContentPage::web_lock_command(Web::WebLocks::Command command)
     submit_web_lock_command(client().session(), *environment, move(command));
 }
 
+bool WebContentPage::hold_web_lock_again(Web::WebLocks::Command request)
+{
+    auto environment = hosted_environment(request.environment_id);
+    return environment.has_value() && hold_again(client().session(), *environment, move(request));
+}
+
 void WebContentPage::send_web_lock_notice(Web::WebLocks::Notice notice)
 {
     client().async_web_lock_notice(notice);

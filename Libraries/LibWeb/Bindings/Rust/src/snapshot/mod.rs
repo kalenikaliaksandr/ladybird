@@ -32,6 +32,7 @@ mod groups;
 mod images;
 pub(crate) mod interfaces;
 mod leftovers;
+mod locks;
 mod media;
 pub(crate) mod messages;
 pub(crate) mod nodes;

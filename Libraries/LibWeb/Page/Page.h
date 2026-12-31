@@ -1076,6 +1076,7 @@ public:
     // A navigation whose source another process hosts violated the policy at policy_index in the source's CSP list.
     virtual void page_did_register_javascript_source([[maybe_unused]] DOM::Document&, [[maybe_unused]] HTML::ScriptRegistry::Description const&) { }
     virtual void send_web_lock_command(WebLocks::Command const&) { }
+    virtual bool hold_web_lock_again(WebLocks::Command const&) { return false; }
     virtual void page_did_post_broadcast_channel_message([[maybe_unused]] HTML::PostedBroadcastChannelMessage const& message) { }
     virtual void page_did_close_shared_worker() { }
     virtual void page_did_schedule_service_worker_job([[maybe_unused]] ServiceWorker::ServiceWorkerJobRequest const& request, Function<void(IPC::ReplyOr<ServiceWorker::ServiceWorkerJobResult>)>) { }

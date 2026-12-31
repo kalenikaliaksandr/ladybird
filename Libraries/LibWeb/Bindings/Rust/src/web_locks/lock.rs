@@ -11,6 +11,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::snapshot::prelude::*;
 use crate::web_locks::abstract_operations::queue_web_locks_task;
 use crate::web_locks::agent::{self, EntryId};
 use crate::web_locks::lock_manager::LockMode;
@@ -42,20 +43,25 @@ impl Lock {
 
 // https://w3c.github.io/web-locks/#lock
 // NB: The lock table has the lock's agent, clientId, manager, name and mode as well, under its id.
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct LockData {
     #[gc(untraced)]
+    #[snapshot(made_again = "the process numbers its locks", init = agent::next_entry_id())]
     pub(crate) id: EntryId,
-    #[gc(untraced)]
-    pub(crate) client_id: Utf16String,
+    #[snapshot("client")]
     pub(crate) environment: CppEnvironmentSettingsObject,
     /// The realm of the LockManager object that the lock's request came from.
+    #[snapshot("realm")]
     pub(crate) realm: Gc<Realm>,
     #[gc(untraced)]
+    #[snapshot("name")]
     pub(crate) name: Utf16String,
     #[gc(untraced)]
+    #[snapshot("mode")]
     pub(crate) mode: LockMode,
+    #[snapshot("released promise")]
     pub(crate) released_promise: StoredPromise,
+    #[snapshot("waiting promise")]
     pub(crate) waiting_promise: StoredPromise,
 }
 
@@ -86,5 +92,29 @@ impl LockData {
             Self::release_lock(lock);
         });
         Ok(world::Value::UNDEFINED)
+    }
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedLock {
+    #[snapshot("lock")]
+    lock: LockDataRef,
+}
+
+impl SavedInterface for Lock {
+    type Saved = SavedLock;
+
+    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+        let Self { lock } = self;
+        SavedLock { lock: *lock }
+    }
+
+    fn from_saved(saved: Self::Saved, _: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let SavedLock { lock } = saved;
+        Ok(Self { lock })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Ok(())
     }
 }

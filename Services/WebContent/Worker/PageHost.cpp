@@ -146,6 +146,12 @@ void PageHost::send_web_lock_command(Web::WebLocks::Command const& command)
     m_client.async_web_lock_command(command);
 }
 
+bool PageHost::hold_web_lock_again(Web::WebLocks::Command const& request)
+{
+    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::HoldWebLockAgain>(request);
+    return response && response->is_held();
+}
+
 void PageHost::page_did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage const& message)
 {
     m_client.async_did_post_broadcast_channel_message(message);

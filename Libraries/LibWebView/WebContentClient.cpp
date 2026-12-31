@@ -1578,6 +1578,12 @@ Messages::WebContentClient::ConnectToStorageAreaResponse WebContentClient::conne
     return { {}, {}, {}, 0 };
 }
 
+Messages::WebContentClient::HoldWebLockAgainResponse WebContentClient::hold_web_lock_again(Web::PageId page_id, Web::WebLocks::Command request)
+{
+    auto* page = this->page(page_id);
+    return page && page->hold_web_lock_again(move(request));
+}
+
 void WebContentClient::disconnect_from_storage_area(Web::StorageAPI::StorageAreaId area_id)
 {
     StorageAreaRegistry::the().disconnect(*this, area_id);

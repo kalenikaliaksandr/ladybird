@@ -28,6 +28,9 @@ use crate::fetch::fetch_method::{AbortOfFetchCall, FetchedBodies};
 use crate::html::close_watcher::CloseWatcher;
 use crate::snapshot::prelude::*;
 use crate::streams::readable_stream::ReadableStream;
+use crate::web_locks::agent;
+use crate::web_locks::lock_manager::SignalOfLockRequest;
+use crate::web_locks::lock_request::{LockRequest, LockRequestRef};
 
 #[derive(Clone, Trace, Snapshot)]
 pub(crate) enum AbortAlgorithm {
@@ -47,6 +50,9 @@ pub(crate) enum AbortAlgorithm {
     /// What is left of the abort steps of a fetch() call once its fetch has ended.
     #[snapshot("fetch/fetch()/abort after the response")]
     AbortFetchedBodies(AbortFetchedBodies),
+    /// The steps that a request for a lock adds while it waits.
+    #[snapshot("web-locks/signal to abort the request")]
+    AbortLockRequest(SignalOfLockRequest),
 }
 
 impl AbortAlgorithm {
@@ -69,13 +75,16 @@ impl AbortAlgorithm {
                 }
             }
             Self::AbortFetchedBodies(AbortFetchedBodies { bodies }) => bodies.abort(vm, reason),
+            Self::AbortLockRequest(SignalOfLockRequest { request }) => {
+                LockRequest::signal_to_abort_request(*request, vm);
+            }
         }
     }
 
     /// Whether running the algorithm does nothing, as what it acts on died or is done.
     fn is_dead(&self) -> bool {
         match self {
-            Self::Rust(_) | Self::Steps(_) => false,
+            Self::Rust(_) | Self::Steps(_) | Self::AbortLockRequest(_) => false,
             Self::RemoveEventListener(RemoveEventListener { event_target, listener }) => {
                 event_target.get().is_none() || listener.get().is_none()
             }
@@ -89,7 +98,9 @@ impl AbortAlgorithm {
         match self {
             Self::Steps(steps) => steps.are_made_again(),
             Self::AbortFetchedBodies(_) => true,
-            Self::Rust(_) | Self::RemoveEventListener(_) | Self::DestroyCloseWatcher(_) => false,
+            Self::Rust(_) | Self::RemoveEventListener(_) | Self::DestroyCloseWatcher(_) | Self::AbortLockRequest(_) => {
+                false
+            }
         }
     }
 }
@@ -320,6 +331,13 @@ impl AbortSignal {
         if let Ok(index) = algorithms.binary_search_by_key(&id, |(algorithm_id, _)| *algorithm_id) {
             algorithms[index].1 = abort_algorithm;
         }
+    }
+
+    pub(crate) fn id_of_algorithm_for(&self, request: LockRequestRef) -> Option<u64> {
+        let is_for_request = |algorithm: &AbortAlgorithm| matches!(algorithm, AbortAlgorithm::AbortLockRequest(SignalOfLockRequest { request: other }) if *other == request);
+        let algorithms = self.abort_algorithms.borrow();
+        let mut algorithms = algorithms.iter();
+        algorithms.find_map(|(id, algorithm)| is_for_request(algorithm).then_some(*id))
     }
 
     // https://dom.spec.whatwg.org/#abortsignal-signal-abort
@@ -619,6 +637,13 @@ impl SavedInterface for AbortSignal {
         } = self;
         let abort_algorithms = abort_algorithms.borrow();
         let algorithms = abort_algorithms.iter().filter(|(_, algorithm)| is_written(algorithm));
+        let is_of_request_under_way = |algorithm: &AbortAlgorithm| matches!(algorithm, AbortAlgorithm::AbortLockRequest(SignalOfLockRequest { request }) if !agent::is_waiting(*request));
+        if abort_algorithms
+            .iter()
+            .any(|(_, algorithm)| is_of_request_under_way(algorithm))
+        {
+            writer.refuse("web-locks/request a lock: is under way");
+        }
         SavedAbortSignal {
             event_target: event_target.clone(),
             abort_reason: abort_reason.get(),

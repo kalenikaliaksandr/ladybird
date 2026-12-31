@@ -40,6 +40,7 @@ endpoint WebWorkerClient {
     request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client) => async (u64 compositor_generation)
     did_release_image_decoder() =|
     web_lock_command(Web::WebLocks::Command command) =|
+    hold_web_lock_again(Web::WebLocks::Command request) => (bool is_held)
     did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) =|
     register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) =|
     connect_to_indexed_db(Web::HTML::EnvironmentId environment_id) => (Optional<u64> client_id)

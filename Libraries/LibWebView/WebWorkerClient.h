@@ -103,6 +103,7 @@ public:
     virtual void did_release_image_decoder() override;
     virtual void request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply) override;
     virtual void web_lock_command(Web::WebLocks::Command) override;
+    virtual Messages::WebWorkerClient::HoldWebLockAgainResponse hold_web_lock_again(Web::WebLocks::Command) override;
     virtual void send_web_lock_notice(Web::WebLocks::Notice) override;
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage) override;
     virtual void register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) override;
