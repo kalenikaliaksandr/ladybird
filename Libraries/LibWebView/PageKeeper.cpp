@@ -338,7 +338,6 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
         return fail("it has no file"sv);
     }
     auto timer = Core::Timer::create_single_shot(time_to_save_page, [this] {
-        ++m_generation;
         finish_saving(SavingOutcome::IsRefusedForNow, "the renderer did not answer in time"sv);
     });
     timer->start();
@@ -516,11 +515,8 @@ Optional<Vector<Web::RestrictedFrameToLoad>> PageKeeper::with_restrictions(WebCo
 
 void PageKeeper::did_receive_file(ErrorOr<u64> size)
 {
-    if (size.is_error()) {
-        // NB: The renderer may still write to the pipe that nobody reads any more.
-        ++m_generation;
+    if (size.is_error())
         return finish_saving(SavingOutcome::IsRefused, size.error().is_errno() ? "DiskIsNearlyFull"sv : size.error().string_literal());
-    }
     m_saving->size_of_file = size.release_value();
     keep_page_once_complete();
 }
@@ -696,6 +692,7 @@ bool PageKeeper::make_room_for_file(u64 size_of_file, Web::AfterSavingPage after
 
 void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
 {
+    ++m_generation;
     // NB: The report can be part of what is let go of here.
     ByteString why_not_saved { report };
     auto saving = m_saving.release_value();
@@ -731,12 +728,10 @@ void PageKeeper::let_page_go_on()
         return;
     if (m_view.page().is_open())
         tell_frozen_page_to_go_on();
-    if (m_saving.has_value()) {
-        ++m_generation;
+    if (m_saving.has_value())
         finish_saving(SavingOutcome::IsRefusedForNow, "the page is to go on"sv);
-    } else if (m_is_to_return) {
+    else if (m_is_to_return)
         forget_page("the page goes on"sv);
-    }
 }
 
 bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_ports)
@@ -1049,10 +1044,8 @@ void PageKeeper::did_change_active_document()
         for (auto area : client.stop_waiting_for_saved_page())
             StorageAreaRegistry::the().tell_of_all_items(client, area);
     }
-    if (m_saving.has_value()) {
-        ++m_generation;
+    if (m_saving.has_value())
         finish_saving(SavingOutcome::IsRefused, "the tab went on to another page"sv);
-    }
     if (!shows_returning_page()) {
         stop_returning(PageIsBack::No);
         return forget_page("the tab went on to another page"sv);
@@ -1946,10 +1939,8 @@ void PageKeeper::leave_to_next_run()
 {
     (void)take_back_returning_page();
     m_is_left_to_next_run = true;
-    if (m_saving.has_value()) {
-        ++m_generation;
+    if (m_saving.has_value())
         finish_saving(SavingOutcome::IsRefused, "the browser quits"sv);
-    }
     if (m_saved_page && store().may_outlive_the_run(*m_saved_page))
         store().take_over_page_of_tab(m_saved_page.release_nonnull(), move(m_ports));
 }
@@ -1979,10 +1970,8 @@ bool PageKeeper::take_back_returning_page()
 
 bool PageKeeper::did_lose_process()
 {
-    if (m_saving.has_value()) {
-        ++m_generation;
+    if (m_saving.has_value())
         finish_saving(SavingOutcome::IsRefused, "the renderer is gone"sv);
-    }
     if (m_rests_for_testing)
         m_rests_for_testing->finish();
     if (exchange(m_page_is_frozen, false) && !m_is_to_return)
