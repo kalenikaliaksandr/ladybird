@@ -1559,7 +1559,7 @@ libsnapshot_rust::state_bits! {
     pub struct SelectedContentFlags: u8 {
         /// Whether a selectedcontent element is disabled, as a bit of the class state of the element, which Rust keeps.
         /// https://html.spec.whatwg.org/multipage/form-elements.html#selectedcontent-disabled
-        pub SELECTEDCONTENT_DISABLED = 0, lost "that a selectedcontent element is disabled";
+        pub SELECTEDCONTENT_DISABLED = 0, in_part "DisabledSelectedContent: disabled";
     }
 }
 

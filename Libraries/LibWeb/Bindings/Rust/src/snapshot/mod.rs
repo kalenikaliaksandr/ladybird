@@ -28,6 +28,7 @@ mod elements;
 mod events;
 pub(crate) mod fetch;
 pub(crate) mod fields;
+mod forms;
 mod groups;
 mod images;
 mod interaction;

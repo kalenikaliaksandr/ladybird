@@ -1082,6 +1082,34 @@ pub(crate) fn named_item(main_thread: &MainThread<'_>, form: NodeRef, name: &ak:
     NamedItem::One(first_candidate)
 }
 
+/// The entries of the past names map of `form`, oldest first.
+pub(crate) fn saved_past_names(form: NodeRef) -> Vec<(ak::Utf16FlyString, NodeRef)> {
+    let Some(past_names) = form_core(form).past_names.get() else {
+        return Vec::new();
+    };
+    let names = past_names.names.iter().enumerate();
+    names
+        .map(|(index, (name, _))| (name.clone(), past_names.elements.get(index)))
+        .collect()
+}
+
+/// Fills the past names map of `form` with `entries`, oldest first. Answers whether the form is the form owner of each.
+pub(crate) fn restore_past_names(form: NodeRef, entries: &[(ak::Utf16FlyString, NodeRef)]) -> bool {
+    let elements = associated_elements(form);
+    let is_associated = |element: NodeRef| {
+        elements.is_some_and(|elements| (0..elements.len()).any(|index| elements.get(index) == element))
+    };
+    if !entries.iter().all(|(_, element)| is_associated(*element)) {
+        return false;
+    }
+    let past_names = form_core(form).past_names.ensure();
+    for (name, element) in entries {
+        past_names.names.push((name.clone(), Instant::now()));
+        past_names.elements.push(*element);
+    }
+    true
+}
+
 /// Removes the entries of `element` from the past names map of `form`, whose form owner `element` was.
 pub(crate) fn remove_past_names_of_associated_element(form: NodeRef, element: NodeRef) {
     // If an element listed in a form element's past names map changes form owner, then its entries must be removed from

@@ -149,6 +149,12 @@ pub(crate) fn set_selectedness(main_thread: &mut MainThread<'_>, option: NodeRef
     }
 }
 
+/// Says when the selectedness of `option`, of a saved page, was last set to true. Every later setting counts as later.
+pub(crate) fn restore_selectedness_update_index(option: NodeRef, index: u64) {
+    option_core(&option).selectedness_update_index.set(index);
+    SELECTEDNESS_UPDATES.fetch_max(index.saturating_add(1), Ordering::Relaxed);
+}
+
 /// When the selectedness of `option` was last set to true, see `selectedness_update_index`.
 #[inline(always)]
 pub(crate) fn selectedness_update_index(option: NodeRef) -> u64 {

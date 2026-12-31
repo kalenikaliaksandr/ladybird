@@ -98,6 +98,77 @@ struct Field {
     value: Option<i32>,
 }
 
+const FIELD_KIND_NAMES: [(FieldKind, &str); 8] = [
+    (FieldKind::Year, "year"),
+    (FieldKind::Month, "month"),
+    (FieldKind::Day, "day"),
+    (FieldKind::Week, "week"),
+    (FieldKind::Hour, "hour"),
+    (FieldKind::Minute, "minute"),
+    (FieldKind::Second, "second"),
+    (FieldKind::DayPeriod, "day period"),
+];
+
+/// What the user is in the middle of typing into a date and time input, which its value does not say.
+pub struct SavedDateTimeFields {
+    /// The numbers of the fields that have one, by the names of the fields.
+    pub numbers: Vec<(&'static str, i32)>,
+    pub active_field: usize,
+    pub typed_digits: u8,
+}
+
+/// None where the value of `input` says all that its fields show, and typing would start in the first one.
+pub(crate) fn saved_fields(input: NodeRef) -> Option<SavedDateTimeFields> {
+    let state = state(input)?;
+    let is_incomplete = describe_bad_input(input);
+    let (active_field, typed_digits) = (state.active_field.get(), state.typed_digits.get());
+    let number_of = |field: &Field| {
+        let (_, name) = FIELD_KIND_NAMES.iter().find(|(kind, _)| *kind == field.kind)?;
+        Some((*name, field.value?))
+    };
+    let numbers = if is_incomplete {
+        state.fields.borrow().iter().filter_map(number_of).collect()
+    } else {
+        Vec::new()
+    };
+    (is_incomplete || active_field != 0 || typed_digits != 0).then_some(SavedDateTimeFields {
+        numbers,
+        active_field,
+        typed_digits,
+    })
+}
+
+/// Answers whether `input` has the fields for it, which another language or clock can change.
+pub(crate) fn restore_fields(main_thread: &mut MainThread<'_>, input: NodeRef, saved: &SavedDateTimeFields) -> bool {
+    let Some(state) = state(input) else {
+        return false;
+    };
+    let mut values = Vec::new();
+    for (name, value) in &saved.numbers {
+        let kind = FIELD_KIND_NAMES
+            .iter()
+            .find(|(_, other)| other == name)
+            .map(|(kind, _)| *kind);
+        let index = state.fields.borrow().iter().position(|field| Some(field.kind) == kind);
+        match index.zip(kind) {
+            Some((index, kind)) if (field_minimum(state, kind)..=field_maximum(state, kind)).contains(value) => {
+                values.push((index, *value));
+            }
+            _ => return false,
+        }
+    }
+    if saved.active_field >= field_count(state) {
+        return false;
+    }
+    for (index, value) in values {
+        set_field_value(state, index, Some(value));
+    }
+    state.active_field.set(saved.active_field);
+    state.typed_digits.set(saved.typed_digits);
+    update_elements(main_thread, input);
+    true
+}
+
 /// The fields of a date and time input. No borrow of a RefCell here lasts across a DOM mutation, a hook or script.
 #[derive(Default)]
 pub(crate) struct DateTimeFields {

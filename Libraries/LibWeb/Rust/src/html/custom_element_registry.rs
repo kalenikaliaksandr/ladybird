@@ -355,6 +355,21 @@ pub(crate) fn custom_element_definition(element: NodeRef) -> Option<CustomElemen
     fields(element)?.definition.get().map(CustomElementDefinition)
 }
 
+/// Sets the custom element definition of `element`, of a page that is loaded, to `definition`, whose cell may not have been
+/// filled yet, so that the caller says whether it is of form-associated custom elements.
+pub(crate) fn restore_custom_element_definition(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    definition: CustomElementDefinition,
+    is_form_associated: bool,
+) {
+    ensure_fields(main_thread, element).definition.set(definition.0);
+    element
+        .element_core()
+        .expect("an element has an element core")
+        .set_flag(ELEMENT_IS_FORM_ASSOCIATED_CUSTOM, is_form_associated);
+}
+
 /// Sets the custom element definition of `element` to `definition`.
 pub(crate) fn set_custom_element_definition(
     main_thread: &mut MainThread<'_>,

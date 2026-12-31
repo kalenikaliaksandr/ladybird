@@ -18,6 +18,7 @@ use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::create_document_fragment;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::is_loading_a_page;
 use crate::dom::replace::replace_all_collecting;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::html::option;
@@ -27,7 +28,7 @@ use crate::stage::MainThread;
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#selectedcontent-disabled
 #[inline(always)]
-fn is_disabled(selectedcontent: NodeRef) -> bool {
+pub(crate) fn is_disabled(selectedcontent: NodeRef) -> bool {
     let core = selectedcontent
         .element_core()
         .expect("a selectedcontent element is an element");
@@ -35,7 +36,7 @@ fn is_disabled(selectedcontent: NodeRef) -> bool {
 }
 
 #[inline(always)]
-fn set_disabled(selectedcontent: NodeRef, disabled: bool) {
+pub(crate) fn set_disabled(selectedcontent: NodeRef, disabled: bool) {
     let core = selectedcontent
         .element_core()
         .expect("a selectedcontent element is an element");
@@ -163,6 +164,11 @@ fn first_selectedcontent_descendant(select: NodeRef) -> Option<NodeRef> {
 /// https://html.spec.whatwg.org/multipage/form-elements.html#select-enabled-selectedcontent
 fn a_selects_enabled_selectedcontent(main_thread: &MainThread<'_>, select: NodeRef) -> Option<NodeRef> {
     // To get a select's enabled selectedcontent given a select element select:
+
+    // NB: The file of a page has the children of selectedcontent elements, and options are selected one after another.
+    if is_loading_a_page() {
+        return None;
+    }
 
     // 1. If select has the multiple attribute, then return null.
     if has_multiple(main_thread, select) {

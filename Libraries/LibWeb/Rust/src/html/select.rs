@@ -42,7 +42,7 @@ use crate::stage::MainThread;
 libsnapshot_rust::state_bits! {
     pub struct SelectFlags: u8 {
         /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
-        pub SELECT_USER_VALIDITY = 0, lost "whether the user has changed the element";
+        pub SELECT_USER_VALIDITY = 0, saved "user validity";
         /// Whether the drop-down box of the select element is open.
         pub SELECT_IS_OPEN = 1, quiet "OpenPicker";
         /// Whether the chevron icon of the button of the select element is hidden, as its appearance is none.
@@ -145,6 +145,13 @@ pub(crate) fn has_flag(select: NodeRef, flag: u8) -> bool {
 pub(crate) fn set_flag(select: NodeRef, flag: u8, value: bool) {
     let flags = &select_core(&select).flags;
     flags.set(if value { flags.get() | flag } else { flags.get() & !flag });
+}
+
+/// What a page snapshot has to know of the flags of `select`: those it keeps, and those of what `select` is in the middle
+/// of.
+pub(crate) fn flags_to_save(select: NodeRef) -> SelectFlags {
+    let made_again = SELECT_CHEVRON_ICON_HIDDEN | SELECT_LIST_BOX_UPDATE_QUEUED;
+    SelectFlags(select_core(&select).flags.get() & !made_again)
 }
 
 /// Sets the user validity of `select` to `flag`, and has the style engine hear of it where it changes.

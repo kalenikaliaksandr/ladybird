@@ -68,7 +68,7 @@ use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 use crate::css::typed_om::{parse_declaration_value, property_from_name};
 use crate::html::custom_element_registry::{
     CustomElementDefinition, CustomElementRegistry, custom_element_definition, is_value,
-    look_up_a_custom_element_registry, set_custom_element_definition,
+    look_up_a_custom_element_registry, restore_custom_element_definition,
 };
 use crate::html::focus;
 pub use crate::html::iframe::LazyLoadResumptionSteps;
@@ -78,7 +78,7 @@ use crate::html::link::LinkFlags;
 use crate::html::media::{MediaFlags, media_flags};
 pub use crate::html::navigable_container::FrameOfSavedPage;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::select::{SelectFlags, select_flags};
+use crate::html::select::select_flags;
 use crate::html::style_element::{StyleElementFlags, is_style_element_class, style_element_flags};
 use crate::html::text_control::{InputFlags, TextAreaFlags, is_text_control, text_control_core};
 use crate::html::{html_text_area_element, image_button, link, option, script, style_element};
@@ -762,9 +762,15 @@ pub fn saved_option(option: NodeRef) -> (OptionFlags, u64) {
     )
 }
 
-pub fn restore_option(cx: impl OnMainThread, option: &NodeCell, OptionFlags(flags): OptionFlags) {
+pub fn restore_option(
+    cx: impl OnMainThread,
+    option: &NodeCell,
+    OptionFlags(flags): OptionFlags,
+    selectedness_update_index: u64,
+) {
     let (mut main_thread, option) = main_thread_and_node(cx, option);
     option::set_selectedness(&mut main_thread, option, flags & OPTION_SELECTEDNESS != 0);
+    option::restore_selectedness_update_index(option, selectedness_update_index);
     option::set_dirtiness(option, flags & OPTION_DIRTINESS != 0);
     option::update_selection_label(&mut main_thread, option);
 }
@@ -1048,12 +1054,98 @@ pub fn restore_custom_element(
     element: &NodeCell,
     state: CustomElementState,
     definition: Option<NonNull<core::ffi::c_void>>,
+    is_form_associated: bool,
 ) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
-    // SAFETY: The caller passes a live definition.
-    let definition = definition.map(|definition| unsafe { CustomElementDefinition::from_cell(definition) });
-    set_custom_element_definition(&mut main_thread, element, definition);
+    if let Some(definition) = definition {
+        // SAFETY: The caller passes a live definition.
+        let definition = unsafe { CustomElementDefinition::from_cell(definition) };
+        restore_custom_element_definition(&mut main_thread, element, definition, is_form_associated);
+    }
     set_custom_element_state(&mut main_thread, element, state);
+}
+
+/// Whether the element is a form-associated custom element.
+pub fn is_form_associated_custom_element(element: NodeRef) -> bool {
+    crate::html::form_owner::is_form_associated_custom_element(element)
+}
+
+/// The disabled state that a form-associated custom element was told last.
+pub fn last_reported_disabled_state(element: NodeRef) -> bool {
+    crate::html::form_owner::face_disabled_state(element)
+}
+
+pub fn restore_last_reported_disabled_state(cx: impl OnMainThread, element: &NodeCell, is_disabled: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    crate::html::form_owner::set_face_disabled_state(&mut main_thread, element, is_disabled);
+}
+
+pub use crate::html::date_time_fields::SavedDateTimeFields;
+
+pub fn saved_date_time_fields(node: NodeRef) -> Option<SavedDateTimeFields> {
+    crate::html::date_time_fields::saved_fields(node)
+}
+
+/// Answers whether the input has the fields for it.
+pub fn restore_date_time_fields(cx: impl OnMainThread, input: &NodeCell, saved: &SavedDateTimeFields) -> bool {
+    let (mut main_thread, input) = main_thread_and_node(cx, input);
+    // NB: The fields are in the shadow tree, which an input that was not rendered yet has not made.
+    crate::html::input_shadow_tree::create_shadow_tree_if_needed(&mut main_thread, input);
+    crate::html::date_time_fields::restore_fields(&mut main_thread, input, saved)
+}
+
+fn is_select(node: NodeRef) -> bool {
+    node.class_id() == NodeClassId::HTMLSelectElement
+}
+
+pub use crate::html::select::SelectFlags;
+
+/// The flags of a select element that are not as in a new one and not made again. None for other elements.
+pub fn saved_select_flags(node: NodeRef) -> Option<SelectFlags> {
+    if !is_select(node) {
+        return None;
+    }
+    let flags = crate::html::select::flags_to_save(node);
+    (flags.0 != 0).then_some(flags)
+}
+
+/// Gives a select element the user validity of a saved one. Answers whether the node is a select element.
+pub fn restore_select_flags(cx: impl OnMainThread, node: &NodeCell, SelectFlags(flags): SelectFlags) -> bool {
+    let (mut main_thread, node) = main_thread_and_node(cx, node);
+    let is_select = is_select(node);
+    if is_select {
+        let user_validity = flags & crate::html::select::SELECT_USER_VALIDITY != 0;
+        crate::html::select::set_user_validity(&mut main_thread, node, user_validity);
+    }
+    is_select
+}
+
+/// The entries of the past names map of a form element, oldest first.
+/// https://html.spec.whatwg.org/multipage/forms.html#past-names-map
+pub fn saved_past_names(node: NodeRef) -> Vec<(Utf16FlyString, NodeRef)> {
+    if node.class_id() != NodeClassId::HTMLFormElement {
+        return Vec::new();
+    }
+    crate::html::form::saved_past_names(node)
+}
+
+/// Fills the past names map of a form element. Answers whether it could.
+pub fn restore_past_names(node: NodeRef, entries: &[(Utf16FlyString, NodeRef)]) -> bool {
+    node.class_id() == NodeClassId::HTMLFormElement && crate::html::form::restore_past_names(node, entries)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#selectedcontent-disabled
+pub fn is_disabled_selectedcontent(node: NodeRef) -> bool {
+    node.class_id() == NodeClassId::HTMLSelectedContentElement && crate::html::selected_content::is_disabled(node)
+}
+
+/// Disables a selectedcontent element. Answers whether the node is one.
+pub fn disable_selectedcontent(node: NodeRef) -> bool {
+    let is_selectedcontent = node.class_id() == NodeClassId::HTMLSelectedContentElement;
+    if is_selectedcontent {
+        crate::html::selected_content::set_disabled(node, true);
+    }
+    is_selectedcontent
 }
 
 unsafe extern "C" {

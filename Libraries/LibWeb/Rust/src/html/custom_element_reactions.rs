@@ -406,6 +406,11 @@ fn enqueue_a_custom_element_callback_reaction_with_arguments(
     callback_name: LifecycleCallback,
     arguments: CallbackReactionArguments,
 ) {
+    // NB: An element of a saved page had its reactions.
+    if crate::dom::page_snapshot::is_loading_a_page() {
+        return;
+    }
+
     // 1. Let definition be element's custom element definition.
     let definition = custom_element_definition(element).expect("the element has a custom element definition");
 

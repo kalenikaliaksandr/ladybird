@@ -42,7 +42,6 @@ use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::element_internals::ElementInternals;
 use crate::html::navigable::replace_the_history_entry_of_a_loaded_frame;
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
-use libweb_rust::dom::element_core::OptionFlags;
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
 use libweb_rust::dom::node_core::DocumentLoadTimingInfo;
 use libweb_rust::dom::page_snapshot::{SavedDocumentFlags, ScriptFlags, TextControlFlagsOf};
@@ -90,7 +89,6 @@ pub(super) const PARTS: &[Part] = &[
     part::<FileOfUseElement>(),
     part::<KeptWrapper>(),
     part::<LazyFrame>(),
-    part::<OptionState>(),
     part::<OtherDocumentState>(),
     part::<RegisteredObservers>(),
     part::<RememberedSize>(),
@@ -549,35 +547,6 @@ impl NodePart for FileOfUseElement {
     }
 }
 
-/// https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
-#[derive(Snapshot)]
-struct OptionState {
-    #[snapshot("flags")]
-    flags: OptionFlags,
-}
-
-impl NodePart for OptionState {
-    const NAME: &'static str = "option";
-
-    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        let _ = writer;
-        if !dom_snapshot::is_option(node) {
-            return None;
-        }
-        // FIXME: Which of several selected options was selected last is not in the file.
-        let (flags, _) = dom_snapshot::saved_option(node);
-        Some(Self { flags })
-    }
-
-    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        after_insertion(loader, Stage::Elements, move |loader| {
-            dom_snapshot::restore_option(on_main_thread(loader.vm()), node.cell(), self.flags);
-            Ok(())
-        });
-        Ok(())
-    }
-}
-
 /// https://dom.spec.whatwg.org/#registered-observer
 #[derive(Snapshot, Trace)]
 struct Registration {
@@ -660,6 +629,12 @@ struct CustomElement {
     state: Utf16FlyString,
     #[snapshot("custom element definition")]
     definition: Option<Gc<EmbedderCell<CustomElementDefinition>>>,
+    /// The insertion steps ask for it, and nothing is in the cell of the definition by then.
+    #[snapshot("form-associated")]
+    is_form_associated: bool,
+    /// The argument of formDisabledCallback() last, false before the first call.
+    #[snapshot("last reported disabled state")]
+    is_disabled: bool,
 }
 
 impl NodePart for CustomElement {
@@ -686,6 +661,8 @@ impl NodePart for CustomElement {
             state: Utf16FlyString::from_utf8(name),
             // SAFETY: The element keeps its definition alive.
             definition: definition.map(|definition| unsafe { Gc::from_non_null(definition.cast()) }),
+            is_form_associated: dom_snapshot::is_form_associated_custom_element(node),
+            is_disabled: dom_snapshot::last_reported_disabled_state(node),
         })
     }
 
@@ -696,7 +673,20 @@ impl NodePart for CustomElement {
             .find(|(_, other)| *other == name)
             .ok_or_else(|| Refusal::unknown_choice("custom element state", &name))?;
         let definition = self.definition.map(|definition| definition.as_non_null().cast());
-        dom_snapshot::restore_custom_element(on_main_thread(loader.vm()), node.cell(), *state, definition);
+        dom_snapshot::restore_custom_element(
+            on_main_thread(loader.vm()),
+            node.cell(),
+            *state,
+            definition,
+            self.is_form_associated,
+        );
+        if self.is_form_associated {
+            after_insertion(loader, Stage::Elements, move |loader| {
+                let cx = on_main_thread(loader.vm());
+                dom_snapshot::restore_last_reported_disabled_state(cx, node.cell(), self.is_disabled);
+                Ok(())
+            });
+        }
         Ok(())
     }
 }

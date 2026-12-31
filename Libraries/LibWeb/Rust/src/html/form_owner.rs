@@ -65,7 +65,7 @@ libsnapshot_rust::state_bits! {
         /// Whether the element, a form-associated custom element, was disabled as its formDisabledCallback was last enqueued, see
         /// form_controls.rs.
         FORM_ASSOCIATION_FACE_DISABLED_STATE = 2,
-            lost "the disabled state that a form-associated custom element was last told";
+            in_part "CustomElement: last reported disabled state";
     }
 }
 
