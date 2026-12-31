@@ -851,6 +851,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "restrictions",
     "requests for passkeys with conditional mediation",
     "storage areas",
+    "user activation",
 ];
 
 /// The parts of a window that no worker of a file has something of, so that a worker which has is refused.

@@ -114,6 +114,7 @@ use crate::request_idle_callback::idle_callbacks;
 use crate::request_idle_callback::idle_request::IdleRequestOptions;
 use crate::selection::selection::Selection;
 use crate::service_worker::service_worker_container::enable_client_message_queue;
+use crate::snapshot::Snapshot;
 use crate::speech::speech_synthesis::SpeechSynthesis;
 use crate::storage_api::storage_area_mirror::StorageEndpointType;
 use crate::storage_api::storage_bottle::{obtain_a_local_storage_bottle_map, obtain_a_session_storage_bottle_map};
@@ -162,6 +163,18 @@ static WINDOW_CLASS: EmbedderClass<Window> = EmbedderClass::new("WindowState");
 
 impl EmbedderValue for Window {
     const CLASS: &'static EmbedderClass<Self> = &WINDOW_CLASS;
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#user-activation-data-model
+#[derive(Snapshot)]
+pub(crate) struct SavedUserActivation {
+    /// In milliseconds since the time origin, which the loaded window has as well.
+    #[snapshot("last activation timestamp")]
+    last_activation_timestamp: f64,
+    #[snapshot("has history-action activation")]
+    has_history_action_activation: bool,
+    #[snapshot("has sticky activation")]
+    has_sticky_activation: bool,
 }
 
 /// Laid out as HTML::UserActivationConsumption.
@@ -767,6 +780,23 @@ impl Window {
     /// Sets the data, a Vector<SystemClipboardItem> or null, and returns the previous data.
     pub(crate) fn replace_system_clipboard_data_being_pasted(&self, data: *const c_void) -> *const c_void {
         self.system_clipboard_data_being_pasted.replace(data)
+    }
+
+    pub(crate) fn saved_user_activation(&self) -> SavedUserActivation {
+        SavedUserActivation {
+            last_activation_timestamp: self.last_activation_timestamp.get(),
+            has_history_action_activation: self.has_history_action_activation.get(),
+            has_sticky_activation: self.has_sticky_activation.get(),
+        }
+    }
+
+    /// Gives the window of a saved page the user activation that it had. The browser process does not hear of it, as it
+    /// takes activation only along with input, so documents of other processes do not know it.
+    pub(crate) fn restore_user_activation(&self, saved: &SavedUserActivation) {
+        self.last_activation_timestamp.set(saved.last_activation_timestamp);
+        self.has_history_action_activation
+            .set(saved.has_history_action_activation);
+        self.has_sticky_activation.set(saved.has_sticky_activation);
     }
 
     pub(crate) fn close_watcher_manager(&self) -> &CloseWatcherManager {

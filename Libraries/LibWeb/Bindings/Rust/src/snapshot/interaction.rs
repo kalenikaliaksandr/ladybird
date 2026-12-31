@@ -19,32 +19,47 @@ use crate::bindings::interface::Ref;
 use crate::bindings::world::on_main_thread;
 use crate::dom::abstract_range::cell_of_range;
 use crate::dom::range::Range;
+use crate::html::window::SavedUserActivation;
 use crate::selection::selection::object_of_range;
 
 pub(super) const GROUP: Group = Group {
     node_parts: &[part::<DialogState>(), part::<OpenDialogs>(), part::<PlaceInDocument>()],
-    window_parts: &[WindowPart {
-        name: "close watcher manager",
-        wire: CloseWatchers::wire,
-        write: |writer, _| {
-            let saved = window_of(writer.realm()).state().close_watcher_manager().saved();
-            match saved {
-                Ok(saved) => CloseWatchers::of(saved, writer.defer_gc()).write(writer),
-                Err(what) => writer.refuse(what),
-            }
-        },
-        read: |loader, wire| {
-            let saved = CloseWatchers::read(loader, wire)?;
-            expect_dialogs(saved.groups.iter().flatten())?;
-            after_insertion(loader, Stage::Interaction, move |loader| {
-                let window = window_of(loader.realm());
-                let saved = saved.into_saved(loader.defer_gc());
-                window.state().close_watcher_manager().restore(saved);
+    window_parts: &[
+        WindowPart {
+            name: "close watcher manager",
+            wire: CloseWatchers::wire,
+            write: |writer, _| {
+                let saved = window_of(writer.realm()).state().close_watcher_manager().saved();
+                match saved {
+                    Ok(saved) => CloseWatchers::of(saved, writer.defer_gc()).write(writer),
+                    Err(what) => writer.refuse(what),
+                }
+            },
+            read: |loader, wire| {
+                let saved = CloseWatchers::read(loader, wire)?;
+                expect_dialogs(saved.groups.iter().flatten())?;
+                after_insertion(loader, Stage::Interaction, move |loader| {
+                    let window = window_of(loader.realm());
+                    let saved = saved.into_saved(loader.defer_gc());
+                    window.state().close_watcher_manager().restore(saved);
+                    Ok(())
+                });
                 Ok(())
-            });
-            Ok(())
+            },
         },
-    }],
+        WindowPart {
+            name: "user activation",
+            wire: SavedUserActivation::wire,
+            write: |writer, _| {
+                window_of(writer.realm()).state().saved_user_activation().write(writer);
+            },
+            read: |loader, wire| {
+                let saved = SavedUserActivation::read(loader, wire)?;
+                window_of(loader.realm()).state().restore_user_activation(&saved);
+                Ok(())
+            },
+        },
+    ],
     ..NOTHING
 };
 
