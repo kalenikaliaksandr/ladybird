@@ -22,6 +22,7 @@
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
 #include <LibWebCommon/HTML/DocumentRestrictions.h>
+#include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
@@ -109,9 +110,9 @@ public:
 
         auto const& embedder_policy = policy_container.embedder_policy;
         add("embedder policy"sv,
-            { embedder_policy_value(embedder_policy.value),
+            { HTML::embedder_policy_value_to_string(embedder_policy.value),
                 MUST(String::formatted("{}", embedder_policy.reporting_endpoint)),
-                embedder_policy_value(embedder_policy.report_only_value),
+                HTML::embedder_policy_value_to_string(embedder_policy.report_only_value),
                 MUST(String::formatted("{}", embedder_policy.report_only_reporting_endpoint)) });
         add("referrer policy"sv, { MUST(String::from_utf8(ReferrerPolicy::to_string(policy_container.referrer_policy))) });
         add_integrity_policy("integrity policy"sv, policy_container.integrity_policy);
@@ -152,7 +153,7 @@ public:
     {
         auto endpoint = [](Optional<Utf16String> const& endpoint) { return endpoint.has_value() ? MUST(String::formatted("\"{}\"", *endpoint)) : String {}; };
         add("opener policy"sv,
-            { opener_policy_value(policy.value), endpoint(policy.reporting_endpoint), opener_policy_value(policy.report_only_value), endpoint(policy.report_only_reporting_endpoint) });
+            { HTML::opener_policy_value_to_string(policy.value), endpoint(policy.reporting_endpoint), HTML::opener_policy_value_to_string(policy.report_only_value), endpoint(policy.report_only_reporting_endpoint) });
     }
 
     void add_origin(URL::Origin const& origin)
@@ -173,36 +174,6 @@ public:
     static String yes_or_no(bool value) { return value ? "yes"_string : "no"_string; }
 
 private:
-    static String embedder_policy_value(HTML::EmbedderPolicyValue value)
-    {
-        switch (value) {
-        case HTML::EmbedderPolicyValue::UnsafeNone:
-            return "unsafe-none"_string;
-        case HTML::EmbedderPolicyValue::RequireCorp:
-            return "require-corp"_string;
-        case HTML::EmbedderPolicyValue::Credentialless:
-            return "credentialless"_string;
-        }
-        VERIFY_NOT_REACHED();
-    }
-
-    static String opener_policy_value(HTML::OpenerPolicyValue value)
-    {
-        switch (value) {
-        case HTML::OpenerPolicyValue::UnsafeNone:
-            return "unsafe-none"_string;
-        case HTML::OpenerPolicyValue::SameOriginAllowPopups:
-            return "same-origin-allow-popups"_string;
-        case HTML::OpenerPolicyValue::SameOrigin:
-            return "same-origin"_string;
-        case HTML::OpenerPolicyValue::SameOriginPlusCOEP:
-            return "same-origin-plus-COEP"_string;
-        case HTML::OpenerPolicyValue::NoopenerAllowPopups:
-            return "noopener-allow-popups"_string;
-        }
-        VERIFY_NOT_REACHED();
-    }
-
     void add_integrity_policy(StringView name, SRI::IntegrityPolicy const& policy)
     {
         StringBuilder destinations;

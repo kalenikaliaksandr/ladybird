@@ -10,6 +10,23 @@
 
 namespace Web::HTML {
 
+String opener_policy_value_to_string(OpenerPolicyValue value)
+{
+    switch (value) {
+    case OpenerPolicyValue::UnsafeNone:
+        return "unsafe-none"_string;
+    case OpenerPolicyValue::SameOriginAllowPopups:
+        return "same-origin-allow-popups"_string;
+    case OpenerPolicyValue::SameOrigin:
+        return "same-origin"_string;
+    case OpenerPolicyValue::SameOriginPlusCOEP:
+        return "same-origin-plus-COEP"_string;
+    case OpenerPolicyValue::NoopenerAllowPopups:
+        return "noopener-allow-popups"_string;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#obtain-coop
 // NB: response is given as its header list, and reservedEnvironment as whether it is a non-secure context, which is all
 //     these steps read of them.

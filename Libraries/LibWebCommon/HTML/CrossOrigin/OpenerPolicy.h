@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <LibHTTP/Forward.h>
 #include <LibWebCommon/Export.h>
@@ -20,6 +21,8 @@ enum class OpenerPolicyValue {
     SameOriginPlusCOEP,
     NoopenerAllowPopups,
 };
+
+WEBCOMMON_API String opener_policy_value_to_string(OpenerPolicyValue);
 
 // https://html.spec.whatwg.org/multipage/origin.html#cross-origin-opener-policy
 struct OpenerPolicy {

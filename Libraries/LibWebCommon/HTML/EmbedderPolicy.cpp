@@ -12,6 +12,19 @@
 
 namespace Web::HTML {
 
+String embedder_policy_value_to_string(EmbedderPolicyValue value)
+{
+    switch (value) {
+    case EmbedderPolicyValue::UnsafeNone:
+        return "unsafe-none"_string;
+    case EmbedderPolicyValue::RequireCorp:
+        return "require-corp"_string;
+    case EmbedderPolicyValue::Credentialless:
+        return "credentialless"_string;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#compatible-with-cross-origin-isolation
 bool is_compatible_with_cross_origin_isolation(EmbedderPolicyValue value)
 {

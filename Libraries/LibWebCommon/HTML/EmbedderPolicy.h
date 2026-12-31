@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
 #include <LibHTTP/Forward.h>
@@ -23,6 +24,7 @@ enum class EmbedderPolicyValue : u8 {
     Credentialless,
 };
 
+WEBCOMMON_API String embedder_policy_value_to_string(EmbedderPolicyValue);
 WEBCOMMON_API bool is_compatible_with_cross_origin_isolation(EmbedderPolicyValue);
 
 // https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy
