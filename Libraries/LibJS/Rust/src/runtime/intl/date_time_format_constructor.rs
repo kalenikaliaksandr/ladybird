@@ -295,6 +295,7 @@ pub fn create_date_time_format(
                 resolved_hour_cycle,
             )));
         }
+        date_time_format.set_requested_hour_cycle(hour_cycle_value);
 
         // c. If hc is null, set hc to resolvedLocaleData.[[hourCycle]].
         if hour_cycle_value.is_none() {

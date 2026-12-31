@@ -259,6 +259,19 @@ seen === original && seen !== other && seen.description === 'IntlLegacyConstruct
                     "true",
                 )
 
+    def test_requested_hour_cycle(self):
+        # Ranges of hours are formatted by the locale, which has the hour cycle only if the page asked for it.
+        self.check_restored(
+            """
+var formats = [["en-US", {}], ["en-US", { hourCycle: "h11" }], ["en-US-u-hc-h11", {}], ["en-US", { hour12: true }]].map(
+    ([locale, options]) => new Intl.DateTimeFormat(locale, { ...options, hour: "numeric", timeZone: "UTC" }));
+var formatRanges = () => formats.map(format => format.formatRange(0, 3_600_000)).join();
+var ranges = formatRanges();
+""",
+            "formatRanges() === ranges",
+            "true",
+        )
+
     def test_bad_array_prototype_length(self):
         page = self.save("Array.prototype[2] = 42; Array.prototype.length = 5;")
         record = page.records["Builtin"]

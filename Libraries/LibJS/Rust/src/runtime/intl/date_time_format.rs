@@ -45,7 +45,7 @@ use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
 use crate::snapshot::{Loader, Refusal};
 use crate::unicode::date_time_format::{
     self as unicode, CalendarPattern, CalendarPatternField, CalendarPatternStyle, DateTimeFormatPartition,
-    DateTimeStyle,
+    DateTimeStyle, HourCycle,
 };
 use crate::utf16::Utf16View;
 
@@ -109,6 +109,15 @@ pub struct DateTimeFormat {
     #[snapshot("[[BoundFormat]]")]
     bound_format: RecordedCell<Option<Gc<DateTimeFormatFunction>>>, // [[BoundFormat]]
 
+    // Non-standard. The hour cycle that the page asked for, which ICU's locale has a keyword for.
+    #[gc(untraced)]
+    #[snapshot(
+        "requested hour cycle",
+        absent_before = "builds before this one formatted ranges without it",
+        init = Cell::new(None)
+    )]
+    requested_hour_cycle: Cell<Option<HourCycle>>,
+
     // Non-standard. Stores the ICU date-time formatters for the Intl object's formatting options.
     #[gc(untraced)]
     #[snapshot(made_again = "made again from the slots")]
@@ -167,11 +176,12 @@ impl ExternalMemorySize for DateTimeFormat {
 impl DateTimeFormat {
     /// Makes the ICU formatter of a DateTimeFormat of a snapshot from the pattern in its [[DateTimeFormat]].
     fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
-        let icu_locale = icu_locale_of_loaded(
-            loader.vm(),
-            &self.locale(),
-            &[("ca", &self.calendar.borrow()), ("nu", &self.numbering_system.borrow())],
-        )?;
+        let (calendar, numbering_system) = (self.calendar.borrow(), self.numbering_system.borrow());
+        let requested_hour_cycle = self.requested_hour_cycle.get().map(unicode::hour_cycle_to_string);
+        let requested_hour_cycle = requested_hour_cycle.map(Utf16String::from_utf8);
+        let mut keywords = vec![("ca", &*calendar), ("nu", &*numbering_system)];
+        keywords.extend(requested_hour_cycle.as_ref().map(|hour_cycle| ("hc", hour_cycle)));
+        let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &keywords)?;
         if !is_available_time_zone_identifier(Utf16View::of_string(&self.time_zone.borrow())) {
             return Err(Refusal::new(
                 "this build does not know the [[TimeZone]] of an Intl.DateTimeFormat",
@@ -211,6 +221,7 @@ impl DateTimeFormat {
             temporal_plain_time_format: RefCell::new(None),
             temporal_plain_date_time_format: RefCell::new(None),
             temporal_instant_format: RefCell::new(None),
+            requested_hour_cycle: Cell::new(None),
             bound_format: RecordedCell::new(None),
             icu_locale: RefCell::default(),
             formatter: RefCell::new(None),
@@ -302,6 +313,10 @@ impl DateTimeFormat {
 
     pub fn set_date_time_format(&self, date_time_format: CalendarPattern) {
         self.date_time_format.replace(date_time_format);
+    }
+
+    pub fn set_requested_hour_cycle(&self, hour_cycle: Option<HourCycle>) {
+        self.requested_hour_cycle.set(hour_cycle);
     }
 
     pub fn bound_format(&self) -> Option<Gc<DateTimeFormatFunction>> {
