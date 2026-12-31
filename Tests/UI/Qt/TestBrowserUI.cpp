@@ -5755,13 +5755,17 @@ TEST_CASE(a_quit_asks_unloaded_pages_one_after_the_other)
 
 TEST_CASE(a_quit_asks_an_unloaded_page_whose_file_the_next_run_can_not_use)
 {
-    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
-        // A shared worker that another tab uses goes on without the unloaded page, so that no later run may have the page.
-        auto page = ByteString::formatted("{}<script>window.worker = new SharedWorker('/worker.js');</script>", page_with_a_draft);
+    if (auto reason = qEnvironmentVariable("LADYBIRD_TEST_REASON"); !reason.isEmpty()) {
+        // A shared worker that another tab uses goes on without the unloaded page, so that no later run may have the page. A
+        // session cookie ends with this run, and the next one removes the page.
+        auto page = ByteString { page_with_a_draft };
+        if (reason == "shared worker")
+            page = ByteString::formatted("{}<script>window.worker = new SharedWorker('/worker.js');</script>", page);
+        auto headers = reason == "session cookie" ? "Set-Cookie: login=1\r\n"sv : ""sv;
         Test::PageServer server { [&](StringView path) {
             if (path == "/worker.js"sv)
                 return Test::PageResponse { .content_type = "text/javascript"sv, .body = "onconnect = () => {};"sv };
-            return Test::PageResponse { .cache_control = "max-age=0"sv, .body = page };
+            return Test::PageResponse { .cache_control = "max-age=0"sv, .headers = headers, .body = page };
         } };
         auto url = server.url("127.0.0.1"sv, "/"sv);
         QPointer window = &new_window_with_blank_tabs(3);
@@ -5783,11 +5787,14 @@ TEST_CASE(a_quit_asks_an_unloaded_page_whose_file_the_next_run_can_not_use)
         EXPECT(QTest::qWaitFor([&] { return !window; }, 10'000));
         return;
     }
-    QTemporaryDir profile;
-    auto environment = QProcessEnvironment::systemEnvironment();
-    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
-    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
-    EXPECT_EQ(run_test_in_new_process("a_quit_asks_an_unloaded_page_whose_file_the_next_run_can_not_use", environment), QProcess::NormalExit);
+    for (auto const* reason : { "shared worker", "session cookie" }) {
+        QTemporaryDir profile;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+        environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+        environment.insert("LADYBIRD_TEST_REASON", reason);
+        EXPECT_EQ(run_test_in_new_process("a_quit_asks_an_unloaded_page_whose_file_the_next_run_can_not_use", environment), QProcess::NormalExit);
+    }
 }
 
 TEST_CASE(next_run_has_what_the_user_typed_right_before_the_quit)

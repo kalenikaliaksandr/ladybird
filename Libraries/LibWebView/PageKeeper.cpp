@@ -1215,6 +1215,9 @@ void PageKeeper::run_once_page_is_back_or_lost(Function<void(PageIsBack)> steps)
 static bool next_run_has_page(SavedPage const& page)
 {
     auto const& tabs_of_next_run = Application::the().tabs_of_next_run();
+    // NB: Its login ends with this run otherwise, and the next one removes the page.
+    if (page.had_session_cookies && !Application::settings().restore_previous_session())
+        return false;
     return page.has_record && tabs_of_next_run.has_value() && Application::the().saved_page_store()->may_outlive_the_run(page) && tabs_of_next_run->contains_slow(*page.session_tab_id);
 }
 
