@@ -605,6 +605,18 @@ fn clear_autofocus_candidates_of_top_document(main_thread: &mut MainThread<'_>, 
     focus.autofocus_processed_flag.set(true);
 }
 
+/// Whether no element with autofocus may take the focus in `top_document` any more.
+/// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-processed-flag
+pub(crate) fn autofocus_is_processed(top_document: NodeRef) -> bool {
+    document_focus(top_document).is_some_and(|focus| focus.autofocus_processed_flag.get())
+}
+
+pub(crate) fn restore_autofocus_processed_flag(main_thread: &mut MainThread<'_>, top_document: NodeRef) {
+    ensure_document_focus(main_thread, top_document)
+        .autofocus_processed_flag
+        .set(true);
+}
+
 /// Runs the focusing steps for `new_focus_target`, without a fallback target, focus trigger or options.
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
 pub(crate) fn run_focusing_steps_for(main_thread: &mut MainThread<'_>, new_focus_target: NodeRef) {
@@ -1414,7 +1426,7 @@ struct DocumentFocus {
     #[snapshot(quiet = "StepRuns FocusUpdate")]
     blurring_for_navigable_change: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-processed-flag
-    #[snapshot(lost = "that no element with autofocus may take the focus any more")]
+    #[snapshot(in_part = "DocumentState: autofocus processed flag")]
     autofocus_processed_flag: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-candidates
     #[snapshot(lost = "the elements with autofocus of a page that was not shown yet")]

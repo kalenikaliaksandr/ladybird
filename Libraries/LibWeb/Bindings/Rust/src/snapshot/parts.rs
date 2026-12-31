@@ -735,6 +735,8 @@ struct DocumentState {
     focused_area: Option<SavedNodeRef>,
     #[snapshot("what moved the focus last")]
     focus_trigger: Utf16FlyString,
+    #[snapshot("autofocus processed flag")]
+    autofocus_is_processed: bool,
     /// In milliseconds since the Unix epoch.
     #[snapshot("time origin")]
     time_origin: f64,
@@ -821,6 +823,7 @@ impl NodePart for DocumentState {
             scroll_position: saved.viewport_scroll_offset,
             focused_area: focused_area.map(SavedNodeRef),
             focus_trigger: Utf16FlyString::from_utf8(saved.focus_trigger),
+            autofocus_is_processed: saved.autofocus_is_processed,
             time_origin: load_timing.navigation_start_time - estimated_monotonic_time_of_the_unix_epoch(),
             load_timing: load_moments(&mut load_timing).map(|moment| *moment).to_vec(),
             url: SavedUrl((*dom_bindings::document_url(on_main_thread(writer.vm()), node.cell())).clone()),
@@ -854,6 +857,9 @@ impl NodePart for DocumentState {
             });
         }
         dom_snapshot::restore_document_flags(cx, node.cell(), self.flags);
+        if self.autofocus_is_processed {
+            dom_snapshot::restore_autofocus_processed_flag(cx, node.cell());
+        }
         dom_snapshot::restore_document_encoding(cx, node.cell(), &self.encoding);
         if let Some(focused_area) = self.focused_area {
             let trigger = fly_to_utf8(&self.focus_trigger);

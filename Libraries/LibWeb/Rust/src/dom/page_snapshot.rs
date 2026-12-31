@@ -1222,6 +1222,7 @@ pub struct SavedDocument {
     pub focused_area: Option<NodeRef>,
     /// What moved the focus last.
     pub focus_trigger: &'static str,
+    pub autofocus_is_processed: bool,
     pub flags: SavedDocumentFlags,
 }
 
@@ -1242,6 +1243,7 @@ pub fn saved_document(cx: impl OnMainThread, document: &NodeCell) -> SavedDocume
         viewport_scroll_offset: (scroll_x, scroll_y),
         focused_area: core.focused_area(),
         focus_trigger: focus::last_focus_trigger_name(document),
+        autofocus_is_processed: focus::autofocus_is_processed(document),
         flags: core.saved_flags(),
     }
 }
@@ -1384,6 +1386,12 @@ pub fn restore_place_in_document(cx: impl OnMainThread, document: &NodeCell, sav
 
 /// Gives the document of a loaded page its mode, which the nodes that are made next depend on.
 pub use super::node_core::SavedDocumentFlags;
+
+/// Keeps the elements with autofocus that are inserted from now on from taking the focus.
+pub fn restore_autofocus_processed_flag(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    focus::restore_autofocus_processed_flag(&mut main_thread, document);
+}
 
 pub fn restore_document_flags(cx: impl OnMainThread, document: &NodeCell, flags: SavedDocumentFlags) {
     node(cx, document).document_core().restore_flags(flags);
