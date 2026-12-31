@@ -25,6 +25,8 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::queries::containing_shadow_root;
+use crate::dom::tree::shadow_including_inclusive_descendants;
 use crate::html::image_provider::image_data_shown_by_box;
 use crate::html::navigable_container::node_navigable;
 use crate::painting::host::FfiLayerImageList;
@@ -586,6 +588,57 @@ pub fn text_may_await_first_paint(cx: impl OnMainThread, document: &NodeCell) ->
             host.text_rows_may_await_first_paint(),
         )
     })
+}
+
+/// The set of elements with rendered text of `document`, for page snapshots, which have no nodes that the user agent
+/// makes.
+pub fn elements_with_rendered_text(cx: impl OnMainThread, document: &NodeCell) -> Vec<NodeRef> {
+    let (_, document) = main_thread_and_node(cx, document);
+    shadow_including_inclusive_descendants(document)
+        .filter(|node| node.is_element() && node.is_in_set_of_elements_with_rendered_text())
+        .filter(|node| !is_in_user_agent_shadow_tree(*node))
+        .collect()
+}
+
+fn is_in_user_agent_shadow_tree(node: NodeRef) -> bool {
+    core::iter::successors(containing_shadow_root(node), |root| {
+        root.host().and_then(containing_shadow_root)
+    })
+    .any(|root| root.is_user_agent_internal_shadow_root())
+}
+
+pub fn append_to_set_of_elements_with_rendered_text(cx: impl OnMainThread, element: &NodeCell) {
+    crate::dom::bindings::node(cx, element).append_to_set_of_elements_with_rendered_text();
+}
+
+/// Whether paint timing can report `element` of `document` in the page that a snapshot of it becomes.
+pub fn is_reportable_in_snapshot(cx: impl OnMainThread, document: &NodeCell, element: &NodeCell) -> bool {
+    let (_, element) = main_thread_and_node(cx, element);
+    crate::dom::bindings::is_shadow_including_inclusive_ancestor_of(cx, document, element.cell())
+        && !is_in_user_agent_shadow_tree(element)
+}
+
+/// The elements of `document` that show an image of their own which is completely available, with its URL. Paint timing
+/// was told of these, and of background images. For page snapshots.
+pub fn elements_with_available_images(cx: impl OnMainThread, document: &NodeCell) -> Vec<(NodeRef, ak::Utf16String)> {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    shadow_including_inclusive_descendants(document)
+        .filter_map(|element| Some((element, url_of_available_image_of(&main_thread, element)?)))
+        .collect()
+}
+
+pub fn url_of_available_image(cx: impl OnMainThread, element: &NodeCell) -> Option<ak::Utf16String> {
+    let (main_thread, element) = main_thread_and_node(cx, element);
+    url_of_available_image_of(&main_thread, element)
+}
+
+fn url_of_available_image_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ak::Utf16String> {
+    match element.class_id() {
+        NodeClassId::HTMLImageElement => crate::html::image::url_of_available_image(element),
+        NodeClassId::HTMLVideoElement => crate::html::html_video_element::url_of_poster_frame(main_thread, element),
+        NodeClassId::SVGImageElement => crate::svg::svg_image_element::url_of_available_image(element),
+        _ => None,
+    }
 }
 
 /// The element whose box is the containing block of the text box `text_row`. The viewport's row names no element.

@@ -7,30 +7,35 @@
 //! Paint timing, https://w3c.github.io/paint-timing/
 
 use core::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use ak::Utf16String;
 use libcompositing_rust::css_pixels::CssPixelRect;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libjs_rust::api::{DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::decoded_image::DecodedImageDataRef;
 use libweb_rust::paint_timing::{
-    PaintedContent, paint_timing_frame, root_is, stop_noting_text_for_first_paint, text_may_await_first_paint,
+    PaintedContent, append_to_set_of_elements_with_rendered_text, elements_with_available_images,
+    elements_with_rendered_text, is_reportable_in_snapshot, paint_timing_frame, root_is,
+    stop_noting_text_for_first_paint, text_may_await_first_paint, url_of_available_image,
 };
 
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::on_main_thread;
+use crate::css::image_resources::background_images_told_to_paint_timing;
 use crate::dom::document::{CppDocument, WeakCppDocument, document_of};
 use crate::dom::element::CppElement;
 use crate::largest_contentful_paint::largest_contentful_paint::{
-    LargestContentfulPaintCandidate, report_largest_contentful_paint,
+    LargestContentfulPaintCandidate, SavedLargestContentfulPaintCandidate, report_largest_contentful_paint,
 };
 use crate::paint_timing::paint_timing_mixin::PaintTimingInfo;
 use crate::paint_timing::performance_paint_timing::PerformancePaintTiming;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::resize_observer::resize_observation::element_node_cell;
+use crate::snapshot::prelude::*;
 
 /// https://html.spec.whatwg.org/multipage/images.html#image-request
 /// NB: What paint timing needs to know about an image request.
@@ -78,6 +83,16 @@ pub(crate) struct DocumentPaintTimingState {
     /// A current largest contentful paint candidate, a largest contentful paint candidate or null, initially null.
     #[gc(untraced = "the reference to the element is weak")]
     pub(crate) current_largest_contentful_paint_candidate: RefCell<Option<LargestContentfulPaintCandidate>>,
+    /// The images that had finished loading when the page was saved, and finish once more in the loaded page.
+    #[gc(untraced = "the references to the elements are weak")]
+    images_of_saved_page: RefCell<Vec<ImageOfSavedPage>>,
+}
+
+struct ImageOfSavedPage {
+    element: WeakCppCell,
+    url: Utf16String,
+    /// The request and loadTime of the record that the image has among the images pending rendering, if it has one.
+    pending: Option<(ImageRequestInfo, f64)>,
 }
 
 static DOCUMENT_PAINT_TIMING_STATE_CLASS: EmbedderClass<DocumentPaintTimingState> =
@@ -106,9 +121,30 @@ fn paint_timing_state(vm: &Vm, window: &CppWindow, document: &CppDocument) -> Do
         reported_first_contentful_paint: Cell::new(false),
         images_pending_rendering: GcRefCell::default(),
         current_largest_contentful_paint_candidate: RefCell::default(),
+        images_of_saved_page: RefCell::default(),
     });
     data.paint_timing_state.set(Some(state));
     state
+}
+
+impl DocumentPaintTimingState {
+    fn add_pending_image_record(&self, vm: &Vm, element: CppCell, request: ImageRequestInfo, load_time: f64) {
+        self.images_pending_rendering.borrow_mut(vm).push(PendingImageRecord {
+            element,
+            request,
+            load_time,
+        });
+    }
+}
+
+impl ImageOfSavedPage {
+    fn is(&self, element: &CppCell, url: &Utf16String) -> bool {
+        self.url == *url
+            && self
+                .element
+                .get()
+                .is_some_and(|other| other.as_ptr() == element.as_ptr())
+    }
 }
 
 // NB: A Window can outlive a document it served, such as the initial about:blank one, whose window() still returns it.
@@ -154,20 +190,23 @@ pub(crate) fn process_an_image_that_finished_loading(
         return;
     };
 
+    let state = paint_timing_state(vm, &window, &root);
+    let element = CppCell::of_node(element);
+    let mut images_of_saved_page = state.images_of_saved_page.borrow_mut();
+    if let Some(image) = images_of_saved_page.iter_mut().find(|image| image.is(&element, &url)) {
+        if let Some((request, load_time)) = image.pending.take() {
+            state.add_pending_image_record(vm, element, request, load_time);
+        }
+        return;
+    }
+
     let natural_size = image_data.and_then(DecodedImageDataRef::natural_dimensions);
     // 3. Let now be the current high resolution time given element's relevant global object.
     let now = window.relevant_settings_object().current_high_resolution_time();
 
     // 4. Let record be a pending image record with element element, request imageRequest and loadTime now.
     // 5. Add record to root's images pending rendering.
-    paint_timing_state(vm, &window, &root)
-        .images_pending_rendering
-        .borrow_mut(vm)
-        .push(PendingImageRecord {
-            element: CppCell::of_node(element),
-            request: ImageRequestInfo { url, natural_size },
-            load_time: now,
-        });
+    state.add_pending_image_record(vm, element, ImageRequestInfo { url, natural_size }, now);
 }
 
 // https://w3c.github.io/paint-timing/#mark-paint-timing
@@ -426,4 +465,183 @@ pub(crate) fn is_exposed_for_paint_timing(node: &CppCell, document: Option<&CppD
 
     // 5. Return true.
     true
+}
+
+/// What the document of a window keeps so that it reports each paint once.
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedPaintTiming {
+    /// https://w3c.github.io/largest-contentful-paint/#has-dispatched-scroll-event
+    #[snapshot("has dispatched scroll event")]
+    has_dispatched_scroll_event: bool,
+    /// https://w3c.github.io/paint-timing/#set-of-previously-reported-paints
+    #[snapshot("first-paint is reported")]
+    reported_first_paint: bool,
+    #[snapshot("first-contentful-paint is reported")]
+    reported_first_contentful_paint: bool,
+    #[snapshot("current largest contentful paint candidate")]
+    current_largest_contentful_paint_candidate: Option<SavedLargestContentfulPaintCandidate>,
+    // NB: The rest is empty once largest contentful paint reports nothing more.
+    #[snapshot("images that finished loading")]
+    images: Vec<SavedFinishedImage>,
+    /// https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
+    #[snapshot("set of elements with rendered text")]
+    elements_with_rendered_text: Vec<SavedNodeRef>,
+}
+
+#[derive(Snapshot, Trace)]
+struct SavedFinishedImage {
+    #[snapshot("element")]
+    element: SavedNodeRef,
+    #[snapshot("URL")]
+    url: Utf16String,
+    /// https://w3c.github.io/paint-timing/#pending-image-record
+    #[snapshot("pending image record")]
+    pending: Option<SavedPendingImageRecord>,
+}
+
+#[derive(Snapshot, Trace)]
+struct SavedPendingImageRecord {
+    #[snapshot("natural size")]
+    natural_size: Option<(f64, f64)>,
+    #[snapshot("loadTime")]
+    load_time: f64,
+}
+
+impl SavedPaintTiming {
+    pub(crate) fn of(writer: &mut Writer<'_>, window: &CppWindow) -> Self {
+        let vm = writer.vm();
+        let document = window.associated_document();
+        let state = paint_timing_state(vm, window, &document);
+        let may_report_images_and_text = !has_dispatched_scroll_or_input_event(vm, window);
+        Self {
+            has_dispatched_scroll_event: window.state().has_dispatched_scroll_event(),
+            reported_first_paint: state.reported_first_paint.get(),
+            reported_first_contentful_paint: state.reported_first_contentful_paint.get(),
+            current_largest_contentful_paint_candidate: state
+                .current_largest_contentful_paint_candidate
+                .borrow()
+                .as_ref()
+                .map(LargestContentfulPaintCandidate::saved),
+            images: if may_report_images_and_text {
+                saved_images(writer, &document, &state)
+            } else {
+                Vec::new()
+            },
+            elements_with_rendered_text: if may_report_images_and_text {
+                elements_with_rendered_text(on_main_thread(vm), element_node_cell(document.as_cell()))
+                    .into_iter()
+                    .map(SavedNodeRef)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Makes the state again before the first rendering update of the page.
+    pub(crate) fn restore(self, vm: &Vm, _: &DeferGc<'_>, window: &CppWindow) {
+        let cx = on_main_thread(vm);
+        let state = paint_timing_state(vm, window, &window.associated_document());
+        if self.has_dispatched_scroll_event {
+            window.state().set_has_dispatched_scroll_event();
+        }
+        state.reported_first_paint.set(self.reported_first_paint);
+        state
+            .reported_first_contentful_paint
+            .set(self.reported_first_contentful_paint);
+        *state.current_largest_contentful_paint_candidate.borrow_mut() = self
+            .current_largest_contentful_paint_candidate
+            .map(|candidate| LargestContentfulPaintCandidate::of_saved(vm, candidate));
+        for element in self.elements_with_rendered_text {
+            append_to_set_of_elements_with_rendered_text(cx, element.0.cell());
+        }
+        for SavedFinishedImage { element, url, pending } in self.images {
+            let mut pending = pending.map(
+                |SavedPendingImageRecord {
+                     natural_size,
+                     load_time,
+                 }| {
+                    let request = ImageRequestInfo {
+                        url: url.clone(),
+                        natural_size,
+                    };
+                    (request, load_time)
+                },
+            );
+            if url_of_available_image(cx, element.0.cell()).as_ref() == Some(&url)
+                && let Some((request, load_time)) = pending.take()
+            {
+                state.add_pending_image_record(vm, element.to_cell(), request, load_time);
+            }
+            state.images_of_saved_page.borrow_mut().push(ImageOfSavedPage {
+                element: WeakCppCell::new(vm, &element.to_cell()),
+                url,
+                pending,
+            });
+        }
+    }
+}
+
+fn saved_images(
+    writer: &mut Writer<'_>,
+    document: &CppDocument,
+    state: &DocumentPaintTimingState,
+) -> Vec<SavedFinishedImage> {
+    let cx = on_main_thread(writer.vm());
+    let document_cell = element_node_cell(document.as_cell());
+    let pending_record = |request: &ImageRequestInfo, load_time| SavedPendingImageRecord {
+        natural_size: request.natural_size,
+        load_time,
+    };
+    // NB: The images of a loaded page finish loading in another order, so the order of its file counts.
+    let of_saved_page = state.images_of_saved_page.borrow();
+    let of_saved_page = of_saved_page.iter().filter_map(|image| {
+        let pending = image.pending.as_ref();
+        let pending = pending.map(|(request, load_time)| pending_record(request, *load_time));
+        Some((image.element.get()?, image.url.clone(), pending))
+    });
+    let pending_rendering = state.images_pending_rendering.borrow();
+    let pending_rendering = pending_rendering.iter().map(|record| {
+        let pending = pending_record(&record.request, record.load_time);
+        (record.element.clone(), record.request.url.clone(), Some(pending))
+    });
+    let of_elements = elements_with_available_images(cx, document_cell)
+        .into_iter()
+        .map(|(element, url)| (CppCell::of_node(element.cell()), url, None));
+    let of_backgrounds = background_images_told_to_paint_timing(writer, document)
+        .into_iter()
+        .map(|(element, url)| (element, url, None));
+
+    let mut images: Vec<(CppCell, Utf16String, Option<SavedPendingImageRecord>)> = Vec::new();
+    let mut known = HashMap::new();
+    for (element, url, pending) in of_saved_page
+        .chain(pending_rendering)
+        .chain(of_elements)
+        .chain(of_backgrounds)
+    {
+        if !is_reportable_in_snapshot(cx, document_cell, element_node_cell(&element)) {
+            continue;
+        }
+        let index = *known.entry((element.as_ptr(), url.clone())).or_insert(images.len());
+        if index == images.len() {
+            images.push((element, url, pending));
+        } else if pending.is_some() {
+            images[index].2 = pending;
+        }
+    }
+    images.sort_by(|(.., one), (.., other)| {
+        let load_time = |pending: &Option<SavedPendingImageRecord>| {
+            pending.as_ref().map_or(f64::INFINITY, |pending| pending.load_time)
+        };
+        load_time(one).total_cmp(&load_time(other))
+    });
+    images
+        .into_iter()
+        .map(|(element, url, pending)| SavedFinishedImage {
+            // SAFETY: The cell is an element.
+            element: unsafe { SavedNodeRef::of_cell(&element) },
+            url,
+            pending,
+        })
+        .collect()
 }

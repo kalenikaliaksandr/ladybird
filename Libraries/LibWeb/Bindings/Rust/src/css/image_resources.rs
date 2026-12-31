@@ -28,6 +28,7 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use ak::Utf16String;
 use libfetch_rust::infrastructure::http::request::{Destination, Mode};
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, Trace, Visitor, Vm};
 use libweb_rust::dom::node::NodeCell;
@@ -111,6 +112,15 @@ struct ClientEntry {
     /// Whether paint timing is told of the image once it is available, and whether it was.
     reports_to_paint_timing: bool,
     reported_to_paint_timing: bool,
+}
+
+/// The background images in the document that paint timing was told of, each with its element and URL.
+pub(crate) fn background_images_told_to_paint_timing(document: &CppDocument) -> Vec<(CppCell, Utf16String)> {
+    let mut images = Vec::new();
+    if let Some(resources) = resources_of(document) {
+        resources.append_images_told_to_paint_timing(&mut images);
+    }
+    images
 }
 
 /// The images that one owner shows, see the module documentation.
@@ -217,6 +227,21 @@ impl CssImageResources {
         let slots = self.slots.borrow();
         let slot = slots.get(id.index as usize)?;
         (slot.generation == id.generation.get() && slot.resource.is_some()).then_some(id.index as usize)
+    }
+
+    fn append_images_told_to_paint_timing(&self, images: &mut Vec<(CppCell, Utf16String)>) {
+        let slots = self.slots.borrow();
+        for set in self.client_sets.borrow().iter().filter_map(|slot| slot.set.as_ref()) {
+            // SAFETY: The client of a live set is live.
+            let Some(element) = (unsafe { set.client.as_ref() }).element_for_paint_timing() else {
+                continue;
+            };
+            // SAFETY: The client answers a live element.
+            let element = unsafe { CppCell::from_raw(element.as_ptr()) };
+            let told = set.entries.iter().filter(|entry| entry.reported_to_paint_timing);
+            let resources = told.filter_map(|entry| slots[entry.registration?.0.index as usize].resource.as_ref());
+            images.extend(resources.map(|resource| (element.clone(), Utf16String::from_utf8(&resource.key.url))));
+        }
     }
 
     fn find(&self, key: &ImageResourceKey) -> Option<ResourceId> {

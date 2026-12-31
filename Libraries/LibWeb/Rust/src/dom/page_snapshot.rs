@@ -161,6 +161,11 @@ pub fn media_has_tracks_of_saved_page(cx: impl OnMainThread, element: &NodeCell)
     crate::html::media_snapshot::has_tracks_of_saved_page(&node(cx, element))
 }
 
+/// Whether a media element of a loaded page is about to fetch what it had completely when the page was saved.
+pub fn media_fetches_again_what_it_had(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    crate::html::media_snapshot::fetches_again_what_it_had(&node(cx, element))
+}
+
 /// The TextTrack of a track element.
 pub fn text_track_of(element: NodeRef) -> Option<NonNull<core::ffi::c_void>> {
     let is_track = element.class_id() == NodeClassId::HTMLTrackElement;

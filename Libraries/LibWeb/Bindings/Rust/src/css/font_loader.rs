@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use ak::Utf16String;
 use libfetch_rust::infrastructure::http::request::{Destination, Mode};
 use libgfx_rust::font_data::FontData;
 use libgfx_rust::font_database::FontDatabase;
@@ -179,6 +180,29 @@ impl FontLoader {
         }
     }
 
+    /// What the URLs of the sources resolve against and load with.
+    fn style_resource_context(&self) -> StyleResourceContext {
+        let sheet = self.connection.as_ref().map(|connection| &**connection.sheet());
+        StyleResourceContext::new(self.font_computer.relevant_settings_object(), sheet)
+    }
+
+    pub(crate) fn is_of_document(&self, document: &CppDocument) -> bool {
+        let of = self.font_computer.document();
+        of.is_some_and(|of| of.as_ptr() == document.as_ptr())
+    }
+
+    /// The URLs whose fetches ended.
+    pub(crate) fn fetched_urls(&self) -> Vec<Utf16String> {
+        let context = self.style_resource_context();
+        let fetched = self.next_source.get() - usize::from(!self.has_completed.get() && self.next_source.get() > 0);
+        self.sources[..fetched]
+            .iter()
+            .filter(|source| source.local_name().is_none())
+            .filter_map(|source| context.resolve(source.url().0))
+            .map(|url| Utf16String::from_ascii(url.as_str().as_bytes()))
+            .collect()
+    }
+
     fn take_next_source(&self) -> Option<&LoadableFontSource> {
         let source = self.sources.get(self.next_source.get())?;
         self.next_source.set(self.next_source.get() + 1);
@@ -224,8 +248,7 @@ impl FontLoader {
             // rule, destination "font", CORS mode "cors", and processResponse being the following steps given response
             // res and null, failure or a byte stream stream:
             this.has_received_font_data.set(false);
-            let sheet = this.connection.as_ref().map(|connection| &**connection.sheet());
-            let context = StyleResourceContext::new(this.font_computer.relevant_settings_object(), sheet);
+            let context = this.style_resource_context();
             let (url, modifiers) = source.url();
             let steps = ProcessFontResponse(this);
             let controller = context

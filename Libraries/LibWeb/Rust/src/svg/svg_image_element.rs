@@ -74,6 +74,16 @@ pub(crate) fn resource_request(image: NodeRef) -> Option<SharedResourceRequestRe
     svg_image_state(image)?.image.resource_request()
 }
 
+/// The URL of the image that `image` shows, once that is loaded.
+pub(crate) fn url_of_available_image(image: NodeRef) -> Option<ak::Utf16String> {
+    let state = svg_image_state(image)?;
+    state.image.image_data()?;
+    let href = state.href.borrow();
+    Some(ak::Utf16String::from_utf8(
+        href.as_ref()?.serialize(ExcludeFragment::No),
+    ))
+}
+
 /// Whether `image` has had the event for its image, if it has an image.
 pub(crate) fn has_had_its_event(image: NodeRef) -> Option<bool> {
     let state = svg_image_state(image)?;

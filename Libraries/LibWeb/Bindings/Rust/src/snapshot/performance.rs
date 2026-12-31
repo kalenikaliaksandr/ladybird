@@ -13,10 +13,11 @@ use super::groups::{Group, NOTHING};
 use super::groups::{KeptByStandard, object};
 use super::interfaces::{interface, internal};
 use super::prelude::*;
-use super::window::WindowPart;
+use super::window::{WindowPart, window_of};
 use crate::bindings::interface::Wrapped;
 use crate::bindings::realm_data::realm_data;
 use crate::event_timing::event_timing::WindowEventTimingState;
+use crate::paint_timing::paint_timing::SavedPaintTiming;
 use crate::performance_timeline::performance_observer::PerformanceObserver;
 use crate::performance_timeline::performance_timeline::{PerformanceTimeline, SavedPerformanceEntries};
 
@@ -47,6 +48,23 @@ pub(super) const GROUP: Group = Group {
             read: |loader, wire| {
                 let state = Option::read(loader, wire)?;
                 realm_data(loader.vm(), loader.realm()).event_timing_state.set(state);
+                Ok(())
+            },
+        },
+        WindowPart {
+            name: "paint timing",
+            wire: || Wire::optional(SavedPaintTiming::wire()),
+            write: |writer, _| {
+                let window = window_of(writer.realm());
+                Some(SavedPaintTiming::of(writer, &window)).write(writer);
+            },
+            read: |loader, wire| {
+                if let Some(saved) = Option::<SavedPaintTiming>::read(loader, wire)? {
+                    after_insertion(loader, Stage::Observers, move |loader| {
+                        saved.restore(loader.vm(), loader.defer_gc(), &window_of(loader.realm()));
+                        Ok(())
+                    });
+                }
                 Ok(())
             },
         },

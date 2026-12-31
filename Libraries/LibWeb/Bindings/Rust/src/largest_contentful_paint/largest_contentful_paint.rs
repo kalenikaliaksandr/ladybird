@@ -159,6 +159,54 @@ pub(crate) struct LargestContentfulPaintCandidate {
     load_time: f64,
 }
 
+/// https://w3c.github.io/largest-contentful-paint/#largest-contentful-paint-candidate
+#[derive(Snapshot, Trace)]
+pub(crate) struct SavedLargestContentfulPaintCandidate {
+    #[snapshot("element")]
+    element: Option<SavedNodeRef>,
+    #[snapshot("size")]
+    size: f64,
+    #[snapshot("width")]
+    width: f64,
+    #[snapshot("height")]
+    height: f64,
+    // NB: The request and loadTime are read only as the candidate is reported.
+}
+
+impl LargestContentfulPaintCandidate {
+    pub(crate) fn saved(&self) -> SavedLargestContentfulPaintCandidate {
+        let Self {
+            element,
+            size,
+            width,
+            height,
+            request: _,
+            load_time: _,
+        } = self;
+        SavedLargestContentfulPaintCandidate {
+            // SAFETY: The cell is an element.
+            element: element.get().map(|element| unsafe { SavedNodeRef::of_cell(&element) }),
+            size: *size,
+            width: *width,
+            height: *height,
+        }
+    }
+
+    pub(crate) fn of_saved(vm: &Vm, saved: SavedLargestContentfulPaintCandidate) -> Self {
+        Self {
+            element: match saved.element {
+                Some(element) => WeakCppCell::new(vm, &element.to_cell()),
+                None => WeakCppCell::of_nothing(),
+            },
+            size: saved.size,
+            width: saved.width,
+            height: saved.height,
+            request: None,
+            load_time: 0.0,
+        }
+    }
+}
+
 /// https://w3c.github.io/largest-contentful-paint/#effective-visual-size-result
 struct EffectiveVisualSizeResult {
     size: f64,

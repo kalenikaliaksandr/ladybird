@@ -10,8 +10,8 @@
 
 //! The performance timeline, https://w3c.github.io/performance-timeline/#performance-timeline
 
-use core::cell::Cell;
-use std::collections::VecDeque;
+use core::cell::{Cell, RefCell};
+use std::collections::{HashSet, VecDeque};
 
 use ak::Utf16String;
 use libjs_rust::api::{
@@ -19,6 +19,7 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
     Ref, realm_is_window, report_an_exception_to_global_object, with_temporary_execution_context_and_callbacks,
 };
@@ -39,7 +40,9 @@ use crate::performance_timeline::performance_entry::{
 use crate::performance_timeline::performance_entry_tuple::PerformanceEntryTuple;
 use crate::performance_timeline::performance_observer::PerformanceObserver;
 use crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList;
-use crate::resource_timing::performance_resource_timing::PerformanceResourceTiming;
+use crate::resource_timing::performance_resource_timing::{
+    PerformanceResourceTiming, images_and_fonts_that_were_fetched,
+};
 use crate::snapshot::prelude::*;
 use crate::user_timing::performance_mark::PerformanceMark;
 use crate::user_timing::performance_measure::PerformanceMeasure;
@@ -80,6 +83,13 @@ pub(crate) struct PerformanceTimeline {
     // https://w3c.github.io/resource-timing/#dfn-resource-timing-secondary-buffer
     // A resource timing secondary buffer to store PerformanceResourceTiming objects that is initially empty.
     resource_timing_secondary_buffer: GcRefCell<VecDeque<AnyPerformanceEntry>>,
+
+    /// The URLs of images and fonts that a loaded page fetches again, and had fetched before it was saved, one for each
+    /// fetch.
+    #[gc(untraced)]
+    resources_that_load_again_unnoticed: RefCell<Vec<Utf16String>>,
+    #[gc(untraced)]
+    resources_that_loaded_again_unnoticed: RefCell<HashSet<Utf16String>>,
 }
 
 static PERFORMANCE_TIMELINE_CLASS: EmbedderClass<PerformanceTimeline> = EmbedderClass::new("PerformanceTimeline");
@@ -111,9 +121,27 @@ impl PerformanceTimeline {
             resource_timing_buffer_size_limit: Cell::new(250),
             resource_timing_buffer_full_event_pending: Cell::new(false),
             resource_timing_secondary_buffer: GcRefCell::default(),
+            resources_that_load_again_unnoticed: RefCell::default(),
+            resources_that_loaded_again_unnoticed: RefCell::default(),
         });
         data.performance_timeline.set(Some(timeline));
         timeline
+    }
+
+    pub(crate) fn take_resource_that_loads_again_unnoticed(&self, url: &Utf16String) -> bool {
+        let is_one_of_them = self.forget_resource_that_loads_again_unnoticed(url);
+        if is_one_of_them {
+            let mut loaded_again = self.resources_that_loaded_again_unnoticed.borrow_mut();
+            loaded_again.insert(url.clone());
+        }
+        is_one_of_them
+    }
+
+    /// For one that the page has without a fetch.
+    pub(crate) fn forget_resource_that_loads_again_unnoticed(&self, url: &Utf16String) -> bool {
+        let mut resources = self.resources_that_load_again_unnoticed.borrow_mut();
+        let place = resources.iter().position(|resource| resource == url);
+        place.map(|place| resources.swap_remove(place)).is_some()
     }
 
     // https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
@@ -572,6 +600,22 @@ pub(crate) struct SavedPerformanceEntries {
     event_timings: Vec<Ref<PerformanceEventTiming>>,
     #[snapshot("visibility states")]
     visibility_states: Vec<Ref<VisibilityStateEntry>>,
+    #[snapshot("dropped entries counts")]
+    dropped_entries_counts: Vec<DroppedEntries>,
+    #[snapshot("resource timing buffer size limit")]
+    resource_timing_buffer_size_limit: u32,
+    /// Those that the loaded page fetches again get no second entry.
+    #[snapshot("images and fonts that were fetched")]
+    images_and_fonts_that_were_fetched: Vec<Utf16String>,
+}
+
+/// https://w3c.github.io/performance-timeline/#dfn-dropped-entries-count
+#[derive(Snapshot, Trace)]
+struct DroppedEntries {
+    #[snapshot("entry type")]
+    entry_type: Utf16String,
+    #[snapshot("count")]
+    count: u64,
 }
 
 impl PerformanceTimeline {
@@ -579,6 +623,16 @@ impl PerformanceTimeline {
         if self.performance_observer_task_queued.get() {
             writer.refuse("entries of a PerformanceObserver that are still to be delivered");
         }
+        if self.resource_timing_buffer_full_event_pending.get() {
+            writer.refuse("a resourcetimingbufferfull event that is still to come");
+        }
+        let window = window_from_global_object(self.realm.global_object());
+        let mut images_and_fonts_that_were_fetched = window.map_or_else(Vec::new, |window| {
+            let loaded_again = self.resources_that_loaded_again_unnoticed.borrow();
+            images_and_fonts_that_were_fetched(writer, &window.associated_document(), |url| loaded_again.contains(url))
+        });
+        images_and_fonts_that_were_fetched.extend(self.resources_that_load_again_unnoticed.borrow().iter().cloned());
+        images_and_fonts_that_were_fetched.sort_unstable_by(|a, b| a.to_utf16().cmp(&b.to_utf16()));
         let mut saved = SavedPerformanceEntries {
             marks: Vec::new(),
             measures: Vec::new(),
@@ -588,8 +642,17 @@ impl PerformanceTimeline {
             largest_contentful_paints: Vec::new(),
             event_timings: Vec::new(),
             visibility_states: Vec::new(),
+            dropped_entries_counts: Vec::new(),
+            resource_timing_buffer_size_limit: self.resource_timing_buffer_size_limit.get(),
+            images_and_fonts_that_were_fetched,
         };
         for tuple in self.performance_entry_buffer_map.borrow().iter() {
+            if tuple.dropped_entries_count > 0 {
+                saved.dropped_entries_counts.push(DroppedEntries {
+                    entry_type: tuple.entry_type.clone(),
+                    count: tuple.dropped_entries_count,
+                });
+            }
             for entry in &tuple.performance_entry_buffer {
                 match *entry {
                     AnyPerformanceEntry::PerformanceMark(entry) => saved.marks.push(entry),
@@ -671,6 +734,18 @@ impl PerformanceTimeline {
             }
             self.add_performance_entry(vm, &entry, false);
         }
+        for dropped in saved.dropped_entries_counts {
+            let mut map = self.performance_entry_buffer_map.borrow_mut(vm);
+            let tuple = map.iter_mut().find(|tuple| tuple.entry_type == dropped.entry_type);
+            tuple
+                .ok_or_else(|| Refusal::damaged("entries of an unknown type were dropped"))?
+                .dropped_entries_count = dropped.count;
+        }
+        self.resource_timing_buffer_size_limit
+            .set(saved.resource_timing_buffer_size_limit);
+        self.resources_that_load_again_unnoticed
+            .borrow_mut()
+            .extend(saved.images_and_fonts_that_were_fetched);
         Ok(())
     }
 }

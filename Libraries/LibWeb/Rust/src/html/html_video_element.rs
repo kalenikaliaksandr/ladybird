@@ -357,6 +357,14 @@ pub(super) fn what_a_snapshot_lacks(video: NodeRef) -> Option<&'static str> {
     None
 }
 
+/// The URL of the poster frame of `video`, once that is loaded.
+pub(crate) fn url_of_poster_frame(main_thread: &MainThread<'_>, video: NodeRef) -> Option<ak::Utf16String> {
+    video_core(&video).poster_frame.image_data()?;
+    let poster = attribute(as_element(main_thread, video), ak::fly_string_raw!("poster"))?.to_utf16_string();
+    let url = video.document_object().encoding_parse_url(poster.as_units())?;
+    Some(ak::Utf16String::from_utf8(url.serialize(ExcludeFragment::No)))
+}
+
 /// Fetches the poster frame of an element of a loaded page.
 pub(super) fn determine_poster_frame_again(main_thread: &mut MainThread<'_>, video: NodeRef) {
     let poster = attribute(as_element(main_thread, video), ak::fly_string_raw!("poster"));

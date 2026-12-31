@@ -62,6 +62,10 @@ pub(crate) fn is_yet_to_come_back(element: &NodeRef) -> bool {
     resource_that_is_not_back(element).is_some()
 }
 
+pub(crate) fn fetches_again_what_it_had(element: &NodeRef) -> bool {
+    resource_that_is_not_back(element).is_some_and(|resource| resource.network_state != NETWORK_LOADING)
+}
+
 pub(crate) fn forget_resource_of_saved_page(element: NodeRef) {
     if let Some(state) = media_core(&element).state.get() {
         state.resource_of_saved_page.replace(None);

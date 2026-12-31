@@ -293,6 +293,10 @@ fn resolution_of(kind: StyleImageKind) -> f64 {
 }
 
 impl ImageClient for StyleImages {
+    fn element_for_paint_timing(&self) -> Option<NonNull<c_void>> {
+        self.background_image_element.as_ref().and_then(WeakImpl::cell)
+    }
+
     /// https://w3c.github.io/paint-timing/#sec-modifications-CSS
     fn image_did_update(&self, update: ImageUpdate<'_>) {
         self.images[update.entry].set_image_data(update.image_data);

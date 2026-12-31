@@ -110,7 +110,7 @@ impl WindowCore {
         self.has_dispatched_scroll_event.get()
     }
 
-    pub(crate) fn set_has_dispatched_scroll_event(&self) {
+    pub fn set_has_dispatched_scroll_event(&self) {
         self.has_dispatched_scroll_event.set(true);
     }
 }

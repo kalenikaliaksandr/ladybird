@@ -1875,6 +1875,12 @@ pub(crate) fn natural_height(main_thread: &MainThread<'_>, img: NodeRef) -> u32 
         .to_int() as u32
 }
 
+/// The current URL of the current request of `img`, if that is completely available.
+pub(crate) fn url_of_available_image(img: NodeRef) -> Option<ak::Utf16String> {
+    let request = image_of(img).core.current_request_if_made()?;
+    (request.state() == IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE).then(|| request.current_url())
+}
+
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
 pub(crate) fn current_src(img: NodeRef) -> ak::Utf16String {
     // The currentSrc IDL attribute must return the img element's current request's current URL.

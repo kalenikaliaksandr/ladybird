@@ -206,6 +206,11 @@ pub struct ImageUpdate<'a> {
 /// What shows the images of a client set of CSS image resources.
 pub trait ImageClient {
     fn image_did_update(&self, update: ImageUpdate<'_>);
+
+    /// The element that paint timing is told of along with the images of the client.
+    fn element_for_paint_timing(&self) -> Option<NonNull<c_void>> {
+        None
+    }
 }
 
 /// Makes a client set of the CSS image resources of `document`, with one entry for each of `images`, which takes the

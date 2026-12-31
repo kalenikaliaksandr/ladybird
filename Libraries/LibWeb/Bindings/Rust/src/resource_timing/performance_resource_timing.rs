@@ -21,12 +21,15 @@ use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject,
 use crate::bindings::interface::{Wrappable, allocate, inherits};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::BrandedCallContext;
+use crate::css::font_loader::FontLoader;
+use crate::dom::document::CppDocument;
 use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
 use crate::fetch::infrastructure::fetch_timing_info::SavedFetchTimingInfo;
 use crate::performance_timeline::performance_entry::SavedPerformanceEntry;
 use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, PerformanceEntry};
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::server_timing::performance_server_timing::parse_a_server_timing_header_field;
+use crate::snapshot::interfaces::for_each_embedder_cell;
 use crate::snapshot::prelude::*;
 
 /// https://w3c.github.io/resource-timing/#dom-renderblockingstatustype
@@ -462,6 +465,79 @@ impl PerformanceResourceTiming {
     }
 }
 
+/// Appends a serialized URL to a Vec<Utf16String>.
+pub(crate) type AppendUrl = unsafe extern "C" fn(urls: *mut c_void, url: *const u8, length: usize);
+
+pub(crate) unsafe extern "C" fn append_url(urls: *mut c_void, url: *const u8, length: usize) {
+    // SAFETY: The caller lends the list and the URL, which is ASCII.
+    let (urls, url) = unsafe {
+        (
+            &mut *urls.cast::<Vec<Utf16String>>(),
+            ak::slice_from_raw_parts(url, length),
+        )
+    };
+    urls.push(Utf16String::from_ascii(url));
+}
+
+#[derive(Default)]
+struct ImageUrls {
+    fetched: Vec<Utf16String>,
+    fetching: Vec<Utf16String>,
+}
+
+unsafe extern "C" fn append_image_url(urls: *mut c_void, url: *const u8, length: usize, is_fetching: bool) {
+    // SAFETY: The caller lends the lists and the URL.
+    unsafe {
+        let url_has_entries = ak::slice_from_raw_parts(url, length).starts_with(b"http");
+        if !url_has_entries {
+            return;
+        }
+        let urls = &mut *urls.cast::<ImageUrls>();
+        let list = if is_fetching {
+            &mut urls.fetching
+        } else {
+            &mut urls.fetched
+        };
+        append_url((&raw mut *list).cast(), url, length);
+    }
+}
+
+unsafe extern "C" {
+    fn web_resource_timing_for_each_image_request(
+        document: *mut c_void,
+        urls: *mut c_void,
+        callback: unsafe extern "C" fn(urls: *mut c_void, url: *const u8, length: usize, is_fetching: bool),
+    );
+}
+
+/// The URLs of the images and fonts that the document has fetched, and fetches again after it was saved and loaded.
+/// `had_entry_before` says of an image whose fetch has not ended whether the page had an entry of it already.
+pub(crate) fn images_and_fonts_that_were_fetched(
+    writer: &mut Writer<'_>,
+    document: &CppDocument,
+    had_entry_before: impl Fn(&Utf16String) -> bool,
+) -> Vec<Utf16String> {
+    let mut images = ImageUrls::default();
+    // SAFETY: The document is live, and the lists are lent for the call.
+    unsafe {
+        web_resource_timing_for_each_image_request(document.as_ptr(), (&raw mut images).cast(), append_image_url);
+    }
+    let mut urls = images.fetched;
+    urls.extend(images.fetching.into_iter().filter(had_entry_before));
+    for_each_embedder_cell::<FontLoader>(writer, |_, loader| {
+        if loader.is_of_document(document) {
+            urls.extend(loader.fetched_urls());
+        }
+    });
+    urls
+}
+
+fn is_initiator_type_of_images_or_fonts(initiator_type: &Utf16String) -> bool {
+    ["css", "image", "img", "input", "video"]
+        .iter()
+        .any(|name| *initiator_type == Utf16String::from_ascii(name.as_bytes()))
+}
+
 // https://w3c.github.io/resource-timing/#dfn-mark-resource-timing
 #[expect(clippy::too_many_arguments, reason = "these are the inputs of the algorithm")]
 fn mark_resource_timing(
@@ -475,6 +551,14 @@ fn mark_resource_timing(
     response_status: u16,
     delivery_type: Utf16String,
 ) {
+    let timeline = PerformanceTimeline::of(vm, realm);
+    // NB: The page had its entry before it was saved.
+    if is_initiator_type_of_images_or_fonts(&initiator_type)
+        && timeline.take_resource_that_loads_again_unnoticed(&requested_url)
+    {
+        return;
+    }
+
     // 1. Create a PerformanceResourceTiming object entry in global's realm.
     // 2. Setup the resource timing entry for entry, given initiatorType, requestedURL, timingInfo, cacheMode, bodyInfo,
     //    responseStatus, and deliveryType.
@@ -493,7 +577,6 @@ fn mark_resource_timing(
     entry.entry().set_object(entry);
 
     // 3. Queue entry.
-    let timeline = PerformanceTimeline::of(vm, realm);
     timeline.queue_performance_entry(vm, &entry);
 
     // 4. Add entry to global's performance entry buffer.

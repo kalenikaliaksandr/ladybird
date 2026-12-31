@@ -765,6 +765,10 @@ impl Window {
     pub(crate) fn has_dispatched_scroll_event(&self) -> bool {
         self.window.core().has_dispatched_scroll_event()
     }
+
+    pub(crate) fn set_has_dispatched_scroll_event(&self) {
+        self.window.core().set_has_dispatched_scroll_event();
+    }
 }
 
 /// The Windows of the thread's agent, in creation order.

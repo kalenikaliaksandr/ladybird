@@ -26,7 +26,7 @@ use libweb_rust::dom::bindings::{
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
-use libweb_rust::dom::page_snapshot::media_has_tracks_of_saved_page;
+use libweb_rust::dom::page_snapshot::{media_fetches_again_what_it_had, media_has_tracks_of_saved_page};
 use libweb_rust::media_element_playback_manager;
 
 use crate::bindings::conversions::UsvString;
@@ -197,7 +197,9 @@ fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: u
     request.client = Some(FetchClient::SettingsObject(settings_object.clone()));
 
     // 5. Set request's initiator type to destination.
-    request.initiator_type = Some(if is_audio_element {
+    // NB: Without one there is no resource timing entry. The page of a snapshot has that of the first fetch.
+    let is_known_to_page = media_fetches_again_what_it_had(element.on_main_thread(), element.cell());
+    request.initiator_type = (!is_known_to_page).then_some(if is_audio_element {
         InitiatorType::Audio
     } else {
         InitiatorType::Video
