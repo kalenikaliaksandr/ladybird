@@ -675,14 +675,16 @@ void CookieJar::expire_cookies_with_time_offset(AK::Duration offset)
     m_transient_storage.purge_expired_cookies(offset);
 }
 
-bool CookieJar::has_session_cookies_of_host(URL::URL const& url)
+bool CookieJar::has_session_cookies_of_site(URL::URL const& url)
 {
-    auto host = HTTP::Cookie::canonicalize_domain(url);
-    if (!host.has_value())
+    auto site = HTTP::Cookie::canonicalize_domain(url);
+    if (!site.has_value())
         return false;
+    if (auto registrable_domain = url.host()->registrable_domain(); registrable_domain.has_value())
+        site = registrable_domain.release_value();
     auto has_any = false;
     m_transient_storage.for_each_cookie([&](HTTP::Cookie::Cookie const& cookie) {
-        has_any = !cookie.persistent && (cookie.host_only ? cookie.domain == *host : HTTP::Cookie::domain_matches(*host, cookie.domain));
+        has_any = !cookie.persistent && HTTP::Cookie::domain_matches(cookie.domain, *site);
         return has_any ? IterationDecision::Break : IterationDecision::Continue;
     });
     return has_any;

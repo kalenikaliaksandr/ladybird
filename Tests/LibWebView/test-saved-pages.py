@@ -55,10 +55,11 @@ MANIFEST = {
 # The server answers /command once the test has one.
 BACKGROUND = """
 const server = "http://127.0.0.1:PORT";
+const address_of = path => path.startsWith("/") ? server + path : path;
 // A tab of the last run is there only once the browser has opened it.
 const tab_at = async path => {
     for (;;) {
-        const tab = (await browser.tabs.query({})).find(tab => tab.url === server + path);
+        const tab = (await browser.tabs.query({})).find(tab => tab.url === address_of(path));
         if (tab)
             return tab;
         await new Promise(resolve => setTimeout(resolve, 20));
@@ -202,7 +203,7 @@ PAGE = """<!doctype html>
         if (document.visibilityState === "visible")
             tell("resumed");
     });
-    onload = () => {
+    onload = async () => {
         change();
         change();
         // A page that is loaded again has its entry already.
@@ -258,6 +259,10 @@ class Server(webdriver.LocalHTTPServer):
     def expect_another_browser(self):
         commands_of_last_browser, self.commands = self.commands, queue.Queue()
         commands_of_last_browser.put(None)
+
+    # A page at another host than the usual one goes by its whole address.
+    def address_of(self, path):
+        return f"http://127.0.0.1:{self.server_port}{path}" if path.startswith("/") else path
 
     def run(self, name, path, **arguments):
         self.commands.put({"name": name, "path": path, **arguments})
@@ -385,7 +390,7 @@ class Browser:
             *self.options(),
             "--force-cpu-painting",
             *options,
-            *(f"http://127.0.0.1:{self.server.server_port}{path}" for path in paths),
+            *map(self.server.address_of, paths),
         ]
         self.server.expect_another_browser()
         with self.log.open("ab") as log:
@@ -497,8 +502,7 @@ class Browser:
                     SELECT 1 FROM SessionTabs JOIN Sessions ON session_id = Sessions.id
                     WHERE active_url = ? AND {column}
                 """
-                address = f"http://127.0.0.1:{self.server.server_port}{url}"
-                return database.execute(query, (address,)).fetchone()
+                return database.execute(query, (self.server.address_of(url),)).fetchone()
 
         wait_until(is_written, f"{url} is in the session")
 
@@ -2008,6 +2012,28 @@ def test_page_whose_login_ended_with_the_session_is_loaded_again(binary):
             server.run("show", "/page#pushed")
             after = server.reports.get(timeout=TIMEOUT)
             assert (after["life"] == before["life"]) is comes_back, (cookie, restores_session, after)
+
+
+def test_page_whose_login_at_another_host_of_its_site_ended_is_loaded_again(binary):
+    log_in = """
+        fetch(`http://api.site.localhost:${location.port}/login`, { mode: "no-cors", credentials: "include" })
+            .then(() => tell("logged in"));
+    """
+    pages = {"/page": {"more": log_in}, "/login": {"headers": [("Set-Cookie", "login=1; HttpOnly")]}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        browser.change_settings(restorePreviousSession=False)
+        page = f"http://app.site.localhost:{server.server_port}/page"
+        browser.start(page)
+        reports = {(report := server.reports.get(timeout=TIMEOUT))["why"]: report for _ in range(2)}
+        assert reports.keys() == {"loaded", "logged in"}
+        assert server.run("unload", f"{page}#pushed") is True
+        assert len(browser.files("record")) == 1
+        server.run("pin", f"{page}#pushed")
+        browser.wait_for_session(f"{page}#pushed", "pinned")
+        browser.kill()
+        browser.start()
+        server.run("show", f"{page}#pushed")
+        assert server.reports.get(timeout=TIMEOUT)["life"] != reports["loaded"]["life"]
 
 
 def test_page_goes_on_after_a_quit(binary):

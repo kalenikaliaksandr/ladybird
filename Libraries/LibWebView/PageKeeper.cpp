@@ -355,7 +355,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page)
     auto& saved_page = *m_saving->page;
     saved_page.shared_data = shared_data_of(saved_page.storage_key);
     m_view.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-        saved_page.had_session_cookies |= m_view.session().cookie_jar->has_session_cookies_of_host(navigable.active_document().creation_url());
+        saved_page.had_session_cookies |= m_view.session().cookie_jar->has_session_cookies_of_site(navigable.active_document().creation_url());
         return IterationDecision::Continue;
     });
     auto session_storage = m_view.traversable().session_storage().get_all_items(Web::StorageAPI::StorageEndpointType::SessionStorage, saved_page.storage_key);
