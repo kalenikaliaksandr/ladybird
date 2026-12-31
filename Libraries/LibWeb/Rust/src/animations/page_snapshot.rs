@@ -247,7 +247,7 @@ pub fn saved_css_animations(
         }
     }
     for transition in &transitions {
-        if script_changed_transition(transition) {
+        if script_changed_transition(element, transition) {
             return Err("a CSS transition that script changed");
         }
         let events_to_come = events_to_come_of_transition(transition);
@@ -263,10 +263,13 @@ pub fn saved_css_animations(
 }
 
 /// Whether time does not bring the transition to an end from which the element has the style that it led to.
-fn script_changed_transition(transition: &AnimationHandle) -> bool {
+fn script_changed_transition(element: NodeRef, transition: &AnimationHandle) -> bool {
     let record = transition.borrow();
     if record.playback().is_idle_at_any_timeline_time() {
         return false;
+    }
+    if !has_timeline(transition) || !follows_document_timeline(element, transition) {
+        return true;
     }
     let ends_with_style_of_element = record.effect().is_none_or(|effect| {
         let effect = effect.borrow();
