@@ -11,6 +11,7 @@
 #include <AK/ByteString.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/RefCounted.h>
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <LibCore/EventReceiver.h>
@@ -129,7 +130,16 @@ private:
     template<typename ResourceHandler, typename ErrorHandler>
     void handle_resource_load_request(Fetch::Engine::NetworkLoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error);
 
-    RefPtr<Requests::Request> start_network_request(Fetch::Engine::NetworkLoadRequest const&, Requests::RequestClient::TransferLease);
+    // The steps of a network request share it, as every copy would copy its body.
+    struct SharedNetworkLoadRequest : public RefCounted<SharedNetworkLoadRequest> {
+        explicit SharedNetworkLoadRequest(Fetch::Engine::NetworkLoadRequest const& request)
+            : request(request)
+        {
+        }
+
+        Fetch::Engine::NetworkLoadRequest const request;
+    };
+    RefPtr<Requests::Request> start_network_request(NonnullRefPtr<SharedNetworkLoadRequest>, Requests::RequestClient::TransferLease);
     void finish_network_request(NonnullRefPtr<Requests::Request>);
 
     struct HostPermissionClient {

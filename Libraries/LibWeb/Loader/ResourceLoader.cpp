@@ -728,7 +728,8 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
         return nullptr;
     }
 
-    auto protocol_request = start_network_request(request, transfer_lease);
+    auto shared_request = make_ref_counted<SharedNetworkLoadRequest>(request);
+    auto protocol_request = start_network_request(shared_request, transfer_lease);
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
         return nullptr;
@@ -744,7 +745,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
         on_data_received(network_transport.ptr(), move(data));
     };
 
-    auto protocol_complete = [this, on_complete = move(on_complete), request, &protocol_request = *protocol_request, network_transport](u64 total_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const& network_error) {
+    auto protocol_complete = [this, on_complete = move(on_complete), shared_request, &protocol_request = *protocol_request, network_transport](u64 total_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const& network_error) {
         finish_network_request(protocol_request);
 
         NetworkRequestEnd network_request_end {
@@ -754,11 +755,11 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
             .network_error = network_error,
         };
         if (!network_error.has_value()) {
-            log_success(request);
+            log_success(shared_request->request);
             on_complete(true, timing_info, {}, network_request_end);
         } else {
             auto error_description = network_error_description(*network_error);
-            log_failure(request, error_description);
+            log_failure(shared_request->request, error_description);
             on_complete(false, timing_info, error_description, network_request_end);
         }
     };
@@ -778,8 +779,12 @@ static constexpr auto HOST_PERMISSION_CLIENT_IDLE_TIMEOUT = AK::Duration::from_s
 
 RefPtr<Requests::RequestClient> ResourceLoader::ensure_host_permission_client(URL::URL const& url, Utf16String const& site)
 {
-    if (auto it = m_host_permission_clients.find(site); it != m_host_permission_clients.end())
-        return it->value.client;
+    if (auto it = m_host_permission_clients.find(site); it != m_host_permission_clients.end()) {
+        if (it->value.client->is_open())
+            return it->value.client;
+        // NB: The client may be telling its requests of its end right now, and one of them asks for another client.
+        Core::deferred_invoke([dead_client = it->value.client] { });
+    }
     if (!m_host_permission_connector)
         return {};
     auto client = m_host_permission_connector(url);
@@ -806,14 +811,32 @@ void ResourceLoader::close_host_permission_client_when_idle(Utf16String const& s
     it->value.idle_timer->start();
 }
 
-RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::NetworkLoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
+RefPtr<Requests::Request> ResourceLoader::start_network_request(NonnullRefPtr<SharedNetworkLoadRequest> shared_request, Requests::RequestClient::TransferLease transfer_lease)
 {
     if (m_stopping)
         return nullptr;
     auto protocol_request = Requests::Request::create_pending();
     m_active_requests.set(protocol_request);
-    auto send = [this, request, transfer_lease, weak_request = protocol_request->make_weak_ptr()] {
-        with_request_client(request.network_isolation_key(), [this, request, transfer_lease, weak_request](auto request_client) {
+    auto send = [this, shared_request, transfer_lease, weak_request = protocol_request->make_weak_ptr()] {
+        auto network_isolation_key = shared_request->request.network_isolation_key();
+        auto same_site_context = shared_request->request.same_site_context();
+        RefPtr<Requests::RequestClient> host_permission_client;
+        if (shared_request->request.uses_host_permission()) {
+            auto const& url = *shared_request->request.url();
+            auto site = URL::Site::serialize_for_partitioning(url.origin());
+            if (site.has_value())
+                host_permission_client = ensure_host_permission_client(url, *site);
+            if (host_permission_client) {
+                auto& client = m_host_permission_clients.find(*site)->value;
+                client.active_requests.set(weak_request.ptr());
+                client.idle_timer = nullptr;
+                network_isolation_key->top_level_site = site.release_value();
+                network_isolation_key->has_cross_site_ancestor = true;
+                same_site_context.status = HTTP::Cookie::SameSiteStatus::SameSite;
+            }
+        }
+
+        auto start = [this, shared_request, transfer_lease, weak_request, network_isolation_key, same_site_context](RefPtr<Requests::RequestClient> request_client) {
             auto protocol_request = weak_request.strong_ref();
             if (!protocol_request || !m_active_requests.contains(*protocol_request))
                 return;
@@ -821,6 +844,7 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
                 protocol_request->fail_to_start();
                 return;
             }
+            auto const& request = shared_request->request;
             auto cache_miss_notification = request.destination() == Fetch::Infrastructure::Request::Destination::Font
                 ? Requests::RequestClient::CacheMissNotification::Yes
                 : Requests::RequestClient::CacheMissNotification::No;
@@ -833,6 +857,7 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
         else
             with_request_client(network_isolation_key, move(start));
     };
+    auto const& request = shared_request->request;
     if (request.method() == "GET"sv && request.destination().has_value() && !request.is_navigation_request()) {
         protocol_request->on_server_lost_before_response = [this, send] {
             if (m_stopping)
