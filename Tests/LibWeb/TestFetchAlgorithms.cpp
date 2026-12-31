@@ -809,14 +809,15 @@ TEST_CASE(the_stream_of_a_request_body_sent_from_its_source_is_read_to_its_end_a
 
 namespace {
 
-// A load over HTTP without a RequestServer fails as it starts, so the fetch sends no network request.
-struct ResourceLoaderWithoutRequestServer {
-    explicit ResourceLoaderWithoutRequestServer(GC::Heap& heap)
+// A load over HTTP fails as it starts once the loader has stopped, so the fetch sends no network request.
+struct StoppedResourceLoader {
+    explicit StoppedResourceLoader(GC::Heap& heap)
     {
         Web::ResourceLoader::initialize(heap);
+        Web::ResourceLoader::the().stop_all_requests();
     }
 
-    ~ResourceLoaderWithoutRequestServer()
+    ~StoppedResourceLoader()
     {
         Web::ResourceLoader::shut_down();
     }
@@ -829,7 +830,7 @@ TEST_CASE(a_request_body_sent_without_a_network_request_is_one_chunk_before_the_
     Core::EventLoop event_loop;
     install_font_plugin();
     FetchHarness harness;
-    ResourceLoaderWithoutRequestServer resource_loader { GC::Heap::the() };
+    StoppedResourceLoader resource_loader { GC::Heap::the() };
 
     auto& heap = GC::Heap::the();
     auto record = make_ref_counted<UploadCalls>();
@@ -852,7 +853,7 @@ TEST_CASE(a_request_body_sent_without_a_network_request_has_its_stream_read_to_i
     Core::EventLoop event_loop;
     install_font_plugin();
     FetchHarness harness;
-    ResourceLoaderWithoutRequestServer resource_loader { GC::Heap::the() };
+    StoppedResourceLoader resource_loader { GC::Heap::the() };
 
     auto& heap = GC::Heap::the();
     auto record = make_ref_counted<UploadCalls>();
@@ -881,7 +882,7 @@ TEST_CASE(a_null_request_body_ends_before_the_response)
     Core::EventLoop event_loop;
     install_font_plugin();
     FetchHarness harness;
-    ResourceLoaderWithoutRequestServer resource_loader { GC::Heap::the() };
+    StoppedResourceLoader resource_loader { GC::Heap::the() };
 
     auto& heap = GC::Heap::the();
     auto record = make_ref_counted<UploadCalls>();
@@ -3267,14 +3268,14 @@ TEST_CASE(loads_that_start_no_network_request_report_no_network_activity)
     Core::EventLoop event_loop;
     install_font_plugin();
     FetchHarness harness;
-    ResourceLoaderWithoutRequestServer resource_loader { GC::Heap::the() };
+    StoppedResourceLoader resource_loader { GC::Heap::the() };
 
     auto& heap = GC::Heap::the();
     auto page_client = NetworkActivityPageClient::create(heap, Web::PageId { 1 });
     auto document = create_document_of_page(page_client->page());
     document->set_url(URL::Parser::basic_parse("about:version"sv).release_value());
 
-    // Each load reaches the loader and fails there: one finds no RequestServer, the other no resource.
+    // Each load reaches the loader and fails there: one finds the loader stopped, the other no resource.
     auto record = make_ref_counted<AlgorithmCalls>();
     for (auto url : { "http://127.0.0.1:8000/"sv, "resource://ladybird/no-such-resource"sv }) {
         FetchAlgorithms::Input input { Web::Fetch::Engine::BodyIntent::DrainAndDiscard };
@@ -3644,7 +3645,7 @@ TEST_CASE(a_file_navigation_keeps_the_network_phases_of_its_load)
     Core::EventLoop event_loop;
     install_font_plugin();
     FetchHarness harness;
-    ResourceLoaderWithoutRequestServer resource_loader { GC::Heap::the() };
+    StoppedResourceLoader resource_loader { GC::Heap::the() };
     auto page_client = NetworkActivityPageClient::create(GC::Heap::the(), Web::PageId { 1 });
     auto document = create_document_of_page(page_client->page());
 
@@ -3681,7 +3682,7 @@ TEST_CASE(a_fetch_without_a_request_server_request_stopped_before_its_response_e
     install_font_plugin();
     FetchHarness harness;
     auto commands = harness.record_commands();
-    ResourceLoaderWithoutRequestServer resource_loader { GC::Heap::the() };
+    StoppedResourceLoader resource_loader { GC::Heap::the() };
     auto page_client = NetworkActivityPageClient::create(GC::Heap::the(), Web::PageId { 1 });
     auto document = create_document_of_page(page_client->page());
 
