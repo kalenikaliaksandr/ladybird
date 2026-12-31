@@ -862,7 +862,9 @@ impl<'a> CodeLoader<'a> {
         let functions = read_heads(loader, kinds::FUNCTION, |loader, wire| {
             Ok(FunctionHead {
                 code: loader.read_index()?,
-                environment: read_raw_reference(loader)?,
+                environment: Some(
+                    read_raw_reference(loader)?.ok_or_else(|| Refusal::damaged("a function has no [[Environment]]"))?,
+                ),
                 flags: LoadedFunctionFlags(FlagsOf::<FunctionFlags>::read(loader, &wire.fields()?[2].wire)?.word),
             })
         })?;
@@ -1961,6 +1963,9 @@ pub const FUNCTION: Kind = Kind {
         write: |cell, writer| {
             let cell = header(cell);
             let function: Gc<EcmascriptFunctionObject> = cell.downcast().expect("the kind is that of functions");
+            if function.environment().is_none() {
+                writer.refuse("a function without an [[Environment]]");
+            }
             if writer.is_searching() {
                 let _ = number_of_function(writer, function.shared_data());
                 writer.enter_field("[[Environment]]");
