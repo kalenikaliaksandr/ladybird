@@ -21,6 +21,7 @@ use crate::dom::element::{Element, as_element};
 use crate::dom::element_steps::{ChildrenChangeKind, PresentationalHints};
 use crate::dom::event_handlers::global_event_handler_attribute_change_steps;
 use crate::dom::hooks::IsSubtreeRoot;
+use crate::dom::insert::InsertionKind;
 use crate::dom::language::parent_or_shadow_host_element;
 use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
 use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_update};
@@ -461,8 +462,10 @@ fn layout_reads_attribute(class: NodeClassId, name: usize) -> bool {
     }
 }
 
-pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    html_or_svg_element::insertion_steps(main_thread, element);
+pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef, kind: InsertionKind) {
+    if kind.is_first_insertion() {
+        html_or_svg_element::insertion_steps(main_thread, element);
+    }
     use_element::svg_element_inserted(main_thread, element);
     if is_paint_resource_element(element) {
         element

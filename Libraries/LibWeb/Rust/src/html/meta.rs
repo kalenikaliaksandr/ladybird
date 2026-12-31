@@ -281,7 +281,19 @@ fn content_language_candidate(input: Utf16StringUnits<'_>) -> Option<ak::Utf16St
 /// The insertion steps of a meta element.
 pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
     update_metadata(main_thread, inserted_node, None);
+    run_the_algorithm_of_the_pragma(main_thread, inserted_node);
+}
 
+/// The insertion steps of a meta element of a saved page, whose document keeps its metadata and its policies. A refresh
+/// had its time: a page that still waits for one is not saved.
+pub(crate) fn insertion_steps_of_loaded_page(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
+    update_metadata(main_thread, inserted_node, None);
+    if http_equiv_state(main_thread, inserted_node) != Some(HttpEquivAttributeState::Refresh) {
+        run_the_algorithm_of_the_pragma(main_thread, inserted_node);
+    }
+}
+
+fn run_the_algorithm_of_the_pragma(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
     // https://html.spec.whatwg.org/multipage/semantics.html#pragma-directives
     // When a meta element is inserted into the document, if its http-equiv attribute is present and represents one of
     // the above states, then the user agent must run the algorithm appropriate for that state, as described in the

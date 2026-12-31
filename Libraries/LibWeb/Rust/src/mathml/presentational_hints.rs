@@ -22,6 +22,7 @@ use crate::css::value_codes::VALUE_TYPE_COLOR;
 use crate::css::value_codes::VALUE_TYPE_LENGTH;
 use crate::dom::element::Element;
 use crate::dom::element_steps::ElementSteps;
+use crate::dom::element_steps::InsertionStepsOfLoadedPage;
 use crate::dom::element_steps::PresentationalHints;
 use crate::html::html_or_svg_element;
 use crate::html::microsyntaxes::code_units;
@@ -53,7 +54,10 @@ pub(crate) const MATHML_ELEMENT: ElementSteps = ElementSteps {
     is_presentational_hint: Some(mathml_element_is_presentational_hint),
     presentational_hints: Some(mathml_element_presentational_hints),
     attribute_change_steps: Some(super::attribute_change_steps),
-    insertion_steps: Some(html_or_svg_element::insertion_steps),
+    insertion_steps: Some((
+        html_or_svg_element::insertion_steps,
+        InsertionStepsOfLoadedPage::Nothing,
+    )),
     ..ElementSteps::NONE
 };
 

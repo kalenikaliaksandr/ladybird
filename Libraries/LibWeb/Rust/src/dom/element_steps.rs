@@ -24,6 +24,7 @@ use super::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
 use super::element_objects::PayloadClass;
 use super::event::EventRef;
 use super::hooks::IsSubtreeRoot;
+use super::insert::InsertionKind;
 use super::node;
 use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
 use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
@@ -38,7 +39,6 @@ use super::node_class::NODE_CLASS_HAS_REMOVING_STEPS;
 use super::node_class::NODE_CLASS_ID_COUNT;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
-use super::page_snapshot::{insertion_steps_only_keep_registries, is_loading_a_page};
 use super::qualified_name::QualifiedNameImpl;
 use super::rooted_nodes::RootedNodes;
 use super::slots;
@@ -126,6 +126,20 @@ pub(crate) type AttributeChangeStep =
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
 pub(crate) type InsertionStep = fn(&mut MainThread<'_>, NodeRef);
 
+/// What inserting an element of a saved page does in place of the insertion steps of its class, see
+/// InsertionKind::LoadedPage.
+#[derive(Clone, Copy)]
+pub(crate) enum InsertionStepsOfLoadedPage {
+    /// The same: they keep registries of the tree, or make a user agent shadow tree, which no file has.
+    Same,
+    /// These, as the others also do what the page has seen already.
+    Instead(InsertionStep),
+    /// Nothing: what they lead to is in the file, or starts once the page is loaded.
+    Nothing,
+}
+
+use InsertionStepsOfLoadedPage::{Instead, Nothing, Same};
+
 /// The removing steps of a class, which run after those of every node, every element and every HTML element, with the
 /// removed node, isSubtreeRoot, oldAncestor, the parent that the removed subtree left, and the root of oldAncestor.
 /// https://dom.spec.whatwg.org/#concept-node-remove-ext
@@ -148,6 +162,9 @@ pub(crate) type ChildrenChangedStep =
 pub(crate) enum ChildrenChangeKind {
     /// A child was inserted.
     Inserted,
+    /// The children that a node of a saved page had were inserted, see InsertionKind::LoadedPage. The node is no element:
+    /// elements have their children before they are inserted themselves, for which no such steps run.
+    InsertedAgainForLoadedPage,
     /// A child was removed.
     Removal,
     /// All children were removed.
@@ -229,7 +246,7 @@ pub(crate) struct ElementSteps {
     pub(crate) attribute_change_steps_ignore_id_and_class: bool,
     /// The insertion steps, the removing steps and the moving steps of a class, which its C++ class forwards to, see
     /// RUST_FORWARDED_STEPS. Those of a class that Rust has none for are those of its C++ class.
-    pub(crate) insertion_steps: Option<InsertionStep>,
+    pub(crate) insertion_steps: Option<(InsertionStep, InsertionStepsOfLoadedPage)>,
     pub(crate) removing_steps: Option<RemovingStep>,
     pub(crate) moving_steps: Option<MovingStep>,
     /// The post-connection steps of a class.
@@ -338,10 +355,15 @@ impl ElementSteps {
         }
     }
 
-    /// These steps, with `insertion_steps` as the insertion steps.
-    const fn with_insertion_steps(self, insertion_steps: InsertionStep) -> Self {
+    /// These steps, with `insertion_steps` as the insertion steps, and what an element of a saved page does in place of
+    /// them.
+    const fn with_insertion_steps(
+        self,
+        insertion_steps: InsertionStep,
+        insertion_steps_of_loaded_page: InsertionStepsOfLoadedPage,
+    ) -> Self {
         Self {
-            insertion_steps: Some(insertion_steps),
+            insertion_steps: Some((insertion_steps, insertion_steps_of_loaded_page)),
             ..self
         }
     }
@@ -533,7 +555,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&hyperlink::AREA_PAYLOAD)
             .with_attribute_change_steps(hyperlink::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_insertion_steps(map::insertion_steps)
+            .with_insertion_steps(map::insertion_steps, Same)
             .with_removing_steps(map::removing_steps)
             .with_focus_change_steps(map::area_focus_change_steps)
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
@@ -547,7 +569,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_attribute_change_steps(base::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_insertion_steps(base::insertion_steps)
+            .with_insertion_steps(base::insertion_steps, Same)
             .with_removing_steps(base::removing_steps)
             .with_moving_steps(base::moving_steps),
     ),
@@ -578,7 +600,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLDataListElement,
         ElementSteps::NONE
             .with_attribute_change_steps(data_list::attribute_change_steps)
-            .with_insertion_steps(data_list::insertion_steps)
+            .with_insertion_steps(data_list::insertion_steps, Nothing)
             .with_removing_steps(data_list::removing_steps)
             .with_children_changed_steps(data_list::children_changed_steps),
     ),
@@ -586,7 +608,10 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLDetailsElement,
         ElementSteps::NONE
             .with_payload(&details::PAYLOAD)
-            .with_insertion_steps(details::insertion_steps)
+            .with_insertion_steps(
+                details::insertion_steps,
+                Instead(details::make_internal_shadow_tree_and_assign_its_slots),
+            )
             .with_attribute_change_steps(details::attribute_change_steps)
             .with_children_changed_steps(details::children_changed_steps),
     ),
@@ -594,7 +619,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLDialogElement,
         ElementSteps::NONE
             .with_payload(&dialog::PAYLOAD)
-            .with_insertion_steps(dialog::insertion_steps)
+            .with_insertion_steps(dialog::insertion_steps, Nothing)
             .with_removing_steps(dialog::removing_steps)
             .with_attribute_change_steps(dialog::attribute_change_steps)
             .ignoring_id_and_class(),
@@ -605,7 +630,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::box_kind(ElementBoxKind::FieldSet)
             .with_attribute_change_steps(field_set::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_insertion_steps(field_set::insertion_steps)
+            .with_insertion_steps(field_set::insertion_steps, Same)
             .with_children_changed_steps(field_set::children_changed_steps),
     ),
     (NodeClassId::HTMLFontElement, html::FONT),
@@ -614,7 +639,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&form::PAYLOAD)
             .with_attribute_change_steps(form::attribute_change_steps)
-            .with_insertion_steps(form::insertion_steps)
+            .with_insertion_steps(form::insertion_steps, Same)
             .with_removing_steps(form::removing_steps),
     ),
     (
@@ -636,7 +661,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_box_kind(BoxKindStep::Of(html_image_element::box_kind))
             .with_payload(&image::PAYLOAD)
             .with_creation_steps(html_image_element::creation_steps)
-            .with_insertion_steps(html_image_element::insertion_steps)
+            .with_insertion_steps(html_image_element::insertion_steps, Nothing)
             .with_removing_steps(html_image_element::removing_steps)
             .with_moving_steps(html_image_element::moving_steps)
             .with_attribute_change_steps(image::attribute_change_steps)
@@ -657,7 +682,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (
         NodeClassId::HTMLLegendElement,
         ElementSteps::box_kind(ElementBoxKind::Legend)
-            .with_insertion_steps(legend::insertion_steps)
+            .with_insertion_steps(legend::insertion_steps, Same)
             .with_moving_steps(legend::moving_steps),
     ),
     (
@@ -665,7 +690,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&link::PAYLOAD)
             .with_attribute_change_steps(link::attribute_change_steps)
-            .with_insertion_steps(link::insertion_steps)
+            .with_insertion_steps(link::insertion_steps, Nothing)
             .with_removing_steps(link::removing_steps)
             .with_moving_steps(link::moving_steps)
             .with_adopting_steps(link::adopting_steps),
@@ -674,14 +699,14 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLMapElement,
         ElementSteps::NONE
             .with_attribute_change_steps(map::attribute_change_steps)
-            .with_insertion_steps(map::insertion_steps)
+            .with_insertion_steps(map::insertion_steps, Same)
             .with_removing_steps(map::removing_steps),
     ),
     (
         NodeClassId::HTMLMarqueeElement,
         html::MARQUEE
             .with_payload(&marquee::PAYLOAD)
-            .with_insertion_steps(marquee::insertion_steps)
+            .with_insertion_steps(marquee::insertion_steps, Nothing)
             .with_removing_steps(marquee::removing_steps)
             .with_attribute_change_steps(marquee::attribute_change_steps),
     ),
@@ -712,7 +737,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLMetaElement,
         ElementSteps::NONE
             .with_attribute_change_steps(meta::attribute_change_steps)
-            .with_insertion_steps(meta::insertion_steps)
+            .with_insertion_steps(meta::insertion_steps, Instead(meta::insertion_steps_of_loaded_page))
             .with_removing_steps(meta::removing_steps),
     ),
     (
@@ -720,7 +745,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&gauges::METER_PAYLOAD)
             .with_attribute_change_steps(gauges::meter_attribute_change_steps)
-            .with_insertion_steps(gauges::meter_insertion_steps)
+            .with_insertion_steps(gauges::meter_insertion_steps, Same)
             .with_computed_properties_change_steps(gauges::computed_properties_changed),
     ),
     (NodeClassId::HTMLOListElement, html::OLIST),
@@ -735,7 +760,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&option::PAYLOAD)
             .with_attribute_change_steps(option::attribute_change_steps)
-            .with_insertion_steps(option::insertion_steps)
+            .with_insertion_steps(option::insertion_steps, Same)
             .with_removing_steps(option::removing_steps)
             .with_moving_steps(option::moving_steps)
             .with_children_changed_steps(option::children_changed_steps)
@@ -757,7 +782,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&gauges::PROGRESS_PAYLOAD)
             .with_attribute_change_steps(gauges::progress_attribute_change_steps)
-            .with_insertion_steps(gauges::progress_insertion_steps)
+            .with_insertion_steps(gauges::progress_insertion_steps, Same)
             .with_computed_properties_change_steps(gauges::computed_properties_changed),
     ),
     (
@@ -776,7 +801,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&select::PAYLOAD)
             .with_attribute_change_steps(select::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_insertion_steps(select_rendering::insertion_steps)
+            .with_insertion_steps(select_rendering::insertion_steps, Same)
             .with_removing_steps(select_rendering::removing_steps)
             .with_children_changed_steps(select_rendering::children_changed_steps)
             .with_focus_change_steps(select_rendering::focus_change_steps)
@@ -799,7 +824,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLSourceElement,
         ElementSteps::NONE
             .with_attribute_change_steps(source::attribute_change_steps)
-            .with_insertion_steps(source::insertion_steps)
+            .with_insertion_steps(source::insertion_steps, Nothing)
             .with_removing_steps(source::removing_steps)
             .with_moving_steps(source::moving_steps)
             .with_adopting_steps(source::adopting_steps),
@@ -810,7 +835,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_box_kind(BoxKindStep::Of(box_kinds::html_element))
             .with_payload(&style_element::PAYLOAD)
             .with_attribute_change_steps(style_element::attribute_change_steps)
-            .with_insertion_steps(style_element::insertion_steps)
+            .with_insertion_steps(style_element::insertion_steps, Nothing)
             .with_removing_steps(style_element::removing_steps)
             .with_moving_steps(style_element::moving_steps)
             .with_children_changed_steps(style_element::children_changed_steps)
@@ -837,7 +862,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (
         NodeClassId::HTMLTitleElement,
         ElementSteps::NONE
-            .with_insertion_steps(title::insertion_steps)
+            .with_insertion_steps(title::insertion_steps, Same)
             .with_removing_steps(title::removing_steps)
             .with_children_changed_steps(title::children_changed_steps),
     ),
@@ -847,7 +872,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&html_track_element::PAYLOAD)
             .with_creation_steps(html_track_element::creation_steps)
             .with_attribute_change_steps(html_track_element::attribute_change_steps)
-            .with_insertion_steps(html_track_element::insertion_steps)
+            .with_insertion_steps(html_track_element::insertion_steps, Nothing)
             .with_removing_steps(html_track_element::removing_steps)
             .with_moving_steps(html_track_element::moving_steps),
     ),
@@ -858,7 +883,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_box_kind(BoxKindStep::Of(box_kinds::input))
             .with_payload(&html_input_element::PAYLOAD)
             .with_creation_steps(html_input_element::creation_steps)
-            .with_insertion_steps(html_input_element::insertion_steps)
+            .with_insertion_steps(html_input_element::insertion_steps, Same)
             .with_removing_steps(html_input_element::removing_steps)
             .with_moving_steps(html_input_element::moving_steps)
             .with_focus_change_steps(html_input_element::focus_change_steps)
@@ -888,7 +913,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_focus_change_steps(html_text_area_element::focus_change_steps)
             .with_attribute_change_steps(html_text_area_element::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_insertion_steps(html_text_area_element::insertion_steps)
+            .with_insertion_steps(html_text_area_element::insertion_steps, Same)
             .with_children_changed_steps(html_text_area_element::children_changed_steps)
             .with_reset_algorithm(html_text_area_element::reset_algorithm)
             .with_clear_algorithm(html_text_area_element::clear_algorithm)
@@ -999,7 +1024,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::SVGSVGElement,
         svg_element(BoxKindStep::Is(ElementBoxKind::SvgSvg))
             .with_attribute_change_steps_before_base(svg::svg_svg_element::attribute_change_steps)
-            .with_insertion_steps(svg::animation::svg_insertion_steps)
+            .with_insertion_steps(svg::animation::svg_insertion_steps, Same)
             .with_moving_steps(svg::animation::svg_moving_steps)
             .with_adopting_steps(svg::animation::svg_adopting_steps)
             .with_children_changed_steps(svg::svg_svg_element::children_changed_steps),
@@ -1035,7 +1060,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         svg_element(BoxKindStep::Is(ElementBoxKind::SvgGraphics))
             .with_creation_steps(svg::use_element::creation_steps)
             .with_attribute_change_steps(svg::use_element::attribute_change_steps)
-            .with_insertion_steps(svg::use_element::insertion_steps)
+            .with_insertion_steps(svg::use_element::insertion_steps, Same)
             .with_removing_steps(svg::use_element::removing_steps)
             .with_moving_steps(svg::use_element::moving_steps)
             .with_adopting_steps(svg::use_element::adopting_steps),
@@ -1048,7 +1073,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (
         NodeClassId::SVGMPathElement,
         svg_element(BoxKindStep::Is(ElementBoxKind::NoBox))
-            .with_insertion_steps(svg::animation::mpath_insertion_steps)
+            .with_insertion_steps(svg::animation::mpath_insertion_steps, Same)
             .with_removing_steps(svg::animation::mpath_removing_steps)
             .with_moving_steps(svg::animation::mpath_moving_steps)
             .with_attribute_change_steps(svg::animation::mpath_attribute_change_steps),
@@ -1057,7 +1082,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::SVGPatternElement,
         svg_element(BoxKindStep::Is(ElementBoxKind::NoBox))
             .with_attribute_change_steps(svg::referrers::pattern_attribute_change_steps)
-            .with_insertion_steps(svg::referrers::pattern_insertion_steps)
+            .with_insertion_steps(svg::referrers::pattern_insertion_steps, Same)
             .with_removing_steps(svg::referrers::pattern_removing_steps)
             .with_moving_steps(svg::referrers::pattern_moving_steps),
     ),
@@ -1074,7 +1099,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::SVGStyleElement,
         svg_element(BoxKindStep::Is(ElementBoxKind::NoBox))
             .with_attribute_change_steps(style_element::attribute_change_steps)
-            .with_insertion_steps(style_element::insertion_steps)
+            .with_insertion_steps(style_element::insertion_steps, Nothing)
             .with_removing_steps(style_element::removing_steps)
             .with_moving_steps(style_element::moving_steps)
             .with_children_changed_steps(style_element::children_changed_steps)
@@ -1098,7 +1123,7 @@ const fn svg_element(box_kind: BoxKindStep) -> ElementSteps {
 }
 
 const SVG_ANIMATION_ELEMENT: ElementSteps = svg_element(BoxKindStep::Is(ElementBoxKind::NoBox))
-    .with_insertion_steps(svg::animation::animation_insertion_steps)
+    .with_insertion_steps(svg::animation::animation_insertion_steps, Same)
     .with_removing_steps(svg::animation::animation_removing_steps)
     .with_moving_steps(svg::animation::animation_moving_steps)
     .with_attribute_change_steps(svg::animation::animation_attribute_change_steps);
@@ -1325,28 +1350,24 @@ pub(super) fn run_insertion_steps(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     subtree_insertion_root: Option<NodeRef>,
+    kind: InsertionKind,
 ) {
     node::insertion_steps(main_thread, node, subtree_insertion_root);
     if !node.is_element() {
         return;
     }
-    element::insertion_steps(main_thread, node);
+    element::insertion_steps(main_thread, node, kind);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::insertion_steps(main_thread, node);
+        svg::svg_element::insertion_steps(main_thread, node, kind);
     }
-    if let Some(insertion_steps) = element_steps(node.class_id()).insertion_steps
-        && (!is_loading_a_page()
-            || insertion_steps_only_keep_registries(node.class_id())
-            || is_made_again_for_loaded_page(node))
-    {
-        insertion_steps(main_thread, node);
+    let Some((insertion_steps, insertion_steps_of_loaded_page)) = element_steps(node.class_id()).insertion_steps else {
+        return;
+    };
+    match insertion_steps_of_loaded_page {
+        Instead(insertion_steps) if !kind.is_first_insertion() => insertion_steps(main_thread, node),
+        Nothing if !kind.is_first_insertion() => {}
+        Same | Instead(_) | Nothing => insertion_steps(main_thread, node),
     }
-}
-
-/// The file of a page has no user agent shadow trees. Nothing happened yet to the nodes that the elements of the loaded
-/// page make for theirs.
-fn is_made_again_for_loaded_page(node: NodeRef) -> bool {
-    node.root().is_user_agent_internal_shadow_root()
 }
 
 /// Runs the removing steps with `node`: those of every node, those of every element, and those of its class.
@@ -1401,10 +1422,7 @@ pub(super) fn run_moving_steps(
 ///
 /// Can run script, allocate and change the tree.
 pub(super) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, node: NodeRef) {
-    // NB: They run scripts and navigate frames, which a saved page has done.
-    if let Some(post_connection_steps) = element_steps(node.class_id()).post_connection_steps
-        && !is_loading_a_page()
-    {
+    if let Some(post_connection_steps) = element_steps(node.class_id()).post_connection_steps {
         post_connection_steps(main_thread, node);
     }
 }
@@ -1424,6 +1442,7 @@ pub(super) fn run_children_changed_steps(
     if !node.is_element() {
         return;
     }
+    debug_assert!(kind != ChildrenChangeKind::InsertedAgainForLoadedPage);
     element::children_changed_steps(main_thread, node);
     if node.class_id().is_a(NodeClassId::SVGElement) {
         svg::svg_element::children_changed_steps(main_thread, node, kind, removed_child, old_previous_sibling);

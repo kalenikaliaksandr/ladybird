@@ -537,9 +537,14 @@ pub(crate) fn set_member(
     set_an_attribute_value(main_thread, option, local_name, value, None, None);
 }
 
-/// Has the rendering of the select elements of `option` show its new label, where they render it.
+/// Has whatever renders the label of `option` show its new one.
 pub(crate) fn update_selection_label(main_thread: &mut MainThread<'_>, option: NodeRef) {
     data_list::notify_data_list_ancestor(main_thread, option);
+    update_selection_label_in_select_elements(main_thread, option);
+}
+
+/// Has the rendering of the select elements of `option` show its new label, where they render it.
+pub(crate) fn update_selection_label_in_select_elements(main_thread: &mut MainThread<'_>, option: NodeRef) {
     // NB: The rendering holds the row of the option in the list box or the label sizer of its select element, and the
     //     button of the select element that is its first select ancestor where the option is selected. All of those
     //     are in the shadow trees of the select elements.

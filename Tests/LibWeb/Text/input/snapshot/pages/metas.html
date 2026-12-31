@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Meta elements</title>
+        <meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline' http:" />
+        <meta http-equiv="content-language" content="de" />
+        <meta name="color-scheme" content="dark" />
+        <meta id="refresh" http-equiv="refresh" content="" />
+    </head>
+    <body>
+        <p id="text">text</p>
+        <script>
+            // What the meta elements of a page say holds again, but nothing is refreshed that was not before: this
+            // element had no content when it was inserted.
+            refresh.content = "0; url=../../../data/snapshot/tells-parent.html";
+            const policyOfScript = document.createElement("meta");
+            policyOfScript.httpEquiv = "Content-Security-Policy";
+            policyOfScript.content = "img-src 'none'";
+            document.head.append(policyOfScript);
+            const violations = [];
+            document.addEventListener("securitypolicyviolation", ({ effectiveDirective }) =>
+                violations.push(effectiveDirective)
+            );
+            const evaluate = () => {
+                try {
+                    return eval("1");
+                } catch ({ name }) {
+                    return name;
+                }
+            };
+            const describe = () => ({
+                eval: evaluate(),
+                language: text.matches(":lang(de)"),
+                isDark: getComputedStyle(text).color !== "rgb(0, 0, 0)",
+            });
+            let before;
+            function beforeSave() {
+                before = JSON.stringify(describe());
+            }
+            function isReadyFor(step) {
+                return step !== "later" || violations.includes("img-src");
+            }
+            function afterLoad() {
+                violations.length = 0;
+                const found = describe();
+                new Image().src = "../../../data/snapshot/dot.png?blocked";
+                return { ...found, sameAsBefore: JSON.stringify(found) === before };
+            }
+            function later() {
+                return { violations: [...new Set(violations)].sort() };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

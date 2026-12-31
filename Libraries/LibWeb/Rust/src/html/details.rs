@@ -259,7 +259,13 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     // 1. Ensure details exclusivity by closing the given element if needed given insertedNode.
     ensure_details_exclusivity_by_closing_the_given_element_if_needed(main_thread, inserted_node);
 
-    // https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+    make_internal_shadow_tree_and_assign_its_slots(main_thread, inserted_node);
+}
+
+/// Makes the internal shadow tree of `inserted_node`, a details element, if it is connected and has none, and assigns its
+/// slots.
+/// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+pub(crate) fn make_internal_shadow_tree_and_assign_its_slots(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
     // The details element is expected to have an internal shadow tree with three child elements:
     // OPTIMIZATION: Only a connected element is rendered, so the tree is made as the element connects, which runs these
     //               steps again. An element in the contents of a template, or in a fragment it never left, has none.

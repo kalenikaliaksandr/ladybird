@@ -104,8 +104,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 
     // 1. If insertedNode is an element that includes HTMLOrSVGOrMathMLElement and is browsing-context connected, then
     //    hide an element's nonce given insertedNode.
-    // NB: A nonce that shows in a page snapshot was set after the element was inserted.
-    if is_browsing_context_connected(inserted_node) && !crate::dom::page_snapshot::is_loading_a_page() {
+    if is_browsing_context_connected(inserted_node) {
         hide_an_elements_nonce(main_thread, inserted_node);
     }
 
@@ -120,7 +119,6 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     )
     .is_some()
         && is_in_a_document_tree(inserted_node)
-        && !crate::dom::page_snapshot::is_loading_a_page()
     {
         register_an_autofocus_candidate(main_thread, inserted_node);
     }

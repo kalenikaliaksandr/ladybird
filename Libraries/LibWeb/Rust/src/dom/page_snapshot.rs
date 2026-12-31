@@ -8,9 +8,9 @@
 //! again.
 //!
 //! The algorithms of the DOM standard fetch, prepare scripts, upgrade custom elements and queue events, which has all
-//! happened to a saved page already. So while a page is loaded, is_loading_a_page() is true, and the places where the
-//! algorithms call the steps of a class of elements ask runs_insertion_steps() first: the steps that only keep the
-//! registries of the tree run, as for any insertion, and the others do not.
+//! happened to a saved page already. So the loader inserts its nodes as InsertionKind::LoadedPage, for which each class
+//! of elements says in element_steps.rs what it does in place of its insertion steps. While a page is loaded,
+//! is_loading_a_page() is true, which the other algorithms ask that would do something a second time.
 
 use core::cell::Cell;
 use core::ptr::NonNull;
@@ -36,7 +36,7 @@ use super::event_handlers::{SavedEventHandler, restore_event_handlers, saved_eve
 use super::event_listeners::{EventListenerRef, append_event_listener, forget_event_listeners, saved_event_listeners};
 use super::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetRef, RustEventTargetCore};
 use super::find_in_page::FoundRange;
-use super::insert::insert_as_children_of_unobservable_fragment;
+use super::insert::{InsertionKind, insert_children_of_loaded_page};
 use super::links::{append_loaded_child, finish_element_for_parser};
 use super::mutation_observers;
 use super::node::NodeCell;
@@ -310,26 +310,6 @@ pub fn is_captured_canvas(node: NodeRef) -> bool {
     is_canvas(node) && crate::html::html_canvas_element::is_captured(node)
 }
 
-/// Whether the insertion steps of a class only keep registries of the tree, so that they also run for the nodes of a
-/// saved page. Those of the others have an effect that the page has already seen, and its result is in the file.
-pub(super) fn insertion_steps_only_keep_registries(class: NodeClassId) -> bool {
-    use NodeClassId as Class;
-    !matches!(
-        class,
-        // These fetch, or parse what was fetched, and fire load events.
-        Class::HTMLLinkElement
-            | Class::HTMLStyleElement
-            | Class::SVGStyleElement
-            | Class::HTMLImageElement
-            | Class::HTMLSourceElement
-            | Class::HTMLTrackElement
-            // These open a close watcher, whose place among the others is in the file.
-            | Class::HTMLDialogElement
-            // An element of this class is not saved.
-            | Class::HTMLMarqueeElement
-    )
-}
-
 /// An attribute of an element.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SavedAttribute {
@@ -546,7 +526,7 @@ pub fn finish_elements(nodes: &[NodeRef]) {
 /// Inserts the children of a loaded tree's root into the document, or a shadow root, that the root stands for.
 pub fn insert_children(cx: impl OnMainThread, parent: &NodeCell, children: &[NodeRef]) {
     let (mut main_thread, parent) = main_thread_and_node(cx, parent);
-    while_loading_a_page(|| insert_as_children_of_unobservable_fragment(&mut main_thread, children, parent));
+    while_loading_a_page(|| insert_children_of_loaded_page(&mut main_thread, children, parent));
 }
 
 /// Runs the insertion steps of the nodes below `root`, an element without a parent, which append_child() left out.
@@ -554,7 +534,7 @@ pub fn run_insertion_steps_of_descendants(cx: impl OnMainThread, root: &NodeCell
     let (mut main_thread, root) = main_thread_and_node(cx, root);
     while_loading_a_page(|| {
         for node in root.inclusive_descendants().skip(1) {
-            run_insertion_steps(&mut main_thread, node, None);
+            run_insertion_steps(&mut main_thread, node, None, InsertionKind::LoadedPage);
         }
     });
 }
@@ -849,7 +829,7 @@ pub fn restore_option(
     option::set_selectedness(&mut main_thread, option, is_selected);
     option::restore_selectedness_update_index(option, selectedness_update_index);
     option::set_dirtiness(option, flags & OPTION_DIRTINESS != 0);
-    option::update_selection_label(&mut main_thread, option);
+    option::update_selection_label_in_select_elements(&mut main_thread, option);
     if was_selected
         && !is_selected
         && let Some(select) = option::first_ancestor_of_class(option, NodeClassId::HTMLSelectElement)
@@ -1850,6 +1830,8 @@ pub fn what_a_snapshot_lacks(cx: impl OnMainThread, this: &NodeCell) -> Vec<Obst
         Class::HTMLOutputElement if crate::html::output::has_default_value_override(node) => {
             lacks.push("an output element whose value script set".into());
         }
+        // NB: The loader runs no post-connection steps, which have an embed element show its resource, and no insertion
+        //     steps of a marquee element. Once a file has such elements, it has to start again what they do.
         Class::HTMLObjectElement | Class::HTMLEmbedElement | Class::HTMLMarqueeElement => {
             lacks.push("an object, embed, frame or marquee element".into());
         }

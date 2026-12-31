@@ -1,0 +1,5 @@
+afterLoad, eval: "EvalError"
+afterLoad, language: true
+afterLoad, isDark: true
+afterLoad, sameAsBefore: true
+later, violations: ["img-src","script-src"]

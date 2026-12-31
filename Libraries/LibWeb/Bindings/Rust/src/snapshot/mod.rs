@@ -88,6 +88,7 @@ use crate::bindings::wrapper_world::{
     WrapperWorld, WrapperWorldType, forget_world_with_name, name_of_world, world_with_name,
 };
 use crate::dom::document::CppDocument;
+use crate::html::environments::agent_data;
 use crate::html::message_port::HandedOverPort;
 use libweb_rust::animation_snapshot::{
     SavedCssAnimations, finish_restoring_css_animations, restore_css_animations, sample_scroll_driven_animations,
@@ -1190,8 +1191,10 @@ fn load_agent<'a>(
     realm: Gc<Realm>,
     file: &'a [u8],
 ) -> Result<Kept<'a>, Vec<Refusal>> {
+    let load = || snapshot::load_realm_with(vm, defer_gc, realm, file);
+    let slots = &agent_data(vm).mutation_observers;
     with_temporary_execution_context(realm, || {
-        dom_snapshot::while_loading_a_page(|| snapshot::load_realm_with(vm, defer_gc, realm, file))
+        dom_snapshot::while_loading_a_page(|| slots.while_slots_get_back_what_they_had(load))
     })
 }
 

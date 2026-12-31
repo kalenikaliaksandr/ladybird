@@ -46,6 +46,7 @@ use super::fullscreen;
 use super::hooks;
 use super::hooks::IsSubtreeRoot;
 use super::inline_style::set_inline_style_from_attribute;
+use super::insert::InsertionKind;
 use super::language::parent_or_shadow_host_element;
 use super::layout_invalidation::LayoutTreeUpdateReason;
 use super::layout_invalidation::LayoutUpdateReason;
@@ -512,7 +513,7 @@ pub(super) fn run_attribute_change_steps(
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
-pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
+pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef, kind: InsertionKind) {
     // NB: Keep in sync with connecting_element_insertion_steps_do_nothing().
     let core = inserted_node.element_core().expect("the node is an element");
 
@@ -543,7 +544,7 @@ pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     }
 
     if inserted_node.class_id().is_a(NodeClassId::HTMLElement) {
-        html_element::insertion_steps(main_thread, inserted_node);
+        html_element::insertion_steps(main_thread, inserted_node, kind);
     }
 }
 
