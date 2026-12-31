@@ -838,6 +838,12 @@ pub(crate) fn element_event_handler_attribute_changed(
     local_name: usize,
     value: Option<usize>,
 ) {
+    // NB: The file of a saved page has the event handler map, which an attribute does not tell: script may have changed it
+    //     since, and a policy may have blocked the attribute.
+    if super::page_snapshot::is_loading_a_page() {
+        return;
+    }
+
     // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then
     //    return.
     // NB: The caller checks the namespace.
