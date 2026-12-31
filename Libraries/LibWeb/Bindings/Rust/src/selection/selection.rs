@@ -573,7 +573,8 @@ impl KindByHand for SelectionKind {
         let selection: Ref<Selection> = unsafe { cell.cast_unchecked() };
         if index == 0 {
             let range = Option::<Ref<Range>>::read(loader, wire)?;
-            after_insertion(loader, Stage::Interaction, move |loader| {
+            // NB: A selection in a text control keeps this range for script.
+            after_insertion(loader, Stage::Elements, move |loader| {
                 let range = range.map(|range| range.as_non_null().cast());
                 dom_snapshot::restore_selection_range(
                     crate::bindings::world::on_main_thread(loader.vm()),
