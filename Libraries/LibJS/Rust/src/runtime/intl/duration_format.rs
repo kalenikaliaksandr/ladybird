@@ -32,6 +32,7 @@ use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::duration::{Duration, duration_sign};
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode, Style as UnicodeStyle};
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
@@ -98,7 +99,7 @@ impl Default for DurationUnitOptions {
 /// 13 DurationFormat Objects, https://tc39.es/ecma402/#durationformat-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Intl.DurationFormat")]
+#[snapshot(kind = "Intl.DurationFormat", after = DurationFormat::check_loaded)]
 pub struct DurationFormat {
     base: Object,
     #[gc(untraced)]
@@ -170,6 +171,35 @@ macro_rules! duration_unit_options_accessors {
 }
 
 impl DurationFormat {
+    /// Asks for what GetDurationUnitOptions gives.
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        use ValueStyle::{Fractional, Long, Narrow, Numeric, Short, TwoDigit};
+        let units: [(&Cell<DurationUnitOptions>, &[ValueStyle]); 10] = [
+            (&self.years_options, &[Long, Short, Narrow]),
+            (&self.months_options, &[Long, Short, Narrow]),
+            (&self.weeks_options, &[Long, Short, Narrow]),
+            (&self.days_options, &[Long, Short, Narrow]),
+            (&self.hours_options, &[Long, Short, Narrow, Numeric, TwoDigit]),
+            (&self.minutes_options, &[Long, Short, Narrow, Numeric, TwoDigit]),
+            (&self.seconds_options, &[Long, Short, Narrow, Numeric, TwoDigit]),
+            (&self.milliseconds_options, &[Long, Short, Narrow, Fractional]),
+            (&self.microseconds_options, &[Long, Short, Narrow, Fractional]),
+            (&self.nanoseconds_options, &[Long, Short, Narrow, Fractional]),
+        ];
+        let mut previous_style = None;
+        let has_style = |(options, styles): (&Cell<DurationUnitOptions>, &[ValueStyle])| {
+            let DurationUnitOptions { style, display } = options.get();
+            let is_right =
+                styles.contains(&style) && broken_rule_of_duration_unit_style(style, display, previous_style).is_none();
+            previous_style = Some(style);
+            is_right
+        };
+        Refusal::damaged_unless(
+            units.into_iter().all(has_style) && self.fractional_digits.get().is_none_or(|digits| digits <= 9),
+            "an Intl.DurationFormat has a style that there is not",
+        )
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> DurationFormat {
         DurationFormat {
             base: Object::new_with_prototype(
@@ -576,40 +606,51 @@ fn validate_duration_unit_style(
     previous_style: Option<ValueStyle>,
     display_field: &PropertyKey,
 ) -> ThrowCompletionOr<()> {
-    // 1. If display is "always" and style is "fractional", throw a RangeError exception.
-    if display == Display::Always && style == ValueStyle::Fractional {
-        return vm.throw_completion(
+    match broken_rule_of_duration_unit_style(style, display, previous_style) {
+        // 1. If display is "always" and style is "fractional", throw a RangeError exception.
+        Some(DurationUnitStyleRule::FractionalIsNotAlwaysDisplayed) => vm.throw_completion(
             ErrorKind::RangeError,
             ErrorType::IntlFractionalUnitsMixedWithAlwaysDisplay,
             &[unit, display_field],
-        );
-    }
-
-    // 2. If prevStyle is "fractional" and style is not "fractional", throw a RangeError exception.
-    if previous_style == Some(ValueStyle::Fractional) && style != ValueStyle::Fractional {
-        return vm.throw_completion(
+        ),
+        // 2. If prevStyle is "fractional" and style is not "fractional", throw a RangeError exception.
+        Some(DurationUnitStyleRule::FractionalFollowsFractional) => vm.throw_completion(
             ErrorKind::RangeError,
             ErrorType::IntlFractionalUnitFollowedByNonFractionalUnit,
             &[unit],
-        );
-    }
-
-    // 3. If prevStyle is "numeric" or "2-digit" and style is not one of "fractional", "numeric" or "2-digit", throw a RangeError exception.
-    if matches!(previous_style, Some(ValueStyle::Numeric | ValueStyle::TwoDigit))
-        && !matches!(
-            style,
-            ValueStyle::Fractional | ValueStyle::Numeric | ValueStyle::TwoDigit
-        )
-    {
-        return vm.throw_completion(
+        ),
+        // 3. If prevStyle is "numeric" or "2-digit" and style is not one of "fractional", "numeric" or "2-digit", throw a RangeError exception.
+        Some(DurationUnitStyleRule::NumberFollowsNumber) => vm.throw_completion(
             ErrorKind::RangeError,
             ErrorType::IntlNonNumericOr2DigitAfterNumericOr2Digit,
             &[],
-        );
+        ),
+        // 4. Return unused.
+        None => Ok(()),
     }
+}
 
-    // 4. Return unused.
-    Ok(())
+enum DurationUnitStyleRule {
+    FractionalIsNotAlwaysDisplayed,
+    FractionalFollowsFractional,
+    NumberFollowsNumber,
+}
+
+fn broken_rule_of_duration_unit_style(
+    style: ValueStyle,
+    display: Display,
+    previous_style: Option<ValueStyle>,
+) -> Option<DurationUnitStyleRule> {
+    use ValueStyle::{Fractional, Numeric, TwoDigit};
+    if display == Display::Always && style == Fractional {
+        return Some(DurationUnitStyleRule::FractionalIsNotAlwaysDisplayed);
+    }
+    if previous_style == Some(Fractional) && style != Fractional {
+        return Some(DurationUnitStyleRule::FractionalFollowsFractional);
+    }
+    let is_word_after_number =
+        matches!(previous_style, Some(Numeric | TwoDigit)) && !matches!(style, Fractional | Numeric | TwoDigit);
+    is_word_after_number.then_some(DurationUnitStyleRule::NumberFollowsNumber)
 }
 
 // 13.5.6 GetDurationUnitOptions ( unit, options, baseStyle, stylesList, digitalBase, prevStyle, twoDigitHours ), https://tc39.es/ecma402/#sec-getdurationunitoptions

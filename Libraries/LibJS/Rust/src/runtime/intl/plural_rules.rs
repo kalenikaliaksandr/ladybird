@@ -42,6 +42,7 @@ define_cell!(PluralRules, Object, extends: [NumberFormatBase, Object]);
 impl PluralRules {
     /// Makes the ICU formatter of a PluralRules of a snapshot, as the constructor does.
     fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        self.check_loaded_digits()?;
         let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &[])?;
         let mut formatter = unicode::NumberFormat::create(
             Utf16View::of_string(&icu_locale),

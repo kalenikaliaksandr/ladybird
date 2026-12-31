@@ -40,6 +40,7 @@ use crate::runtime::temporal::plain_date_time::{PlainDateTime, combine_iso_date_
 use crate::runtime::temporal::plain_month_day::PlainMonthDay;
 use crate::runtime::temporal::plain_time::{PlainTime, noon_time_record};
 use crate::runtime::temporal::plain_year_month::PlainYearMonth;
+use crate::runtime::temporal::time_zone::is_available_time_zone_identifier;
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
 use crate::snapshot::{Loader, Refusal};
 use crate::unicode::date_time_format::{
@@ -171,6 +172,11 @@ impl DateTimeFormat {
             &self.locale(),
             &[("ca", &self.calendar.borrow()), ("nu", &self.numbering_system.borrow())],
         )?;
+        if !is_available_time_zone_identifier(Utf16View::of_string(&self.time_zone.borrow())) {
+            return Err(Refusal::new(
+                "this build does not know the [[TimeZone]] of an Intl.DateTimeFormat",
+            ));
+        }
         let icu_time_zone = icu_time_zone_of(&self.time_zone());
         let formatter = unicode::DateTimeFormat::create_for_pattern_options(
             Utf16View::of_string(&icu_locale),

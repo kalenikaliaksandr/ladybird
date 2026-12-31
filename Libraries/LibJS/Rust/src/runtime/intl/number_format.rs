@@ -23,7 +23,9 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::abstract_operations::icu_locale_of_loaded;
-use crate::runtime::intl::abstract_operations::{StringOrBoolean, create_array_of_parts};
+use crate::runtime::intl::abstract_operations::{
+    StringOrBoolean, create_array_of_parts, is_well_formed_currency_code, is_well_formed_unit_identifier,
+};
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::intl::mathematical_value::{MathematicalValue, MathematicalValueSymbol, bigint_to_base_10};
 use crate::runtime::intl::number_format_function::NumberFormatFunction;
@@ -126,6 +128,40 @@ impl ExternalMemorySize for NumberFormatBase {
 }
 
 impl NumberFormatBase {
+    /// Refuses digits that ICU has no format for.
+    pub(super) fn check_loaded_digits(&self) -> Result<(), Refusal> {
+        let is_range_in = |minimum: Option<i32>, maximum: Option<i32>, limits: core::ops::RangeInclusive<i32>| {
+            minimum.zip(maximum).is_some_and(|(minimum, maximum)| {
+                minimum <= maximum && limits.contains(&minimum) && limits.contains(&maximum)
+            })
+        };
+        let fraction = is_range_in(self.min_fraction_digits.get(), self.max_fraction_digits.get(), 0..=100);
+        let significant = is_range_in(
+            self.min_significant_digits.get(),
+            self.max_significant_digits.get(),
+            1..=21,
+        );
+        let has_digits = match self.rounding_type.get() {
+            RoundingType::FractionDigits => fraction,
+            RoundingType::SignificantDigits => significant,
+            RoundingType::MorePrecision | RoundingType::LessPrecision => fraction && significant,
+        };
+        let has_increment = match self.rounding_increment.get() {
+            1 => true,
+            increment => (2..=5000).contains(&increment) && fraction,
+        };
+        let has_notation = self.notation.get() != Notation::Compact || self.compact_display.get().is_some();
+        let has_priority = self.computed_rounding_priority.get() != ComputedRoundingPriority::Invalid;
+        Refusal::damaged_unless(
+            has_digits
+                && has_increment
+                && has_notation
+                && has_priority
+                && (1..=21).contains(&self.min_integer_digits.get()),
+            "an Intl object rounds in a way that there is not",
+        )
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, class: &'static Class, prototype: Gc<Object>) -> NumberFormatBase {
         NumberFormatBase {
             base: Object::new_with_prototype(
@@ -411,6 +447,27 @@ define_cell!(NumberFormat, Object, extends: [NumberFormatBase, Object]);
 impl NumberFormat {
     /// Makes the ICU formatter of a NumberFormat of a snapshot, as the constructor does.
     fn make_loaded_formatter(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        self.check_loaded_digits()?;
+        let is_there = |text: &RefCell<Option<Utf16String>>, is_well_formed: fn(Utf16View<'_>) -> bool| {
+            let text = text.borrow();
+            text.as_ref()
+                .is_some_and(|text| is_well_formed(Utf16View::of_string(text)))
+        };
+        let has_what_its_style_needs = match self.style.get() {
+            NumberFormatStyle::Decimal | NumberFormatStyle::Percent => true,
+            NumberFormatStyle::Currency => {
+                is_there(&self.currency, is_well_formed_currency_code)
+                    && self.currency_display.get().is_some()
+                    && self.currency_sign.get().is_some()
+            }
+            NumberFormatStyle::Unit => {
+                is_there(&self.unit, is_well_formed_unit_identifier) && self.unit_display.get().is_some()
+            }
+        };
+        Refusal::damaged_unless(
+            has_what_its_style_needs,
+            "an Intl.NumberFormat lacks what its [[Style]] needs",
+        )?;
         let icu_locale = icu_locale_of_loaded(loader.vm(), &self.locale(), &[("nu", &self.numbering_system.borrow())])?;
         let formatter = unicode::NumberFormat::create(
             Utf16View::of_string(&icu_locale),

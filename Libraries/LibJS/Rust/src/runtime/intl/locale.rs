@@ -19,13 +19,14 @@ use crate::runtime::array::Array;
 use crate::runtime::intl::abstract_operations::{create_array_from_string_list, lookup_matching_locale_by_prefix};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
+use crate::snapshot::{Loader, Refusal};
 use crate::unicode::intl::{self as unicode, Extension, LocaleID, Weekday};
 use crate::utf16::Utf16View;
 
 /// 15 Locale Objects, https://tc39.es/ecma402/#locale-objects
 #[repr(C)]
 #[derive(Trace, Snapshot)]
-#[snapshot(kind = "Intl.Locale")]
+#[snapshot(kind = "Intl.Locale", after = Locale::check_loaded)]
 pub struct Locale {
     base: Object,
     #[gc(untraced)]
@@ -60,6 +61,14 @@ pub struct Locale {
 define_cell!(Locale, Object, extends: [Object]);
 
 impl Locale {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let locale_id = unicode::parse_unicode_locale_id(Utf16View::of_string(&self.locale()));
+        Refusal::damaged_unless(
+            locale_id.is_some_and(|locale_id| locale_id.language_id.language.is_some()),
+            "the [[Locale]] of an Intl.Locale is none",
+        )
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> Locale {
         Locale {
             base: Object::new_with_prototype(

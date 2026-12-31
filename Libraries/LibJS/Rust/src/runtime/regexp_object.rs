@@ -155,7 +155,12 @@ impl Finalize for RegExpObject {
 pub(crate) const NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET: u32 = 0;
 
 impl RegExpObject {
-    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+    fn check_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let last_index = self.storage_get(loader.vm(), &NAMES.lastIndex);
+        Refusal::damaged_unless(
+            last_index.is_some_and(|property| !property.value.is_accessor()),
+            "a RegExp has no lastIndex that is a data property",
+        )?;
         Refusal::damaged_unless(self.realm.get().is_some(), "a RegExp has no [[Realm]]")
     }
 

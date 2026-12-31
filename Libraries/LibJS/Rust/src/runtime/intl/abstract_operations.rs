@@ -1121,6 +1121,12 @@ pub fn icu_locale_of_loaded(
     keywords: &[(&str, &Utf16String)],
 ) -> Result<Utf16String, Refusal> {
     let not_a_locale = || Refusal::new("this build does not take the [[Locale]] of an Intl object");
+    if !keywords
+        .iter()
+        .all(|(_, value)| unicode::is_type_identifier(Utf16View::of_string(value)))
+    {
+        return Err(not_a_locale());
+    }
     let mut locale = unicode::parse_unicode_locale_id(Utf16View::of_string(locale)).ok_or_else(not_a_locale)?;
     locale
         .extensions
