@@ -61,14 +61,14 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use libjs_rust::api::snapshot::{
-    self, Context, Embedder, EmbedderDecision, HiddenObject, Kept,
+    self, Context, Embedder, EmbedderDecision, GcCell, HiddenObject, Kept,
     empty_registers_that_a_paused_function_never_reads_again, kind_by_hand,
 };
 pub(crate) use libjs_rust::api::snapshot::{
     Field, JsLoader, JsWriter, Kind, KindByHand, Loader, Refusal, Snapshot, SnapshotField, StandsFor,
     WeakToWhatOthersReferTo, Wire, Writer,
 };
-use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, Object, Realm, Vm, wrappable_of};
+use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, GcWeak, Object, Realm, Vm, wrappable_of};
 use libsnapshot_rust::container;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, FrameOfSavedPage};
@@ -265,6 +265,13 @@ pub(crate) fn after_insertion(
 /// Runs `steps` once the page is loaded, when tasks can be queued and things fetched again. They must not run script.
 pub(crate) fn once_loaded(loader: &mut Loader<'_>, steps: impl FnOnce(&Vm, &DeferGc<'_>) + 'static) {
     page_loader(loader).once_loaded.push(Box::new(steps));
+}
+
+/// Sorts what a loaded page has registered as it was registered in the saved one. What was not is last.
+pub(crate) fn sort_as<T: GcCell>(registered: &mut [GcWeak<T>], as_saved: &[GcWeak<T>]) {
+    let address_of = |cell: &GcWeak<T>| cell.get().map(|cell| cell.as_non_null());
+    let places: HashMap<_, _> = as_saved.iter().map(address_of).zip(0..).collect();
+    registered.sort_by_key(|cell| places.get(&address_of(cell)).copied().unwrap_or(usize::MAX));
 }
 
 /// The document of the window that the record which is being read is of.

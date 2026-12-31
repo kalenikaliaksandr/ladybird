@@ -1254,20 +1254,28 @@ impl GlobalTimers {
             let slot = ForeignCellSlot::empty();
             // SAFETY: The task keeps its initiating script alive.
             unsafe { slot.set(initiating_script.as_ref().map(CppCell::non_null)) };
-            timers.push(SavedTimer {
-                id,
-                function,
-                string,
-                arguments: arguments.map(|arguments| arguments.values.to_vec()),
-                timeout: *timeout,
-                repeat: *repeat,
-                nesting_level: *nesting_level,
-                remaining: left_of_wait,
-                initiating_script: slot,
-            });
+            let deadline = timer.deadline.get();
+            timers.push((
+                deadline,
+                SavedTimer {
+                    id,
+                    function,
+                    string,
+                    arguments: arguments.map(|arguments| arguments.values.to_vec()),
+                    timeout: *timeout,
+                    repeat: *repeat,
+                    nesting_level: *nesting_level,
+                    remaining: left_of_wait,
+                    initiating_script: slot,
+                },
+            ));
         }
-        // NB: Timers that are due at the same moment fire in the order in which they were set.
-        timers.sort_by(|a, b| a.remaining.total_cmp(&b.remaining).then(a.id.cmp(&b.id)));
+        // NB: They are set again in this order. Timers that are overdue have nothing left to wait, but still fire in the
+        //     order in which they were due.
+        timers.sort_by(|(deadline, timer), (other_deadline, other_timer)| {
+            deadline.total_cmp(other_deadline).then(timer.id.cmp(&other_timer.id))
+        });
+        let timers = timers.into_iter().map(|(_, timer)| timer).collect();
         timeouts.sort_by_key(|timeout| (timeout.remaining, timeout.timer_key));
         SavedTimers {
             next_timer_id: self.next_timer_id.get(),

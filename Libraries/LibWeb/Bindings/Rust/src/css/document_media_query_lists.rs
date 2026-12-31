@@ -22,12 +22,15 @@ use crate::bindings::interface::{Ref, Wrapped};
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::html::favicon::{FaviconChangeCause, update_favicon};
+use crate::snapshot::sort_as;
+
+pub(crate) type WeakMediaQueryList = GcWeak<EmbedderCell<Wrapped<MediaQueryList>>>;
 
 /// The MediaQueryLists of a document, in the order they were created, as references that do not keep them alive. The
 /// document holds this cell.
 #[derive(Default)]
 struct DocumentMediaQueryLists {
-    lists: RefCell<Vec<GcWeak<EmbedderCell<Wrapped<MediaQueryList>>>>>,
+    lists: RefCell<Vec<WeakMediaQueryList>>,
     /// Whether the lists are being evaluated, which a change listener can add to but must not compact.
     is_evaluating: Cell<bool>,
 }
@@ -56,6 +59,24 @@ impl EmbedderValue for DocumentMediaQueryLists {
 fn lists_of(cx: impl OnMainThread, document: &NodeCell) -> Option<Gc<EmbedderCell<DocumentMediaQueryLists>>> {
     // SAFETY: The document holds a live cell of the class, or none.
     media_query_lists(cx, document).map(|lists| unsafe { Gc::from_non_null(lists.cast()) })
+}
+
+/// The live media query lists of the document, in the order in which they were created.
+pub(crate) fn live_media_query_lists(cx: impl OnMainThread, document: &NodeCell) -> Vec<WeakMediaQueryList> {
+    let mut lists = lists_of(cx, document).map_or_else(Vec::new, |lists| lists.lists.borrow().clone());
+    lists.retain(|list| list.get().is_some());
+    lists
+}
+
+/// Has the media query lists of a loaded page in the order of `lists`.
+pub(crate) fn restore_order_of_media_query_lists(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    lists: &[WeakMediaQueryList],
+) {
+    if let Some(document_lists) = lists_of(cx, document) {
+        sort_as(&mut document_lists.lists.borrow_mut(), lists);
+    }
 }
 
 pub(super) fn add_media_query_list(vm: &Vm, cx: impl OnMainThread, document: &NodeCell, list: Ref<MediaQueryList>) {

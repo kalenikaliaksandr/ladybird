@@ -23,8 +23,9 @@ use super::resize_observer_entry::ResizeObserverEntry;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrapped};
 use crate::dom::document::CppDocument;
+use crate::snapshot::sort_as;
 
-type WeakResizeObserver = GcWeak<EmbedderCell<Wrapped<ResizeObserver>>>;
+pub(crate) type WeakResizeObserver = GcWeak<EmbedderCell<Wrapped<ResizeObserver>>>;
 
 /// The resize observers of a document, [[resizeObservers]], as references that do not keep them alive: the targets of
 /// an observer do that. The document holds this cell.
@@ -46,6 +47,21 @@ type DocumentResizeObserversRef = Gc<EmbedderCell<DocumentResizeObservers>>;
 fn resize_observers_of(document: &CppDocument) -> Option<DocumentResizeObserversRef> {
     // SAFETY: The cell is of the class.
     unsafe { document.embedder_cell(DocumentCell::ResizeObservers) }
+}
+
+/// The live registered resize observers of the document, in the order in which they are told of changes.
+pub(crate) fn live_registered_resize_observers(document: &CppDocument) -> Vec<WeakResizeObserver> {
+    let mut observers =
+        resize_observers_of(document).map_or_else(Vec::new, |registered| registered.observers.borrow().clone());
+    observers.retain(|observer| observer.get().is_some());
+    observers
+}
+
+/// Has the resize observers of a loaded page registered in the order of `observers`.
+pub(crate) fn restore_order_of_resize_observers(document: &CppDocument, observers: &[WeakResizeObserver]) {
+    if let Some(registered) = resize_observers_of(document) {
+        sort_as(&mut registered.observers.borrow_mut(), observers);
+    }
 }
 
 pub(super) fn register_resize_observer(vm: &Vm, document: &CppDocument, observer: Ref<ResizeObserver>) {

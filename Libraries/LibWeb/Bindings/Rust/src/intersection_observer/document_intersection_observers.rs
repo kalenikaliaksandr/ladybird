@@ -23,6 +23,7 @@ use crate::bindings::world::on_main_thread;
 use crate::dom::document::{CppDocument, document_of};
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
 use crate::resize_observer::resize_observation::element_node_cell;
+use crate::snapshot::sort_as;
 use libcompositing_rust::css_pixels::CssPixelRect;
 use libweb_rust::dom::intersection_observation::{
     IntersectionObserverCollector, ObservationFacts, ObserverGeometry, TargetGeometry,
@@ -61,7 +62,7 @@ struct ObservedTargetGeometry {
     observation_index: usize,
 }
 
-type WeakIntersectionObserver = GcWeak<EmbedderCell<Wrapped<IntersectionObserver>>>;
+pub(crate) type WeakIntersectionObserver = GcWeak<EmbedderCell<Wrapped<IntersectionObserver>>>;
 
 /// The intersection observers whose root is in the DOM tree of a document, as references that do not keep them
 /// alive: their targets do that. The document holds this cell.
@@ -103,6 +104,21 @@ type DocumentIntersectionObserversRef = Gc<EmbedderCell<DocumentIntersectionObse
 pub(super) fn intersection_observers_of(document: &CppDocument) -> Option<DocumentIntersectionObserversRef> {
     // SAFETY: The cell is of the class.
     unsafe { document.embedder_cell(DocumentCell::IntersectionObservers) }
+}
+
+/// The registered intersection observers that script made, in the order in which they are told of changes.
+pub(crate) fn registered_intersection_observers_of_script(document: &CppDocument) -> Vec<WeakIntersectionObserver> {
+    let mut observers =
+        intersection_observers_of(document).map_or_else(Vec::new, |registered| registered.observers.borrow().clone());
+    observers.retain(|observer| observer.get().is_some_and(|observer| observer.is_of_script()));
+    observers
+}
+
+/// Has the intersection observers of a loaded page registered in the order of `observers`.
+pub(crate) fn restore_order_of_intersection_observers(document: &CppDocument, observers: &[WeakIntersectionObserver]) {
+    if let Some(registered) = intersection_observers_of(document) {
+        sort_as(&mut registered.observers.borrow_mut(), observers);
+    }
 }
 
 /// The intersection observers of the document, which has some from then on.
