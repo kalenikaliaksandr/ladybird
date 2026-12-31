@@ -148,6 +148,12 @@ struct PausedCssAnimation {
     position: u32,
     #[snapshot("currentTime")]
     current_time: FiniteNumber,
+    /// https://drafts.csswg.org/scroll-animations-1/#progress
+    #[snapshot("currentTime is a percentage")]
+    is_percentage: bool,
+    /// https://drafts.csswg.org/web-animations-2/#auto-align-start-time
+    #[snapshot("auto align start time")]
+    auto_align_start_time: bool,
 }
 
 /// https://drafts.csswg.org/css-transitions-2/#the-CSSTransition-interface
@@ -201,6 +207,8 @@ impl NodePart for CssAnimations {
                     name: animation.name,
                     position: animation.position,
                     current_time: FiniteNumber(animation.current_time),
+                    is_percentage: animation.is_percentage,
+                    auto_align_start_time: animation.auto_align_start_time,
                 })
                 .collect(),
             transitions: transitions
@@ -254,6 +262,8 @@ impl NodePart for CssAnimations {
                 name: animation.name,
                 position: animation.position,
                 current_time: animation.current_time.0,
+                is_percentage: animation.is_percentage,
+                auto_align_start_time: animation.auto_align_start_time,
             });
         let saved = SavedCssAnimations {
             unfinished: unfinished.collect(),

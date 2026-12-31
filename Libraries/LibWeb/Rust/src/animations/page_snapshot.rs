@@ -62,8 +62,11 @@ pub struct PausedCssAnimation {
     pub pseudo_element: Utf16String,
     pub name: Utf16String,
     pub position: u32,
-    /// In milliseconds.
+    /// In milliseconds, or in percent of a timeline that follows a scroll position.
     pub current_time: f64,
+    pub is_percentage: bool,
+    /// Whether it follows the scroll position again once it runs.
+    pub auto_align_start_time: bool,
 }
 
 /// A CSS transition whose events were not all fired.
@@ -222,11 +225,9 @@ pub fn saved_css_animations(
             if is_ready_on_inactive_timeline(animation) {
                 return Err("a CSS animation whose timeline is no longer active");
             }
-            // NB: The scroll position says where it is.
             if phase != phase_and_iteration_of_now(animation).0 {
                 return Err("events of a CSS animation that are still to be delivered");
             }
-            continue;
         }
         if is_paused && let Some(current_time) = current_time {
             saved.paused.push(PausedCssAnimation {
@@ -234,7 +235,17 @@ pub fn saved_css_animations(
                 name: name.clone(),
                 position,
                 current_time: current_time.value,
+                is_percentage: current_time.r#type == TimeValueType::Percentage,
+                auto_align_start_time: animation.borrow().auto_align_start_time,
             });
+        }
+        if !follows_document_timeline(element, animation) {
+            // NB: The scroll position says where one is that is not paused, unless script gave it another time.
+            let is_aligned = animation.borrow().auto_align_start_time;
+            if !is_paused && !is_aligned && !animation.borrow().playback().is_idle_at_any_timeline_time() {
+                return Err("a CSS animation that script changed");
+            }
+            continue;
         }
         let has_begun = matches!(phase, AnimationEffectPhase::Active | AnimationEffectPhase::After);
         if !has_begun || (!is_endless(animation) && phase != AnimationEffectPhase::After) {
@@ -339,7 +350,21 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
         if !has_timeline(&animation) {
             continue;
         }
+        let (name, position) = {
+            let record = animation.borrow();
+            let state = record.css_animation();
+            (to_utf16_string(&state.name), state.name_index)
+        };
+        let pseudo_element = pseudo_element_of(&animation);
+        let paused = saved
+            .paused
+            .iter()
+            .find(|saved| saved.position == position && saved.name == name && saved.pseudo_element == pseudo_element);
         if !follows_document_timeline(element, &animation) {
+            if let Some(paused) = paused.filter(|paused| paused.is_percentage) {
+                seek_to(&animation, TimeValue::percentage(paused.current_time));
+                animation.borrow_mut().auto_align_start_time = paused.auto_align_start_time;
+            }
             if let Some(effect) = animation.borrow().effect() {
                 effect
                     .borrow_mut()
@@ -347,23 +372,16 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
             }
             continue;
         }
-        let (name, position, start_delay, end) = {
+        let (start_delay, end) = {
             let record = animation.borrow();
-            let state = record.css_animation();
             let Some(timing) = record.effect().map(|effect| effect.borrow().timing()) else {
                 continue;
             };
-            (
-                to_utf16_string(&state.name),
-                state.name_index,
-                timing.start_delay,
-                timing::end_time(&timing),
-            )
+            (timing.start_delay, timing::end_time(&timing))
         };
         if start_delay.r#type != TimeValueType::Milliseconds {
             continue;
         }
-        let pseudo_element = pseudo_element_of(&animation);
         let unfinished = saved
             .unfinished
             .iter()
@@ -371,11 +389,7 @@ pub fn restore_css_animations(cx: impl OnMainThread, element: &NodeCell, saved: 
         let is_endless = end.value.is_infinite();
         let has_begun = unfinished.is_none_or(|unfinished| unfinished.has_begun);
         let has_ended = !is_endless && unfinished.is_none();
-        let paused = saved
-            .paused
-            .iter()
-            .find(|saved| saved.position == position && saved.name == name && saved.pseudo_element == pseudo_element);
-        if let Some(paused) = paused {
+        if let Some(paused) = paused.filter(|paused| !paused.is_percentage) {
             seek_to(&animation, TimeValue::milliseconds(paused.current_time));
         } else if has_ended || !is_endless {
             seek_to(&animation, end);
