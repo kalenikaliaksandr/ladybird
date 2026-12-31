@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Objects that are only values: URLs, rectangles, trusted types, encoders and decoders.
+//! Objects that are only values: URLs, rectangles, keys, trusted types, encoders and decoders.
 
 use super::groups::{Group, NOTHING};
 use super::interfaces::interface;
 
 pub(super) const GROUP: Group = Group {
     kinds: &[
+        interface::<crate::crypto::crypto_key::CryptoKey>("CryptoKey"),
         interface::<crate::geometry::dom_rect::DOMRect>("DOMRect"),
         interface::<crate::geometry::dom_rect_read_only::DOMRectReadOnly>("DOMRectReadOnly"),
         interface::<crate::encoding::text_decoder::TextDecoder>("TextDecoder"),

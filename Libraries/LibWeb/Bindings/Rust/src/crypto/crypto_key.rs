@@ -8,10 +8,10 @@
 
 use core::cell::{Cell, RefCell};
 
-use ak::Utf16String;
+use ak::{Utf16String, Utf16StringUnits};
 use libcrypto_rust::{HandleTag, KeyHandle, OkpCurve};
 use libjs_rust::api::{
-    Array, CellRoot, ErrorKind, ErrorType, Gc, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString,
+    Array, CellRoot, ErrorKind, ErrorType, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString,
     PropertyKey, Trace, Value, Vm,
 };
 
@@ -20,10 +20,11 @@ use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, create
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue, with_call_context};
 use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::crypto_algorithms::hybrid_kem_kind_from_name;
+use crate::snapshot::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -569,14 +570,7 @@ impl Serializable for CryptoKey {
             }
         }
 
-        let okp_curve = [
-            ("Ed25519", OkpCurve::Ed25519),
-            ("Ed448", OkpCurve::Ed448),
-            ("X25519", OkpCurve::X25519),
-            ("X448", OkpCurve::X448),
-        ]
-        .into_iter()
-        .find_map(|(curve_name, curve)| (name == curve_name).then_some(curve));
+        let okp_curve = okp_curve_from_name(&name);
         let key_type = KEY_TYPE_VALUES[usize::from(r#type)];
         let has_handle_of_another_type = match handle_tag {
             HandleTag::HybridKemPublic => key_type != KeyType::Public,
@@ -635,6 +629,17 @@ impl Serializable for CryptoKey {
     }
 }
 
+fn okp_curve_from_name(name: &Utf16String) -> Option<OkpCurve> {
+    [
+        ("Ed25519", OkpCurve::Ed25519),
+        ("Ed448", OkpCurve::Ed448),
+        ("X25519", OkpCurve::X25519),
+        ("X448", OkpCurve::X448),
+    ]
+    .into_iter()
+    .find_map(|(curve_name, curve)| (*name == curve_name).then_some(curve))
+}
+
 impl InternalAlgorithmData {
     fn serialized_type(&self) -> u8 {
         match self {
@@ -646,6 +651,382 @@ impl InternalAlgorithmData {
             Self::Hmac { .. } => ALGORITHM_HMAC,
             Self::Kmac { .. } => ALGORITHM_KMAC,
         }
+    }
+}
+
+named_values!(KeyType {
+    KeyType::Public => "public",
+    KeyType::Private => "private",
+    KeyType::Secret => "secret",
+});
+
+named_values!(KeyUsage {
+    KeyUsage::Encrypt => "encrypt",
+    KeyUsage::Decrypt => "decrypt",
+    KeyUsage::Sign => "sign",
+    KeyUsage::Verify => "verify",
+    KeyUsage::DeriveKey => "deriveKey",
+    KeyUsage::DeriveBits => "deriveBits",
+    KeyUsage::WrapKey => "wrapKey",
+    KeyUsage::UnwrapKey => "unwrapKey",
+    KeyUsage::EncapsulateKey => "encapsulateKey",
+    KeyUsage::EncapsulateBits => "encapsulateBits",
+    KeyUsage::DecapsulateKey => "decapsulateKey",
+    KeyUsage::DecapsulateBits => "decapsulateBits",
+});
+
+/// What the components of a key are.
+#[derive(Clone, Copy)]
+struct SavedKeyForm(HandleTag);
+
+impl SavedKeyForm {
+    fn all() -> impl Iterator<Item = Self> {
+        (0..=u8::MAX).map_while(|tag| HandleTag::try_from(tag).ok().map(Self))
+    }
+
+    fn name(self) -> &'static str {
+        match self.0 {
+            HandleTag::Secret => "bytes",
+            HandleTag::RsaPublic => "RSA public key: n, e",
+            HandleTag::RsaPrivate => "RSA private key: n, d, e, p, q, dp, dq, qi",
+            HandleTag::EcPublic => "elliptic curve public key: x, y",
+            HandleTag::EcPrivate => "elliptic curve private key: d, x, y",
+            HandleTag::MlDsaPublic => "ML-DSA public key",
+            HandleTag::MlDsaPrivate => "ML-DSA private key: seed, public key, private key",
+            HandleTag::MlKemPublic => "ML-KEM public key",
+            HandleTag::MlKemPrivate => "ML-KEM private key: seed, public key, private key",
+            HandleTag::OkpPublic => "octet key pair: x",
+            HandleTag::OkpPrivate => "octet key pair: d",
+            HandleTag::HybridKemPublic => "hybrid KEM public key",
+            HandleTag::HybridKemPrivate => "hybrid KEM private key: seed, public key",
+        }
+    }
+}
+
+impl SnapshotField for SavedKeyForm {
+    fn wire() -> Wire {
+        Wire::Choice(
+            Self::all()
+                .map(|form| Field::new(form.name(), Wire::Record(Vec::new())))
+                .collect(),
+        )
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_unsigned(self.0 as u64);
+    }
+
+    fn read(loader: &mut Loader<'_>, wire: &Wire) -> Result<Self, Refusal> {
+        let name = wire.choice(loader.read_index()?)?.0;
+        Self::all()
+            .find(|form| form.name() == name)
+            .ok_or_else(|| Refusal::unknown_choice("a CryptoKey", name))
+    }
+}
+
+/// The dictionaries of the standard that describe the algorithm of a key.
+#[derive(Snapshot)]
+enum SavedKeyAlgorithm {
+    #[snapshot("KeyAlgorithm")]
+    Key {
+        #[snapshot("name")]
+        name: Utf16String,
+    },
+    #[snapshot("RsaKeyAlgorithm")]
+    Rsa {
+        #[snapshot("name")]
+        name: Utf16String,
+        #[snapshot("modulusLength")]
+        modulus_length: u32,
+        #[snapshot("publicExponent")]
+        public_exponent: SavedBytes,
+    },
+    #[snapshot("RsaHashedKeyAlgorithm")]
+    RsaHashed {
+        #[snapshot("name")]
+        name: Utf16String,
+        #[snapshot("modulusLength")]
+        modulus_length: u32,
+        #[snapshot("publicExponent")]
+        public_exponent: SavedBytes,
+        #[snapshot("hash")]
+        hash: Utf16String,
+    },
+    #[snapshot("EcKeyAlgorithm")]
+    Ec {
+        #[snapshot("name")]
+        name: Utf16String,
+        #[snapshot("namedCurve")]
+        named_curve: Utf16String,
+    },
+    #[snapshot("AesKeyAlgorithm")]
+    Aes {
+        #[snapshot("name")]
+        name: Utf16String,
+        #[snapshot("length")]
+        length: u16,
+    },
+    #[snapshot("HmacKeyAlgorithm")]
+    Hmac {
+        #[snapshot("name")]
+        name: Utf16String,
+        #[snapshot("hash")]
+        hash: Utf16String,
+        #[snapshot("length")]
+        length: u32,
+    },
+    #[snapshot("KmacKeyAlgorithm")]
+    Kmac {
+        #[snapshot("name")]
+        name: Utf16String,
+        #[snapshot("length")]
+        length: u32,
+    },
+}
+
+impl From<InternalAlgorithmData> for SavedKeyAlgorithm {
+    fn from(algorithm: InternalAlgorithmData) -> Self {
+        use InternalAlgorithmData as Data;
+        match algorithm {
+            Data::Key { name } => Self::Key { name },
+            Data::Rsa {
+                name,
+                modulus_length,
+                public_exponent,
+            } => Self::Rsa {
+                name,
+                modulus_length,
+                public_exponent: SavedBytes(public_exponent),
+            },
+            Data::RsaHashed {
+                name,
+                modulus_length,
+                public_exponent,
+                hash,
+            } => Self::RsaHashed {
+                name,
+                modulus_length,
+                public_exponent: SavedBytes(public_exponent),
+                hash,
+            },
+            Data::Ec { name, named_curve } => Self::Ec { name, named_curve },
+            Data::Aes { name, length } => Self::Aes { name, length },
+            Data::Hmac { name, hash, length } => Self::Hmac { name, hash, length },
+            Data::Kmac { name, length } => Self::Kmac { name, length },
+        }
+    }
+}
+
+impl From<SavedKeyAlgorithm> for InternalAlgorithmData {
+    fn from(saved: SavedKeyAlgorithm) -> Self {
+        use SavedKeyAlgorithm as Saved;
+        match saved {
+            Saved::Key { name } => Self::Key { name },
+            Saved::Rsa {
+                name,
+                modulus_length,
+                public_exponent: SavedBytes(public_exponent),
+            } => Self::Rsa {
+                name,
+                modulus_length,
+                public_exponent,
+            },
+            Saved::RsaHashed {
+                name,
+                modulus_length,
+                public_exponent: SavedBytes(public_exponent),
+                hash,
+            } => Self::RsaHashed {
+                name,
+                modulus_length,
+                public_exponent,
+                hash,
+            },
+            Saved::Ec { name, named_curve } => Self::Ec { name, named_curve },
+            Saved::Aes { name, length } => Self::Aes { name, length },
+            Saved::Hmac { name, hash, length } => Self::Hmac { name, hash, length },
+            Saved::Kmac { name, length } => Self::Kmac { name, length },
+        }
+    }
+}
+
+/// Key material, which is in the file also if script may not have it: [[extractable]] is a promise to script.
+#[derive(Snapshot)]
+struct SavedKeyHandle {
+    #[snapshot("form")]
+    form: SavedKeyForm,
+    #[snapshot("components")]
+    components: Vec<SavedBytes>,
+}
+
+impl SavedKeyHandle {
+    fn of(handle: &KeyHandle) -> Self {
+        let stored = handle.to_stored();
+        Self {
+            form: SavedKeyForm(stored.tag),
+            components: stored
+                .buffers()
+                .iter()
+                .map(|bytes| SavedBytes(bytes.to_vec()))
+                .collect(),
+        }
+    }
+
+    /// The key, if there is one of these components for the algorithm.
+    fn to_handle(&self, key_type: KeyType, algorithm: &InternalAlgorithmData) -> Option<KeyHandle> {
+        let SavedKeyForm(form) = self.form;
+        if key_type_of_form(form) != key_type || !is_form_of_keys_for(form, algorithm) {
+            return None;
+        }
+        let components: Vec<&[u8]> = self.components.iter().map(|bytes| bytes.0.as_slice()).collect();
+        let has_ec_public_key = form == HandleTag::EcPrivate && components.len() > form.buffer_count();
+        KeyHandle::from_stored(
+            form,
+            &components,
+            None,
+            has_ec_public_key,
+            okp_curve_from_name(algorithm.name()),
+            hybrid_kem_kind_from_name(algorithm.name()),
+        )
+        .ok()
+    }
+}
+
+fn key_type_of_form(form: HandleTag) -> KeyType {
+    match form {
+        HandleTag::Secret => KeyType::Secret,
+        HandleTag::RsaPublic
+        | HandleTag::EcPublic
+        | HandleTag::MlDsaPublic
+        | HandleTag::MlKemPublic
+        | HandleTag::OkpPublic
+        | HandleTag::HybridKemPublic => KeyType::Public,
+        HandleTag::RsaPrivate
+        | HandleTag::EcPrivate
+        | HandleTag::MlDsaPrivate
+        | HandleTag::MlKemPrivate
+        | HandleTag::OkpPrivate
+        | HandleTag::HybridKemPrivate => KeyType::Private,
+    }
+}
+
+/// Whether the keys of the algorithm have this dictionary and material of this form.
+///
+/// NB: The operations on a key compare the name of its algorithm only, and rely on the rest.
+fn is_form_of_keys_for(form: HandleTag, algorithm: &InternalAlgorithmData) -> bool {
+    use HandleTag as Form;
+    use InternalAlgorithmData as Data;
+    let Utf16StringUnits::Ascii(name) = algorithm.name().as_units() else {
+        return false;
+    };
+    let (has_its_dictionary, forms): (bool, &[Form]) = match name {
+        b"AES-CBC" | b"AES-CTR" | b"AES-GCM" | b"AES-KW" | b"AES-OCB" => {
+            (matches!(algorithm, Data::Aes { .. }), &[Form::Secret])
+        }
+        b"HMAC" => (matches!(algorithm, Data::Hmac { .. }), &[Form::Secret]),
+        b"KMAC128" | b"KMAC256" => (matches!(algorithm, Data::Kmac { .. }), &[Form::Secret]),
+        b"RSA-OAEP" | b"RSA-PSS" | b"RSASSA-PKCS1-v1_5" => (
+            matches!(algorithm, Data::RsaHashed { .. }),
+            &[Form::RsaPublic, Form::RsaPrivate],
+        ),
+        b"ECDH" | b"ECDSA" => (matches!(algorithm, Data::Ec { .. }), &[Form::EcPublic, Form::EcPrivate]),
+        _ => (
+            matches!(algorithm, Data::Key { .. }),
+            match name {
+                b"Argon2d" | b"Argon2i" | b"Argon2id" | b"ChaCha20-Poly1305" | b"HKDF" | b"PBKDF2" => &[Form::Secret],
+                b"Ed25519" | b"Ed448" | b"X25519" | b"X448" => &[Form::OkpPublic, Form::OkpPrivate],
+                b"ML-DSA-44" | b"ML-DSA-65" | b"ML-DSA-87" => &[Form::MlDsaPublic, Form::MlDsaPrivate],
+                b"ML-KEM-512" | b"ML-KEM-768" | b"ML-KEM-1024" => &[Form::MlKemPublic, Form::MlKemPrivate],
+                b"MLKEM768-P256" | b"MLKEM768-X25519" | b"MLKEM1024-P384" => {
+                    &[Form::HybridKemPublic, Form::HybridKemPrivate]
+                }
+                _ => &[],
+            },
+        ),
+    };
+    has_its_dictionary && forms.contains(&form)
+}
+
+#[derive(Snapshot)]
+pub(crate) struct SavedCryptoKey {
+    #[snapshot("[[type]]")]
+    r#type: KeyType,
+    #[snapshot("[[extractable]]")]
+    extractable: bool,
+    #[snapshot("[[algorithm]]")]
+    algorithm: SavedKeyAlgorithm,
+    #[snapshot("[[algorithm_cached]]")]
+    algorithm_object: Option<StoredValue>,
+    #[snapshot("[[usages]]")]
+    usages: Vec<KeyUsage>,
+    #[snapshot("[[usages_cached]]")]
+    usages_object: WorldEntries<Object>,
+    #[snapshot("[[handle]]")]
+    handle: SavedKeyHandle,
+}
+
+impl SavedInterface for CryptoKey {
+    type Saved = SavedCryptoKey;
+
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let Self {
+            r#type: _,
+            extractable,
+            algorithm,
+            key_usages,
+            handle,
+            cached_algorithm_objects,
+            cached_usages_objects,
+        } = self;
+        let world = wrapper_world_of(writer.vm(), writer.realm());
+        let algorithm_objects = cached_algorithm_objects.borrow();
+        if algorithm_objects.iter().any(|entry| entry.world != world) {
+            writer.refuse("a CryptoKey that script of another world has looked at");
+        }
+        let usages_object = WorldEntries::default();
+        with_call_context(writer.vm(), writer.realm(), |cx| {
+            usages_object.set(cx, cached_usages_objects.get(cx));
+        });
+        SavedCryptoKey {
+            r#type: self.key_type(),
+            extractable: extractable.get(),
+            algorithm: algorithm.borrow().clone().into(),
+            algorithm_object: algorithm_objects.first().map(|entry| entry.object),
+            usages: key_usages.borrow().clone(),
+            usages_object,
+            handle: SavedKeyHandle::of(handle),
+        }
+    }
+
+    fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let (vm, realm) = (loader.vm(), loader.realm());
+        let algorithm = InternalAlgorithmData::from(saved.algorithm);
+        let handle = saved
+            .handle
+            .to_handle(saved.r#type, &algorithm)
+            .ok_or_else(|| Refusal::new("this build cannot make a CryptoKey of the file"))?;
+        let world = wrapper_world_of(vm, realm);
+        if let Some(object) = &saved.algorithm_object
+            && !object.raw_for_snapshot().is_object()
+        {
+            return Err(Refusal::damaged("the algorithm of a CryptoKey is not an object"));
+        }
+        let cached_algorithm_objects = saved
+            .algorithm_object
+            .map(|object| CachedAlgorithmObject { world, object });
+        Ok(Self {
+            r#type: Cell::new(Some(saved.r#type)),
+            extractable: Cell::new(saved.extractable),
+            algorithm: RefCell::new(algorithm),
+            key_usages: RefCell::new(saved.usages),
+            handle,
+            cached_algorithm_objects: GcRefCell::new(cached_algorithm_objects.into_iter().collect()),
+            cached_usages_objects: saved.usages_object,
+        })
+    }
+
+    fn after_load(_: Ref<Self>, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Ok(())
     }
 }
 
