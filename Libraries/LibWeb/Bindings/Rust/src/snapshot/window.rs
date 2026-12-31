@@ -397,6 +397,24 @@ pub(super) const PARTS: &[WindowPart] = &[
             Ok(())
         },
     },
+    WindowPart {
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#is-popup
+        name: "is popup",
+        wire: bool::wire,
+        write: |writer, _| {
+            let browsing_context = window_of(writer.realm()).browsing_context();
+            browsing_context
+                .is_some_and(|browsing_context| browsing_context.as_browsing_context_ref().is_popup())
+                .write(writer);
+        },
+        read: |loader, wire| {
+            let is_popup = bool::read(loader, wire)?;
+            if let Some(browsing_context) = window_of(loader.realm()).browsing_context() {
+                browsing_context.set_is_popup(is_popup);
+            }
+            Ok(())
+        },
+    },
     MODULE_MAP,
     LANGUAGES,
     WindowPart {

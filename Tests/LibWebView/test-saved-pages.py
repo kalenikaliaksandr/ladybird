@@ -178,6 +178,7 @@ PAGE = """<!doctype html>
             navigation.activation.entry.url,
             navigation.activation.from?.url,
         ],
+        is_popup: !menubar.visible,
         is_visible: !document.hidden,
         heard: heard.splice(0),
         ...window.describe_worker?.(),
@@ -591,7 +592,7 @@ def check_that_page_went_on(before, after):
     for name in ("counter", "box", "items"):
         assert after[name] == before[name] + 1, (name, before, after)
     assert after["title"] == f"changed {after['counter']}", after
-    for name in ("note", "text", "scroll", "history", "state", "session", "navigation", "activation"):
+    for name in ("note", "text", "scroll", "history", "state", "session", "navigation", "activation", "is_popup"):
         assert after[name] == before[name], (name, before, after)
     assert after["heard"] == ["hidden", "freeze", "resume", "visible"], after
 
@@ -3645,6 +3646,16 @@ def test_page_that_a_sandboxed_frame_opened_goes_on_in_the_same_run_only(binary)
     with running_browser(binary, pages={"/page": {}}) as (browser, server):
         before = open_page_by_script_of(opener, browser, server)
         check_that_page_goes_on_in_the_same_run_only(browser, server, before)
+
+
+def test_page_in_a_popup_goes_on(binary):
+    opener = "<!doctype html><script>open('/page', '_blank', 'popup')</script>"
+    with running_browser(binary, pages={"/page": {}}) as (browser, server):
+        before = open_page_by_script_of(opener, browser, server)
+        assert before["is_popup"] is True, before
+        assert server.run("unload", "/page#pushed") is True
+        server.run("show", "/page#pushed")
+        check_that_page_went_on(before, server.report("/page", "shown"))
 
 
 def test_page_with_a_frame_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):

@@ -1643,6 +1643,7 @@ const PARTS_OF_WINDOWS_ONLY: &[&str] = &[
     "history.state",
     "idle callbacks",
     "import map",
+    "is popup",
     "media devices",
     "media session",
     "order of observers",
