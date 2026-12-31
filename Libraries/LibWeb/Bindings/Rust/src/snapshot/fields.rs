@@ -373,6 +373,43 @@ impl SnapshotField for StoredPromise {
     }
 }
 
+/// A number whose readers compute with it as one that is neither infinite nor NaN, as Web IDL gives them for a double.
+#[derive(Clone, Copy)]
+pub(crate) struct FiniteNumber(pub(crate) f64);
+
+/// A number that may be infinite.
+#[derive(Clone, Copy)]
+pub(crate) struct NumberButNan(pub(crate) f64);
+
+macro_rules! impl_snapshot_field_for_checked_number {
+    ($number:ident, $is_right:expr, $why:literal) => {
+        impl SnapshotField for $number {
+            fn wire() -> Wire {
+                Wire::Double
+            }
+
+            fn write(&self, writer: &mut Writer<'_>) {
+                let is_right: fn(f64) -> bool = $is_right;
+                if !is_right(self.0) {
+                    writer.refuse($why);
+                }
+                writer.write_double(self.0);
+            }
+
+            fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+                let is_right: fn(f64) -> bool = $is_right;
+                let number = loader.read_double()?;
+                is_right(number)
+                    .then_some(Self(number))
+                    .ok_or_else(|| Refusal::damaged($why))
+            }
+        }
+    };
+}
+
+impl_snapshot_field_for_checked_number!(FiniteNumber, f64::is_finite, "a number that has to be finite is not");
+impl_snapshot_field_for_checked_number!(NumberButNan, |number| !number.is_nan(), "a number is NaN");
+
 /// A name that many records have, as its number in the table of names.
 pub(crate) struct SavedName(pub(crate) Utf16FlyString);
 

@@ -1145,7 +1145,7 @@ pub(crate) fn dispatch_pending_animation_event(animation: &AnimationRecordRef, e
 }
 
 /// The unit that the times of an animation are in, by its timeline.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum UnitOfTimes {
     Milliseconds,
     Percent,
@@ -1160,7 +1160,7 @@ named_values!(UnitOfTimes {
 #[derive(Snapshot)]
 struct SavedTime {
     #[snapshot("value")]
-    value: f64,
+    value: FiniteNumber,
     #[snapshot("unit")]
     unit: UnitOfTimes,
 }
@@ -1168,7 +1168,7 @@ struct SavedTime {
 impl SavedTime {
     fn of(time: TimeValue) -> Self {
         Self {
-            value: time.value,
+            value: FiniteNumber(time.value),
             unit: match time.r#type {
                 TimeValueType::Milliseconds => UnitOfTimes::Milliseconds,
                 TimeValueType::Percentage => UnitOfTimes::Percent,
@@ -1178,7 +1178,7 @@ impl SavedTime {
 
     fn time(self) -> TimeValue {
         TimeValue {
-            value: self.value,
+            value: self.value.0,
             r#type: match self.unit {
                 UnitOfTimes::Milliseconds => TimeValueType::Milliseconds,
                 UnitOfTimes::Percent => TimeValueType::Percentage,
@@ -1208,9 +1208,9 @@ struct SavedRangeEdge {
     #[snapshot("timeline range")]
     name: Option<Utf16String>,
     #[snapshot("length")]
-    px: f64,
+    px: FiniteNumber,
     #[snapshot("percentage")]
-    percentage: f64,
+    percentage: FiniteNumber,
 }
 
 /// An animation that script made. Those of style sheets are made again by the style of their elements.
@@ -1231,9 +1231,9 @@ pub(crate) struct SavedAnimation {
     #[snapshot("hold time")]
     hold_time: Option<SavedTime>,
     #[snapshot("playback rate")]
-    playback_rate: f64,
+    playback_rate: FiniteNumber,
     #[snapshot("pending playback rate")]
-    pending_playback_rate: Option<f64>,
+    pending_playback_rate: Option<FiniteNumber>,
     #[snapshot("has a pending play task")]
     has_pending_play_task: bool,
     #[snapshot("has a pending pause task")]
@@ -1299,9 +1299,21 @@ fn saved_range_edge(edge: &AttachmentRangeEdgeValue, is_end: bool, writer: &mut 
     }
     (!edge.is_normal(is_end)).then(|| SavedRangeEdge {
         name: timeline_range_name_to_string(*name).map(Utf16String::from_utf8),
-        px: *px,
-        percentage: *percentage,
+        px: FiniteNumber(*px),
+        percentage: FiniteNumber(*percentage),
     })
+}
+
+impl SavedAnimation {
+    fn times_have_the_unit_of_the_timeline(&self) -> bool {
+        let unit = match self.timeline {
+            SavedTimeline::None {} => return true,
+            SavedTimeline::DefaultOfDocument {} | SavedTimeline::Document { .. } => UnitOfTimes::Milliseconds,
+            SavedTimeline::Scroll { .. } | SavedTimeline::View { .. } => UnitOfTimes::Percent,
+        };
+        let mut times = [&self.start_time, &self.hold_time].into_iter().flatten();
+        times.all(|time| time.unit == unit)
+    }
 }
 
 impl SavedInterface for Animation {
@@ -1341,15 +1353,15 @@ impl SavedInterface for Animation {
         } = playback;
         let [range_start, range_end] = record.range();
         let replace_state = REPLACE_STATES.iter().find(|(state, _)| *state == replace_state);
-        SavedAnimation {
+        let saved = SavedAnimation {
             event_target: event_target.clone(),
             id: record.dom_id(),
             effect,
             timeline: saved_timeline(record, writer),
             start_time: start_time.get().map(SavedTime::of),
             hold_time: hold_time.get().map(SavedTime::of),
-            playback_rate,
-            pending_playback_rate: pending_playback_rate.get(),
+            playback_rate: FiniteNumber(playback_rate),
+            pending_playback_rate: pending_playback_rate.get().map(FiniteNumber),
             has_pending_play_task,
             has_pending_pause_task,
             is_finished,
@@ -1361,10 +1373,19 @@ impl SavedInterface for Animation {
             global_animation_list_order,
             current_ready_promise: current_ready_promise.get(),
             current_finished_promise: current_finished_promise.get(),
+        };
+        if !saved.times_have_the_unit_of_the_timeline() {
+            writer.refuse("an Animation whose times have another unit than its timeline");
         }
+        saved
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        if !saved.times_have_the_unit_of_the_timeline() {
+            return Err(Refusal::damaged(
+                "the times of an Animation have another unit than its timeline",
+            ));
+        }
         let record = AnimationRecordRef::new_script_animation();
         record.set_dom_id(&saved.id);
         let replace_state = crate::snapshot::to_utf8(&saved.replace_state);
@@ -1375,8 +1396,8 @@ impl SavedInterface for Animation {
         let playback = AnimationPlayback {
             start_time: saved.start_time.map(SavedTime::time).into(),
             hold_time: saved.hold_time.map(SavedTime::time).into(),
-            playback_rate: saved.playback_rate,
-            pending_playback_rate: saved.pending_playback_rate.into(),
+            playback_rate: saved.playback_rate.0,
+            pending_playback_rate: saved.pending_playback_rate.map(|rate| rate.0).into(),
             has_pending_play_task: saved.has_pending_play_task,
             has_pending_pause_task: saved.has_pending_pause_task,
             is_finished: saved.is_finished,
@@ -1399,8 +1420,8 @@ impl SavedInterface for Animation {
             });
             let edge = AttachmentRangeEdgeValue {
                 name: name.transpose()?.unwrap_or(0),
-                px: edge.px,
-                percentage: edge.percentage,
+                px: edge.px.0,
+                percentage: edge.percentage.0,
                 calculated: None,
             };
             range.push((is_end, edge));

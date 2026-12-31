@@ -242,9 +242,9 @@ pub(crate) struct SavedViewTimeline {
     axis: ScrollAxis,
     /// In pixels and in percent of the scrollport, or none for auto.
     #[snapshot("start inset")]
-    start_inset: Option<(f64, f64)>,
+    start_inset: Option<(FiniteNumber, FiniteNumber)>,
     #[snapshot("end inset")]
-    end_inset: Option<(f64, f64)>,
+    end_inset: Option<(FiniteNumber, FiniteNumber)>,
 }
 
 impl SavedInterface for ViewTimeline {
@@ -261,7 +261,8 @@ impl SavedInterface for ViewTimeline {
             writer.refuse("a ViewTimeline that a style sheet made, or with a calculation as its inset");
             return None;
         };
-        let [start_inset, end_inset] = inset;
+        let [start_inset, end_inset] =
+            inset.map(|inset| inset.map(|(px, percentage)| (FiniteNumber(px), FiniteNumber(percentage))));
         Some(SavedViewTimeline {
             subject: saved_element(subject),
             axis: ScrollAxis::from_host(axis),
@@ -275,7 +276,9 @@ impl SavedInterface for ViewTimeline {
         let description = TimelineDescription::View {
             subject: host_pointer_of(saved.subject),
             axis: saved.axis as u8,
-            inset: ViewTimelineInsetValue::of_saved([saved.start_inset, saved.end_inset]),
+            inset: ViewTimelineInsetValue::of_saved(
+                [saved.start_inset, saved.end_inset].map(|inset| inset.map(|(px, percentage)| (px.0, percentage.0))),
+            ),
         };
         let document = realm_window_associated_document(loader.realm());
         let record = TimelineRecordRef::new(document.cell(), description);

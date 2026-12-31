@@ -77,7 +77,7 @@ impl DocumentTimeline {
 #[derive(Snapshot)]
 pub(crate) struct SavedDocumentTimeline {
     #[snapshot("origin time")]
-    origin_time: f64,
+    origin_time: FiniteNumber,
 }
 
 impl SavedInterface for DocumentTimeline {
@@ -93,12 +93,14 @@ impl SavedInterface for DocumentTimeline {
         if !timeline.record().is_of_document(document.cell()) {
             writer.refuse("a DocumentTimeline of another document");
         }
-        SavedDocumentTimeline { origin_time }
+        SavedDocumentTimeline {
+            origin_time: FiniteNumber(origin_time),
+        }
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
         let description = TimelineDescription::Document {
-            origin_time: saved.origin_time,
+            origin_time: saved.origin_time.0,
         };
         let document = realm_window_associated_document(loader.realm());
         let record = TimelineRecordRef::new(document.cell(), description);

@@ -1589,12 +1589,12 @@ const ITERATION_COMPOSITE_OPERATIONS: NamesOf<IterationCompositeOperation> = Nam
 #[derive(Snapshot)]
 struct SavedKeyframe {
     #[snapshot("keyframe offset")]
-    offset: Option<f64>,
+    offset: Option<FiniteNumber>,
     /// The name of a timeline range, and a percentage of it.
     #[snapshot("timeline range offset")]
-    named_range_offset: Option<(Utf16String, f64)>,
+    named_range_offset: Option<(Utf16String, FiniteNumber)>,
     #[snapshot("computed keyframe offset")]
-    computed_offset: f64,
+    computed_offset: FiniteNumber,
     #[snapshot("easing")]
     easing: SavedEasing,
     #[snapshot("composite")]
@@ -1612,16 +1612,16 @@ pub(crate) struct SavedKeyframeEffect {
     #[snapshot("target pseudo-selector")]
     pseudo_element: Option<Utf16String>,
     #[snapshot("specified start delay")]
-    start_delay: f64,
+    start_delay: FiniteNumber,
     #[snapshot("specified end delay")]
-    end_delay: f64,
+    end_delay: FiniteNumber,
     /// None is auto.
     #[snapshot("specified iteration duration")]
-    iteration_duration: Option<f64>,
+    iteration_duration: Option<NumberButNan>,
     #[snapshot("iteration start")]
-    iteration_start: f64,
+    iteration_start: FiniteNumber,
     #[snapshot("iteration count")]
-    iteration_count: f64,
+    iteration_count: NumberButNan,
     #[snapshot("fill mode")]
     fill_mode: Utf16String,
     #[snapshot("playback direction")]
@@ -1665,12 +1665,12 @@ impl SavedKeyframe {
         });
         let properties = properties.collect();
         Self {
-            offset: *offset,
+            offset: offset.map(FiniteNumber),
             named_range_offset: named_range_offset.map(|(name, percentage)| {
                 let name = timeline_range_name_to_string(name).unwrap_or_default();
-                (Utf16String::from_utf8(name), percentage)
+                (Utf16String::from_utf8(name), FiniteNumber(percentage))
             }),
-            computed_offset: *computed_offset,
+            computed_offset: FiniteNumber(*computed_offset),
             easing: SavedEasing::of(easing.texts_for_snapshot(), writer),
             composite: COMPOSITE_OPERATIONS.name(*composite),
             properties,
@@ -1682,7 +1682,7 @@ impl SavedKeyframe {
             let name = crate::snapshot::to_utf8(&name);
             let range = timeline_range_name_from_string(&name);
             let range = range.ok_or_else(|| Refusal::unknown_choice("timeline range", &name))?;
-            Ok::<_, Refusal>((range, percentage))
+            Ok::<_, Refusal>((range, percentage.0))
         });
         let properties = self.properties.iter().map(|(name, text)| {
             let unknown = || {
@@ -1696,9 +1696,9 @@ impl SavedKeyframe {
             Ok::<_, Refusal>((property, parse_property_value(property_id, text).ok_or_else(unknown)?))
         });
         Ok(ProcessedKeyframe {
-            offset: self.offset,
+            offset: self.offset.map(|offset| offset.0),
             named_range_offset: named_range_offset.transpose()?,
-            computed_offset: self.computed_offset,
+            computed_offset: self.computed_offset.0,
             easing: self.easing.into_easing()?,
             composite: COMPOSITE_OPERATIONS.value(&self.composite)?,
             properties: properties.collect::<Result<_, _>>()?,
@@ -1770,11 +1770,11 @@ impl SavedInterface for KeyframeEffect {
         SavedKeyframeEffect {
             target: record.target_element().map(saved_element),
             pseudo_element: record.pseudo_element_serialization(),
-            start_delay,
-            end_delay,
-            iteration_duration: (!iteration_duration.is_auto).then_some(iteration_duration.milliseconds),
-            iteration_start,
-            iteration_count,
+            start_delay: FiniteNumber(start_delay),
+            end_delay: FiniteNumber(end_delay),
+            iteration_duration: (!iteration_duration.is_auto).then_some(NumberButNan(iteration_duration.milliseconds)),
+            iteration_start: FiniteNumber(iteration_start),
+            iteration_count: NumberButNan(iteration_count),
             fill_mode: FILL_MODES.name(fill_mode),
             playback_direction: PLAYBACK_DIRECTIONS.name(playback_direction),
             easing: SavedEasing::of(record.texts_of_timing_function_for_snapshot(), writer),
@@ -1796,14 +1796,15 @@ impl SavedInterface for KeyframeEffect {
         }
         record.set_target_element(saved.target.map(host_pointer_of), false);
         record.set_specified_timing(SpecifiedEffectTiming {
-            start_delay: saved.start_delay,
-            end_delay: saved.end_delay,
-            iteration_duration: saved.iteration_duration.map_or(
-                SpecifiedIterationDuration::AUTO,
-                SpecifiedIterationDuration::milliseconds,
-            ),
-            iteration_start: saved.iteration_start,
-            iteration_count: saved.iteration_count,
+            start_delay: saved.start_delay.0,
+            end_delay: saved.end_delay.0,
+            iteration_duration: saved
+                .iteration_duration
+                .map_or(SpecifiedIterationDuration::AUTO, |duration| {
+                    SpecifiedIterationDuration::milliseconds(duration.0)
+                }),
+            iteration_start: saved.iteration_start.0,
+            iteration_count: saved.iteration_count.0,
             fill_mode: FILL_MODES.value(&saved.fill_mode)?,
             playback_direction: PLAYBACK_DIRECTIONS.value(&saved.playback_direction)?,
         });
