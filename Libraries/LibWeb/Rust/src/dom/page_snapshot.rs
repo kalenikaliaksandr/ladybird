@@ -902,6 +902,7 @@ unsafe extern "C" {
         location: Option<&RustUrl>,
         base_url: Option<&RustUrl>,
     ) -> NonNull<core::ffi::c_void>;
+    fn web_page_snapshot_restore_location_of_style_sheet(companion: *const core::ffi::c_void, location: &RustUrl);
 }
 
 fn is_link_or_style(element: NodeRef) -> bool {
@@ -965,6 +966,25 @@ pub fn child_text(cx: impl OnMainThread, element: &NodeCell) -> Utf16String {
     crate::dom::queries::child_text_content(&main_thread, element)
 }
 
+fn parse_url_of_sheet(url: &Utf16String) -> Option<Url> {
+    liburl_rust::basic_parse(
+        &String::from_utf16_lossy(&url.to_utf16()),
+        liburl_rust::BasicParseOptions::new(),
+    )
+}
+
+/// Gives a constructed sheet the URL that its document had when script made it. Returns false if it is none.
+pub fn restore_location_of_constructed_sheet(sheet: &NativeStyleSheet, location: &Utf16String) -> bool {
+    let Some(location) = parse_url_of_sheet(location) else {
+        return false;
+    };
+    // SAFETY: The sheet has a live companion, and the URL is lent for the call.
+    unsafe {
+        web_page_snapshot_restore_location_of_style_sheet(sheet.companion(), &RustUrl::from_url(&location));
+    }
+    true
+}
+
 /// Parses the sheet of a link or style element, which attach_sheet() gives to the element. None if a URL is none.
 pub fn make_sheet(
     cx: impl OnMainThread,
@@ -975,11 +995,7 @@ pub fn make_sheet(
     let element = node(cx, element);
     let parse = |url: &Option<Utf16String>| match url {
         None => Some(None),
-        Some(url) => liburl_rust::basic_parse(
-            &String::from_utf16_lossy(&url.to_utf16()),
-            liburl_rust::BasicParseOptions::new(),
-        )
-        .map(Some),
+        Some(url) => parse_url_of_sheet(url).map(Some),
     };
     let (location, base_url) = (parse(&saved.location)?, parse(&saved.base_url)?);
     // SAFETY: The document is live, the strings and URLs are lent for the call, and C++ returns a live sheet with a

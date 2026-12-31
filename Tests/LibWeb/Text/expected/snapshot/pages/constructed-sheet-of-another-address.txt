@@ -1,0 +1,2 @@
+afterLoad, address: ["another","address.html"]
+afterLoad, hrefIsAsBefore: true

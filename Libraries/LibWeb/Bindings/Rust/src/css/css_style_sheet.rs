@@ -637,7 +637,8 @@ impl KindByHand for StyleSheetKind {
         let Some(owner) = owner else {
             let document = realm_window_associated_document(loader.realm());
             let sheet =
-                CSSStyleSheet::create_constructed(on_main_thread(), document, options).map_err(|_| bad_url())?;
+                dom_snapshot::make_constructed_sheet(on_main_thread(), document.cell(), &saved).ok_or_else(bad_url)?;
+            let sheet = CSSStyleSheet::of_native(loader.vm(), &sheet);
             sheet.set_rules_from_text(loader.vm(), on_main_thread(), text.unwrap_or_default());
             return Ok(sheet.upcast());
         };
