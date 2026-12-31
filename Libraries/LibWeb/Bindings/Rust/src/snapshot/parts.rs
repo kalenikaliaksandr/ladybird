@@ -1067,6 +1067,8 @@ impl NodePart for DocumentState {
             if let Some(window) = document.window() {
                 window.state().navigation(vm).restore_activation(vm, self.activation);
             }
+            // NB: No rendering update tells the fonts of a hidden document that nothing holds them up.
+            document.font_computer().fonts().did_change_environment(vm);
         });
         if self.text_directive_user_activation {
             dom_bindings::set_text_directive_user_activation(cx, node.cell());

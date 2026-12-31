@@ -1,0 +1,4 @@
+afterLoad, heard: [["asked",true,"loaded"]]
+afterLoad, samePromise: true
+evenLater, isHidden: true
+evenLater, areReady: [["asked",true,"loaded"],["notAsked",true,"loaded"],["page",true,"loaded"]]
