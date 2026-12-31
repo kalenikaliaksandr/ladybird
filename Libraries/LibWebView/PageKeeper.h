@@ -244,8 +244,7 @@ private:
         Vector<u64> numbers_of_events_before_snapshot {};
         u64 number_of_last_event_that_cannot_be_told_again { 0 };
         bool has_to_start_over { false };
-        bool renderer_miscounts { false };
-        bool renderer_names_what_it_does_not_host { false };
+        Optional<StringView> what_the_renderer_got_wrong {};
         bool is_outdated { false };
         bool has_frame_with_new_document { false };
         NonnullRefPtr<Core::Timer> timer;

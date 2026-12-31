@@ -452,13 +452,17 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
         append_storage_key_shared_with_others(storage_keys, settings);
         return IterationDecision::Continue;
     });
+    auto check_that_renderer_hosts = [&](String const& storage_key, Vector<String> const& hosted_storage_keys) {
+        if (!hosted_storage_keys.contains_slow(storage_key))
+            m_saving->what_the_renderer_got_wrong = "the renderer names a channel of a site that it does not host"sv;
+    };
     for (auto& channel : listens_to.broadcast_channels) {
-        m_saving->renderer_names_what_it_does_not_host |= !storage_keys.contains_slow(channel.storage_key);
+        check_that_renderer_hosts(channel.storage_key, storage_keys);
         saved_page.open_broadcast_channels.append({ move(channel.storage_key), move(channel.name) });
     }
     auto storage_keys_of_workers = WorkerAgentManager::the().storage_keys_that_workers_share_with_others(client);
     for (auto& channel : listens_to.broadcast_channels_of_workers) {
-        m_saving->renderer_names_what_it_does_not_host |= !storage_keys_of_workers.contains_slow(channel.storage_key);
+        check_that_renderer_hosts(channel.storage_key, storage_keys_of_workers);
         saved_page.open_broadcast_channels_of_workers.append({ move(channel.storage_key), move(channel.name) });
     }
     auto add_open_databases_of = [&](IndexedDBClientOwner const& owner) {
@@ -474,7 +478,8 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
             add_open_databases_of(worker);
         return IterationDecision::Continue;
     });
-    m_saving->renderer_miscounts = !page.client().did_receive_events(number_of_received_events);
+    if (!page.client().did_receive_events(number_of_received_events))
+        m_saving->what_the_renderer_got_wrong = "the renderer says that it received what nobody sent"sv;
     // NB: The page did not hear yet of what was still on its way to the renderer. It never will if it stays in its file, so
     //     it has to be told with all that happens from now on.
     auto const& earlier = m_saving->events_before_snapshot;
@@ -525,10 +530,8 @@ void PageKeeper::did_receive_file(ErrorOr<u64> size)
 Optional<PageKeeper::Obstacle> PageKeeper::what_happened_since_snapshot() const
 {
     auto const& traversable = m_view.traversable();
-    if (m_saving->renderer_miscounts)
-        return Obstacle { SavingOutcome::IsRefused, "the renderer says that it received what nobody sent"_string };
-    if (m_saving->renderer_names_what_it_does_not_host)
-        return Obstacle { SavingOutcome::IsRefused, "the renderer names a channel of a site that it does not host"_string };
+    if (auto const& error = m_saving->what_the_renderer_got_wrong; error.has_value())
+        return Obstacle { SavingOutcome::IsRefused, MUST(String::from_utf8(*error)) };
     if (m_saving->is_outdated || m_saving->has_frame_with_new_document)
         return Obstacle { SavingOutcome::IsRefusedForNow, "the page went on"_string };
     auto is_navigating = false;
