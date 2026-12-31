@@ -13,7 +13,7 @@ use libjs_rust::api::{DeferGc, Realm, Trace, Vm};
 use libweb_rust::dom::fullscreen::{fullscreen_elements_for_snapshot, tell_page_of_end_of_fullscreen};
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
-use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedMedia, media_state_of_name};
+use libweb_rust::dom::page_snapshot::{self as dom_snapshot, SavedMedia, SavedSourceSelection, media_state_of_name};
 
 use super::groups::{Group, NOTHING, object};
 use super::interfaces::{self, interface, interface_by_hand};
@@ -187,6 +187,18 @@ pub(super) const GROUP: Group = Group {
     ..NOTHING
 };
 
+/// How far the resource selection algorithm of an element without a resource has got with the source elements.
+#[derive(Snapshot, Trace)]
+struct SourceSelection {
+    /// Whether it is at its waiting step.
+    #[snapshot("is waiting")]
+    is_waiting: bool,
+    #[snapshot("candidate")]
+    candidate: Option<SavedNodeRef>,
+    #[snapshot("node before pointer")]
+    node_before_pointer: Option<SavedNodeRef>,
+}
+
 /// A video or audio element, https://html.spec.whatwg.org/multipage/media.html#htmlmediaelement
 /// The media resource is not in the file. It loads again, of which the page hears only what is new.
 #[derive(Snapshot, Trace)]
@@ -233,11 +245,8 @@ struct MediaState {
     has_fired_playing: bool,
     #[snapshot("videoWidth and videoHeight")]
     video_dimensions: Option<(u32, u32)>,
-    /// The resource selection algorithm in its children mode, at its waiting step.
-    #[snapshot("waits for another source element")]
-    waits_for_source_element: bool,
-    #[snapshot("node before pointer")]
-    node_before_pointer: Option<SavedNodeRef>,
+    #[snapshot("resource selection among source elements")]
+    source_selection: Option<SourceSelection>,
     #[snapshot("list of pending play promises")]
     pending_play_promises: Vec<StoredPromise>,
     #[snapshot("audioTracks")]
@@ -275,8 +284,7 @@ impl NodePart for MediaState {
             has_fired_loadeddata,
             has_fired_playing,
             video_dimensions,
-            waits_for_source_element,
-            node_before_pointer,
+            source_selection,
             pending_play_promises,
         } = match dom_snapshot::saved_media(on_main_thread(writer.vm()), node.cell())? {
             Ok(saved) => saved,
@@ -307,8 +315,11 @@ impl NodePart for MediaState {
             has_fired_loadeddata,
             has_fired_playing,
             video_dimensions,
-            waits_for_source_element,
-            node_before_pointer: node_before_pointer.map(SavedNodeRef),
+            source_selection: source_selection.map(|selection| SourceSelection {
+                is_waiting: selection.is_waiting,
+                candidate: selection.candidate.map(SavedNodeRef),
+                node_before_pointer: selection.node_before_pointer.map(SavedNodeRef),
+            }),
             pending_play_promises: pending_play_promises.into_iter().map(StoredPromise::from).collect(),
             audio_tracks: list_that_is_not_as_new(writer, node),
             video_tracks: list_that_is_not_as_new(writer, node),
@@ -349,8 +360,11 @@ impl NodePart for MediaState {
             has_fired_loadeddata: self.has_fired_loadeddata,
             has_fired_playing: self.has_fired_playing,
             video_dimensions: self.video_dimensions,
-            waits_for_source_element: self.waits_for_source_element,
-            node_before_pointer: self.node_before_pointer.map(|node| node.0),
+            source_selection: self.source_selection.map(|selection| SavedSourceSelection {
+                is_waiting: selection.is_waiting,
+                candidate: selection.candidate.map(|node| node.0),
+                node_before_pointer: selection.node_before_pointer.map(|node| node.0),
+            }),
             pending_play_promises: self.pending_play_promises.into_iter().map(Into::into).collect(),
         };
         let (error, audio_tracks) = (self.error, self.audio_tracks);

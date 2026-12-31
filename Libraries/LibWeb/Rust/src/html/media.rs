@@ -163,15 +163,15 @@ pub struct MediaCore {
     /// The candidate of the resource selection algorithm of the element in its children mode, a source element child
     /// of the element, or null.
     /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
-    #[snapshot(lost = "that the next source element is tried if this one fails")]
+    #[snapshot(in_part = "SourceSelection: candidate")]
     pub source_candidate: NodeMember,
     /// The node before the pointer of the resource selection algorithm of the element in its children mode, or null
     /// where the pointer is at the start of the children of the element.
-    #[snapshot(in_part = "MediaState: node before pointer")]
+    #[snapshot(in_part = "SourceSelection: node before pointer")]
     pub node_before_pointer: NodeMember,
     /// Which run of the resource selection algorithm of the element in its children mode is the one that goes on,
     /// where MEDIA_HAS_SOURCE_SELECTION says that one does.
-    #[snapshot(lost = "that the next source element is tried if this one fails")]
+    #[snapshot(made_again = "tells the runs of one page from each other")]
     pub source_selection: Cell<u32>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
     #[snapshot(in_part = "MediaState: networkState")]
@@ -286,7 +286,7 @@ pub(crate) struct MediaElementState {
     #[snapshot(made_again = "of the media resource, which loads again")]
     pub(super) current_fetch_generation: Cell<u32>,
     /// The steps that a failure of the resource fetch algorithm returns to, until one has.
-    #[snapshot(lost = "that the next source element is tried if this one fails")]
+    #[snapshot(made_again = "with the media resource, which loads again")]
     pub(super) failure_steps: Cell<Option<FailureSteps>>,
     #[snapshot(made_again = "of the media resource, which loads again")]
     pub(crate) selected_video_track: InterfaceObjectMember,
@@ -450,10 +450,10 @@ libsnapshot_rust::state_bits! {
         /// Whether a run of the resource selection algorithm in its children mode goes on for the element, which
         /// MediaCore::source_selection names.
         pub MEDIA_HAS_SOURCE_SELECTION = 21,
-            lost "that the next source element is tried if the resource of this one fails later";
+            in_part "MediaState: resource selection among source elements";
         /// Whether the resource selection algorithm of the element in its children mode waits until the node after its pointer
         /// is a node other than the end of the list.
-        pub MEDIA_SOURCE_SELECTION_IS_WAITING = 22, in_part "MediaState: waits for another source element";
+        pub MEDIA_SOURCE_SELECTION_IS_WAITING = 22, in_part "SourceSelection: is waiting";
         /// Whether the muted state of the element is true or false, which MEDIA_MUTED then holds, rather than "default".
         /// https://html.spec.whatwg.org/multipage/media.html#concept-media-muted-state
         pub MEDIA_MUTED_STATE_IS_SET = 23, in_part "MediaState: muted state is not default";
@@ -2742,6 +2742,7 @@ pub(super) fn failed_with_elements(main_thread: &mut MainThread<'_>, element: No
                 return;
             }
 
+            media_snapshot::forget_resource_of_saved_page(element);
             if let Some(candidate) = source_candidate(&element) {
                 // NB: This runs script, which can change anything about the element.
                 fire_an_event(main_thread, candidate, ak::fly_string_raw!("error"), 0);

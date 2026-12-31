@@ -95,7 +95,7 @@ pub use crate::editing::history::SavedCommandOverrides;
 pub use crate::html::close_watcher::SavedCloseWatchers;
 pub use crate::html::dialog::SavedDialog;
 pub use crate::html::image::{SavedImageElement, SavedImageRequest};
-pub use crate::html::media_snapshot::{SavedMedia, media_state_of_name};
+pub use crate::html::media_snapshot::{SavedMedia, SavedSourceSelection, media_state_of_name};
 
 thread_local! {
     static IS_LOADING: Cell<bool> = const { Cell::new(false) };

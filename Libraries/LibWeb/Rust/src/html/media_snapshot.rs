@@ -236,6 +236,14 @@ fn name_of(states: &'static [(u8, &'static str)], state: u8) -> &'static str {
     name.expect("every state has a name").1
 }
 
+/// The resource selection algorithm in its children mode, while it may still choose another source element.
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
+pub struct SavedSourceSelection {
+    pub is_waiting: bool,
+    pub candidate: Option<NodeRef>,
+    pub node_before_pointer: Option<NodeRef>,
+}
+
 /// The state of a media element.
 /// https://html.spec.whatwg.org/multipage/media.html#htmlmediaelement
 pub struct SavedMedia {
@@ -261,8 +269,7 @@ pub struct SavedMedia {
     pub has_fired_loadeddata: bool,
     pub has_fired_playing: bool,
     pub video_dimensions: Option<(u32, u32)>,
-    pub waits_for_source_element: bool,
-    pub node_before_pointer: Option<NodeRef>,
+    pub source_selection: Option<SavedSourceSelection>,
     pub pending_play_promises: Vec<PromiseRef>,
 }
 
@@ -315,8 +322,16 @@ pub(crate) fn saved_media(main_thread: &mut MainThread<'_>, element: NodeRef) ->
     if element.class_id() == NodeClassId::HTMLVideoElement {
         html_video_element::what_a_snapshot_lacks(element).map_or(Ok(()), Err)?;
     }
-    // SAFETY: The element keeps the node alive.
-    let node_before_pointer = unsafe { NodeRef::from_member(&core.node_before_pointer) };
+    // NB: Once the element has the metadata of a resource, a failure ends the algorithm.
+    let may_choose_another_source_element = has_source_selection && ready_state == HAVE_NOTHING;
+    // SAFETY: The element keeps the nodes alive.
+    let source_selection = may_choose_another_source_element.then(|| unsafe {
+        SavedSourceSelection {
+            is_waiting: waits_for_source_element,
+            candidate: NodeRef::from_member(&core.source_candidate),
+            node_before_pointer: NodeRef::from_member(&core.node_before_pointer),
+        }
+    });
     let pending_play_promises = core.state.get().map(|state| state.pending_play_promises_for_snapshot());
     Ok(SavedMedia {
         current_src,
@@ -343,8 +358,7 @@ pub(crate) fn saved_media(main_thread: &mut MainThread<'_>, element: NodeRef) ->
         video_dimensions: (element.class_id() == NodeClassId::HTMLVideoElement)
             .then(|| html_video_element::intrinsic_video_dimensions(element))
             .flatten(),
-        waits_for_source_element,
-        node_before_pointer: node_before_pointer.filter(|_| waits_for_source_element),
+        source_selection,
         pending_play_promises: pending_play_promises.unwrap_or_default(),
     })
 }
@@ -369,8 +383,14 @@ pub(crate) fn restore_media(main_thread: &mut MainThread<'_>, element: NodeRef, 
         (MEDIA_CAN_AUTOPLAY, saved.can_autoplay),
         (MEDIA_SHOW_POSTER, saved.show_poster),
         (MEDIA_HAS_FIRED_LOADEDDATA, saved.has_fired_loadeddata),
-        (MEDIA_HAS_SOURCE_SELECTION, saved.waits_for_source_element),
-        (MEDIA_SOURCE_SELECTION_IS_WAITING, saved.waits_for_source_element),
+        (MEDIA_HAS_SOURCE_SELECTION, saved.source_selection.is_some()),
+        (
+            MEDIA_SOURCE_SELECTION_IS_WAITING,
+            saved
+                .source_selection
+                .as_ref()
+                .is_some_and(|selection| selection.is_waiting),
+        ),
         (
             MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT,
             ready_state != HAVE_NOTHING,
@@ -378,8 +398,11 @@ pub(crate) fn restore_media(main_thread: &mut MainThread<'_>, element: NodeRef, 
     ] {
         core.set(flag, is_set);
     }
-    core.node_before_pointer
-        .set(saved.node_before_pointer.map(NodeRef::pointer));
+    if let Some(selection) = &saved.source_selection {
+        core.source_candidate.set(selection.candidate.map(NodeRef::pointer));
+        core.node_before_pointer
+            .set(selection.node_before_pointer.map(NodeRef::pointer));
+    }
     if let Some(error) = saved.error {
         core.error.set(error);
         core.error_code.set(saved.error_code);
@@ -440,7 +463,12 @@ pub(crate) fn load_media_again(main_thread: &mut MainThread<'_>, element: NodeRe
             let current_src = String::from_utf16_lossy(&core.current_src.to_utf16_string().to_utf16());
             let url = liburl_rust::basic_parse(&current_src, liburl_rust::BasicParseOptions::new());
             if let (Some(url), Some(_)) = (url, resource_of_saved_page(&element)) {
-                load_url_resource(main_thread, element, url, FailureSteps::Attribute);
+                let failure_steps = if core.has(MEDIA_HAS_SOURCE_SELECTION) {
+                    FailureSteps::Elements(core.source_selection.get())
+                } else {
+                    FailureSteps::Attribute
+                };
+                load_url_resource(main_thread, element, url, failure_steps);
             }
         },
     );
