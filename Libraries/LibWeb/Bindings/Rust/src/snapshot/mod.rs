@@ -146,6 +146,7 @@ pub(crate) struct PageWriter<'a> {
     layout_memories: HashMap<*const NodeCell, dom_snapshot::LayoutMemory>,
     web_assembly: web_assembly::WriterState<'a>,
     navigations: Navigations,
+    frames_of_other_processes: wrappers::FramesOfOtherProcesses<'a>,
 }
 
 impl<'a> PageWriter<'a> {
@@ -159,6 +160,7 @@ impl<'a> PageWriter<'a> {
             layout_memories: HashMap::new(),
             web_assembly: web_assembly::WriterState::new(defer_gc),
             navigations,
+            frames_of_other_processes: wrappers::FramesOfOtherProcesses::new(defer_gc),
         }
     }
 }

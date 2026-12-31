@@ -16,7 +16,8 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::snapshot::{self, ClassId, EmbedderDecision};
 use libjs_rust::api::{
-    CellHeader, Gc, Object, PropertyKey, Realm, Vm, host_class_of, host_data_of, is_host_instance_of, wrappable_of,
+    CellHeader, DeferGc, Deferred, Gc, Object, PropertyKey, Realm, Vm, host_class_of, host_data_of,
+    is_host_instance_of, wrappable_of,
 };
 use libweb_rust::dom::bindings::{self as dom_bindings, AttrNamePart, EventTargetCell};
 use libweb_rust::dom::node_core::NodeType;
@@ -593,19 +594,38 @@ fn frame_of_window_proxy(writer: &mut Writer<'_>, object: Gc<Object>) -> Option<
         )
     }
     .as_ptr();
-    let documents: Vec<_> = page_writer(writer)
-        .windows
-        .iter()
-        .filter_map(|window| window.document.clone())
-        .collect();
-    documents.iter().find_map(|document| {
-        dom_snapshot::nodes_of_tree(cx, document.cell())
-            .into_iter()
-            .find(|node| {
-                dom_snapshot::is_frame_of_another_process(cx, node.cell())
-                    && navigable_container::content_window(cx, node.cell()) == window_proxy
-            })
-    })
+    let mut frames = frames_of_other_processes(writer).iter().copied();
+    frames.find(|frame| navigable_container::content_window(cx, frame.cell()) == window_proxy)
+}
+
+/// The iframe elements of the page whose documents are in other processes.
+pub(super) struct FramesOfOtherProcesses<'a> {
+    frames: Deferred<'a, Vec<NodeRef>>,
+    /// How many windows of the page they were looked for in. The trees do not change while the page is written.
+    windows_searched: usize,
+}
+
+impl<'a> FramesOfOtherProcesses<'a> {
+    pub(super) fn new(defer_gc: &'a DeferGc<'a>) -> Self {
+        Self {
+            frames: defer_gc.cover(Vec::new()),
+            windows_searched: 0,
+        }
+    }
+}
+
+fn frames_of_other_processes<'a>(writer: &'a mut Writer<'_>) -> &'a [NodeRef] {
+    let cx = on_main_thread(writer.vm());
+    let page = page_writer(writer);
+    let known = &mut page.frames_of_other_processes;
+    let new_windows = page.windows.iter().skip(known.windows_searched);
+    for document in new_windows.filter_map(|window| window.document.as_ref()) {
+        let mut nodes = dom_snapshot::nodes_of_tree(cx, document.cell());
+        nodes.retain(|node| dom_snapshot::is_frame_of_another_process(cx, node.cell()));
+        known.frames.append(&mut nodes);
+    }
+    known.windows_searched = page.windows.len();
+    &known.frames
 }
 
 /// Which window it is.
