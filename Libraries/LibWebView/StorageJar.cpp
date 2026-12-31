@@ -131,9 +131,13 @@ ErrorOr<String> StorageJar::digest_of_items(StorageEndpointType storage_endpoint
         // NB: Two strings with other ends between them would give the same bytes without their lengths.
         u64 length = string.length_in_code_units();
         hasher.update(ReadonlyBytes { reinterpret_cast<u8 const*>(&length), sizeof(length) });
-        for (size_t i = 0; i < length; ++i) {
-            u16 code_unit = string.code_unit_at(i);
-            hasher.update(ReadonlyBytes { reinterpret_cast<u8 const*>(&code_unit), sizeof(code_unit) });
+        // NB: Equal strings can be stored in different ways, so this does not hash their storage.
+        Array<u16, 4096> code_units;
+        for (size_t start = 0; start < length; start += code_units.size()) {
+            auto count = min<size_t>(code_units.size(), length - start);
+            for (size_t i = 0; i < count; ++i)
+                code_units[i] = string.code_unit_at(start + i);
+            hasher.update(ReadonlyBytes { reinterpret_cast<u8 const*>(code_units.data()), count * sizeof(u16) });
         }
     };
     for (auto const& item : items) {
