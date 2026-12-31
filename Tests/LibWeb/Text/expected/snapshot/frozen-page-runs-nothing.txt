@@ -1,3 +1,3 @@
 freeze, resume
 Messages in order: true
-After resume: timer, first message, second message, database, socket, native promise, microtask, mutation, animation, focus
+After resume: timer, first message, second message, database, socket, native promise, microtask, mutation, animation, focus, click

@@ -424,6 +424,8 @@ void Page::thaw_documents()
     m_frozen_documents.clear();
     m_thaw_timer_for_testing = nullptr;
     tell_of_noted_change_of_system_focus();
+    // The frame that input asked for has gone by without it.
+    client().request_frame();
 }
 
 void Page::tell_of_change_of_system_focus_since(bool had_system_focus)

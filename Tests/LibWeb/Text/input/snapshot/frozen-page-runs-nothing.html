@@ -45,12 +45,14 @@
             }),
             record("animation", done => requestAnimationFrame(done)),
             record("focus", done => window.addEventListener("blur", done, { once: true })),
+            record("click", done => window.addEventListener("click", done, { once: true })),
         ];
         socket.send("echo");
         channel.port2.postMessage(1);
         channel.port2.postMessage(2);
         const thawed = internals.freezePage(50);
         internals.setPageFocus(false);
+        internals.clickThroughUIProcess(10, 10);
         await thawed;
         const completed = await Promise.all(work);
         println(log.slice(0, 2).join(", "));

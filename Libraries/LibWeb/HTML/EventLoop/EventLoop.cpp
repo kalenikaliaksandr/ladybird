@@ -729,6 +729,9 @@ void EventLoop::process_input_events() const
         auto document = navigable.active_document();
         if (!document || document->is_decoded_svg())
             continue;
+        // NB: The input of a frozen page waits for the thaw.
+        if (document->is_frozen())
+            continue;
         if (!pages.contains_slow(GC::Ref { navigable.page() }))
             pages.append(navigable.page());
     }
