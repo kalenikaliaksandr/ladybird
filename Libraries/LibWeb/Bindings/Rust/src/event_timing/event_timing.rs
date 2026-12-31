@@ -6,7 +6,7 @@
 
 use crate::bindings::interface::cell_from_abi;
 use crate::bindings::world::on_main_thread;
-use crate::gamepad::gamepad::current_high_resolution_time;
+use crate::snapshot::interfaces::SetUpBySteps;
 use crate::snapshot::prelude::*;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
@@ -92,6 +92,21 @@ impl EmbedderValue for WindowEventTimingState {
 }
 
 pub(crate) type WindowEventTimingStateRef = Gc<EmbedderCell<WindowEventTimingState>>;
+
+impl SetUpBySteps for WindowEventTimingState {
+    fn is_not_set_up(&self) -> Option<&'static str> {
+        let entries = self.entries_to_be_queued.borrow();
+        let key_downs = self.pending_key_downs.borrow();
+        let pointer_downs = self.pending_pointer_downs.borrow();
+        let pending = key_downs.iter().map(|(_, entry)| entry);
+        let pending = pending.chain(pointer_downs.iter().map(|(_, entry)| entry));
+        let are_counted = entries
+            .iter()
+            .chain(pending)
+            .all(|entry| EventCounts::has_event_type(&entry.name));
+        (!are_counted).then_some("a timed event of a type that eventCounts does not have")
+    }
+}
 
 impl WindowEventTimingState {
     pub(crate) fn create(vm: &Vm) -> WindowEventTimingStateRef {

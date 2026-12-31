@@ -46,6 +46,12 @@ impl EventCounts {
         }
     }
 
+    pub(crate) fn has_event_type(event_type: &Utf16String) -> bool {
+        dom_bindings::EVENT_TYPES_CONSIDERED_FOR_EVENT_TIMING
+            .iter()
+            .any(|considered| *event_type == Utf16String::from_ascii(considered.as_bytes()))
+    }
+
     pub(crate) fn increment(&self, event_type: &Utf16String) {
         let mut entries = self.entries.borrow_mut();
         // OPTIMIZATION: An event's type of up to seven characters is stored inline, as the string of the list is, so

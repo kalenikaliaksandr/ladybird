@@ -11,7 +11,7 @@ use libjs_rust::api::snapshot::GcCell;
 
 use super::groups::{Group, NOTHING};
 use super::groups::{KeptByStandard, object};
-use super::interfaces::{interface, internal};
+use super::interfaces::{interface, internal_and_set_up};
 use super::prelude::*;
 use super::window::{WindowPart, window_of};
 use crate::bindings::interface::Wrapped;
@@ -38,7 +38,7 @@ pub(super) const GROUP: Group = Group {
             "PerformanceResourceTiming",
         ),
         interface::<crate::html::visibility_state_entry::VisibilityStateEntry>("VisibilityStateEntry"),
-        internal::<WindowEventTimingState>("event timing"),
+        internal_and_set_up::<WindowEventTimingState>("event timing"),
     ],
     window_parts: &[
         WindowPart {

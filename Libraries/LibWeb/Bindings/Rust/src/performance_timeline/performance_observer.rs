@@ -449,6 +449,28 @@ impl SavedInterface for PerformanceObserver {
     }
 
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let global_is_window = realm_is_window(this.realm);
+        for options in this.options_list.borrow().iter() {
+            let types: &[Utf16String] = match (this.observer_type.get(), &options.entry_types, &options.r#type) {
+                (ObserverType::Multiple, Some(types), None) => types,
+                (ObserverType::Single, None, Some(r#type)) => core::slice::from_ref(r#type),
+                _ => {
+                    return Err(Refusal::damaged(
+                        "the options of a PerformanceObserver are not of its type",
+                    ));
+                }
+            };
+            // NB: The build that wrote the file may have had entries of other types.
+            if let Some(unknown) = types
+                .iter()
+                .find(|r#type| !is_supported_entry_type(global_is_window, r#type))
+            {
+                return Err(Refusal::unknown_choice(
+                    "type of performance entries",
+                    &crate::snapshot::to_utf8(unknown),
+                ));
+            }
+        }
         // NB: disconnect() empties the options list, and nothing else does.
         if !this.options_list.borrow().is_empty() {
             PerformanceTimeline::of(loader.vm(), this.realm).register_performance_observer(loader.vm(), this);
