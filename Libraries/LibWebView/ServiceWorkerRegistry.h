@@ -86,6 +86,8 @@ public:
     ~ServiceWorkerRegistry();
 
     static void environment_was_discarded(Web::HTML::EnvironmentId const&);
+    void page_is_back(Web::HTML::EnvironmentId, ViewImplementation&);
+    void page_will_not_come_back(Web::HTML::EnvironmentId const&);
 
     using HubFetchEventId = u64;
     Optional<HubFetchEventId> handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const&, Web::Fetch::Infrastructure::Request const&, NavigationFrame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete);
@@ -492,6 +494,17 @@ private:
         Optional<Utf16String> started_navigation_id;
     };
     void resolve_client_navigation(ClientNavigation);
+
+    // Of a page that is away, which wakes for it.
+    struct NavigationWaitingForPage {
+        Web::HTML::WorkerAgentId agent_id;
+        Web::HTML::EnvironmentId client_id;
+        URL::URL url;
+        IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerJobError>, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply;
+        NonnullRefPtr<Core::Timer> timer;
+    };
+    Vector<NavigationWaitingForPage> take_navigations_waiting_for_page(Web::HTML::EnvironmentId const&);
+    Vector<NavigationWaitingForPage> m_navigations_waiting_for_pages;
     void request_clients(Web::HTML::WorkerAgentId, String const& client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType, OnClients);
     Vector<ClientNavigation> m_client_navigations;
 

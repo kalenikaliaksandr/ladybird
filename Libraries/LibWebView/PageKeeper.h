@@ -148,6 +148,8 @@ public:
 
     // Whether the page can come back while its tab stays hidden, to hear of what waits for it.
     bool page_can_wake_in_background() const;
+    // Has the page of the environment come back, and returns false if none can. The service workers hear how that ends.
+    static bool wake_page(BrowsingSession const&, Web::HTML::EnvironmentId const&);
     ErrorOr<void> check_file_of_page_that_wakes();
     // The tab stays unloaded until the user comes back to it.
     void could_not_wake_page(StringView why);

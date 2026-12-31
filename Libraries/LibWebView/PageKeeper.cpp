@@ -838,6 +838,7 @@ void PageKeeper::forget_page(StringView why)
     if (!page)
         return;
     dbgln("The saved page {} is gone: {}", page_for_log(), why);
+    m_view.session().service_worker_registry->page_will_not_come_back(page->environment_id);
     WorkerAgentManager::the().forget_owner_that_is_away(*page);
     store().remove_page(*page);
 }
@@ -1037,6 +1038,8 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
         tell_page_what_it_missed(document_id);
     if (m_view.is_awake_in_background())
         PageWaker::the().page_is_back(m_view);
+    if (m_saved_page)
+        m_view.session().service_worker_registry->page_is_back(m_saved_page->environment_id, m_view);
     if (!m_saved_page || !m_saved_page->events.is_empty() || !store().outlives_the_run(*m_saved_page)) {
         forget_page("the tab shows it"sv);
         return true;
@@ -1545,6 +1548,30 @@ bool PageKeeper::needs_processes_of_tab() const
 bool PageKeeper::page_can_wake_in_background() const
 {
     return m_saved_page && m_is_to_return && !m_is_returning && !m_is_left_to_next_run && !store().is_left_to_next_run();
+}
+
+bool PageKeeper::wake_page(BrowsingSession const& session, Web::HTML::EnvironmentId const& id)
+{
+    auto is_waking = false;
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        auto const& keeper = view.page_keeper();
+        if (&view.session() != &session || !keeper.m_saved_page || !keeper.m_is_to_return || keeper.m_saved_page->environment_id != id)
+            return IterationDecision::Continue;
+        is_waking = keeper.m_is_returning || keeper.page_can_wake_in_background();
+        if (is_waking && !keeper.m_is_returning)
+            PageWaker::the().wake(view);
+        return IterationDecision::Break;
+    });
+    auto const* store = store_if_any();
+    if (is_waking || !store || store->is_left_to_next_run() || &Application::the().default_session() != &session)
+        return is_waking;
+    for (auto const& [session_tab_id, page] : store->pages_of_earlier_runs()) {
+        if (page->environment_id != id)
+            continue;
+        PageWaker::the().wake_tab_of_earlier_run(session_tab_id);
+        return true;
+    }
+    return false;
 }
 
 ErrorOr<void> PageKeeper::check_file_of_page_that_wakes()

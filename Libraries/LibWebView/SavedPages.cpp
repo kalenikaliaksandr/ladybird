@@ -810,6 +810,7 @@ RefPtr<SavedPage> SavedPageStore::take_page_of_tab(i64 session_tab_id)
 // NB: No other page goes with it, so that this may be called for each of them.
 void SavedPageStore::let_go_of_page_of_earlier_run(SavedPage& page)
 {
+    Application::the().default_session().service_worker_registry->page_will_not_come_back(page.environment_id);
     WorkerAgentManager::the().forget_owner_that_is_away(page);
     remove_page(page);
 }

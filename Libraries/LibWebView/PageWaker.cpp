@@ -76,7 +76,7 @@ bool PageWaker::start_to_wake(Tab const& tab)
         auto view = ViewImplementation::find_view_by_id(*tab.view_id);
         if (!view.has_value() || !view->start_to_wake_in_background())
             return false;
-        dbgln("Waking the page {} of the hidden tab {}: half of the room for what it has to hear of is taken", view->page_keeper().page_for_log(), view->view_id());
+        dbgln("Waking the page {} of the hidden tab {}", view->page_keeper().page_for_log(), view->view_id());
         return true;
     }
 
@@ -86,7 +86,7 @@ bool PageWaker::start_to_wake(Tab const& tab)
     auto page = store->pages_of_earlier_runs().get(*tab.session_tab_id);
     if (!page.has_value() || store->open_page(**page).is_error())
         return false;
-    dbgln("Waking the page {} of a tab of the last run: half of the room for what it has to hear of is taken", (*page)->url);
+    dbgln("Waking the page {} of a tab of the last run", (*page)->url);
     Application::the().load_tab_of_last_run_in_background(*tab.session_tab_id);
     return true;
 }

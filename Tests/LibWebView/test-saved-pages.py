@@ -2320,6 +2320,29 @@ def test_ports_that_a_service_worker_hands_over_do_not_pile_up(binary):
                 wait_until(lambda files=files: browser.files() != files, f"{number} ports are too many to wait")
 
 
+def test_service_worker_navigates_a_page_that_is_away(binary):
+    navigates = """
+        onmessage = event => event.waitUntil((async () => {
+            const page = (await clients.matchAll()).find(({ url }) => new URL(url).pathname === "/page");
+            const result = await page.navigate("/new").then(({ url }) => new URL(url).pathname, String);
+            await send({ why: "navigated", result });
+        })());
+    """
+    for is_next_run in (False, True):
+        with browser_with_service_worker(binary, USES_SERVICE_WORKER, navigates) as (browser, server, _, _):
+            server.add_page("/asks", **ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE)
+            server.add_page("/new")
+            assert server.run("unload", "/page#pushed") is True
+            if is_next_run:
+                browser.stop()
+                browser.start()
+            server.run("open", "/asks")
+            navigated = server.wait_for_report("/worker.js", "navigated")
+            assert navigated["result"] == "/new", navigated
+            server.run("show", "/new#pushed")
+            assert server.requests_for_pages().count("/page") == 1
+
+
 def test_page_with_a_frame_that_listens_to_service_workers_is_not_saved(binary):
     adds_frame = (
         USES_SERVICE_WORKER

@@ -18,7 +18,8 @@
 namespace WebView {
 
 // Has the pages of unloaded tabs back for a moment, one at a time, while their tabs stay hidden. They hear of what others
-// of their site did before that takes more room than there is, and are unloaded again.
+// of their site did before that takes more room than there is, and are unloaded again. One that its service worker sends
+// to another page stays.
 class PageWaker {
 public:
     AK_ALLOC_WITH_KMALLOC;

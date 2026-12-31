@@ -46,6 +46,9 @@ static bool is_test_mode()
     return Application::web_content_options().is_test_mode == IsTestMode::Yes;
 }
 
+// NB: Only one page wakes at a time.
+static constexpr auto time_for_page_to_wake = AK::Duration::from_seconds(60);
+
 static AK::Duration lifecycle_event_deadline()
 {
     if (is_test_mode())
@@ -3179,7 +3182,7 @@ void ServiceWorkerRegistry::service_worker_did_request_client_navigation(Web::HT
                     if (settings.id().to_string() != client_id || partition_of(settings) != worker->partition)
                         return IterationDecision::Continue;
                     auto navigable = page.navigable_of_hosted_environment(settings.id());
-                    if (!navigable.has_value())
+                    if (!navigable.has_value() || client.waits_for_saved_page())
                         return IterationDecision::Break;
                     ClientNavigation navigation {
                         .agent_id = agent_id,
@@ -3211,8 +3214,54 @@ void ServiceWorkerRegistry::service_worker_did_request_client_navigation(Web::HT
             return sent ? IterationDecision::Break : IterationDecision::Continue;
         });
     }
-    if (!sent)
-        reply(ServiceWorkerJobError::TypeError, {});
+    if (sent)
+        return;
+
+    auto id = Web::HTML::EnvironmentId::from_string(client_id);
+    auto will_control_page_of_client = false;
+    PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
+        if (page.environment_id != id)
+            return IterationDecision::Continue;
+        will_control_page_of_client = will_control(*worker, page);
+        return IterationDecision::Break;
+    });
+    if ((!is_controlled_by_worker && !will_control_page_of_client) || !PageKeeper::wake_page(m_session, id))
+        return reply(ServiceWorkerJobError::TypeError, {});
+    auto timer = Core::Timer::create_single_shot(time_for_page_to_wake, [this, id] { page_will_not_come_back(id); });
+    timer->start();
+    m_navigations_waiting_for_pages.append({ agent_id, id, url, move(reply), move(timer) });
+}
+
+Vector<ServiceWorkerRegistry::NavigationWaitingForPage> ServiceWorkerRegistry::take_navigations_waiting_for_page(Web::HTML::EnvironmentId const& id)
+{
+    Vector<NavigationWaitingForPage> navigations;
+    for (size_t i = 0; i < m_navigations_waiting_for_pages.size();) {
+        if (m_navigations_waiting_for_pages[i].client_id != id) {
+            ++i;
+            continue;
+        }
+        auto navigation = m_navigations_waiting_for_pages.take(i);
+        navigation.timer->stop();
+        navigations.append(move(navigation));
+    }
+    return navigations;
+}
+
+void ServiceWorkerRegistry::page_is_back(Web::HTML::EnvironmentId id, ViewImplementation& view)
+{
+    auto navigations = take_navigations_waiting_for_page(id);
+    if (navigations.is_empty())
+        return;
+    // NB: The tab would be unloaded again in the middle of the navigation otherwise.
+    view.stop_being_awake_in_background();
+    for (auto& navigation : navigations)
+        service_worker_did_request_client_navigation(navigation.agent_id, id.to_string(), navigation.url, move(navigation.reply));
+}
+
+void ServiceWorkerRegistry::page_will_not_come_back(Web::HTML::EnvironmentId const& id)
+{
+    for (auto& navigation : take_navigations_waiting_for_page(id))
+        navigation.reply(ServiceWorkerJobError::TypeError, {});
 }
 
 void ServiceWorkerRegistry::navigable_did_activate_document(CanonicalNavigable const& navigable, Optional<Utf16String const&> navigation_id)
@@ -3285,6 +3334,7 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
     auto was_idle = worker.is_idle();
     m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet& waiting_get) { return waiting_get.agent_id == worker.agent_id; });
     m_client_navigations.remove_all_matching([&](ClientNavigation const& navigation) { return navigation.agent_id == worker.agent_id; });
+    m_navigations_waiting_for_pages.remove_all_matching([&](NavigationWaitingForPage const& navigation) { return navigation.agent_id == worker.agent_id; });
     worker.agent_id = {};
     worker.process = nullptr;
     worker.unanswered_heartbeat = false;
