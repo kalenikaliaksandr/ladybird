@@ -12,6 +12,7 @@ use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::{
     self as dom_snapshot, SavedCloseWatchers, SavedCommandOverrides, SavedDialog, SavedPlaceInDocument,
 };
+use libweb_rust::dom::visual_viewport::{DocumentVisualViewport, SavedVisualViewport};
 
 use super::groups::{Group, NOTHING};
 use super::parts::{NodePart, is_document_of_window, part};
@@ -30,6 +31,7 @@ pub(super) const GROUP: Group = Group {
         part::<EditingState>(),
         part::<OpenDialogs>(),
         part::<PlaceInDocument>(),
+        part::<VisualViewport>(),
     ],
     window_parts: &[
         WindowPart {
@@ -302,6 +304,68 @@ impl NodePart for EditingState {
         after_insertion(loader, Stage::Observers, move |_| {
             dom_snapshot::restore_command_overrides(node, &overrides)
                 .map_err(|name| Refusal::unknown_choice("editing command", &to_utf8(&name)))
+        });
+        Ok(())
+    }
+}
+
+/// https://drafts.csswg.org/cssom-view/#visualviewport
+#[derive(Snapshot)]
+struct VisualViewport {
+    /// In units of 1/64 CSS pixel, in the layout viewport.
+    #[snapshot("offset")]
+    offset: (i32, i32),
+    #[snapshot("scale")]
+    scale: f64,
+    #[snapshot("sizes that the page was told of")]
+    last_sizes: Option<LastSizes>,
+}
+
+#[derive(Snapshot)]
+struct LastSizes {
+    #[snapshot("layout viewport")]
+    viewport: (i32, i32),
+    #[snapshot("scale")]
+    scale: f64,
+    #[snapshot("width")]
+    width: f64,
+    #[snapshot("height")]
+    height: f64,
+}
+
+impl NodePart for VisualViewport {
+    const NAME: &'static str = "visual viewport";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() || !is_document_of_window(writer, node) {
+            return None;
+        }
+        let saved = DocumentVisualViewport::of(on_main_thread(writer.vm()), node.cell()).saved();
+        Some(Self {
+            offset: saved.offset,
+            scale: saved.scale,
+            last_sizes: saved.last_sizes.map(|(viewport, (scale, width, height))| LastSizes {
+                viewport,
+                scale,
+                width,
+                height,
+            }),
+        })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        if !(self.scale.is_finite() && self.scale > 0.0) {
+            return Err(Refusal::damaged("the scale of a visual viewport"));
+        }
+        let sizes = self.last_sizes;
+        let saved = SavedVisualViewport {
+            offset: self.offset,
+            scale: self.scale,
+            last_sizes: sizes.map(|sizes| (sizes.viewport, (sizes.scale, sizes.width, sizes.height))),
+        };
+        after_insertion(loader, Stage::Interaction, move |loader| {
+            DocumentVisualViewport::of(on_main_thread(loader.vm()), node.cell()).restore(&saved);
+            Ok(())
         });
         Ok(())
     }

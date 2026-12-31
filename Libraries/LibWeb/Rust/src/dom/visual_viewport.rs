@@ -84,6 +84,19 @@ impl VisualViewportState {
     }
 }
 
+/// What a page snapshot has of the visual viewport of a document.
+#[derive(Default, PartialEq)]
+pub struct SavedVisualViewport {
+    /// The raw values of the offset in the layout viewport.
+    pub offset: (i32, i32),
+    pub scale: f64,
+    /// The sizes that the resize steps saw last.
+    pub last_sizes: Option<SavedViewportSizes>,
+}
+
+/// The raw values of the size of the layout viewport, and the scale, width and height of the visual one.
+pub type SavedViewportSizes = ((i32, i32), (f64, f64, f64));
+
 /// What C++ reads of the visual viewport of a document.
 #[repr(C)]
 pub struct VisualViewportMetrics {
@@ -368,6 +381,34 @@ impl DocumentVisualViewport {
             viewport: (state.last_viewport_width.get(), state.last_viewport_height.get()),
             visual_viewport: (state.last_scale.get(), state.last_width.get(), state.last_height.get()),
         })
+    }
+
+    pub fn saved(&self) -> SavedVisualViewport {
+        let offset = self.offset();
+        SavedVisualViewport {
+            offset: (offset.x.raw_value(), offset.y.raw_value()),
+            scale: self.scale(),
+            last_sizes: self.last_sizes().map(|sizes| (sizes.viewport, sizes.visual_viewport)),
+        }
+    }
+
+    /// Zooms and pans to where the visual viewport of a saved page was, without events. If the viewport has another size
+    /// now, the next resize steps tell the page.
+    pub fn restore(&mut self, saved: &SavedVisualViewport) {
+        let state = self.state();
+        let (x, y) = saved.offset;
+        state
+            .offset
+            .set(CssPixelPoint::new(CssPixels::from_raw(x), CssPixels::from_raw(y)).into());
+        state.scale.set(saved.scale);
+        state.scale_is_new_to_compositor.set(true);
+        if let Some((viewport, visual_viewport)) = saved.last_sizes {
+            self.set_last_sizes(&Sizes {
+                viewport,
+                visual_viewport,
+            });
+        }
+        self.did_change_offset_or_scale();
     }
 
     fn set_last_sizes(&self, sizes: &Sizes) {
