@@ -187,6 +187,41 @@ sum === 4_200_000 && read(Object.create(null)) === undefined && read(proxy) === 
             "true",
         )
 
+    def test_targets_of_proxies(self):
+        # The mark of a target turns shortcuts for the elements of arrays off, and a proxy that is not saved leaves none.
+        self.env["LIBJS_CHECK_STATE"] = "1"
+        for use_of_proxy, expected in (
+            ("", '"set by script 1,has an own 1: false,inherited 2"'),
+            ("proxy[3] = 3;", '"set by script 1,has an own 1: false,inherited 2,trapped 3"'),
+        ):
+            with self.subTest(use_of_proxy=use_of_proxy):
+                self.check_restored(
+                    """
+const log = {}; let count = 0;
+const say = text => { log[count++] = text; };
+function* run() {
+    const target = [0, , , , 4];
+    const proxy = new Proxy(target, { set(target, key, value) { say(`trapped ${key}`); return true; } });
+    yield;
+    target[1] = 1;
+    say(`has an own 1: ${Object.hasOwn(target, 1)}`);
+    say(target[2]);
+    USE_OF_PROXY
+}
+const paused = run();
+paused.next();
+""".replace("USE_OF_PROXY", use_of_proxy),
+                    """
+Object.defineProperty(Array.prototype, 1, { set(value) { say(`set by script ${value}`); }, configurable: true });
+Array.prototype[2] = "inherited 2";
+paused.next();
+delete Array.prototype[1];
+delete Array.prototype[2];
+Object.values(log).join();
+""",
+                    expected,
+                )
+
     def test_root_shapes(self):
         # Shapes are what caches and compiled code know objects by, so a loaded one has to start with that of a new one.
         self.env["LIBJS_CHECK_STATE"] = "1"

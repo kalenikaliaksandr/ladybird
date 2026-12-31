@@ -27,16 +27,18 @@ use crate::gc::class_id::ClassId;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
-use crate::layout::object::{Object, object_flag};
+use crate::layout::object::{Object, array_flags, object_flag};
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::accessor::Accessor;
+use crate::runtime::array::Array;
 use crate::runtime::global_environment::GlobalEnvironment;
 use crate::runtime::intl::intl::Intl;
 use crate::runtime::module::Module;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::native_steps::kind_of_steps;
 use crate::runtime::property_key::PropertyKey;
+use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::symbol::Symbol;
 use crate::script::Script;
 use libsnapshot_rust::loader::{Loader, OwnTable};
@@ -608,7 +610,7 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
                     output.unsigned(reference.kind.into());
                     output.unsigned(index as u64);
                     output.unsigned(flags_to_come_to(&object).into());
-                    output.unsigned(object.class_bits.get().into());
+                    output.unsigned(class_bits_to_come_to(object, self).into());
                     output.name(root_shape_to_come_to(object));
                     count += 1;
                 }
@@ -673,6 +675,22 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
 /// nothing can drop it any more, which the loader may do earlier than the page did.
 pub(super) fn flags_to_come_to(object: &Object) -> u16 {
     object.flags.get() & !object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY
+}
+
+/// An array is no longer the target of a proxy if nothing in the file leads to the proxy.
+fn class_bits_to_come_to(object: Gc<Object>, writer: &Writer<'_>) -> u8 {
+    let class_bits = object.class_bits.get();
+    let has_target = |cell| {
+        header(cell)
+            .downcast::<ProxyObject>()
+            .is_some_and(|proxy| proxy.target() == object)
+    };
+    if object.downcast::<Array>().is_some_and(|array| array.is_proxy_target())
+        && !writer.cells_met(kinds::PROXY_OBJECT).any(has_target)
+    {
+        return class_bits & !array_flags::IS_PROXY_TARGET;
+    }
+    class_bits
 }
 
 pub(super) const ROOT_SHAPE_OF_ONE_OBJECT: &str = "one of its own";
