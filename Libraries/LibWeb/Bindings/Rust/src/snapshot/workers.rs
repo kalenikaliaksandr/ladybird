@@ -304,6 +304,7 @@ impl RestingWorkers {
 struct Saving {
     channels: Arc<WrittenChannels>,
     has_workers: bool,
+    had_events_once_workers_rested: bool,
     /// None if one of them has something to do. A record takes the one that it is about.
     workers: Option<Vec<(u64, Result<SavedAgent, String>)>>,
 }
@@ -325,10 +326,13 @@ thread_local! {
 pub(super) fn while_workers_rest<R>(vm: &Vm, realm: Gc<Realm>, write: impl FnOnce() -> R) -> R {
     let channels = Arc::default();
     let resting = RestingWorkers::call(vm, realm, &channels);
+    // NB: Writing the agent asks the browser for things, which leaves events of its own in the queue.
+    let had_events_once_workers_rested = web_page_snapshot_has_events();
     let workers = resting.as_ref().map(RestingWorkers::write);
     SAVING.set(Some(Saving {
         channels,
         has_workers: resting.as_ref().is_none_or(|resting| !resting.workers.is_empty()),
+        had_events_once_workers_rested,
         workers,
     }));
     let result = write();
@@ -340,14 +344,19 @@ pub(super) fn while_workers_rest<R>(vm: &Vm, realm: Gc<Realm>, write: impl FnOnc
 /// Refuses an agent one of whose workers has something to do, or sent something that is not in the queue of a port: an
 /// exception that it reports, or a message of a BroadcastChannel, which goes by way of the browser process.
 fn check_workers(writer: &mut Writer<'_>) {
-    let (has_workers, is_busy) = SAVING.with_borrow(|saving| {
-        let saving = saving.as_ref();
-        saving.map_or((false, false), |saving| (saving.has_workers, saving.workers.is_none()))
+    let (has_workers, had_events, is_busy) = SAVING.with_borrow(|saving| {
+        saving.as_ref().map_or((false, false, false), |saving| {
+            (
+                saving.has_workers,
+                saving.had_events_once_workers_rested,
+                saving.workers.is_none(),
+            )
+        })
     });
     if is_busy {
         writer.refuse(WORKER_IS_BUSY);
     }
-    if has_workers && web_page_snapshot_has_events() {
+    if has_workers && had_events {
         writer.refuse(EVENT_IS_WAITING);
     }
     if has_workers && a_message_may_be_on_its_way_to_another_agent() {
@@ -671,6 +680,7 @@ pub unsafe extern "C" fn web_page_snapshot_rest(meeting: *const c_void, global_s
     let Some(resting) = RestingWorkers::call(vm, global_scope.relevant_settings_object().realm(), channels) else {
         return meeting.set(Progress::IsBusy);
     };
+    let had_events_once_workers_rested = web_page_snapshot_has_events();
     meeting.set(Progress::Rests);
     let progress = meeting.wait_while(None, |progress| matches!(progress, Progress::Rests));
     let is_to_be_written = matches!(progress.as_deref(), Some(Progress::IsToBeWritten));
@@ -681,6 +691,7 @@ pub unsafe extern "C" fn web_page_snapshot_rest(meeting: *const c_void, global_s
     SAVING.set(Some(Saving {
         channels: channels.clone(),
         has_workers: !resting.workers.is_empty(),
+        had_events_once_workers_rested,
         workers: Some(resting.write()),
     }));
     let written = write_worker(vm, global_scope);
