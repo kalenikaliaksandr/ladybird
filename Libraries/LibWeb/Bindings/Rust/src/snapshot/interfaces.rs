@@ -6,6 +6,9 @@
 
 //! The cells of LibWeb with a state of their own: objects of interfaces, and what the standards keep beside them.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use libjs_rust::api::snapshot::{
     Answers, AnyCell, Class, GcCell, Part, class_of, header, kind_by_hand, kind_of_embedder_cell,
 };
@@ -25,11 +28,12 @@ use crate::bindings::wrapper_world::wrappers_in_other_worlds;
 pub(crate) struct InterfaceKind {
     pub(super) kind: Kind,
     class: CellClass,
-    realm_of: fn(Gc<CellHeader>) -> Option<Gc<Realm>>,
+    realm_of: RealmOf,
     /// The object that script of a realm knows the cell by, for cells that script can have.
     pub(super) wrap: Option<WrapCell>,
 }
 
+pub(super) type RealmOf = fn(Gc<CellHeader>) -> Option<Gc<Realm>>;
 type WrapCell = fn(&Vm, Gc<Realm>, Gc<CellHeader>) -> StoredValue;
 
 enum CellClass {
@@ -311,23 +315,54 @@ pub(super) fn interfaces() -> impl Iterator<Item = &'static InterfaceKind> {
     GROUPS.iter().flat_map(|group| group.kinds)
 }
 
-pub(super) fn interface_of(cell: Gc<CellHeader>) -> Option<&'static InterfaceKind> {
-    if is_cpp_cell(cell) {
-        let name = name_of_cell(cell);
-        return interfaces().find(|interface| matches!(interface.class, CellClass::Cpp(other) if other == name));
+/// What the groups say about each class. The first entry about a class counts.
+#[derive(Default)]
+struct EntriesByClass {
+    interfaces_in_rust: HashMap<AddressOfClass, &'static InterfaceKind>,
+    interfaces_in_cpp: HashMap<&'static str, &'static InterfaceKind>,
+    realms: HashMap<AddressOfClass, RealmOf>,
+}
+
+type AddressOfClass = usize;
+
+fn address_of(class: &'static Class) -> AddressOfClass {
+    core::ptr::from_ref(class).addr()
+}
+
+static ENTRIES_BY_CLASS: LazyLock<EntriesByClass> = LazyLock::new(|| {
+    let mut entries = EntriesByClass::default();
+    for objects in GROUPS.iter().flat_map(|group| group.realms) {
+        let class = address_of((objects.class)());
+        entries.realms.entry(class).or_insert(objects.realm_of);
     }
-    let class = class_of(cell);
-    interfaces().find(|interface| matches!(interface.class, CellClass::Rust(other) if core::ptr::eq(other(), class)))
+    for interface in interfaces() {
+        match interface.class {
+            CellClass::Rust(class) => {
+                let class = address_of(class());
+                entries.interfaces_in_rust.entry(class).or_insert(interface);
+                entries.realms.entry(class).or_insert(interface.realm_of);
+            }
+            CellClass::Cpp(name) => {
+                entries.interfaces_in_cpp.entry(name).or_insert(interface);
+            }
+        }
+    }
+    entries
+});
+
+pub(super) fn interface_of(cell: Gc<CellHeader>) -> Option<&'static InterfaceKind> {
+    let interface = if is_cpp_cell(cell) {
+        ENTRIES_BY_CLASS.interfaces_in_cpp.get(name_of_cell(cell))
+    } else {
+        ENTRIES_BY_CLASS.interfaces_in_rust.get(&address_of(class_of(cell)))
+    };
+    interface.copied()
 }
 
 /// The realm that an object is of, if it knows.
 pub(super) fn realm_of(cell: Gc<CellHeader>) -> Option<Gc<Realm>> {
-    let class = class_of(cell);
-    let mut realms = GROUPS.iter().flat_map(|group| group.realms);
-    if let Some(realm) = realms.find(|realm| core::ptr::eq((realm.class)(), class)) {
-        return (realm.realm_of)(cell);
-    }
-    (interface_of(cell)?.realm_of)(cell)
+    let realm_of = ENTRIES_BY_CLASS.realms.get(&address_of(class_of(cell)))?;
+    realm_of(cell)
 }
 
 /// The object that script of a realm knows a cell of an interface by.

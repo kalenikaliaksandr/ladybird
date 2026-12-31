@@ -7,9 +7,9 @@
 //! What kinds of cells there are, by groups that have a file each.
 
 use libjs_rust::api::snapshot::{Class, GcCell};
-use libjs_rust::api::{CellHeader, EmbedderCell, Gc, Realm};
+use libjs_rust::api::{CellHeader, EmbedderCell, Gc};
 
-use super::interfaces::InterfaceKind;
+use super::interfaces::{InterfaceKind, RealmOf};
 use super::parts::Part;
 use super::window::WindowPart;
 use super::{
@@ -80,7 +80,7 @@ pub(super) static GROUPS: [Group; 23] = [
 
 pub(super) struct RealmOfObjects {
     pub(super) class: fn() -> &'static Class,
-    pub(super) realm_of: fn(Gc<CellHeader>) -> Option<Gc<Realm>>,
+    pub(super) realm_of: RealmOf,
 }
 
 pub(super) struct KeptByStandard {
