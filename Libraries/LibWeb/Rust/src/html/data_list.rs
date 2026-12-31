@@ -18,6 +18,7 @@ use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::is_loading_a_page;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
@@ -49,7 +50,8 @@ fn set_input_notification_queued(data_list: NodeRef, queued: bool) {
 /// NB: The inputs are told once for any number of changes before the next task, so that parsing a long list of
 ///     options does not search the document for each of them. Without an id, no list attribute names the element.
 pub(crate) fn notify_inputs_using_this_as_suggestions_source(main_thread: &mut MainThread<'_>, data_list: NodeRef) {
-    if input_notification_queued(data_list) {
+    // NB: The inputs of a saved page find the whole element as they are inserted, and no task would run for them.
+    if input_notification_queued(data_list) || is_loading_a_page() {
         return;
     }
     let has_id = data_list
