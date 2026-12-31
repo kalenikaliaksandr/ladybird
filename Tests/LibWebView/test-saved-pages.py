@@ -242,7 +242,6 @@ class Server(webdriver.LocalHTTPServer):
         self.commands = queue.Queue()
         self.answers = queue.Queue()
         self.permissions_to_act = queue.Queue()
-        self.browser_count = 0
         self.daemon_threads = True
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -253,6 +252,12 @@ class Server(webdriver.LocalHTTPServer):
             return
         type_text = 'document.execCommand("insertText", false, "typed by the user");' if types_text else ""
         self.pages[path] = (PAGE.replace("TYPE_TEXT", type_text).replace("MORE", more), headers)
+
+    # The connection of a browser that has ended can look alive for a while and still waits for a command, so it only gets
+    # those of its own time.
+    def expect_another_browser(self):
+        commands_of_last_browser, self.commands = self.commands, queue.Queue()
+        commands_of_last_browser.put(None)
 
     def run(self, name, path, **arguments):
         self.commands.put({"name": name, "path": path, **arguments})
@@ -286,6 +291,11 @@ class Server(webdriver.LocalHTTPServer):
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        assert isinstance(self.server, Server)
+        self.commands = self.server.commands
+
     def log_message(self, format, *args):
         pass
 
@@ -302,12 +312,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         server = self.server
         assert isinstance(server, Server)
         if self.path == "/command":
-            browser = server.browser_count
-            while not (command := server.commands.get()):
-                # A browser that is gone still waits for a command here, until the next one starts.
-                if browser != server.browser_count:
-                    return None
-            return self.answer(200, json.dumps(command).encode(), [("Content-Type", "application/json")])
+            if command := self.commands.get():
+                self.answer(200, json.dumps(command).encode(), [("Content-Type", "application/json")])
+            return None
         if self.path.startswith("/report?"):
             self.answer(204)
             return server.reports.put(json.loads(urllib.parse.unquote(self.path.partition("?")[2])))
@@ -379,8 +386,7 @@ class Browser:
             *options,
             *(f"http://127.0.0.1:{self.server.server_port}{path}" for path in paths),
         ]
-        self.server.browser_count += 1
-        self.server.commands.put(None)
+        self.server.expect_another_browser()
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(
                 arguments,
@@ -396,8 +402,7 @@ class Browser:
     @contextlib.contextmanager
     def under_webdriver(self):
         driver = Path(self.binary).with_name("ladybird-driver")
-        self.server.browser_count += 1
-        self.server.commands.put(None)
+        self.server.expect_another_browser()
         with self.log.open("w+b") as log:
             self.process, port = webdriver.launch_webdriver(
                 str(driver), *self.options(), output=log, stderr=log, env=self.environment, start_new_session=True
