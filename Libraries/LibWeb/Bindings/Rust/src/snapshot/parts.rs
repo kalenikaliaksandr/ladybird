@@ -21,8 +21,8 @@ use libweb_rust::dom::page_snapshot::{
     SavedFocus, SavedScript, SavedSnappedAreas, SavedTextControl,
 };
 
-use super::fields::SavedNodeRef;
 use super::fields::SavedUrl;
+use super::fields::{SavedEventTargetRef, SavedNodeRef};
 use super::groups::GROUPS;
 use super::{
     Field, JsLoader, JsWriter, Loader, Refusal, Snapshot, SnapshotField, Stage, Wire, Writer, after_insertion, to_utf8,
@@ -31,6 +31,7 @@ use super::{as_document, document_for, note_loss, once_loaded, page_loader, page
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{StoredValue, on_main_thread};
@@ -42,7 +43,9 @@ use crate::dom::mutation_observer::MutationObserver;
 use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::element_internals::ElementInternals;
 use crate::html::navigable::{CppNavigable, replace_the_history_entry_of_a_loaded_frame};
+use crate::html::navigable_scrolling::owed_scrollend_events;
 use crate::navigation_timing::performance_timing::estimated_monotonic_time_of_the_unix_epoch;
+use libweb_rust::dom::cssom_view::{self, PendingScrollEventType};
 use libweb_rust::dom::mutation_observers::MutationObserverOptions;
 use libweb_rust::dom::node_core::DocumentLoadTimingInfo;
 use libweb_rust::dom::page_snapshot::{
@@ -109,6 +112,7 @@ pub(super) const PARTS: &[Part] = &[
     part::<ScrollOffset>(),
     part::<ScrollDirection>(),
     part::<SnappedScrollContainers>(),
+    part::<PendingScrollEvents>(),
     part::<SmallThings>(),
     part::<TemplateContents>(),
     part::<TextControlState>(),
@@ -1206,6 +1210,70 @@ impl NodePart for SnappedScrollContainers {
                     y: container.y.into_iter().map(|area| area.0).collect(),
                 };
                 dom_snapshot::restore_snapped_areas(on_main_thread(loader.vm()), node.cell(), areas);
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+/// https://drafts.csswg.org/cssom-view-1/#document-pending-scroll-events
+#[derive(Snapshot, Trace)]
+struct PendingScrollEvents {
+    #[snapshot("pending scroll events")]
+    events: Vec<PendingScrollEvent>,
+}
+
+#[derive(Snapshot, Trace)]
+struct PendingScrollEvent {
+    #[snapshot("target")]
+    target: SavedEventTargetRef,
+    #[snapshot("is a scrollend event")]
+    is_scrollend: bool,
+}
+
+impl NodePart for PendingScrollEvents {
+    const NAME: &'static str = "pending scroll events";
+
+    fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
+        if !node.is_document() {
+            return None;
+        }
+        let Some(owed_scrollend_events) = owed_scrollend_events(writer.vm(), &as_document(node)) else {
+            writer.refuse("a scroll that is still under way");
+            return None;
+        };
+        let pending = cssom_view::pending_scroll_events(on_main_thread(writer.vm()), node.cell());
+        let pending = pending
+            .into_iter()
+            .map(|(target, event_type)| (target.as_ptr(), event_type == PendingScrollEventType::ScrollEnd));
+        let owed_scrollend_events = owed_scrollend_events.values();
+        let owed = owed_scrollend_events.iter().map(|target| (target.as_ptr(), true));
+        let events: Vec<_> = pending
+            .chain(owed)
+            .map(|(target, is_scrollend)| PendingScrollEvent {
+                // SAFETY: The document and the scrolls of its navigable keep the targets of their events alive.
+                target: SavedEventTargetRef(unsafe { CppEventTarget::from_raw(target) }),
+                is_scrollend,
+            })
+            .collect();
+        (!events.is_empty()).then_some(Self { events })
+    }
+
+    fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
+        after_insertion(loader, Stage::Listeners, move |loader| {
+            for event in &self.events {
+                let event_type = if event.is_scrollend {
+                    PendingScrollEventType::ScrollEnd
+                } else {
+                    PendingScrollEventType::Scroll
+                };
+                cssom_view::append_pending_scroll_event(
+                    on_main_thread(loader.vm()),
+                    node.cell(),
+                    event.target.0.cell(),
+                    event_type,
+                );
             }
             Ok(())
         });

@@ -11,6 +11,7 @@ use ak::time::MonotonicTime;
 use libcompositing_rust::css_pixels::CssPixelPoint;
 pub(crate) use libcompositing_rust::scrolling::ScrollGesturePhase;
 use libcompositing_rust::scrolling::USER_SCROLL_SETTLE_DELAY;
+use libjs_rust::api::{MarkedVec, Vm};
 
 use super::perform::ScrollOfScrollingBox;
 use super::{
@@ -18,6 +19,7 @@ use super::{
     SnapPositionSelection, SnapSelectionStrategy, SnapSelectionStrategyType, StableId, UserScrollGesture,
     UserScrollGestureHold, UserScrollInput, subtract,
 };
+use crate::bindings::cpp_cell::CppCell;
 
 impl NavigableScrolling {
     pub(super) fn scroll_sequence_index(&self, id: StableId) -> Option<usize> {
@@ -260,6 +262,37 @@ impl NavigableScrolling {
             || gesture.is_some_and(|gesture| {
                 gesture.awaits_layout_for_snapping || gesture.input_deadline.is_some_and(|deadline| now < deadline)
             })
+    }
+
+    pub(super) fn owed_scrollend_events<'vm>(&self, vm: &'vm Vm) -> Option<MarkedVec<'vm, CppCell>> {
+        let targets = MarkedVec::new(vm);
+        let Some(document) = self.active_document() else {
+            return Some(targets);
+        };
+        // NB: A scroll whose box is gone can still owe script a promise.
+        if !self.pending_async_scroll_operations.borrow().is_empty()
+            || !self.instant_scrolls_awaiting_answers.borrow().is_empty()
+            || !self.main_thread_smooth_scrolls.borrow().is_empty()
+        {
+            return None;
+        }
+        let mut sequences = self.sequences.borrow_mut(self.vm());
+        insertion_sort_by_last_move(&mut sequences);
+        for sequence in sequences.iter() {
+            if !document.target_is_in_document(&sequence.target) {
+                continue;
+            }
+            // NB: A box can still have to snap at the end of its gesture.
+            if sequence.user_gesture.is_some() || self.is_held(sequence.stable_node_id) {
+                return None;
+            }
+            if sequence.moved
+                && let Some(target) = document.cell_of_scroll_event_target(&sequence.target)
+            {
+                targets.push(target);
+            }
+        }
+        Some(targets)
     }
 
     pub(super) fn schedule_end_of_user_scroll_gesture_input(&self) {

@@ -2005,6 +2005,27 @@ pub(super) fn append_pending_scroll_event_at(
     true
 }
 
+/// The targets and types of the pending scroll events of `document`, in the order they fire in.
+pub fn pending_scroll_events(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+) -> Vec<(NonNull<c_void>, PendingScrollEventType)> {
+    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let Some(state) = crate::css::scroll_state::scroll_state(document) else {
+        return Vec::new();
+    };
+    // SAFETY: Nothing borrows the list across a call out of this module.
+    let pending = unsafe { &*state.pending_scroll_events.events.get() };
+    pending
+        .iter()
+        .filter_map(|event| {
+            // SAFETY: The list keeps its targets alive.
+            let target = unsafe { EventTargetRef::from_member(&event.target) }?;
+            Some((NonNull::from(target.cell()).cast(), event.event_type))
+        })
+        .collect()
+}
+
 /// https://drafts.csswg.org/cssom-view-1/#document-run-the-scroll-steps
 fn run_the_scroll_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let Some(events) = crate::css::scroll_state::scroll_state(document).map(|state| &state.pending_scroll_events)

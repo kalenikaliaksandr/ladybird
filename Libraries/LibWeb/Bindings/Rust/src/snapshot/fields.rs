@@ -487,6 +487,7 @@ fn event_target_of_global_object(realm: Gc<Realm>) -> CppEventTarget {
 }
 
 /// An event target that a record refers to: a node, a window, an EventTarget of script, or one that an object owns.
+#[derive(Trace)]
 pub(crate) struct SavedEventTargetRef(pub(crate) CppEventTarget);
 
 impl SnapshotField for SavedEventTargetRef {

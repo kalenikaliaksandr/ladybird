@@ -67,7 +67,7 @@ struct Container {
 /// The scroll state of a document.
 #[derive(Default, SnapshotInParts)]
 pub(crate) struct DocumentScrollState {
-    #[snapshot(quiet = "EventIsQueued")]
+    #[snapshot(in_part = "PendingScrollEvents: pending scroll events")]
     pub(crate) pending_scroll_events: PendingScrollEvents,
     /// The snap areas each scroll container is snapped to, by what names its scroll node.
     #[snapshot(in_part = "SnappedScrollContainers: scroll containers")]

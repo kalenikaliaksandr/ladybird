@@ -231,6 +231,16 @@ fn scrolling_of_document(document: &NodeCell) -> Option<ScrollingRef> {
     Some(unsafe { Gc::from_non_null(scrolling.cast()) })
 }
 
+/// The targets of the scrollend events that the scrolls of the navigable of `document` still owe, in the order they fire
+/// in. None while a scroll or the gesture of one goes on.
+pub(crate) fn owed_scrollend_events<'vm>(vm: &'vm Vm, document: &CppDocument) -> Option<MarkedVec<'vm, CppCell>> {
+    let Some(scrolling) = scrolling_of_document(document.cell()) else {
+        return Some(MarkedVec::new(vm));
+    };
+    let _call_in = scrolling.call_in();
+    scrolling.owed_scrollend_events(vm)
+}
+
 /// Adds a promise to each wheel scroll in flight of the navigable of `document`, which it resolves as it ends, and hands
 /// it to `wait`.
 pub(crate) fn wait_for_wheel_scrolls(document: &CppDocument, wait: &mut dyn FnMut(StoredPromise)) {
@@ -691,15 +701,18 @@ impl Document {
         }
     }
 
+    fn cell_of_scroll_event_target(&self, target: &ScrollEventTarget) -> Option<CppCell> {
+        match target {
+            ScrollEventTarget::Node(node) => Some(node.clone()),
+            // NB: Nothing listens for the events of a visual viewport whose object does not exist.
+            ScrollEventTarget::VisualViewportOf(_) => self.visual_viewport_event_target(),
+        }
+    }
+
     /// Appends (`target`, "scrollend") to the pending scroll events of the document, and answers whether it did.
     fn append_scrollend_event(&self, target: &ScrollEventTarget) -> bool {
-        let target = match target {
-            ScrollEventTarget::Node(node) => node.clone(),
-            // NB: Nothing listens for the events of a visual viewport whose object does not exist.
-            ScrollEventTarget::VisualViewportOf(_) => match self.visual_viewport_event_target() {
-                Some(target) => target,
-                None => return false,
-            },
+        let Some(target) = self.cell_of_scroll_event_target(target) else {
+            return false;
         };
         // SAFETY: The target is live.
         let target = unsafe {
