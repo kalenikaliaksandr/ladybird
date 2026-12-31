@@ -112,6 +112,7 @@ Web::HTML::SessionHistoryEntryIdentity report_pushed_entry(WebContentClientStub&
             .history_handling = Web::HTML::HistoryHandlingBehavior::Push,
             .user_involvement = Web::HTML::UserNavigationInvolvement::None,
             .kind = Web::SameDocumentNavigationKind::URLAndHistoryUpdate,
+            .srcdoc_of_saved_document = {},
         });
     return identity;
 }
@@ -615,6 +616,7 @@ TEST_CASE(renderer_same_document_blob_url_claims)
             .history_handling = Web::HTML::HistoryHandlingBehavior::Replace,
             .user_involvement = Web::HTML::UserNavigationInvolvement::None,
             .kind = Web::SameDocumentNavigationKind::URLAndHistoryUpdate,
+            .srcdoc_of_saved_document = {},
         });
 
     auto has_victim_blob_url = [&](WebView::CanonicalSessionHistoryEntry const& entry) {

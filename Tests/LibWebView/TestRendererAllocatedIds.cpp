@@ -108,6 +108,7 @@ bool replace_state(View& view, Id operation_id, Id directive_state_id)
             .history_handling = Web::HTML::HistoryHandlingBehavior::Replace,
             .user_involvement = Web::HTML::UserNavigationInvolvement::None,
             .kind = Web::SameDocumentNavigationKind::URLAndHistoryUpdate,
+            .srcdoc_of_saved_document = {},
         });
     return view.page().client().is_open() && holds_entry_with_key(traversable, key);
 }

@@ -233,6 +233,11 @@ void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> 
     if (auto& directive_state = *target_entry->directive_state(); !directive_state.optional_cross_process_id().has_value())
         directive_state.set_cross_process_id(m_page->client().allocate_cross_process_id());
 
+    // NB: The document of a frame that has been at rest is the one that the attribute asks for.
+    Optional<Utf16String> srcdoc_of_saved_document;
+    if (kind == SameDocumentNavigationKind::URLAndHistoryUpdateOfSavedDocument && url_matches_about_srcdoc(target_entry->url()))
+        srcdoc_of_saved_document = target_navigable->container()->get_attribute(AttributeNames::srcdoc);
+
     auto parameters = FinalizeSameDocumentNavigationHistoryOperationParameters {
         .navigable_id = target_navigable->id(),
         .document_id = target_navigable->active_document()->id(),
@@ -242,6 +247,7 @@ void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> 
         .history_handling = history_handling,
         .user_involvement = user_involvement,
         .kind = kind,
+        .srcdoc_of_saved_document = move(srcdoc_of_saved_document),
     };
 
     request_history_operation(

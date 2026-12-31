@@ -436,6 +436,7 @@ TEST_CASE(queued_same_document_entries_are_addressed_by_identity)
             .history_handling = Web::HTML::HistoryHandlingBehavior::Push,
             .user_involvement = Web::HTML::UserNavigationInvolvement::None,
             .kind = Web::SameDocumentNavigationKind::URLAndHistoryUpdate,
+            .srcdoc_of_saved_document = {},
         };
         traversable.enqueue_history_operation(operation_id, move(parameters), {});
     };

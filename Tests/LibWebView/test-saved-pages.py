@@ -598,6 +598,47 @@ def test_page_waits_for_a_navigation_of_its_frame(binary):
         assert server.requests_for_pages() == ["/page", "/frame", "/slow-frame"]
 
 
+def test_frame_of_saved_page_navigates_and_goes_back(binary):
+    navigates_frame_once_shown = """
+        const frame = document.createElement("iframe");
+        frame.src = "/frame";
+        frame.onload = () => {
+            const path = frame.contentWindow.location.pathname;
+            // The browser counts the entry of a frame a little later than the frame has its document.
+            const entries = path === "/other-frame" ? 3 : 2;
+            const tell_once_counted = () => history.length < entries ? setTimeout(tell_once_counted) : tell(`has ${path}`);
+            tell_once_counted();
+        };
+        document.body.append(frame);
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState !== "visible")
+                return;
+            const go = () => frame.contentWindow.location = "/other-frame";
+            next_frame(() => next_frame(() => next_frame(go)));
+        });
+        return;
+    """
+    pages = {
+        "/page": {"more": navigates_frame_once_shown},
+        "/frame": count_from(0),
+        "/other-frame": count_from(100),
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "has /frame")
+        assert (before["frame"], before["history"]) == (1, 2), before
+        assert server.run("unload", "/page#pushed") is True
+        assert len(browser.files()) == 1
+        server.run("show", "/page#pushed")
+        shown = server.report("/page", "shown")
+        check_that_page_went_on(before, shown)
+        assert shown["frame"] == 2, shown
+        moved = server.report("/page", "has /other-frame")
+        assert (moved["life"], moved["frame"], moved["history"]) == (before["life"], 101, 3), moved
+        server.run("go_back", "/page#pushed", steps=1)
+        after = server.report("/page", "has /frame")
+        assert (after["life"], after["frame"], after["history"]) == (before["life"], 1, 3), after
+
+
 def test_page_whose_frame_made_a_history_entry_is_loaded_again(binary):
     navigates_frame_once = """
         const frame = document.createElement("iframe");

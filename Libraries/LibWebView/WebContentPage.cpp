@@ -3443,6 +3443,36 @@ static bool document_may_have_url(WebContentPage const& page, CanonicalNavigable
     });
 }
 
+static bool is_frame_of_saved_page(CanonicalNavigable const& navigable)
+{
+    auto const* outermost_frame = &navigable;
+    while (outermost_frame->parent() && outermost_frame->parent()->parent())
+        outermost_frame = outermost_frame->parent();
+    auto const* document = outermost_frame->container_document();
+    return document && document->is_of_saved_page();
+}
+
+static bool may_say_that_frame_has_saved_document(WebContentPage const& page, CanonicalNavigable const& navigable, Web::FinalizeSameDocumentNavigationHistoryOperationParameters const& parameters)
+{
+    if (!is_frame_of_saved_page(navigable) || navigable.reporting_page() != &page)
+        return false;
+    if (auto document = navigable.document_with_id(parameters.document_id); document && !document->is_initial_about_blank())
+        return false;
+    return !parameters.srcdoc_of_saved_document.has_value() || Web::HTML::url_matches_about_srcdoc(parameters.target_entry.url);
+}
+
+static bool make_initial_about_blank_the_saved_document(WebContentPage const& page, CanonicalNavigable& navigable, Web::FinalizeSameDocumentNavigationHistoryOperationParameters const& parameters)
+{
+    auto document = navigable.document_with_id(parameters.document_id);
+    auto const& entry = navigable.active_session_history_entry();
+    if (!document || document->host() != &page || !entry || entry->document_state->document != document)
+        return false;
+    document->did_become_saved_document();
+    if (parameters.srcdoc_of_saved_document.has_value())
+        entry->document_state->resource = *parameters.srcdoc_of_saved_document;
+    return true;
+}
+
 void WebContentPage::request_history_operation(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters parameters)
 {
     if (!client().may_have_allocated(operation_id)) {
@@ -3477,9 +3507,21 @@ void WebContentPage::request_history_operation(Web::HTML::CrossProcessId operati
     if (auto* same_document = parameters.get_pointer<Web::FinalizeSameDocumentNavigationHistoryOperationParameters>()) {
         client().rebind_named_blob_url_entry(same_document->target_entry.url);
         auto navigable = hosted_navigable(same_document->navigable_id);
+        auto is_of_saved_document = same_document->kind == Web::SameDocumentNavigationKind::URLAndHistoryUpdateOfSavedDocument;
+        if (navigable.has_value() && is_of_saved_document) {
+            if (!may_say_that_frame_has_saved_document(*this, *navigable, *same_document)) {
+                client().did_misbehave("request_history_operation"sv, "frame that does not come back with a saved page"sv);
+                return;
+            }
+            // NB: The tab can have given up on the page since, as when the browser quits.
+            auto tab_waits_for_page = displays_tab() && view().page_keeper().shows_returning_page();
+            if (!tab_waits_for_page || !make_initial_about_blank_the_saved_document(*this, *navigable, *same_document))
+                navigable = {};
+        }
+        auto has_saved_srcdoc_document = is_of_saved_document && same_document->srcdoc_of_saved_document.has_value();
         if (!navigable.has_value()
             || has_url_too_long_to_navigate_to(same_document->target_entry)
-            || !document_may_have_url(*this, *navigable, same_document->document_id, same_document->target_entry.url)) {
+            || (!has_saved_srcdoc_document && !document_may_have_url(*this, *navigable, same_document->document_id, same_document->target_entry.url))) {
             async_complete_history_operation(operation_id, {}, {}, traversable().session_history().size());
             return;
         }

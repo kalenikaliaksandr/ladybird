@@ -1667,6 +1667,7 @@ pub(crate) enum SameDocumentNavigationKind {
     Fragment,
     UrlAndHistoryUpdate,
     UrlAndHistoryUpdateOfCreation,
+    UrlAndHistoryUpdateOfSavedDocument,
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
@@ -1844,13 +1845,20 @@ pub(crate) fn replace_the_history_entry_of_a_loaded_frame(
     } else {
         navigation.initialize_the_navigation_api_entries_for_a_new_document(vm, &[Rc::as_ptr(&entry)], &entry);
     }
+    // NB: The browser process does not hear of document.open(), so an initial about:blank that script opened stays one.
+    let is_initial_about_blank = was_initial_about_blank_opened
+        || dom_bindings::document_is_initial_about_blank(on_main_thread(vm), document.cell());
     navigable.finalize_a_same_document_navigation(
         &entry,
         Some(&entry_to_replace),
         HistoryHandlingBehavior::Replace,
         UserNavigationInvolvement::None,
         &entry_to_replace,
-        SameDocumentNavigationKind::UrlAndHistoryUpdate,
+        if is_initial_about_blank {
+            SameDocumentNavigationKind::UrlAndHistoryUpdateOfCreation
+        } else {
+            SameDocumentNavigationKind::UrlAndHistoryUpdateOfSavedDocument
+        },
     );
     // NB: The browser process says the same, once it has heard of the frame.
     if let Some(document_around_it) = navigable.container_document() {

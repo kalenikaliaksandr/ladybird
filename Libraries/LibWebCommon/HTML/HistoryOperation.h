@@ -77,6 +77,9 @@ enum class SameDocumentNavigationKind : u8 {
     // The URL and history update steps that a new initial about:blank document runs as it is created, which is part of
     // its creation rather than a navigation of its own.
     URLAndHistoryUpdateOfCreation,
+    // A frame of a saved page is made with an initial about:blank document, which gets the nodes and the URL of the one
+    // that was saved. From then on it is a document that a navigation brought.
+    URLAndHistoryUpdateOfSavedDocument,
 };
 
 struct FinalizeSameDocumentNavigationHistoryOperationParameters {
@@ -88,6 +91,7 @@ struct FinalizeSameDocumentNavigationHistoryOperationParameters {
     HTML::HistoryHandlingBehavior history_handling;
     HTML::UserNavigationInvolvement user_involvement;
     SameDocumentNavigationKind kind;
+    Optional<Utf16String> srcdoc_of_saved_document;
 };
 
 struct FlushSessionHistoryTraversalQueueOperationParameters {

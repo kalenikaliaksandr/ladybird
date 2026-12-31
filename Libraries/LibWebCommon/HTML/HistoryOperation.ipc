@@ -59,6 +59,7 @@ struct Web::FinalizeSameDocumentNavigationHistoryOperationParameters {
     Web::HTML::HistoryHandlingBehavior history_handling;
     Web::HTML::UserNavigationInvolvement user_involvement;
     Web::SameDocumentNavigationKind kind;
+    Optional<Utf16String> srcdoc_of_saved_document;
 }
 
 [ExistingCpp]
