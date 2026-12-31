@@ -199,6 +199,10 @@ PAGE = """<!doctype html>
             has_been_away ||= name !== "visibilitychange" || document.hidden;
             has_been_away || event.stopPropagation();
         }, true);
+    const until_it_is_shown = async () => {
+        while (document.hidden)
+            await new Promise(resolve => addEventListener("visibilitychange", resolve, { capture: true, once: true }));
+    };
     // A hidden page gets no frames.
     const next_frame = steps => document.hidden ? setTimeout(steps) : requestAnimationFrame(steps);
     window.change = () => {
@@ -2215,8 +2219,7 @@ def first_answers_of_loaded_page(server, path):
 # a blob URL that of the page.
 def test_all_of_a_page_hears_of_the_service_worker_that_took_over_while_it_was_away(binary):
     asks_who_answers = """
-        while (document.hidden)
-            await new Promise(resolve => document.addEventListener("visibilitychange", resolve, { once: true }));
+        await until_it_is_shown();
         const address = new URL("/who", location).href;
         const questions = { page: async () => (await fetch(address)).text() };
         const add_frame = async (name, url) => {
@@ -2336,8 +2339,7 @@ def test_all_of_a_page_hears_of_the_service_worker_that_took_over_while_it_was_a
 
 def test_frames_keep_their_service_worker_as_another_one_takes_over_the_page_while_it_is_away(binary):
     page = """
-        while (document.hidden)
-            await new Promise(resolve => document.addEventListener("visibilitychange", resolve, { once: true }));
+        await until_it_is_shown();
         const address = new URL("/who", location).href;
         const frame = document.createElement("iframe");
         const frame_is_loaded = new Promise(resolve => frame.onload = resolve);
@@ -4487,9 +4489,8 @@ def test_page_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
 def open_page_by_script_of(opener, browser, server, more=""):
     # The window can be shown only after the page has begun to run. If a later run loads the page again, nobody shows it.
     waits_until_it_is_shown = """
-        const is_opened_by_script = performance.getEntriesByType("navigation")[0].type === "navigate";
-        while (is_opened_by_script && document.hidden)
-            await new Promise(resolve => addEventListener("visibilitychange", resolve, { capture: true, once: true }));
+        if (performance.getEntriesByType("navigation")[0].type === "navigate")
+            await until_it_is_shown();
     """
     server.add_page("/page", more=waits_until_it_is_shown + more)
     server.add_page("/opener", contents=opener)
