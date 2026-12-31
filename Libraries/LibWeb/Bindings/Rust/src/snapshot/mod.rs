@@ -163,6 +163,10 @@ impl<'a> PageWriter<'a> {
             frames_of_other_processes: wrappers::FramesOfOtherProcesses::new(defer_gc),
         }
     }
+
+    fn window_with_realm(&self, realm: Gc<Realm>) -> Option<&PageWindow> {
+        self.windows.iter().find(|window| window.realm == realm)
+    }
 }
 
 impl Context for PageWriter<'static> {
@@ -209,6 +213,12 @@ pub(crate) struct PageLoader<'a> {
     css_animations: Vec<LoadedCssAnimations>,
     pub(crate) fetch: fetch::FetchLoader<'a>,
     web_assembly: web_assembly::LoaderState,
+}
+
+impl PageLoader<'_> {
+    fn window_with_realm(&self, realm: Gc<Realm>) -> Option<&LoadedWindow> {
+        self.windows.iter().find(|window| window.realm == realm)
+    }
 }
 
 impl Context for PageLoader<'static> {
@@ -306,7 +316,7 @@ pub(crate) fn sort_as<T: GcCell>(registered: &mut [GcWeak<T>], as_saved: &[GcWea
 /// The document of the window that the record which is being read is of.
 pub(crate) fn document_of_page(loader: &mut Loader<'_>) -> CppDocument {
     let realm = loader.realm();
-    let window = page_loader(loader).windows.iter().find(|window| window.realm == realm);
+    let window = page_loader(loader).window_with_realm(realm);
     let window = window.expect("every realm of a page has a window");
     window
         .document
@@ -321,13 +331,13 @@ fn frame_with_realm(loader: &mut Loader<'_>, realm: u32) -> Option<NodeRef> {
 
 /// The realm that `realm` is compared with.
 fn new_realm_for(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Gc<Realm> {
-    let window = page_writer(writer).windows.iter().find(|window| window.realm == realm);
+    let window = page_writer(writer).window_with_realm(realm);
     window.expect("the realm was added to the file").new_realm
 }
 
 /// The document of the window with the realm.
 fn document_for(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<CppDocument> {
-    let window = page_writer(writer).windows.iter().find(|window| window.realm == realm);
+    let window = page_writer(writer).window_with_realm(realm);
     window?.document.clone()
 }
 
@@ -380,7 +390,7 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
     if let Some(frame) = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell()) {
         // NB: The window that a frame is in is made before that of the frame.
         writer.number_of_realm(realm_of_document(frame.document()))?;
-        if let Some(window) = page_writer(writer).windows.iter().find(|window| window.realm == realm) {
+        if let Some(window) = page_writer(writer).window_with_realm(realm) {
             return Some(window.new_realm);
         }
         match has_to_be_restricted_by_the_browser_process(writer, &document, frame) {
@@ -431,7 +441,7 @@ fn add_realm_of_other_world(
     };
     // NB: The realm of the window in the main world is made before those in others.
     writer.number_of_realm(principal_realm)?;
-    if let Some(window) = page_writer(writer).windows.iter().find(|window| window.realm == realm) {
+    if let Some(window) = page_writer(writer).window_with_realm(realm) {
         return Some(window.new_realm);
     }
     // NB: The realm of a window whose frame is gone has another global this value if it is made after that.
@@ -646,7 +656,7 @@ fn history_entry_of_frame(writer: &mut Writer<'_>, frame: NodeRef) -> Option<His
 }
 
 fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
-    let window = page_writer(writer).windows.iter().find(|window| window.realm == realm);
+    let window = page_writer(writer).window_with_realm(realm);
     if let Some(name) = window.and_then(|window| window.other_world.clone()) {
         let principal_realm = window::window_of(realm).realm();
         let head = RealmHead::OtherWorld {
@@ -660,9 +670,8 @@ fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
     let parent = frame.and_then(|frame| writer.number_of_realm(realm_of_document(frame.document())));
     let attributes = frame.map(|frame| dom_snapshot::attributes_of_frame(on_main_thread(writer.vm()), frame.cell()));
     let is_restricted_by_the_browser_process = page_writer(writer)
-        .windows
-        .iter()
-        .any(|window| window.realm == realm && window.is_restricted_by_the_browser_process);
+        .window_with_realm(realm)
+        .is_some_and(|window| window.is_restricted_by_the_browser_process);
     let window = WindowOfFrame {
         parent: parent.unwrap_or(0),
         is_gone: frame.is_none(),
@@ -858,87 +867,90 @@ static EMBEDDER: Embedder = Embedder {
         loader.js_mut().embedder_state = Kept::new::<PageLoader<'static>>(defer_gc, state);
         Ok(())
     },
-    finish_loading: |loader| {
-        if page_loader(loader)
-            .event_targets
-            .values()
-            .any(|target| !target.has_owner())
-        {
-            return Err(Refusal::damaged("an event target belongs to an object that has none"));
-        }
-        nodes::insert_all(loader)?;
-        // NB: Such steps may ask for more steps.
-        loop {
-            let mut steps = core::mem::take(&mut page_loader(loader).after_insertion);
-            if steps.is_empty() {
-                break;
-            }
-            steps.sort_by_key(|(stage, _, _)| *stage);
-            for (_, realm, step) in steps {
-                loader.set_realm(realm);
-                step(loader)?;
-            }
-        }
-        // NB: The style of the elements makes their CSS animations. It is computed here, so that no element enters the page
-        //     a second time. A frame has its size from the document around it.
-        let documents: Vec<_> = page_loader(loader)
-            .windows
-            .iter()
-            .filter(|window| !window.is_of_other_world)
-            .filter_map(|window| window.document.clone())
-            .collect();
-        let remembered_sizes = core::mem::take(&mut page_loader(loader).remembered_sizes);
-        let elements_relevant_to_the_user = core::mem::take(&mut page_loader(loader).elements_relevant_to_the_user);
-        let cx = on_main_thread(loader.vm());
-        for document in &documents {
-            let is_of_document = |element: &NodeRef| core::ptr::eq(element.document().cell(), document.cell());
-            let mut sizes = remembered_sizes
-                .iter()
-                .filter(|(element, _)| is_of_document(element))
-                .peekable();
-            let mut relevant = elements_relevant_to_the_user
-                .iter()
-                .filter(|element| is_of_document(element))
-                .peekable();
-            if sizes.peek().is_some() || relevant.peek().is_some() {
-                // SAFETY: The document is live.
-                unsafe { web_page_snapshot_update_style(document.as_ptr()) };
-            }
-            for (element, size) in sizes {
-                dom_snapshot::restore_remembered_size(cx, element.cell(), *size);
-            }
-            for element in relevant {
-                dom_snapshot::restore_relevance_to_the_user(cx, element.cell());
-            }
-            // SAFETY: The document is live.
-            unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
-        }
-        for document in &documents {
-            sample_scroll_driven_animations(cx, document.cell());
-        }
-        let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
-        if !css_animations.is_empty() {
-            for LoadedCssAnimations {
-                element,
-                place_in_tree_of_user_agent,
-                saved,
-            } in css_animations
-            {
-                let element = match place_in_tree_of_user_agent {
-                    Some(place) => place.find(loader.vm(), element),
-                    None => Some(element),
-                };
-                if let Some(element) = element {
-                    restore_css_animations(cx, element.cell(), saved);
-                }
-            }
-            for document in &documents {
-                finish_restoring_css_animations(cx, document.cell());
-            }
-        }
-        Ok(())
-    },
+    finish_loading,
 };
+
+/// Puts the nodes into the documents, and then everything back that needs them there.
+fn finish_loading(loader: &mut Loader<'_>) -> Result<(), Refusal> {
+    if page_loader(loader)
+        .event_targets
+        .values()
+        .any(|target| !target.has_owner())
+    {
+        return Err(Refusal::damaged("an event target belongs to an object that has none"));
+    }
+    nodes::insert_all(loader)?;
+    // NB: Such steps may ask for more steps.
+    loop {
+        let mut steps = core::mem::take(&mut page_loader(loader).after_insertion);
+        if steps.is_empty() {
+            break;
+        }
+        steps.sort_by_key(|(stage, _, _)| *stage);
+        for (_, realm, step) in steps {
+            loader.set_realm(realm);
+            step(loader)?;
+        }
+    }
+    // NB: The style of the elements makes their CSS animations. It is computed here, so that no element enters the page
+    //     a second time. A frame has its size from the document around it.
+    let documents: Vec<_> = page_loader(loader)
+        .windows
+        .iter()
+        .filter(|window| !window.is_of_other_world)
+        .filter_map(|window| window.document.clone())
+        .collect();
+    let remembered_sizes = core::mem::take(&mut page_loader(loader).remembered_sizes);
+    let elements_relevant_to_the_user = core::mem::take(&mut page_loader(loader).elements_relevant_to_the_user);
+    let cx = on_main_thread(loader.vm());
+    for document in &documents {
+        let is_of_document = |element: &NodeRef| core::ptr::eq(element.document().cell(), document.cell());
+        let mut sizes = remembered_sizes
+            .iter()
+            .filter(|(element, _)| is_of_document(element))
+            .peekable();
+        let mut relevant = elements_relevant_to_the_user
+            .iter()
+            .filter(|element| is_of_document(element))
+            .peekable();
+        if sizes.peek().is_some() || relevant.peek().is_some() {
+            // SAFETY: The document is live.
+            unsafe { web_page_snapshot_update_style(document.as_ptr()) };
+        }
+        for (element, size) in sizes {
+            dom_snapshot::restore_remembered_size(cx, element.cell(), *size);
+        }
+        for element in relevant {
+            dom_snapshot::restore_relevance_to_the_user(cx, element.cell());
+        }
+        // SAFETY: The document is live.
+        unsafe { web_page_snapshot_update_layout(document.as_ptr()) };
+    }
+    for document in &documents {
+        sample_scroll_driven_animations(cx, document.cell());
+    }
+    let css_animations = core::mem::take(&mut page_loader(loader).css_animations);
+    if !css_animations.is_empty() {
+        for LoadedCssAnimations {
+            element,
+            place_in_tree_of_user_agent,
+            saved,
+        } in css_animations
+        {
+            let element = match place_in_tree_of_user_agent {
+                Some(place) => place.find(loader.vm(), element),
+                None => Some(element),
+            };
+            if let Some(element) = element {
+                restore_css_animations(cx, element.cell(), saved);
+            }
+        }
+        for document in &documents {
+            finish_restoring_css_animations(cx, document.cell());
+        }
+    }
+    Ok(())
+}
 
 static IMAGE: Kind = kind_by_hand::<images::RequestKind>();
 static NODE: Kind = Kind {
