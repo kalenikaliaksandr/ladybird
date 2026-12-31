@@ -142,7 +142,7 @@ fn for_each_explicit_root(callback: &mut dyn FnMut(Gc<CellHeader>, &str)) {
 /// The cells that hold the promises of the pulls that a response body waits for, those promises, and what else is held
 /// beside them. The body comes from the network into a stream of the engine, and from there into the one that script has.
 /// Only the streams wait for these promises, and the record of a stream says how the connection ended.
-fn what_pulls_of_response_bodies_hold() -> HashSet<*mut CellHeader> {
+fn what_pulls_of_response_bodies_hold(cells_of_embedder: &[Gc<CellHeader>]) -> HashSet<*mut CellHeader> {
     fn hold(cell: Gc<CellHeader>, held: &mut HashSet<*mut CellHeader>) {
         for_each_edge_of(cell, &mut |edge| {
             held.insert(edge.as_ptr());
@@ -155,10 +155,7 @@ fn what_pulls_of_response_bodies_hold() -> HashSet<*mut CellHeader> {
     }
 
     let mut held = HashSet::new();
-    cells::for_each_cell(&mut |cell: Gc<CellHeader>| {
-        if is_cell_of_language(cell) {
-            return;
-        }
+    for &cell in cells_of_embedder {
         match name_of_cell(cell) {
             "BodyStreamPullSource" => hold(cell, &mut held),
             "FetchResponseBodyForwarding" => for_each_edge_of(cell, &mut |edge| {
@@ -168,7 +165,7 @@ fn what_pulls_of_response_bodies_hold() -> HashSet<*mut CellHeader> {
             }),
             _ => {}
         }
-    });
+    }
     held
 }
 
@@ -179,8 +176,10 @@ fn refuse_promises_to_settle(writer: &mut Writer<'_>) {
     let mut awaited_promises = HashSet::new();
     let mut lost = HashSet::new();
     let mut unmet_ways_to_settle = Vec::new();
+    let mut cells_of_embedder = Vec::new();
     cells::for_each_cell(&mut |cell: Gc<CellHeader>| {
         if !is_cell_of_language(cell) {
+            cells_of_embedder.push(cell);
             return;
         }
         let is_unmet = writer.met(cell).is_none();
@@ -203,7 +202,7 @@ fn refuse_promises_to_settle(writer: &mut Writer<'_>) {
     if awaited_promises.is_empty() {
         return;
     }
-    let of_pulls = what_pulls_of_response_bodies_hold();
+    let of_pulls = what_pulls_of_response_bodies_hold(&cells_of_embedder);
     unmet_ways_to_settle.retain(|way| !of_pulls.contains(&way.as_ptr()));
     awaited_promises.retain(|promise| !of_pulls.contains(promise));
     lost.retain(|promise| !of_pulls.contains(promise));
@@ -218,16 +217,16 @@ fn refuse_promises_to_settle(writer: &mut Writer<'_>) {
     let is_lost_with_its_holder =
         |held: Gc<CellHeader>| lost.contains(&held.as_ptr()) || awaited_promises.contains(&held.as_ptr());
     let mut holders = BTreeSet::new();
-    cells::for_each_cell(&mut |cell: Gc<CellHeader>| {
-        if is_cell_of_language(cell) || has_record(writer, cell) {
-            return;
+    for cell in cells_of_embedder {
+        if has_record(writer, cell) {
+            continue;
         }
         let mut holds_any = false;
         for_each_edge_of(cell, &mut |held| holds_any |= is_lost_with_its_holder(held));
         if holds_any {
             holders.insert(name_of_cell(cell).to_string());
         }
-    });
+    }
     for_each_explicit_root(&mut |cell, root| {
         if is_lost_with_its_holder(cell) {
             holders.insert(root.to_string());
