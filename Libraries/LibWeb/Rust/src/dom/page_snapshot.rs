@@ -1754,6 +1754,16 @@ pub fn expect_image_to_fail(cx: impl OnMainThread, element: &NodeCell) -> bool {
     true
 }
 
+/// Whether `url` is a blob URL that is no longer in the blob URL store, so that nothing can load what it was of again.
+pub fn is_revoked_blob_url(url: &Utf16String) -> bool {
+    unsafe extern "C" {
+        /// `url` is the raw word of a string, which is borrowed for the call.
+        fn web_page_snapshot_is_revoked_blob_url(url: usize) -> bool;
+    }
+    // SAFETY: The string outlives the call.
+    unsafe { web_page_snapshot_is_revoked_blob_url(url.raw_identity()) }
+}
+
 pub fn restore_image(cx: impl OnMainThread, element: &NodeCell, has_had_its_event: bool) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
     match element.class_id() {

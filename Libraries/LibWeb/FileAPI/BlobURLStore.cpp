@@ -240,8 +240,15 @@ Optional<AddedBlobURLEntry> (*bring_back_blob_url_entry_in_the_user_agent_store)
 
 // Called by Bindings/Rust/src/file_api/blob_url_store.rs.
 extern "C" {
+bool web_page_snapshot_is_revoked_blob_url(FlatPtr url);
 void web_page_snapshot_for_each_blob_url_entry(HTML::EnvironmentSettingsObject&, void* context, void (*on_entry)(void* context, FlatPtr url, Blob*));
 bool web_page_snapshot_bring_back_blob_url_entry(HTML::EnvironmentSettingsObject&, FlatPtr url, Blob&);
+}
+
+bool web_page_snapshot_is_revoked_blob_url(FlatPtr raw_url)
+{
+    auto url = URL::Parser::basic_parse(Utf16String::from_raw(raw_url).to_utf8());
+    return url.has_value() && url->scheme() == "blob"sv && !local_blob_url_entry(*url).has_value();
 }
 
 // Calls on_entry with the URL, which it borrows, and the Blob of each entry of the environment, or null for a MediaSource.

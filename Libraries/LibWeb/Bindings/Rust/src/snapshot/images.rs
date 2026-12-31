@@ -76,6 +76,8 @@ fn is_in_file(writer: &mut Writer<'_>, request: RequestRef) -> bool {
     images.is_in_file.insert(key, is_in_file);
     if is_in_file {
         images.size += size;
+    } else if size != 0 && dom_snapshot::is_revoked_blob_url(&lent.url) {
+        writer.refuse("an image that is not in the file, of a blob URL that was revoked");
     } else {
         note_loss("an image that is not in the file and loads again");
     }
@@ -351,7 +353,8 @@ impl KindByHand for RequestKind {
     }
 }
 
-/// The images that something in the document shows, such as its style. Those that it only keeps for later load again.
+/// The images that something in the document shows, such as its style. Those that it only keeps for later load again, if
+/// they can.
 #[derive(Snapshot, Trace)]
 struct ShownImages {
     #[snapshot("images")]
