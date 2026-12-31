@@ -256,10 +256,13 @@ void PageKeeper::forget_older_page()
         forget_page("the page went on, and could not be saved since"sv);
 }
 
-// A site that forbids storing its pages gets them back in this run only.
+// A site that forbids storing its pages gets them back in this run only. So does a tab that a sandboxed frame opened, as no
+// later run knows its flags.
 bool PageKeeper::page_may_be_stored() const
 {
     auto const& traversable = m_view.traversable();
+    if (traversable.active_browsing_context().popup_sandboxing_flag_set() != Web::HTML::SandboxingFlagSet {})
+        return false;
     // NB: The frames that came from the file of a page have no headers. What was known when it was saved counts for them.
     auto came_from_file = traversable.active_document().is_of_saved_page();
     auto may_be_stored = !came_from_file || m_page_came_from_file_that_may_outlive_the_run;

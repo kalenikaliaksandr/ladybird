@@ -178,6 +178,7 @@ PAGE = """<!doctype html>
             navigation.activation.entry.url,
             navigation.activation.from?.url,
         ],
+        is_visible: !document.hidden,
         heard: heard.splice(0),
         ...window.describe_worker?.(),
     });
@@ -3595,24 +3596,55 @@ def test_page_that_cannot_come_back_after_a_kill_is_loaded_again(binary):
             assert page not in browser.files(), case
 
 
+def check_that_page_goes_on_in_the_same_run_only(browser, server, before):
+    server.requests_for_pages()
+    assert server.run("unload", "/page#pushed") is True
+    assert browser.files("record") == []
+    server.run("show", "/page#pushed")
+    check_that_page_went_on(before, server.report("/page", "shown"))
+
+    assert server.run("unload", "/page#pushed") is True
+    server.run("pin", "/page#pushed")
+    browser.wait_for_session("/page#pushed", "pinned")
+    assert server.requests_for_pages() == []
+    browser.kill()
+    assert len(browser.files()) == 1
+    browser.start()
+    assert server.report("/page", "loaded")["turn"] == 1
+    assert browser.files() == []
+
+
 def test_page_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
     pages = {"/page": {"headers": [("Cache-Control", "private, no-store")]}}
     with running_browser(binary, "/page", pages=pages) as (browser, server):
-        before = server.report("/page", "loaded")
-        assert server.run("unload", "/page#pushed") is True
-        assert browser.files("record") == []
-        server.run("show", "/page#pushed")
-        check_that_page_went_on(before, server.report("/page", "shown"))
+        check_that_page_goes_on_in_the_same_run_only(browser, server, server.report("/page", "loaded"))
 
-        assert server.run("unload", "/page#pushed") is True
-        server.run("pin", "/page#pushed")
-        browser.wait_for_session("/page#pushed", "pinned")
-        assert server.requests_for_pages() == ["/page"]
-        browser.kill()
-        assert len(browser.files()) == 1
-        browser.start()
-        assert server.report("/page", "loaded")["turn"] == 1
-        assert browser.files() == []
+
+# Leaves the page alone in its process, which it has to be to be saved.
+def open_page_by_script_of(opener, browser, server):
+    server.add_page("/opener", contents=opener)
+    browser.start("/opener", options=["--allow-popups"])
+    # The window can be shown before the page is loaded, or after.
+    reasons = []
+    heard = []
+    while True:
+        before = server.reports.get(timeout=TIMEOUT)
+        reasons.append(before["why"])
+        heard += before["heard"]
+        if "loaded" in reasons and before["is_visible"] and reasons.count("shown") == heard.count("visible"):
+            break
+    server.run("close", "/opener")
+    return before
+
+
+def test_page_that_a_sandboxed_frame_opened_goes_on_in_the_same_run_only(binary):
+    opener = """<!doctype html>
+        <iframe sandbox="allow-scripts allow-same-origin allow-popups"
+                srcdoc="<script>open('/page', '_blank', 'noopener')</script>"></iframe>
+    """
+    with running_browser(binary, pages={"/page": {}}) as (browser, server):
+        before = open_page_by_script_of(opener, browser, server)
+        check_that_page_goes_on_in_the_same_run_only(browser, server, before)
 
 
 def test_page_with_a_frame_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
