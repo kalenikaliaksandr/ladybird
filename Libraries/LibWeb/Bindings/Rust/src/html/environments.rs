@@ -128,7 +128,7 @@ pub(crate) struct AgentData {
     /// SimilarOriginWindowAgent; proper agent-cluster separation is future work.
     pub(crate) main_world: Cell<Option<WrapperWorld>>,
     /// The wrapper worlds other than the main one, by name.
-    pub(crate) extension_worlds: GcRefCell<HashMap<Utf16String, WrapperWorld>>,
+    pub(crate) other_worlds: GcRefCell<HashMap<Utf16String, WrapperWorld>>,
     /// The hashes of the date strings that the agent logged it could not parse, see diagnostic_hooks.rs.
     #[gc(untraced)]
     pub(crate) logged_unrecognized_date_string_hashes: RefCell<HashSet<u64>>,

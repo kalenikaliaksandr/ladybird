@@ -80,9 +80,12 @@ use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::with_temporary_execution_context;
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::on_main_thread;
-use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_window};
-use crate::bindings::wrapper_world::{extension_world, forget_extension_world};
+use crate::bindings::world_realms::{forget_realm_of_world, realm_of_world_for_window, realms_in_worlds_of_type};
+use crate::bindings::wrapper_world::{
+    WrapperWorld, WrapperWorldType, forget_world_with_name, name_of_world, world_with_name,
+};
 use crate::dom::document::CppDocument;
 use crate::html::message_port::HandedOverPort;
 use libweb_rust::animation_snapshot::{
@@ -116,11 +119,13 @@ pub(crate) mod prelude {
     };
 }
 
-/// A window of the page: its own, or that of a frame.
+/// A window of the page, its own or that of a frame, in one of the worlds that have a realm for it.
 struct PageWindow {
     realm: Gc<Realm>,
     /// The realm that the window's realm is compared with: the one of the same window in a world of its own.
     new_realm: Gc<Realm>,
+    /// The name of the world, unless it is the main one.
+    other_world: Option<ak::Utf16String>,
     /// None for the realm of a worker, which is a file of its own.
     document: Option<CppDocument>,
     /// Whether loading asks the browser process what the frame was allowed to do.
@@ -171,9 +176,10 @@ pub(crate) fn note_loss(what: &'static str) {
     LOSSES.with_borrow_mut(|losses| *losses.entry(what).or_default() += 1);
 }
 
-/// A window that a page is loaded into.
+/// A window that a page is loaded into, in one of the worlds that have a realm for it.
 struct LoadedWindow {
     realm: Gc<Realm>,
+    is_of_other_world: bool,
     /// None for the realm of a worker.
     document: Option<CppDocument>,
     /// The iframe element that the window is in, for the window of a frame.
@@ -329,6 +335,11 @@ fn as_document(node: NodeRef) -> CppDocument {
     unsafe { CppDocument::from_raw(cell_of(node.cell()).as_ptr().cast()) }
 }
 
+/// Whether the realm is one that a window has in a world other than the main one.
+pub(crate) fn is_of_other_world(realm: Gc<Realm>) -> bool {
+    !wrapper_world_of(Vm::of_this_thread(), realm).is_main_world()
+}
+
 fn realm_of_document(document: NodeRef) -> Gc<Realm> {
     as_document(document).relevant_settings_object().realm()
 }
@@ -359,10 +370,16 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
         return None;
     };
     let document = window.associated_document();
+    if is_of_other_world(realm) {
+        return add_realm_of_other_world(writer, realm, window.realm(), document);
+    }
     let mut is_restricted_by_the_browser_process = false;
     if let Some(frame) = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell()) {
         // NB: The window that a frame is in is made before that of the frame.
         writer.number_of_realm(realm_of_document(frame.document()))?;
+        if let Some(window) = page_writer(writer).windows.iter().find(|window| window.realm == realm) {
+            return Some(window.new_realm);
+        }
         match has_to_be_restricted_by_the_browser_process(writer, &document, frame) {
             Ok(has_to_be) => is_restricted_by_the_browser_process = has_to_be,
             Err(why) => {
@@ -384,12 +401,48 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
             return None;
         }
     }
-    let new_realm = make_realm_to_compare_with(writer.vm(), realm);
+    let new_realm = make_realm_to_compare_with(writer.vm(), realm, None);
     page_writer(writer).windows.push(PageWindow {
         realm,
         new_realm,
+        other_world: None,
         document: Some(document),
         is_restricted_by_the_browser_process,
+    });
+    Some(new_realm)
+}
+
+/// As above, for the realm that a window has in a world other than the main one.
+fn add_realm_of_other_world(
+    writer: &mut Writer<'_>,
+    realm: Gc<Realm>,
+    principal_realm: Gc<Realm>,
+    document: CppDocument,
+) -> Option<Gc<Realm>> {
+    let vm = writer.vm();
+    let world = wrapper_world_of(vm, realm);
+    let name = name_of_world(vm, world).filter(|_| world.r#type() == WrapperWorldType::Test);
+    let Some(name) = name else {
+        writer.refuse(window::SCRIPT_OF_AN_EXTENSION);
+        return None;
+    };
+    // NB: The realm of the window in the main world is made before those in others.
+    writer.number_of_realm(principal_realm)?;
+    if let Some(window) = page_writer(writer).windows.iter().find(|window| window.realm == realm) {
+        return Some(window.new_realm);
+    }
+    // NB: The realm of a window whose frame is gone has another global this value if it is made after that.
+    if document.browsing_context().is_none() {
+        writer.refuse("a world other than the main one in a window whose frame is gone");
+        return None;
+    }
+    let new_realm = make_realm_to_compare_with(vm, realm, Some(&name));
+    page_writer(writer).windows.push(PageWindow {
+        realm,
+        new_realm,
+        other_world: Some(name),
+        document: Some(document),
+        is_restricted_by_the_browser_process: false,
     });
     Some(new_realm)
 }
@@ -476,6 +529,20 @@ fn what_a_new_frame_has_otherwise(
 }
 
 /// Refers to what is alive in a window although no script leads to it.
+fn add_roots_of_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
+    if !is_of_other_world(realm) {
+        return add_roots_of_window(writer, realm);
+    }
+    writer.enter_field("changed by script");
+    for object in wrappers::changed_views(writer) {
+        writer.reference(object.upcast());
+    }
+    writer.enter_field("the window in another world");
+    if let Some(cell) = window::cell_of(realm) {
+        writer.reference(cell);
+    }
+}
+
 fn add_roots_of_window(writer: &mut Writer<'_>, realm: Gc<Realm>) {
     let document = document_for(writer, realm).expect("the realm was added");
     nodes::check_document(writer, &document);
@@ -500,6 +567,29 @@ fn add_roots_of_window(writer: &mut Writer<'_>, realm: Gc<Realm>) {
     if let Some(cell) = window::cell_of(realm) {
         writer.reference(cell);
     }
+    for realm in realms_in_worlds_of_type(writer.vm(), writer.defer_gc(), realm, WrapperWorldType::Test) {
+        writer.number_of_realm(realm);
+    }
+}
+
+/// How a realm other than that of the page comes to be.
+#[derive(Snapshot)]
+enum RealmHead {
+    #[snapshot("window of a frame")]
+    Frame { window: WindowOfFrame },
+    #[snapshot("window in another world")]
+    OtherWorld {
+        /// The number of its realm in the main world.
+        window: u32,
+        world: OtherWorld,
+    },
+}
+
+/// A world other than the main one.
+#[derive(Snapshot)]
+enum OtherWorld {
+    #[snapshot("of a test")]
+    Test { name: ak::Utf16String },
 }
 
 /// How the window of a frame comes to be.
@@ -553,6 +643,15 @@ fn history_entry_of_frame(writer: &mut Writer<'_>, frame: NodeRef) -> Option<His
 }
 
 fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
+    let window = page_writer(writer).windows.iter().find(|window| window.realm == realm);
+    if let Some(name) = window.and_then(|window| window.other_world.clone()) {
+        let principal_realm = window::window_of(realm).realm();
+        let head = RealmHead::OtherWorld {
+            window: writer.number_of_realm(principal_realm).expect("the realm was added"),
+            world: OtherWorld::Test { name },
+        };
+        return head.write(writer);
+    }
     let document = document_for(writer, realm).expect("the realm was added");
     let frame = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell());
     let parent = frame.and_then(|frame| writer.number_of_realm(realm_of_document(frame.document())));
@@ -573,18 +672,54 @@ fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
         viewport_size: dom_snapshot::viewport_size(on_main_thread(writer.vm()), document.cell()),
         history_entry: frame.and_then(|frame| history_entry_of_frame(writer, frame)),
     };
-    window.write(writer);
+    RealmHead::Frame { window }.write(writer);
 }
 
 fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal> {
-    let WindowOfFrame {
+    match RealmHead::read(loader, wire)? {
+        RealmHead::Frame { window } => make_realm_of_frame(loader, window),
+        RealmHead::OtherWorld { window, world } => make_realm_of_other_world(loader, window, world),
+    }
+}
+
+fn make_realm_of_other_world(
+    loader: &mut Loader<'_>,
+    window: u32,
+    OtherWorld::Test { name }: OtherWorld,
+) -> Result<Gc<Realm>, Refusal> {
+    let window = page_loader(loader).windows.get(window as usize);
+    let window = window.filter(|window| !window.is_of_other_world);
+    let window = window.ok_or_else(|| Refusal::damaged("a window has a realm in a world before it has one"))?;
+    let (principal_realm, document) = (window.realm, window.document.clone());
+    let world = world_with_name(loader.vm(), &name, WrapperWorldType::Test);
+    let realm = realm_in_world(loader.vm(), world, principal_realm);
+    page_loader(loader).windows.push(LoadedWindow {
+        realm,
+        is_of_other_world: true,
+        document,
+        frame: None,
+    });
+    Ok(realm)
+}
+
+/// The realm that the window with the realm has in the world, which this makes if there is none.
+fn realm_in_world(vm: &Vm, world: WrapperWorld, realm: Gc<Realm>) -> Gc<Realm> {
+    let window_cell = wrappable_of(&realm.global_object()).expect("the global object of a window wraps it");
+    // SAFETY: The window is live.
+    unsafe { realm_of_world_for_window(vm, world, window_cell) }
+}
+
+fn make_realm_of_frame(
+    loader: &mut Loader<'_>,
+    WindowOfFrame {
         parent,
         is_gone,
         is_restricted_by_the_browser_process,
         attributes,
         viewport_size,
         history_entry,
-    } = WindowOfFrame::read(loader, wire)?;
+    }: WindowOfFrame,
+) -> Result<Gc<Realm>, Refusal> {
     let history_entry = history_entry.map(|entry| SavedHistoryEntry {
         navigation_api_key: entry.navigation_api_key,
         navigation_api_id: entry.navigation_api_id,
@@ -628,21 +763,33 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
     let realm = realm_of_document(document);
     page_loader(loader).windows.push(LoadedWindow {
         realm,
+        is_of_other_world: false,
         document: Some(as_document(document)),
         frame: (!is_gone).then_some(frame),
     });
     Ok(realm)
 }
 
-fn world_to_compare_with() -> ak::Utf16String {
-    ak::Utf16String::from_utf8("page snapshots")
+/// The world whose realms are compared with those of the main world, or of the world with the name.
+fn world_to_compare_with(vm: &Vm, other_world: Option<&ak::Utf16String>) -> WrapperWorld {
+    world_with_name(
+        vm,
+        &name_of_world_to_compare_with(other_world),
+        WrapperWorldType::PageSnapshot,
+    )
 }
 
-fn make_realm_to_compare_with(vm: &Vm, realm: Gc<Realm>) -> Gc<Realm> {
-    let world = extension_world(vm, &world_to_compare_with());
-    let window_cell = wrappable_of(&realm.global_object()).expect("the global object of a window wraps it");
-    // SAFETY: The window is live.
-    while_making_realm_to_compare_with(|| unsafe { realm_of_world_for_window(vm, world, window_cell) })
+fn name_of_world_to_compare_with(other_world: Option<&ak::Utf16String>) -> ak::Utf16String {
+    let of = other_world.map_or_else(String::new, |name| format!(" of {}", to_utf8(name)));
+    ak::Utf16String::from_utf8(&format!("page snapshots{of}"))
+}
+
+fn make_realm_to_compare_with(vm: &Vm, realm: Gc<Realm>, other_world: Option<&ak::Utf16String>) -> Gc<Realm> {
+    let world = world_to_compare_with(vm, other_world);
+    match other_world {
+        Some(_) => realm_in_world(vm, world, realm),
+        None => while_making_realm_to_compare_with(|| realm_in_world(vm, world, realm)),
+    }
 }
 
 /// The objects with built-in functions that no property of the global object leads to, or not under a name of theirs.
@@ -675,10 +822,10 @@ static EMBEDDER: Embedder = Embedder {
     is_led_to: wrappers::is_led_to,
     realm_of: realm_of_cell,
     add_realm,
-    add_roots_of_realm: add_roots_of_window,
+    add_roots_of_realm,
     storage_owned_by: web_assembly::storage_owned_by,
     describe_realm,
-    wire_of_realm: WindowOfFrame::wire,
+    wire_of_realm: RealmHead::wire,
     make_realm,
     start_loading: |loader| {
         if window::is_worker(loader.realm()) {
@@ -689,6 +836,7 @@ static EMBEDDER: Embedder = Embedder {
             defer_gc,
             windows: vec![LoadedWindow {
                 realm: loader.realm(),
+                is_of_other_world: false,
                 document: DOCUMENT_TO_LOAD_INTO.take(),
                 frame: None,
             }],
@@ -732,6 +880,7 @@ static EMBEDDER: Embedder = Embedder {
         let documents: Vec<_> = page_loader(loader)
             .windows
             .iter()
+            .filter(|window| !window.is_of_other_world)
             .filter_map(|window| window.document.clone())
             .collect();
         let remembered_sizes = core::mem::take(&mut page_loader(loader).remembered_sizes);
@@ -782,6 +931,7 @@ static NODE: Kind = Kind {
     ..kind_by_hand::<nodes::NodeKind>()
 };
 static WINDOW: Kind = kind_by_hand::<window::WindowKind>();
+static WINDOW_IN_OTHER_WORLD: Kind = kind_by_hand::<window::WindowInOtherWorldKind>();
 static CLASSIC_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ClassicScriptKind>();
 static MODULE_SCRIPT: Kind = kind_by_hand::<crate::html::scripts::ModuleScriptKind>();
 static WINDOW_PROXY: Kind = kind_by_hand::<wrappers::WindowProxyKind>();
@@ -793,7 +943,14 @@ pub(crate) use nodes::{as_node, cell_of};
 /// The kinds of cells of LibWeb, in the order in which they are made: what a wrapper wraps comes before the wrapper, and an
 /// image before the nodes that ask for one.
 fn all_kinds() -> Vec<&'static Kind> {
-    let mut kinds = vec![&IMAGE, &NODE, &WINDOW, &CLASSIC_SCRIPT, &MODULE_SCRIPT];
+    let mut kinds = vec![
+        &IMAGE,
+        &NODE,
+        &WINDOW,
+        &WINDOW_IN_OTHER_WORLD,
+        &CLASSIC_SCRIPT,
+        &MODULE_SCRIPT,
+    ];
     kinds.extend(web_assembly::KINDS);
     kinds.extend(interfaces::interfaces().map(|interface| &interface.kind));
     kinds.extend(crate::bindings::waiting_steps::KINDS_OF_STEPS.iter().flatten());
@@ -823,9 +980,12 @@ fn decide(writer: &mut Writer<'_>, cell: Gc<CellHeader>) -> EmbedderDecision {
         return wrappers::decide(writer, object);
     }
     if Some(cell) == window::cell_of(writer.realm()) {
-        return EmbedderDecision::Kind(match window::is_worker(writer.realm()) {
-            true => &WORKER_GLOBAL_SCOPE,
-            false => &WINDOW,
+        return EmbedderDecision::Kind(if window::is_worker(writer.realm()) {
+            &WORKER_GLOBAL_SCOPE
+        } else if is_of_other_world(writer.realm()) {
+            &WINDOW_IN_OTHER_WORLD
+        } else {
+            &WINDOW
         });
     }
     if let Some(steps) = crate::bindings::promise::kind_of_waiting_cell(cell) {
@@ -895,6 +1055,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument, stays_frozen: bool) ->
                 let window = PageWindow {
                     realm,
                     new_realm,
+                    other_world: None,
                     document: Some(document.clone()),
                     is_restricted_by_the_browser_process: false,
                 };
@@ -916,7 +1077,7 @@ pub(crate) fn write_page(vm: &Vm, document: &CppDocument, stays_frozen: bool) ->
     };
     let ask_browser_process = || Navigations::of_page(document).map_err(|reason| vec![Refusal::new(reason)]);
     let bytes = workers::while_workers_rest(vm, realm, stays_frozen, ask_browser_process, |navigations| {
-        let new_realm = make_realm_to_compare_with(vm, realm);
+        let new_realm = make_realm_to_compare_with(vm, realm, None);
         // NB: Getters of the new realm say what is found by which way.
         with_temporary_execution_context(new_realm, || write(new_realm, navigations))
     })?;
@@ -958,11 +1119,15 @@ fn restricted_frames(writer: &mut Writer<'_>) -> Vec<RestrictedFrame> {
 /// Another save must not compare the page with realms that this one had a look at.
 fn forget_realms_to_compare_with(writer: &mut Writer<'_>) {
     let vm = writer.vm();
-    let world = extension_world(vm, &world_to_compare_with());
-    for window in page_writer(writer).windows.iter() {
-        forget_realm_of_world(vm, window.realm, world);
+    let windows = &page_writer(writer).windows;
+    for window in windows.iter() {
+        let principal_realm = window_from_global_object(window.realm.global_object()).map(|window| window.realm());
+        let world = world_to_compare_with(vm, window.other_world.as_ref());
+        forget_realm_of_world(vm, principal_realm.unwrap_or(window.realm), world);
     }
-    forget_extension_world(vm, &world_to_compare_with());
+    for window in windows.iter() {
+        forget_world_with_name(vm, &name_of_world_to_compare_with(window.other_world.as_ref()));
+    }
 }
 
 /// Loads a page into the document, which is empty and has a realm in which no script ran. Nothing of the page or its

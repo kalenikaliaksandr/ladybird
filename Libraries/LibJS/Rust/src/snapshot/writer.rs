@@ -356,6 +356,10 @@ impl<'vm> JsWriter<'vm> for Writer<'vm> {
             self.refuse("an object of another realm");
             return None;
         };
+        // NB: Before it, the embedder adds the realms that it needs, and what they keep can lead to this one.
+        if let Some(number) = self.js().realms.iter().position(|other| *other == realm) {
+            return Some(number as u32);
+        }
         let vm = self.vm();
         let number = self.js().realms.len() as u32;
         self.js_mut().realms.push(realm);

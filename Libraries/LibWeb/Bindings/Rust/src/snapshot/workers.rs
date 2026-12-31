@@ -56,7 +56,6 @@ use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::on_main_thread;
 use crate::bindings::world_realms::realm_of_world_for_worker;
-use crate::bindings::wrapper_world::extension_world;
 use crate::fetch::request::RequestCredentials;
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
 use crate::html::broadcast_channel::open_channels_of_agent;
@@ -1249,7 +1248,7 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
     if let Some(what) = snapshot::what_keeps_agent_from_a_snapshot(vm) {
         return Err(what.to_string());
     }
-    let world = extension_world(vm, &super::world_to_compare_with());
+    let world = super::world_to_compare_with(vm, None);
     let new_realm = super::while_making_realm_to_compare_with(|| realm_of_world_for_worker(vm, world, realm));
     let write = || {
         snapshot::write_realm_with(
@@ -1261,6 +1260,7 @@ fn write_worker(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Result<SavedAgen
                 let window = PageWindow {
                     realm,
                     new_realm,
+                    other_world: None,
                     document: None,
                     is_restricted_by_the_browser_process: false,
                 };

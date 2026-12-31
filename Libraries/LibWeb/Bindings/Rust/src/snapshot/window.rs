@@ -22,8 +22,8 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::{on_main_thread, with_call_context};
-use crate::bindings::world_realms::has_realm_of_world_other_than;
-use crate::bindings::wrapper_world::extension_world;
+use crate::bindings::world_realms::realms_in_worlds_of_type;
+use crate::bindings::wrapper_world::WrapperWorldType;
 use crate::css::css::SavedRegisteredProperty;
 use crate::html::animation_frame_callbacks::{AnimationFrameCallbacks, SavedAnimationFrameCallbacks};
 use crate::html::import_map::SavedImportMap;
@@ -41,6 +41,9 @@ pub(super) fn cell_of(realm: Gc<Realm>) -> Option<Gc<CellHeader>> {
     realm.embedder_data::<RealmData>().map(Gc::upcast)
 }
 
+pub(super) const SCRIPT_OF_AN_EXTENSION: &str =
+    "a script of a browser extension, which has a world of its own in the page";
+
 fn refuse_what_is_not_at_rest<T: SnapshotInParts>(writer: &mut Writer<'_>, state: &T) {
     let mut names = Vec::new();
     state.name_what_is_not_at_rest(&mut names);
@@ -52,9 +55,10 @@ fn refuse_what_is_not_at_rest<T: SnapshotInParts>(writer: &mut Writer<'_>, state
 /// Refuses what the realm keeps that has no place in a file yet, unless it is as in a new realm.
 pub(super) fn check(writer: &mut Writer<'_>, data: &RealmData) {
     refuse_what_is_not_at_rest::<RealmData>(writer, data);
-    let world_to_compare_with = extension_world(writer.vm(), &super::world_to_compare_with());
-    if has_realm_of_world_other_than(writer.vm(), writer.realm(), world_to_compare_with) {
-        writer.refuse("a script of a browser extension, which has a world of its own in the page");
+    let (vm, realm) = (writer.vm(), writer.realm());
+    let realms_of_extensions = realms_in_worlds_of_type(vm, writer.defer_gc(), realm, WrapperWorldType::Extension);
+    if !realms_of_extensions.is_empty() {
+        writer.refuse(SCRIPT_OF_AN_EXTENSION);
     }
     if !data.about_to_be_notified_rejected_promises.borrow().is_empty() {
         writer.refuse("a rejected promise whose event is still to come");
@@ -133,6 +137,60 @@ impl KindByHand for WindowKind {
     }
 }
 
+/// What a window keeps for its script in a world other than the main one. The rest is of its realm in the main world,
+/// whichever world asked for it.
+pub(super) struct WindowInOtherWorldKind;
+
+impl KindByHand for WindowInOtherWorldKind {
+    const NAME: &'static str = "window in another world";
+    const FIELD_COUNT: usize = 1;
+
+    fn fields(fields: &mut Vec<Field>) {
+        fields.push(MODULE_MAP.field());
+    }
+
+    fn write(writer: &mut Writer<'_>, _: Gc<CellHeader>) {
+        let data = realm_data(writer.vm(), writer.realm());
+        check_other_world(writer, &data);
+        writer.enter_field(MODULE_MAP.name);
+        (MODULE_MAP.write)(writer, &data);
+    }
+
+    fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+        Ok(realm_data(loader.vm(), loader.realm()).upcast())
+    }
+
+    fn read_field(_: Gc<CellHeader>, _: usize, loader: &mut Loader<'_>, wire: &Wire) -> Result<(), Refusal> {
+        (MODULE_MAP.read)(loader, wire)
+    }
+}
+
+/// Refuses what the realm of a window in a world other than the main one keeps that has no place in a file yet.
+fn check_other_world(writer: &mut Writer<'_>, data: &RealmData) {
+    for (is_there, what) in [
+        (
+            data.world_value_clones.get().is_some(),
+            "a copy of a value that an object keeps for a script of another world",
+        ),
+        (
+            data.world_promise_mirrors.get().is_some(),
+            "a promise that a script of another world got from an object",
+        ),
+        (
+            data.adopted_style_sheets_views.get().is_some(),
+            "adoptedStyleSheets that a script of another world asked for",
+        ),
+        (
+            data.extension_request_sites.get().is_some() || data.page_access_active.get(),
+            SCRIPT_OF_AN_EXTENSION,
+        ),
+    ] {
+        if is_there {
+            writer.refuse(what);
+        }
+    }
+}
+
 pub(super) fn is_worker(realm: Gc<Realm>) -> bool {
     window_from_global_object(realm.global_object()).is_none()
 }
@@ -140,6 +198,21 @@ pub(super) fn is_worker(realm: Gc<Realm>) -> bool {
 pub(super) fn window_of(realm: Gc<Realm>) -> CppWindow {
     window_from_global_object(realm.global_object()).expect("the page has a window")
 }
+
+const MODULE_MAP: WindowPart = WindowPart {
+    name: "module map",
+    wire: Vec::<SavedModule>::wire,
+    write: |writer, data| {
+        let modules = saved_module_map(writer, &data.module_map.borrow());
+        modules.write(writer);
+    },
+    read: |loader, wire| {
+        let saved = Vec::<SavedModule>::read(loader, wire)?;
+        let data = realm_data(loader.vm(), loader.realm());
+        restore_module_map(loader.defer_gc(), &mut data.module_map.borrow_mut(loader.vm()), saved);
+        Ok(())
+    },
+};
 
 /// The parts that belong to no group of their own.
 pub(super) const PARTS: &[WindowPart] = &[
@@ -280,20 +353,7 @@ pub(super) const PARTS: &[WindowPart] = &[
             Ok(())
         },
     },
-    WindowPart {
-        name: "module map",
-        wire: Vec::<SavedModule>::wire,
-        write: |writer, data| {
-            let modules = saved_module_map(writer, &data.module_map.borrow());
-            modules.write(writer);
-        },
-        read: |loader, wire| {
-            let saved = Vec::<SavedModule>::read(loader, wire)?;
-            let data = realm_data(loader.vm(), loader.realm());
-            restore_module_map(loader.defer_gc(), &mut data.module_map.borrow_mut(loader.vm()), saved);
-            Ok(())
-        },
-    },
+    MODULE_MAP,
     WindowPart {
         name: "outstanding rejected promises weak set",
         wire: Vec::<GcWeak<Promise>>::wire,

@@ -19,7 +19,7 @@ use crate::bindings::interface::{
 };
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::wrapper_world::WeakWrapperWorld;
+use crate::bindings::wrapper_world::{WeakWrapperWorld, WrapperWorld, WrapperWorldType};
 
 /// The JS collection of an object in each wrapper world that asked for it, as the entries of a collection hold the
 /// wrappers of one world. Nothing keeps a collection alive here, so the next use creates it again if it is collected.
@@ -47,6 +47,15 @@ impl<T> WorldEntries<T> {
             .iter()
             .find(|(world, _)| world.get() == Some(wrapper_world))
             .and_then(|(_, entries)| entries.get())
+    }
+
+    /// Whether a script of another world than that of the realm has a collection of its own.
+    pub(crate) fn has_entries_of_other_world(&self, vm: &Vm, realm: Gc<Realm>) -> bool {
+        let wrapper_world = wrapper_world_of(vm, realm);
+        let is_other = |world: WrapperWorld| world != wrapper_world && world.r#type() != WrapperWorldType::PageSnapshot;
+        let entries = self.entries.borrow();
+        let mut live_entries = entries.iter().filter(|(_, entries)| entries.get().is_some());
+        live_entries.any(|(world, _)| world.get().is_some_and(is_other))
     }
 
     /// The collection of the wrapper world of the call, which `create` makes if there is none.

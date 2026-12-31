@@ -29,7 +29,7 @@ use super::views::WayFromSheet;
 use super::{
     Field, JsLoader, JsWriter, KindByHand, Loader, Refusal, Snapshot, SnapshotField, Stage,
     WINDOW_PROXY as WINDOW_PROXY_KIND, WRAPPER as WRAPPER_KIND, Wire, Writer, after_insertion, cells, interfaces,
-    name_of_cell, new_realm_for, nodes, realm_of_document, to_utf8, views, web_fonts,
+    is_of_other_world, name_of_cell, new_realm_for, nodes, realm_of_document, to_utf8, views, web_fonts,
 };
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, window_proxy_of_realm};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
@@ -37,11 +37,12 @@ use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{implementation_if_wrapper, with_temporary_execution_context};
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::bindings::wrapper::preserve_wrapper_and_allow_cached_additions;
+use crate::bindings::wrapper_world::main_world;
 use crate::dom::element::get_attribute_node_ns;
 use crate::html::cross_origin::cross_origin_functions_of_scripts;
 use crate::html::location::Location;
 use crate::html::window_proxy::{
-    WINDOW_PROXY_CLASS, origin_of_remote_window, window_in_this_process, window_proxy_core,
+    WINDOW_PROXY_CLASS, origin_of_remote_window, window_in_this_process, window_proxy_core, window_proxy_for,
 };
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 use libweb_rust::html::navigable_container;
@@ -171,7 +172,9 @@ fn objects_that_may_have_changes(writer: &mut Writer<'_>, realm: Gc<Realm>) -> V
     objects.retain(|object| {
         let is_of_window_of_another_process = implementation_if_wrapper::<Location>(*object)
             .is_some_and(|location| location.is_of_window_of_another_process());
+        // NB: Script cannot change a WindowProxy. What it does to one goes to the window, or fails.
         cell_behind(*object).is_some()
+            && !is_host_instance_of(object, &WINDOW_PROXY_CLASS)
             && !is_of_window_of_another_process
             && snapshot::may_have_changes(writer, *object)
     });
@@ -204,7 +207,12 @@ pub(super) fn refuse_changed_objects_that_were_not_met(writer: &mut Writer<'_>) 
     let realms = writer.js().realms.clone();
     for realm in realms {
         for (object, subject) in objects_that_may_have_changes(writer, realm) {
-            if writer.met(object.upcast()).is_some() || matches!(subject, Some(Subject::Node(_))) {
+            if writer.met(object.upcast()).is_some() {
+                continue;
+            }
+            // NB: The record of a node has its object in the main world.
+            // FIXME: Those in other worlds, and of objects with a kind, have no place in their records yet.
+            if matches!(subject, Some(Subject::Node(_))) && !is_of_other_world(realm) {
                 continue;
             }
             let new_realm = new_realm_for(writer, realm);
@@ -315,12 +323,19 @@ fn frame_that_loads_again(window: &CppWindow) -> Option<NodeRef> {
     dom_snapshot::url_of_frame_that_loads_again(frame).map(|_| frame)
 }
 
-/// The realm of the window that a WindowProxy stands for now, if it is in this process and is of the page.
+/// The realm that the window that a WindowProxy stands for now has in the world of the WindowProxy, if the window is in
+/// this process and is of the page.
 pub(super) fn realm_of_window_proxy(object: Gc<Object>) -> Option<Gc<Realm>> {
     let window = window_of_window_proxy(object)?;
-    frame_that_loads_again(&window)
-        .is_none()
-        .then(|| window.relevant_settings_object().realm())
+    if frame_that_loads_again(&window).is_some() {
+        return None;
+    }
+    // NB: One of another world goes to the realm of its window in that world with it, see follow_window().
+    let realm = object.shape().realm();
+    if realm != Vm::of_this_thread().empty_realm() && is_of_other_world(realm) {
+        return Some(realm);
+    }
+    Some(window.relevant_settings_object().realm())
 }
 
 /// The realm that has the frame of the WindowProxy, if the document of the frame is still to load again.
@@ -567,6 +582,14 @@ fn origin_of_closed_window(object: Gc<Object>) -> Option<Utf16String> {
 fn frame_of_window_proxy(writer: &mut Writer<'_>, object: Gc<Object>) -> Option<NodeRef> {
     let cx = on_main_thread(writer.vm());
     let window_proxy = window_proxy_cell(window_proxy_from_object(object)?);
+    // SAFETY: The object keeps its WindowProxy alive, and that keeps the one of the main world alive.
+    let window_proxy = unsafe {
+        window_proxy_for(
+            NonNull::new(window_proxy).expect("the cell is not null"),
+            main_world(writer.vm()),
+        )
+    }
+    .as_ptr();
     let documents: Vec<_> = page_writer(writer)
         .windows
         .iter()

@@ -52,7 +52,7 @@ use crate::bindings::world::{
     self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue, ValueOfOtherWorlds, with_call_context,
 };
 use crate::bindings::world_realms::{principal_realm_of_window, realm_execution_context_of_world_for_window};
-use crate::bindings::wrapper_world::extension_world;
+use crate::bindings::wrapper_world::{WrapperWorldType, world_with_name};
 use crate::css::font_computer::FontComputerRef;
 use crate::css::font_face::FontFace;
 use crate::dom::document::{CppDocument, document_of};
@@ -1755,7 +1755,7 @@ impl Internals {
         let realm_execution_context = unsafe {
             realm_execution_context_of_world_for_window(
                 vm,
-                extension_world(vm, &world_name),
+                world_with_name(vm, &world_name, WrapperWorldType::Test),
                 NonNull::new_unchecked(self.window.as_ptr()),
             )
         };

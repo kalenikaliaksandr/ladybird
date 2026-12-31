@@ -754,6 +754,8 @@ impl SnapshotField for CppInterface {
     }
 }
 
+const ARRAY_OF_ANOTHER_WORLD: &str = "an array that a script of another world got from an object";
+
 /// The frozen array that an attribute gives, https://webidl.spec.whatwg.org/#idl-frozen-array, if script asked for it.
 impl SnapshotField for WorldArrays {
     fn wire() -> Wire {
@@ -761,6 +763,9 @@ impl SnapshotField for WorldArrays {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
+        if self.has_array_of_other_world(writer.vm(), writer.realm()) {
+            writer.refuse(ARRAY_OF_ANOTHER_WORLD);
+        }
         self.array_for_snapshot(writer.vm(), writer.realm()).write(writer);
     }
 
@@ -777,6 +782,9 @@ impl SnapshotField for WorldEntries<Object> {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
+        if self.has_entries_of_other_world(writer.vm(), writer.realm()) {
+            writer.refuse(ARRAY_OF_ANOTHER_WORLD);
+        }
         with_call_context(writer.vm(), writer.realm(), |cx| self.get(cx)).write(writer);
     }
 

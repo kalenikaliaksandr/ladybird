@@ -25,7 +25,8 @@
 //! The source code of a script's record is registered with the script registry of its responsible document
 //! (script_registry.rs), which DevTools reads it from.
 
-use crate::bindings::global_object::realm_window_associated_document;
+use crate::bindings::global_object::window_from_global_object;
+use crate::snapshot::is_of_other_world;
 use crate::snapshot::prelude::*;
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -1069,8 +1070,9 @@ impl KindByHand for ClassicScriptKind {
             let head = ScriptHead::of(script, fetch_options);
             writer.write_head(|writer| head.write(writer));
         }
-        if world_realm.get().is_some() {
-            writer.refuse("a script of an extension");
+        // NB: The record of a script is read in the realm of the world that the script is of.
+        if world_realm.get().is_some_and(|realm| realm != writer.realm()) {
+            writer.refuse("a script whose record is in another realm");
         }
         writer.enter_field("record");
         writer.write_optional_reference(state.script_record().map(Gc::upcast));
@@ -1090,7 +1092,7 @@ impl KindByHand for ClassicScriptKind {
             &base_url,
             options,
             head.has_muted_errors,
-            None,
+            is_of_other_world(loader.realm()).then(|| loader.realm()),
         );
         // SAFETY: The script is a live cell.
         Ok(unsafe { Gc::from_non_null(script.script.non_null().cast()) })
@@ -1144,8 +1146,9 @@ impl KindByHand for ModuleScriptKind {
             let head = ScriptHead::of(script, fetch_options);
             writer.write_head(|writer| head.write(writer));
         }
-        if world_realm.get().is_some() {
-            writer.refuse("a script of an extension");
+        // NB: The record of a script is read in the realm of the world that the script is of.
+        if world_realm.get().is_some_and(|realm| realm != writer.realm()) {
+            writer.refuse("a script whose record is in another realm");
         }
         writer.enter_field("record");
         writer.write_optional_reference(state.module_record().map(Gc::upcast));
@@ -1158,7 +1161,15 @@ impl KindByHand for ModuleScriptKind {
     fn make(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         let (head, base_url, options) = ScriptHead::read_next(loader)?;
         let settings = settings_object_of_realm(loader.vm(), loader.realm());
-        let script = NewScript::module(loader.vm(), head.filename, &settings, Some(&base_url), options, None);
+        let world_realm = is_of_other_world(loader.realm()).then(|| loader.realm());
+        let script = NewScript::module(
+            loader.vm(),
+            head.filename,
+            &settings,
+            Some(&base_url),
+            options,
+            world_realm,
+        );
         // SAFETY: The script is a live cell.
         Ok(unsafe { Gc::from_non_null(script.script.non_null().cast()) })
     }
@@ -1185,8 +1196,9 @@ pub(crate) fn realm_of_script(script: NonNull<c_void>) -> Gc<Realm> {
     match state.record.get() {
         ScriptOrModule::Script(record) => record.realm(),
         ScriptOrModule::Module(record) => record.realm(),
-        ScriptOrModule::Empty => Vm::of_this_thread()
-            .current_realm()
+        ScriptOrModule::Empty => state
+            .world_realm()
+            .or_else(|| Vm::of_this_thread().current_realm())
             .expect("a realm to compare with is entered"),
     }
 }

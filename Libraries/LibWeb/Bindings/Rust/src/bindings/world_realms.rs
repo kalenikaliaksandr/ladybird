@@ -17,7 +17,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 
-use libjs_rust::api::{EmbedderCell, Gc, Realm, Trace, Vm, wrappable_of};
+use libjs_rust::api::{DeferGc, EmbedderCell, Gc, Realm, Trace, Vm, wrappable_of};
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::html::environments::CrossOriginIsolationMode;
 
@@ -26,7 +26,7 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::intrinsics::initialize_global_object;
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::wrapper::main_world_wrapper;
-use crate::bindings::wrapper_world::WrapperWorld;
+use crate::bindings::wrapper_world::{WrapperWorld, WrapperWorldType};
 use crate::html::environments::{
     RealmExecutionContext, create_a_new_javascript_realm, initialize_window_web_interfaces,
     set_host_defined_of_new_realm,
@@ -239,11 +239,21 @@ pub unsafe extern "C" fn web_bindings_realm_of_wrapper_world_for_window(
         .cast()
 }
 
-/// Whether the Window or the worker with the principal realm has a realm in a world other than the main one and `world`.
-pub(crate) fn has_realm_of_world_other_than(vm: &Vm, principal_realm: Gc<Realm>, world: WrapperWorld) -> bool {
+/// The realms that the Window or the worker with the principal realm has in worlds of the type, in the order in which
+/// they were made.
+pub(crate) fn realms_in_worlds_of_type(
+    vm: &Vm,
+    _: &DeferGc<'_>,
+    principal_realm: Gc<Realm>,
+    r#type: WrapperWorldType,
+) -> Vec<Gc<Realm>> {
     let data = realm_data(vm, principal_realm);
     let world_realms = data.world_realms.borrow();
-    world_realms.iter().any(|world_realm| world_realm.world != world)
+    world_realms
+        .iter()
+        .filter(|world_realm| world_realm.world.r#type() == r#type)
+        .map(|world_realm| world_realm.execution_context.realm())
+        .collect()
 }
 
 /// Lets go of the realm that a Window has in the world, for one that was only made to look at.

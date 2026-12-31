@@ -20,9 +20,13 @@ use crate::bindings::wrapper::WorldWrappers;
 use crate::html::environments::agent_data;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WrapperWorldType {
+pub(crate) enum WrapperWorldType {
     Main,
     Extension,
+    /// Of `internals.evaluateInWorld()`.
+    Test,
+    /// Of the realms that page snapshots compare those of a page with.
+    PageSnapshot,
 }
 
 #[derive(Trace)]
@@ -96,6 +100,10 @@ impl WrapperWorld {
         self.0.r#type == WrapperWorldType::Main
     }
 
+    pub(crate) fn r#type(self) -> WrapperWorldType {
+        self.0.r#type
+    }
+
     pub(crate) fn wrappers(&self) -> &WorldWrappers {
         assert!(
             !self.is_main_world(),
@@ -141,29 +149,44 @@ pub(crate) fn main_world(vm: &Vm) -> WrapperWorld {
     })
 }
 
-/// The world other than the main one of the name, as that of a browser extension, of the surrounding agent. The first
-/// call for a name creates the world, which the agent keeps from then on.
-pub(crate) fn extension_world(vm: &Vm, name: &Utf16String) -> WrapperWorld {
+/// The world other than the main one of the name of the surrounding agent. The first call for a name creates the world,
+/// of the type, which the agent keeps from then on.
+pub(crate) fn world_with_name(vm: &Vm, name: &Utf16String, r#type: WrapperWorldType) -> WrapperWorld {
     let agent_data = agent_data(vm);
-    if let Some(world) = agent_data.extension_worlds.borrow().get(name) {
+    if let Some(world) = agent_data.other_worlds.borrow().get(name) {
         return *world;
     }
-    let world = WrapperWorld::create(vm, WrapperWorldType::Extension);
-    agent_data.extension_worlds.borrow_mut(vm).insert(name.clone(), world);
+    let world = WrapperWorld::create(vm, r#type);
+    agent_data.other_worlds.borrow_mut(vm).insert(name.clone(), world);
     world
 }
 
-/// Has the next extension_world() with the name make another world.
-pub(crate) fn forget_extension_world(vm: &Vm, name: &Utf16String) {
-    if let Some(world) = agent_data(vm).extension_worlds.borrow_mut(vm).remove(name) {
+/// The name of a world other than the main one, unless it was forgotten.
+pub(crate) fn name_of_world(vm: &Vm, world: WrapperWorld) -> Option<Utf16String> {
+    let agent_data = agent_data(vm);
+    let worlds = agent_data.other_worlds.borrow();
+    worlds
+        .iter()
+        .find(|(_, other)| **other == world)
+        .map(|(name, _)| name.clone())
+}
+
+/// Has the next world_with_name() with the name make another world.
+pub(crate) fn forget_world_with_name(vm: &Vm, name: &Utf16String) {
+    if let Some(world) = agent_data(vm).other_worlds.borrow_mut(vm).remove(name) {
         world.0.is_forgotten.set(true);
     }
 }
 
-/// extension_world(), for C++.
+/// The world of a browser extension.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_bindings_extension_world(name: LentUtf16String<'_>) -> NonNull<c_void> {
-    extension_world(Vm::of_this_thread(), &name.to_utf16_string()).cell()
+    world_with_name(
+        Vm::of_this_thread(),
+        &name.to_utf16_string(),
+        WrapperWorldType::Extension,
+    )
+    .cell()
 }
 
 /// # Safety

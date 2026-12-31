@@ -33,7 +33,7 @@ use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
-use crate::bindings::wrapper_world::WrapperWorld;
+use crate::bindings::wrapper_world::{WrapperWorld, WrapperWorldType};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::window_proxy::{
     WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_for, window_proxy_object_if_created,
@@ -1744,6 +1744,14 @@ impl WorldArrays {
         let arrays = self.0.borrow();
         let entry = arrays.iter().find(|entry| entry.world == world)?;
         Some(entry.array.0.raw_for_snapshot().as_object())
+    }
+
+    /// Whether a script of another world than that of the realm has an array of its own.
+    pub(crate) fn has_array_of_other_world(&self, vm: &Vm, realm: Gc<Realm>) -> bool {
+        let world = wrapper_world_of(vm, realm);
+        let arrays = self.0.borrow();
+        let mut worlds = arrays.iter().map(|entry| entry.world);
+        worlds.any(|other| other != world && other.r#type() != WrapperWorldType::PageSnapshot)
     }
 
     pub(crate) fn of_snapshot(vm: &Vm, _: &DeferGc<'_>, realm: Gc<Realm>, array: Option<Gc<Object>>) -> Self {

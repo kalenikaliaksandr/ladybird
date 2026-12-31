@@ -633,6 +633,7 @@ pub(super) fn insert_all(loader: &mut Loader<'_>) -> Result<(), Refusal> {
     let (of_page, of_frames): (Vec<_>, Vec<_>) = documents.into_iter().partition(|tree| tree.root == page);
     let documents_of_frames = page_loader(loader).windows[1..]
         .iter()
+        .filter(|window| !window.is_of_other_world)
         .filter_map(|window| window.document.as_ref());
     for document in documents_of_frames {
         dom_snapshot::remove_all_children(cx, document.cell());
