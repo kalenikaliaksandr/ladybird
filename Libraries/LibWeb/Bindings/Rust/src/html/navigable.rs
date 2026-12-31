@@ -514,6 +514,12 @@ impl CppNavigable {
         unsafe { web_html_navigable_stop_loading(self.0.as_ptr()) };
     }
 
+    /// Whether the ongoing navigation of the navigable is a navigation or a traversal, and not null.
+    // NB: The navigable must be local.
+    pub(crate) fn has_ongoing_navigation(&self) -> bool {
+        self.as_local_navigable_ref().ongoing_navigation().is_some()
+    }
+
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
     // NB: The navigable must be local.
     pub(crate) fn has_ongoing_navigation_with_id(&self) -> bool {

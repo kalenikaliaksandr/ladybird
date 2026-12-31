@@ -599,6 +599,13 @@ pub(super) fn check_document(writer: &mut Writer<'_>, document: &CppDocument) {
     if !dom_bindings::document_is_completely_loaded(cx, document.cell()) {
         writer.refuse("DocumentLoads");
     }
+    // NB: A frame that was made after the load event shows an empty document until the one that it asked for is there.
+    if document
+        .navigable()
+        .is_some_and(|navigable| navigable.has_ongoing_navigation())
+    {
+        writer.refuse("a navigation to another document that is under way");
+    }
     if let Some(reason) = dom_snapshot::what_keeps_document_from_a_snapshot(cx, document.cell()) {
         writer.refuse(reason);
     }
