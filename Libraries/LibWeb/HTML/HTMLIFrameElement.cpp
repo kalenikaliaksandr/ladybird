@@ -29,6 +29,11 @@ void clear_pending_resource_timing_start_time(HTMLIFrameElement& iframe, Utf16St
     DOM::RustFFI::rust_html_iframe_element_clear_pending_resource_timing_start_time(&iframe, navigation_id.raw_identity());
 }
 
+void frame_has_document_of_navigation(HTMLIFrameElement& iframe, Optional<Utf16String> const& navigation_id)
+{
+    DOM::RustFFI::rust_html_iframe_element_frame_has_document_of_navigation(&iframe, navigation_id.has_value() ? navigation_id->raw_identity() : 0);
+}
+
 ReferrerPolicy::ReferrerPolicy determine_iframe_element_referrer_policy(GC::Ptr<DOM::Element> embedder)
 {
     // 1. If embedder is an iframe element, then return embedder's referrerpolicy attribute's state's corresponding

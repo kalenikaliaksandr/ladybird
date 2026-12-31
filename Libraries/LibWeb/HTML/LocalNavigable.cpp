@@ -51,6 +51,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
+#include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLParagraphElement.h>
 #include <LibWeb/HTML/History.h>
@@ -610,6 +611,8 @@ void LocalNavigable::activate_history_entry(NonnullRefPtr<SessionHistoryEntry> e
     //     a reconstructed entry only knows by ID.
     m_local_core.active_session_history_entry = entry;
     set_active_document(new_document);
+    if (auto* iframe = as_if<HTMLIFrameElement>(container().ptr()))
+        frame_has_document_of_navigation(*iframe, new_document->during_loading_navigation_id_for_webdriver_bidi());
 
     // AD-HOC: A window size that waits for the next rendering update is newDocument's from its start, rather than one
     //         that it is resized to.

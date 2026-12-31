@@ -7,6 +7,7 @@
 #include <AK/NeverDestroyed.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/PreparedNavigationDescriptor.h>
@@ -151,6 +152,8 @@ void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
     auto container = this->container();
     if (!container)
         return;
+    if (auto* iframe = as_if<HTMLIFrameElement>(*container))
+        frame_has_document_of_navigation(*iframe, m_replicated_state.active_document_navigation_id);
     if (previous_compositor_context_id != m_replicated_state.compositor_context_id)
         DOM::RustFFI::rust_html_content_navigable_changed(container.ptr());
     if (was_delaying_the_load_event_of_its_container != m_replicated_state.delays_the_load_event_of_its_container)

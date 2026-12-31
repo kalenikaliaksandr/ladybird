@@ -105,6 +105,8 @@ struct ReplicatedNavigableState {
     Optional<CrossProcessId> opener_navigable_id {};
     Optional<CrossProcessId> one_permitted_sandboxed_navigator_navigable_id {};
 
+    // The navigation that made the active document, if one did.
+    Optional<Utf16String> active_document_navigation_id {};
     bool active_document_is_completely_loaded { false };
     bool is_closing { false };
 

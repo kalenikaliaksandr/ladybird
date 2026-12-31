@@ -94,6 +94,10 @@ public:
     void set_internal_ancestor_origin_objects_list(Vector<URL::Origin> list) { m_internal_ancestor_origin_objects_list = move(list); }
     Web::DOM::ContainerDocumentOrigins origins_as_container_document() const { return { m_origin, m_internal_ancestor_origin_objects_list }; }
 
+    // The navigation that made the document active, if one did.
+    Optional<Utf16String> const& navigation_id() const { return m_navigation_id; }
+    void set_navigation_id(Optional<Utf16String> navigation_id) { m_navigation_id = move(navigation_id); }
+
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
     void set_completely_loaded() { m_completely_loaded = true; }
@@ -221,6 +225,7 @@ private:
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
     Vector<URL::Origin> m_internal_ancestor_origin_objects_list;
+    Optional<Utf16String> m_navigation_id;
     bool m_completely_loaded { false };
     bool m_has_dispatched_dom_content_loaded { false };
     bool m_extensions_were_told_of_completion { false };

@@ -1223,7 +1223,15 @@ impl LocalNavigableRef {
         self.inform_the_navigation_api_about_aborting_navigation(main_thread);
 
         // 3. Set navigable's ongoing navigation to newValue.
-        self.set_the_ongoing_navigation_without_informing_the_navigation_api(new_value);
+        self.set_the_ongoing_navigation_without_informing_the_navigation_api(new_value.clone());
+
+        if let Some(container) = self.container() {
+            let navigation_id = match &new_value {
+                Some(OngoingNavigation::NavigationId(navigation_id)) => Some(navigation_id),
+                _ => None,
+            };
+            super::iframe::ongoing_navigation_of_frame_changed(main_thread, container, navigation_id);
+        }
     }
 
     pub fn set_the_ongoing_navigation_without_informing_the_navigation_api(self, new_value: Option<OngoingNavigation>) {

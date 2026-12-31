@@ -420,6 +420,9 @@ pub(super) fn destroy_the_child_navigable(main_thread: &mut MainThread<'_>, cont
     }
     forget_reports(container);
     navigable.set_container(None);
+    if iframe::is_iframe(container) {
+        iframe::end_silent_load(main_thread, container);
+    }
     // SAFETY: The document is live.
     unsafe { web_dom_document_schedule_html_parser_end_check(container.document().cell().into()) };
     content_navigable_changed(main_thread, container);
@@ -576,6 +579,7 @@ pub(super) fn navigate_an_iframe_or_frame(
         // NB: The navigation's id tells the pending resource timing apart from a later navigation's.
         let id = generate_random_uuid();
         iframe::set_pending_resource_timing_navigation_id(container, id.clone());
+        iframe::navigation_of_frame_starts(container, &id);
         navigation_id = Some(id);
     }
 

@@ -238,6 +238,7 @@ pub(crate) const HOOKS: NavigationHooks = NavigationHooks {
         CppNavigable::from(navigable).reload(Vm::of_this_thread(), None, UserNavigationInvolvement::None, None);
     },
     post_messages_for_frame_that_loaded_again: super::window::post_messages_for_frame_that_loaded_again,
+    discard_messages_for_frame_that_loads_again: super::window::discard_messages_for_frame_that_loads_again,
 };
 
 impl From<LocalNavigableRef> for CppNavigable {

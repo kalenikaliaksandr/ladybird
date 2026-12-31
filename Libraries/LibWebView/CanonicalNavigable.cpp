@@ -1796,6 +1796,7 @@ Optional<Web::HTML::ReplicatedNavigableState> CanonicalNavigable::replicated_sta
         .active_browsing_context_is_auxiliary = browsing_context.is_auxiliary(),
         .opener_navigable_id = opener_navigable_id,
         .one_permitted_sandboxed_navigator_navigable_id = one_permitted_sandboxed_navigator_navigable_id,
+        .active_document_navigation_id = active_document().navigation_id(),
         .active_document_is_completely_loaded = active_document().is_completely_loaded(),
         .is_closing = hosted_state.is_closing,
         .container = m_container.has_value() ? m_container->replicated_state() : Web::HTML::ReplicatedContainerState {},
@@ -2059,6 +2060,8 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     if (is_top_level_traversable())
         previous_display_page = top_level_traversable().display_page();
 
+    if (document != previous_document)
+        document->set_navigation_id(navigation_id.map([](auto const& id) { return id; }));
     activate_history_entry(entry, updates, document);
 
     if (document != previous_document) {

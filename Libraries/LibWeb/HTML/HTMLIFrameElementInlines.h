@@ -33,6 +33,9 @@ WEB_API bool iframe_fullscreen_flag(HTMLIFrameElement const&);
 // Sets the pending resource-timing start time of the iframe to null if it is for the navigation with the ID.
 WEB_API void clear_pending_resource_timing_start_time(HTMLIFrameElement&, Utf16String const& navigation_id);
 
+// Tells the iframe which navigation made the active document of its content navigable, if one did.
+void frame_has_document_of_navigation(HTMLIFrameElement&, Optional<Utf16String> const& navigation_id);
+
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-iframe-element-referrer-policy
 ReferrerPolicy::ReferrerPolicy determine_iframe_element_referrer_policy(GC::Ptr<DOM::Element> embedder);
 

@@ -1103,24 +1103,35 @@ pub(crate) fn has_messages_for_frame_that_loads_again(frame: NodeRef) -> bool {
     })
 }
 
+/// The others stay in the list until their turn, as posting this one may collect garbage.
+fn take_next_message_for_frame_that_loads_again(
+    vm: &'static Vm,
+    frame: &NodeCell,
+) -> Option<MessageForFrameThatLoadsAgain> {
+    with_messages_for_frames_that_load_again(vm, |messages| {
+        let mut messages = messages.borrow_mut(vm);
+        let index = messages
+            .iter()
+            .position(|message| core::ptr::eq(message.frame.cell(), frame))?;
+        Some(messages.remove(index))
+    })
+}
+
+pub(crate) fn discard_messages_for_frame_that_loads_again(frame: &NodeCell) {
+    let vm = Vm::of_this_thread();
+    while let Some(message) = take_next_message_for_frame_that_loads_again(vm, frame) {
+        TransferRecord::discard(message.message.serialize_with_transfer_result);
+    }
+}
+
 /// Posts the messages that waited for the document of the frame, in their order.
 pub(crate) fn post_messages_for_frame_that_loaded_again(frame: &NodeCell) {
     let vm = Vm::of_this_thread();
-    // NB: Posting one may collect garbage, so the others stay in the list until their turn.
-    let take_next_message = || {
-        with_messages_for_frames_that_load_again(vm, |messages| {
-            let mut messages = messages.borrow_mut(vm);
-            let index = messages
-                .iter()
-                .position(|message| core::ptr::eq(message.frame.cell(), frame))?;
-            Some(messages.remove(index))
-        })
-    };
     let window_proxy = navigable_container::content_window(on_main_thread(vm), frame);
     // SAFETY: The navigable of the frame keeps its WindowProxy alive.
     let window = NonNull::new(window_proxy)
         .and_then(|window_proxy| WindowOrRemoteWindow::of_window_proxy(unsafe { WindowProxyCore::of(window_proxy) }));
-    while let Some(message) = take_next_message() {
+    while let Some(message) = take_next_message_for_frame_that_loads_again(vm, frame) {
         let Some(window) = &window else {
             TransferRecord::discard(message.message.serialize_with_transfer_result);
             continue;
@@ -1130,18 +1141,31 @@ pub(crate) fn post_messages_for_frame_that_loaded_again(frame: &NodeCell) {
     }
 }
 
-/// The iframe element of the frame that has the window, if the document that the frame had when the page was saved is
-/// still to arrive.
-fn frame_that_loads_again(vm: &Vm, target_window: &CppCell, remote: bool) -> Option<NodeRef> {
-    let frame = if remote {
+/// The element that has the navigable of the window, as [`post_message_target`] gives that.
+fn container_of_window(vm: &Vm, target_window: &CppCell, remote: bool) -> Option<NodeRef> {
+    if remote {
         // SAFETY: The target of a message to a window of another process is its live navigable.
-        unsafe { NavigableRef::from_cell(target_window.non_null()) }.container()?
+        unsafe { NavigableRef::from_cell(target_window.non_null()) }.container()
     } else {
         // SAFETY: The target of a message to a Window of this process is that Window.
         let window = unsafe { CppWindow::from_raw(target_window.as_ptr()) };
-        page_snapshot::container_of_document(on_main_thread(vm), window.associated_document().cell())?
+        page_snapshot::container_of_document(on_main_thread(vm), window.associated_document().cell())
+    }
+}
+
+/// The document of a frame that sends the page a message runs script that may wait for an answer.
+fn post_messages_for_frame_that_talks(vm: &Vm, source: &CppCell) {
+    // SAFETY: The source of a message is a live WindowProxy.
+    let window = WindowOrRemoteWindow::of_window_proxy(unsafe { WindowProxyCore::of(source.non_null()) });
+    let Some(window) = window else {
+        return;
     };
-    page_snapshot::url_of_frame_that_loads_again(frame).map(|_| frame)
+    let (window, remote) = post_message_target(&window);
+    if let Some(frame) = container_of_window(vm, &window, remote)
+        && page_snapshot::document_of_frame_talks(frame)
+    {
+        post_messages_for_frame_that_loaded_again(frame.cell());
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
@@ -1204,7 +1228,9 @@ pub(crate) fn window_post_message_steps(
     };
 
     // NB: The document that is there until the one of the saved page has loaded again must not get what the page sends.
-    if let Some(frame) = frame_that_loads_again(cx.vm(), &target_window, remote) {
+    if let Some(frame) = container_of_window(cx.vm(), &target_window, remote)
+        .filter(|&frame| page_snapshot::messages_for_frame_have_to_wait(frame))
+    {
         with_messages_for_frames_that_load_again(Vm::of_this_thread(), |messages| {
             messages.borrow_mut(cx.vm()).push(MessageForFrameThatLoadsAgain {
                 frame: DomNode::from(frame.cell()),
@@ -1291,6 +1317,10 @@ pub(crate) fn queue_posted_message(vm: &Vm, posted_message: PostedMessage) {
 }
 
 fn posted_message_task_steps(vm: &Vm, posted_message: Gc<EmbedderCell<PostedMessage>>) {
+    if let Some(source) = &posted_message.source {
+        post_messages_for_frame_that_talks(vm, source);
+    }
+
     let serialize_with_transfer_result = posted_message.serialize_with_transfer_result;
 
     // 1. Let targetRealm be targetWindow's realm.

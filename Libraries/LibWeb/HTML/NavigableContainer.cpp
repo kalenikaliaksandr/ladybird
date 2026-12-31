@@ -129,6 +129,8 @@ void swap_content_navigable_to_remote(Badge<Page>, NavigableContainer& container
     auto& local_navigable = as<LocalNavigable>(*content_navigable(container));
     auto remote_navigable = RemoteNavigable::create(container.document().page(), local_navigable.id(), local_navigable.parent(), move(replicated_state));
     remote_navigable->set_container(container);
+    if (auto* iframe = as_if<HTMLIFrameElement>(container))
+        frame_has_document_of_navigation(*iframe, remote_navigable->replicated_state().active_document_navigation_id);
     // The document the navigable displayed here was unloaded, after its descendants in the pages hosting them. The
     // WindowProxy scripts hold stays theirs.
     VERIFY(!local_navigable.active_document());

@@ -154,6 +154,17 @@ pub fn url_of_frame_that_loads_again(element: NodeRef) -> Option<Url> {
         .flatten()
 }
 
+/// Whether what the page sends to the frame of the element has to wait until the document of the frame is there again.
+pub fn messages_for_frame_have_to_wait(element: NodeRef) -> bool {
+    element.class_id() == NodeClassId::HTMLIFrameElement
+        && crate::html::iframe::messages_for_frame_have_to_wait(element)
+}
+
+/// Returns whether messages for the frame of the element waited for this.
+pub fn document_of_frame_talks(element: NodeRef) -> bool {
+    element.class_id() == NodeClassId::HTMLIFrameElement && crate::html::iframe::document_of_frame_talks(element)
+}
+
 /// The URL of the document that another process has for the frame of an iframe element.
 pub fn url_of_frame_of_another_process(element: NodeRef) -> Option<Url> {
     url_of_frame_that_loads_again(element)

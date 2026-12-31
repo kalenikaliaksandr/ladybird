@@ -41,7 +41,9 @@ use crate::dom::element::as_element;
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
-use crate::dom::node_core::{DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS, DOCUMENT_OPEN_MUTE_IFRAME_LOAD};
+use crate::dom::node_core::{
+    DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS, DOCUMENT_OPEN_MUTE_IFRAME_LOAD, DocumentLoadingFlag,
+};
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::{BorrowedString, units_equal};
@@ -104,6 +106,24 @@ impl LazyLoadResumptionSteps {
     }
 }
 
+/// What the frame of a loaded page still waits for, as its document was in another process and is loaded again. The page
+/// has had the load event and the resource timing entry of that document, so it hears of neither again.
+struct SilentLoad {
+    url: Url,
+    /// None until the navigation starts.
+    navigation_id: Option<ak::Utf16String>,
+    stage: SilentLoadStage,
+}
+
+/// What the frame waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SilentLoadStage {
+    Document,
+    LoadEvent,
+    /// The document sent the page a message, so it runs script that may wait for an answer.
+    LoadEventWhileDocumentTalks,
+}
+
 /// The state of an iframe element.
 #[derive(Default)]
 pub(crate) struct IFrameCore {
@@ -118,9 +138,7 @@ pub(crate) struct IFrameCore {
     /// The id of the navigation whose response the pending resource timing is for.
     pending_resource_timing_navigation_id: RefCell<Option<ak::Utf16String>>,
     lazy_load_resumption_steps: RefCell<Option<LazyLoadResumptionSteps>>,
-    /// The URL of the document that the frame of a saved page had, until that is loaded again. The page has had its load
-    /// event.
-    url_that_loads_again_in_silence: RefCell<Option<Url>>,
+    silent_load: RefCell<Option<SilentLoad>>,
 }
 
 // SAFETY: No field holds a cell.
@@ -315,7 +333,7 @@ fn process_the_iframe_attributes(
     initial_insertion: InitialInsertion,
 ) {
     // NB: The page set a new destination, of which it hears.
-    iframe_core(&iframe).url_that_loads_again_in_silence.replace(None);
+    end_silent_load(main_thread, iframe);
 
     // NB: What the frame shows is in the file of the page.
     if crate::dom::page_snapshot::is_loading_a_page() {
@@ -522,13 +540,17 @@ pub(crate) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, ifra
     }
 
     let core = iframe_core(&iframe);
-    // NB: The page had the event and the entry of this document before it was saved.
-    if core.url_that_loads_again_in_silence.take().is_some() {
-        core.pending_resource_timing_start_time.set(None);
-        core.pending_resource_timing_url.replace(None);
-        core.pending_resource_timing_navigation_id.replace(None);
-        (navigation_hooks::hooks(main_thread).post_messages_for_frame_that_loaded_again)(iframe.cell());
-        return;
+    // NB: The page had the event and the entry of the document that loads again before it was saved.
+    match silent_load_stage(iframe) {
+        None => {}
+        // NB: The event is that of the empty document that the frame has until then.
+        Some(SilentLoadStage::Document) if child_document.is_some_and(is_initial_about_blank) => return,
+        Some(SilentLoadStage::Document) => end_silent_load(main_thread, iframe),
+        Some(SilentLoadStage::LoadEvent | SilentLoadStage::LoadEventWhileDocumentTalks) => {
+            take_silent_load(iframe);
+            (navigation_hooks::hooks(main_thread).post_messages_for_frame_that_loaded_again)(iframe.cell());
+            return;
+        }
     }
 
     // 4. If element's pending resource-timing start time is not null:
@@ -629,18 +651,155 @@ pub unsafe extern "C" fn rust_html_iframe_element_clear_pending_resource_timing_
 
 /// Has the frame of a loaded page show the document that it had again, of which the page hears nothing.
 pub(crate) fn load_again_in_silence(main_thread: &mut MainThread<'_>, iframe: NodeRef, url: &Url) {
-    set_url_that_loads_again_in_silence(iframe, url.clone());
+    iframe_core(&iframe).silent_load.replace(Some(SilentLoad {
+        url: url.clone(),
+        navigation_id: None,
+        stage: SilentLoadStage::Document,
+    }));
     let referrer_policy = referrer_policy_attribute_state(
         attribute_in_no_namespace(as_element(main_thread, iframe), ak::fly_string_raw!("referrerpolicy"))
             .map(|value| value.units()),
     );
+    // NB: Navigating puts an end to lazy loading, but what the frame loads once it is seen comes after this document.
+    let steps_once_seen = take_lazy_load_resumption_steps(main_thread, iframe);
     navigate_an_iframe_or_frame(main_thread, iframe, url, referrer_policy, None, InitialInsertion::Yes);
+    if let Some(steps) = steps_once_seen {
+        wait_again_for_lazy_loading(main_thread, iframe, steps);
+    }
 }
 
-pub(crate) fn set_url_that_loads_again_in_silence(iframe: NodeRef, url: Url) {
-    iframe_core(&iframe).url_that_loads_again_in_silence.replace(Some(url));
+/// The first navigation after load_again_in_silence() is its own. Any later one goes to another document.
+pub(super) fn navigation_of_frame_starts(iframe: NodeRef, navigation_id: &ak::Utf16String) {
+    if let Some(silent_load) = iframe_core(&iframe).silent_load.borrow_mut().as_mut() {
+        silent_load.navigation_id.get_or_insert_with(|| navigation_id.clone());
+    }
 }
 
+fn is_initial_about_blank(document: NodeRef) -> bool {
+    document
+        .document_core()
+        .has_loading_flag(DocumentLoadingFlag::IsInitialAboutBlank)
+}
+
+fn silent_load_stage(iframe: NodeRef) -> Option<SilentLoadStage> {
+    iframe_core(&iframe)
+        .silent_load
+        .borrow()
+        .as_ref()
+        .map(|silent_load| silent_load.stage)
+}
+
+fn set_silent_load_stage(iframe: NodeRef, stage: SilentLoadStage) {
+    if let Some(silent_load) = iframe_core(&iframe).silent_load.borrow_mut().as_mut() {
+        silent_load.stage = stage;
+    }
+}
+
+fn is_navigation_of_silent_load(iframe: NodeRef, navigation_id: Option<&ak::Utf16String>) -> bool {
+    iframe_core(&iframe)
+        .silent_load
+        .borrow()
+        .as_ref()
+        .is_some_and(|silent_load| navigation_id.is_some() && silent_load.navigation_id.as_ref() == navigation_id)
+}
+
+/// Returns whether there was one.
+fn take_silent_load(iframe: NodeRef) -> bool {
+    let core = iframe_core(&iframe);
+    let Some(silent_load) = core.silent_load.take() else {
+        return false;
+    };
+    if *core.pending_resource_timing_navigation_id.borrow() == silent_load.navigation_id {
+        core.pending_resource_timing_start_time.set(None);
+        core.pending_resource_timing_url.replace(None);
+        core.pending_resource_timing_navigation_id.replace(None);
+    }
+    true
+}
+
+/// The document that the page knew will not come, as another navigation took its place or its own gave none.
+pub(super) fn end_silent_load(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
+    if take_silent_load(iframe) {
+        (navigation_hooks::hooks(main_thread).discard_messages_for_frame_that_loads_again)(iframe.cell());
+    }
+}
+
+pub(super) fn ongoing_navigation_of_frame_changed(
+    main_thread: &mut MainThread<'_>,
+    container: NodeRef,
+    navigation_id: Option<&ak::Utf16String>,
+) {
+    if is_iframe(container)
+        && silent_load_stage(container) == Some(SilentLoadStage::Document)
+        && !is_navigation_of_silent_load(container, navigation_id)
+    {
+        end_silent_load(main_thread, container);
+    }
+}
+
+fn frame_has_document_of_navigation(
+    main_thread: &mut MainThread<'_>,
+    iframe: NodeRef,
+    navigation_id: Option<&ak::Utf16String>,
+) {
+    let Some(stage) = silent_load_stage(iframe) else {
+        return;
+    };
+    let is_awaited_document = is_navigation_of_silent_load(iframe, navigation_id);
+    // NB: The document of a navigation that failed is not said to be of that navigation.
+    let is_error_page = navigation_id.is_none()
+        && active_document_of_content_navigable(iframe).is_some_and(|document| !is_initial_about_blank(document));
+    match stage {
+        SilentLoadStage::Document if is_awaited_document || is_error_page => {
+            set_silent_load_stage(iframe, SilentLoadStage::LoadEvent);
+        }
+        _ if is_awaited_document => {}
+        // NB: What the frame has until its document is there comes from no navigation.
+        SilentLoadStage::Document if navigation_id.is_none() => {}
+        _ => end_silent_load(main_thread, iframe),
+    }
+}
+
+/// Tells an iframe element which navigation made the active document of its content navigable, if one did.
+///
+/// # Safety
+///
+/// `navigation_id` must be the raw word of a live string, or 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_iframe_element_frame_has_document_of_navigation(
+    iframe: EntryNode<'_>,
+    navigation_id: usize,
+) {
+    let (mut main_thread, iframe) = iframe.enter();
+    // SAFETY: Guaranteed by the caller.
+    let navigation_id =
+        (navigation_id != 0).then(|| unsafe { BorrowedString::from_raw(navigation_id) }.to_utf16_string());
+    frame_has_document_of_navigation(&mut main_thread, iframe, navigation_id.as_ref());
+}
+
+/// The URL of the document that the frame of a loaded page had, until that is there again.
 pub(crate) fn url_that_loads_again_in_silence(iframe: NodeRef) -> Option<Url> {
-    iframe_core(&iframe).url_that_loads_again_in_silence.borrow().clone()
+    let silent_load = iframe_core(&iframe).silent_load.borrow();
+    silent_load
+        .as_ref()
+        .filter(|silent_load| silent_load.stage == SilentLoadStage::Document)
+        .map(|silent_load| silent_load.url.clone())
+}
+
+/// Whether what the page sends to the frame has to wait. The document that the page knew had loaded and listened, so its
+/// successor gets the messages once it has loaded, or once it talks to the page.
+pub(crate) fn messages_for_frame_have_to_wait(iframe: NodeRef) -> bool {
+    matches!(
+        silent_load_stage(iframe),
+        Some(SilentLoadStage::Document | SilentLoadStage::LoadEvent)
+    )
+}
+
+/// Returns whether messages for the frame waited for this.
+pub(crate) fn document_of_frame_talks(iframe: NodeRef) -> bool {
+    let waited = silent_load_stage(iframe) == Some(SilentLoadStage::LoadEvent);
+    if waited {
+        set_silent_load_stage(iframe, SilentLoadStage::LoadEventWhileDocumentTalks);
+    }
+    waited
 }
