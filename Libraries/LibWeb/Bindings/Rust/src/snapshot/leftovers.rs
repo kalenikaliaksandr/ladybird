@@ -18,10 +18,11 @@ use libjs_rust::api::snapshot::{ClassId, class_of};
 
 use super::groups::{GROUPS, object};
 use super::prelude::*;
-use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, views, wrappers};
+use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, page_writer, views, wrappers};
 use crate::bindings::world::on_main_thread;
 use crate::css::font_face_set::FontFaceSet;
 use crate::dom::dom_event_listener::DomEventListener;
+use crate::page::state::PageState;
 use libweb_rust::dom::page_snapshot::SavedEventTarget;
 
 unsafe extern "C" {
@@ -81,6 +82,11 @@ pub(super) fn describe_what_holds_the_refused_cells() -> String {
 /// What is refused as the file has no word of it. Work on another thread, such as compiling code, may hold it for a while.
 pub(super) const ARE_ONLY_ALIVE: &str = "are alive, and nothing in the page's file would tell";
 
+fn emulated_coordinates_of_page(writer: &mut Writer<'_>) -> Option<usize> {
+    let document = page_writer(writer).windows.first()?.document.clone()?;
+    PageState::of_document(&document).address_of_emulated_coordinates()
+}
+
 pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     let global_object = new_realm_for(writer, writer.realm()).global_object();
     let opener = global_object.get(writer.vm(), &PropertyKey::from_utf8("opener")).ok();
@@ -94,12 +100,17 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     let mut lost: Vec<String> = Vec::new();
     let lists_unmet_cells = std::env::var_os("LADYBIRD_LIST_UNMET_CELLS").is_some();
     let mut stray = Vec::new();
+    let emulated_coordinates = emulated_coordinates_of_page(writer);
     let mut count = |cell: Gc<CellHeader>| {
         // NB: The language decides about its own cells by their class, and its objects are met or garbage.
         if !super::is_cpp_cell(cell) && nodes::as_node(cell).is_none() && class_of(cell).id != ClassId::EmbedderCell {
             if lists_unmet_cells && is_unmet_object_of_script(writer, cell) {
                 stray.push((name_of_cell(cell), cell.as_ptr() as usize));
             }
+            return;
+        }
+        // The browser process tells every page of the position that is emulated.
+        if emulated_coordinates == Some(cell.as_ptr() as usize) && writer.met(cell).is_none() {
             return;
         }
         let name = name_of_cell(cell);

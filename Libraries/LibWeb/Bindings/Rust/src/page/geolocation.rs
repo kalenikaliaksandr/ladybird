@@ -117,6 +117,13 @@ impl PageState {
         *self.geolocation.emulated_position_data.borrow()
     }
 
+    pub(crate) fn address_of_emulated_coordinates(&self) -> Option<usize> {
+        match self.emulated_position_data() {
+            EmulatedPositionData::Coordinates(coordinates) => Some(coordinates.as_ptr() as usize),
+            EmulatedPositionData::None | EmulatedPositionData::Error(_) => None,
+        }
+    }
+
     /// https://w3c.github.io/geolocation/#dfn-set-emulated-position-data
     pub(crate) fn set_emulated_position_data(&self, vm: &Vm, data: EmulatedPositionData) {
         *self.geolocation.emulated_position_data.borrow_mut(vm) = data;
