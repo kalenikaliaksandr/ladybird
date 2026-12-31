@@ -87,6 +87,7 @@ impl MediaList {
                 .with_loaded_style_sheet(|sheet| libweb_rust::sheet_input::media_changed(cx, sheet, false))
                 .is_some()
         {
+            rule.text_changed_by_script();
             return;
         }
         if let Some(sheet) = rule.parent_sheet() {
