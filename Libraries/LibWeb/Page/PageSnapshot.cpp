@@ -107,13 +107,24 @@ public:
     void cancel() { m_is_cancelled = true; }
 
 private:
+    static constexpr auto shortest_pause = AK::Duration::from_milliseconds(20);
+    static constexpr auto longest_pause = AK::Duration::from_milliseconds(320);
+
     bool is_last_try() const { return MonotonicTime::now() >= m_deadline; }
 
     // NB: current() keeps this for as long as the timer runs.
-    void try_again()
+    void try_again(AK::Duration pause = shortest_pause)
     {
-        m_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(20), [this] { start(); });
+        m_timer = Core::Timer::create_single_shot(pause, [this] { start(); });
         m_timer->start();
+    }
+
+    // NB: What the page is busy with may never end, and each try writes all of the page.
+    void try_to_write_again()
+    {
+        auto pause = min(m_pause_after_writing, max(m_deadline - MonotonicTime::now(), shortest_pause));
+        m_pause_after_writing = min(m_pause_after_writing + m_pause_after_writing, longest_pause);
+        try_again(pause);
     }
 
     bool ends_early()
@@ -168,7 +179,7 @@ private:
         if (outcome != WriteOutcome::Written || m_after_saving == AfterSavingPage::GoOn)
             thaw();
         if (outcome == WriteOutcome::Busy)
-            return try_again();
+            return try_to_write_again();
 
         PageSavingResult result {
             .is_saved = outcome == WriteOutcome::Written,
@@ -232,6 +243,7 @@ private:
     SavedPageBuild m_build;
     AfterSavingPage m_after_saving;
     MonotonicTime m_deadline;
+    AK::Duration m_pause_after_writing { shortest_pause };
     Function<void(PageSavingResult)> m_on_done;
     RefPtr<Core::Timer> m_timer;
     bool m_is_frozen { false };

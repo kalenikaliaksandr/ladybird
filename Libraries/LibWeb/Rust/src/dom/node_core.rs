@@ -965,8 +965,13 @@ libsnapshot_rust::state_bits! {
         /// Whether the document completely loaded without a node navigable, whose steps wait for one.
         CompletelyLoadedIsDeferred = 1 << 3, saved "completely loaded without a node navigable";
         /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
-        WillDeclarativelyRefresh = 1 << 4, saved "will declaratively refresh";
-        IsFrozen = 1 << 5, made_again "a loaded page is held frozen until it goes on";
+        WillDeclarativelyRefresh = 1 << 4, refused "a refresh of the page that is planned";
+        /// https://html.spec.whatwg.org/multipage/parsing.html#parser-cannot-change-the-mode-flag
+        ParserCannotChangeTheMode = 1 << 5, saved "parser cannot change the mode",
+            absent_before "only the parser of a later document.open() reads it";
+        /// https://dom.spec.whatwg.org/#concept-document-limited-quirks
+        InLimitedQuirksMode = 1 << 6, in_part "NodeToMake: mode";
+        IsFrozen = 1 << 7, made_again "a loaded page is held frozen until it goes on";
         /// Whether the page got the freeze event, so that it gets the resume event when it goes on.
         WasToldToFreeze = 1 << 8, saved "was told to freeze";
         FiringResume = 1 << 9, quiet "StepRuns Resume";

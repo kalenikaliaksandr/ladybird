@@ -666,7 +666,7 @@ pub fn what_keeps_document_from_a_snapshot(cx: impl OnMainThread, document: &Nod
         return Some("a document with a scoped custom element registry");
     }
     if core.has_lifecycle_flag(super::node_core::DocumentLifecycleFlag::WillDeclarativelyRefresh) {
-        return Some("a refresh of the page that is still to come");
+        return Some("a refresh of the page that is planned");
     }
     if core.flags() & super::node_core::DOCUMENT_IS_HTML_DOCUMENT == 0 {
         return Some("a document of XML");
