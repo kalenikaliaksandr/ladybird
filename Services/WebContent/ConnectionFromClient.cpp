@@ -3747,16 +3747,18 @@ void ConnectionFromClient::update_visibility_state(Web::PageId page_id, Web::HTM
 
     page->page().set_system_visibility_state(visibility_state);
     auto times_told = page->page().times_documents_were_told_of_newest_visibility_state();
+    // NB: A page that is loaded from a file hears of the newest state after all that it missed.
+    auto is_told_by_load = Web::is_waiting_for_saved_page(*document);
 
     // 2. Queue a global task on the user interaction task source given document's relevant global object
     //    to update the visibility state of document with newState.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_settings_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document, times_told), [](auto& visibility_state, auto& document, auto& times_told) {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_settings_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document, times_told, is_told_by_load), [](auto& visibility_state, auto& document, auto& times_told, auto& is_told_by_load) {
         // NB: A window size that waits for the next rendering update would wait until the document is shown again.
         if (auto navigable = document->navigable(); navigable && visibility_state == Web::HTML::VisibilityState::Hidden)
             navigable->take_held_viewport_size();
         // NB: A page is told of the newest state as it goes on. This one can be older if it was held until then.
         auto was_told_of_newer_state = times_told != document->page().times_documents_were_told_of_newest_visibility_state();
-        if (!was_told_of_newer_state && !document->hears_nothing_until_resume())
+        if (!is_told_by_load && !was_told_of_newer_state && !document->hears_nothing_until_resume())
             document->update_the_visibility_state(visibility_state);
     }));
 }

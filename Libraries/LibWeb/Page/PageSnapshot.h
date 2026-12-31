@@ -62,7 +62,7 @@ bool give_ports_to_saved_shared_worker(void* meeting, Vector<OutsidePort>);
 // Loads the saved page into the document, which has loaded nothing. It then hears what changed about the tab. A page
 // that can't be loaded ends the process.
 void load_saved_page(DOM::Document&, SavedPageToLoad);
-bool is_waiting_for_saved_page(DOM::Document const&);
+WEB_API bool is_waiting_for_saved_page(DOM::Document const&);
 
 // The number that the window of the document has in the file, while a frame is made that gets its rights from the browser
 // process again.

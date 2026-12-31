@@ -2705,6 +2705,66 @@ def test_page_hears_in_the_next_run_of_what_others_did_before(binary):
         assert "/page" not in server.requests_for_pages()
 
 
+def test_page_hears_what_it_missed_before_what_it_does_once_it_is_visible(binary):
+    page = """
+        const log = [];
+        new BroadcastChannel("news").onmessage = ({ data }) => log.push(data);
+        addEventListener("storage", ({ newValue }) => log.push(`storage: ${newValue}`));
+        cookieStore.addEventListener("change", ({ changed: [{ value }] }) => log.push(`cookie: ${value}`));
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = () => {
+            log.push("what the page did");
+            tell(`log ${JSON.stringify(log)}`);
+        };
+        document.addEventListener("resume", () => log.splice(0));
+        document.addEventListener("visibilitychange", () => {
+            if (document.hidden)
+                return;
+            log.push(`visible with ${localStorage.getItem("key")} and ${document.cookie}`);
+            port2.postMessage("");
+        });
+    """
+    teller = """
+        let round = 0;
+        document.addEventListener("visibilitychange", async () => {
+            if (document.hidden)
+                return;
+            ++round;
+            localStorage.setItem("key", `value ${round}`);
+            document.cookie = `name=${round}`;
+            new BroadcastChannel("news").postMessage(`message ${round}`);
+            // The browser process has heard of all once it has answered.
+            await cookieStore.getAll();
+            tell(`told ${round}`);
+        });
+    """
+    pages = {
+        "/page": {"more": page},
+        "/teller": {"more": teller, "types_text": False},
+        "/other": {"types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        server.wait_for_report("/page", "loaded")
+        for path in ("/teller", "/other"):
+            server.run("open", path)
+            server.wait_for_report(path, "loaded")
+        # The browser says that the tab is visible while the process of the page starts, and each time at another moment.
+        for number in range(1, 21):
+            assert server.run("unload", "/page#pushed") is True
+            server.run("show", "/teller#pushed")
+            server.wait_for_report("/teller", f"told {number}")
+            server.run("show", "/page#pushed")
+            report = server.wait_for_report_that_starts_with("/page", "log ")
+            assert json.loads(report["why"].removeprefix("log ")) == [
+                f"visible with value {number} and name={number}",
+                f"storage: value {number}",
+                f"cookie: {number}",
+                f"message {number}",
+                "what the page did",
+            ], (number, report)
+            server.run("show", "/other#pushed")
+
+
 def test_page_goes_on_after_others_wrote_what_it_does_not_listen_to(binary):
     pages = {
         "/page": {"more": "new BroadcastChannel('other news').onmessage = () => {};"},
