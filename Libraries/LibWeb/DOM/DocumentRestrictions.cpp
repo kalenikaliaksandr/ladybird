@@ -10,7 +10,11 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/HTMLIFrameElement.h>
+#include <LibWeb/HTML/HTMLIFrameElementInlines.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
+#include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/HTML/NavigableContainerInlines.h>
 #include <LibWeb/HTML/PolicyContainerFromFetchResponse.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
@@ -209,7 +213,7 @@ struct LentHeader {
 
 extern "C" {
 void web_page_snapshot_restrictions(Document&, void* context, Restrictions::Callback);
-void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Document& container_document, Document& document_of_page, u16 status, ReadonlySpan<LentHeader>, void* context, Restrictions::Callback);
+void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Element const* container, Document& container_document, Document& document_of_page, u16 status, ReadonlySpan<LentHeader>, void* context, Restrictions::Callback);
 }
 
 // The names are those of the standards as far as they have one, as files keep them.
@@ -219,7 +223,9 @@ void web_page_snapshot_restrictions(Document& document, void* context, Restricti
     restrictions.add_sandboxing_flags("sandboxing flags"sv, document.active_sandboxing_flag_set());
     restrictions.add_policy_container(*document.policy_container());
     restrictions.add_permissions_policy(document.permissions_policy());
-    restrictions.add_opener_policy(document.opener_policy());
+    // NB: An opener policy says nothing of a document that is nested in another.
+    if (auto navigable = document.navigable(); navigable && !navigable->parent())
+        restrictions.add_opener_policy(document.opener_policy());
 
     // NB: A page cannot give itself these: they come from the browser process, or from the agent.
     auto const& settings = document.relevant_settings_object();
@@ -237,10 +243,13 @@ void web_page_snapshot_restrictions(Document& document, void* context, Restricti
 }
 
 // What the document of a frame would have in the place of document_of_frame if it was made for a loaded page, whose own document has the headers.
-void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Document& container_document, Document& document_of_page, u16 status, ReadonlySpan<LentHeader> headers, void* context, Restrictions::Callback callback)
+void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Element const* container, Document& container_document, Document& document_of_page, u16 status, ReadonlySpan<LentHeader> headers, void* context, Restrictions::Callback callback)
 {
     Restrictions restrictions { context, callback };
-    restrictions.add_sandboxing_flags("sandboxing flags"sv, container_document.active_sandboxing_flag_set());
+    auto sandboxing_flags = container_document.active_sandboxing_flag_set();
+    if (auto const* iframe = as_if<HTML::HTMLIFrameElement>(container))
+        sandboxing_flags |= HTML::iframe_sandboxing_flag_set(*iframe);
+    restrictions.add_sandboxing_flags("sandboxing flags"sv, sandboxing_flags);
 
     auto header_list = HTTP::HeaderList::create();
     for (auto const& header : headers)
@@ -252,11 +261,12 @@ void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Do
     // NB: The frames are made before the meta elements of the page are in it.
     restrictions.add_policy_container(HTML::create_a_policy_container_from_a_fetch_response(Fetch::Infrastructure::ResponseView::create(response, nullptr), document_of_page.relevant_settings_object()));
 
-    PermissionsPolicy::PolicyDirective no_container_policy;
-    restrictions.add_permissions_policy(PermissionsPolicy::create_a_permissions_policy_for_a_navigable(
-        PermissionsPolicy::NavigableContainerPolicyInputs { container_document.permissions_policy(), container_document.origin(), no_container_policy }, document_of_frame.origin()));
-    auto navigable = document_of_page.navigable();
-    restrictions.add_opener_policy(navigable ? navigable->top_level_traversable()->active_document_opener_policy() : HTML::OpenerPolicy {});
+    if (auto const* navigable_container = as_if<HTML::NavigableContainer>(container)) {
+        restrictions.add_permissions_policy(HTML::create_a_permissions_policy(*navigable_container, document_of_frame.origin()));
+    } else {
+        restrictions.add_permissions_policy(PermissionsPolicy::create_a_permissions_policy_for_a_navigable(
+            PermissionsPolicy::NavigableContainerPolicyInputs { container_document.permissions_policy(), container_document.origin(), {} }, document_of_frame.origin()));
+    }
 }
 
 }

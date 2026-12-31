@@ -383,6 +383,7 @@ pub(crate) fn make_window_of_loaded_frame(
         document.document_core().clear_browsing_context();
         return document;
     }
+    super::iframe::parse_the_sandbox_attribute(main_thread, element);
     create_new_child_navigable_with_first_document(main_thread, element, |main_thread, document| {
         if frame == FrameOfSavedPage::OfAnotherProcess {
             set_document_origin(

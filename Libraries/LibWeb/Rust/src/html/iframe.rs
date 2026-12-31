@@ -185,6 +185,17 @@ pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, iframe: No
         return;
     }
 
+    parse_the_sandbox_attribute(main_thread, iframe);
+
+    // 3. Create a new child navigable for insertedNode.
+    create_new_child_navigable(main_thread, iframe);
+
+    // 4. Process the iframe attributes for insertedNode, with initialInsertion set to true.
+    process_the_iframe_attributes(main_thread, iframe, InitialInsertion::Yes);
+}
+
+/// Step 2 of the post-connection steps, which loading a saved page runs before it makes the window of the frame.
+pub(super) fn parse_the_sandbox_attribute(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
     // 2. If insertedNode has a sandbox attribute, then parse the sandboxing directive given the attribute's value and
     //    insertedNode's iframe sandboxing flag set.
     if let Some(sandbox) = attribute(as_element(main_thread, iframe), ak::fly_string_raw!("sandbox")) {
@@ -192,17 +203,6 @@ pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, iframe: No
             .iframe_sandboxing_flag_set
             .set(parse_a_sandboxing_directive(sandbox.units()));
     }
-
-    // NB: The loader of a page made the navigable already, and what it shows is in the file.
-    if crate::dom::page_snapshot::is_loading_a_page() {
-        return;
-    }
-
-    // 3. Create a new child navigable for insertedNode.
-    create_new_child_navigable(main_thread, iframe);
-
-    // 4. Process the iframe attributes for insertedNode, with initialInsertion set to true.
-    process_the_iframe_attributes(main_thread, iframe, InitialInsertion::Yes);
 }
 
 /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-removing-steps

@@ -341,7 +341,7 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
         writer.refuse("a window that no frame of the page has, and that is not closed");
         return None;
     } else if let Some(document_of_page) = page_writer(writer).windows[0].document.clone()
-        && let Some(why) = what_a_new_frame_has_otherwise(writer, &document, &document_of_page)
+        && let Some(why) = what_a_new_frame_has_otherwise(writer, &document, None, &document_of_page)
     {
         writer.refuse(why);
         return None;
@@ -360,16 +360,17 @@ fn what_keeps_frame_from_a_snapshot(writer: &mut Writer<'_>, document: &CppDocum
     if !document.origin().is_same_origin(&document_around_it.origin()) {
         return Some("a frame of another origin".to_string());
     }
-    what_a_new_frame_has_otherwise(writer, document, &document_around_it)
+    what_a_new_frame_has_otherwise(writer, document, Some(frame), &document_around_it)
 }
 
 fn what_a_new_frame_has_otherwise(
     writer: &mut Writer<'_>,
     document: &CppDocument,
+    frame: Option<NodeRef>,
     document_around_it: &CppDocument,
 ) -> Option<String> {
     let document_of_page = page_writer(writer).windows[0].document.as_ref()?;
-    let name = restrictions::what_a_new_frame_has_otherwise(document, document_around_it, document_of_page)?;
+    let name = restrictions::what_a_new_frame_has_otherwise(document, frame, document_around_it, document_of_page)?;
     Some(format!("a frame whose {name} loading would not give back"))
 }
 
@@ -408,24 +409,34 @@ struct WindowOfFrame {
     parent: u32,
     #[snapshot("the frame is gone")]
     is_gone: bool,
-    #[snapshot("name")]
-    name: Option<ak::Utf16String>,
+    /// Of the element that shows it: they restrict the document from the start.
+    #[snapshot("attributes")]
+    attributes: Vec<nodes::AttributeHead>,
 }
 
 fn describe_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) {
     let document = document_for(writer, realm).expect("the realm was added");
     let frame = dom_snapshot::container_of_document(on_main_thread(writer.vm()), document.cell());
     let parent = frame.and_then(|frame| writer.number_of_realm(realm_of_document(frame.document())));
+    let attributes = frame.map(|frame| dom_snapshot::attributes_of_frame(on_main_thread(writer.vm()), frame.cell()));
     let window = WindowOfFrame {
         parent: parent.unwrap_or(0),
         is_gone: frame.is_none(),
-        name: frame.and_then(dom_snapshot::name_of_frame),
+        attributes: attributes
+            .into_iter()
+            .flatten()
+            .map(nodes::AttributeHead::from)
+            .collect(),
     };
     window.write(writer);
 }
 
 fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal> {
-    let WindowOfFrame { parent, is_gone, name } = WindowOfFrame::read(loader, wire)?;
+    let WindowOfFrame {
+        parent,
+        is_gone,
+        attributes,
+    } = WindowOfFrame::read(loader, wire)?;
     let parent = page_loader(loader)
         .windows
         .get(parent as usize)
@@ -435,8 +446,9 @@ fn make_realm(loader: &mut Loader<'_>, wire: &Wire) -> Result<Gc<Realm>, Refusal
         true => FrameOfSavedPage::Removed,
         false => FrameOfSavedPage::OfThisProcess,
     };
+    let attributes = attributes.into_iter().map(dom_snapshot::SavedAttribute::from).collect();
     let (frame, document) =
-        dom_snapshot::make_frame(on_main_thread(loader.vm()), parent.cell(), name.as_ref(), kind_of_frame);
+        dom_snapshot::make_frame(on_main_thread(loader.vm()), parent.cell(), attributes, kind_of_frame);
     let realm = realm_of_document(document);
     page_loader(loader).windows.push(LoadedWindow {
         realm,

@@ -52,7 +52,7 @@ enum FrameHead {
     #[snapshot("of this process")]
     Realm { realm: u32 },
     #[snapshot("of another process")]
-    Elsewhere { name: Option<Utf16String>, url: SavedUrl },
+    Elsewhere { url: SavedUrl },
 }
 
 #[derive(Snapshot)]
@@ -107,7 +107,7 @@ enum NodeToMake {
 }
 
 #[derive(Snapshot)]
-struct AttributeHead {
+pub(super) struct AttributeHead {
     #[snapshot("namespace")]
     namespace: Option<SavedName>,
     #[snapshot("prefix")]
@@ -116,6 +116,28 @@ struct AttributeHead {
     local_name: SavedName,
     #[snapshot("value")]
     value: Utf16String,
+}
+
+impl From<SavedAttribute> for AttributeHead {
+    fn from(attribute: SavedAttribute) -> Self {
+        Self {
+            namespace: attribute.namespace.map(SavedName),
+            prefix: attribute.prefix.map(SavedName),
+            local_name: SavedName(attribute.local_name),
+            value: attribute.value,
+        }
+    }
+}
+
+impl From<AttributeHead> for SavedAttribute {
+    fn from(attribute: AttributeHead) -> Self {
+        Self {
+            namespace: attribute.namespace.map(|name| name.0),
+            prefix: attribute.prefix.map(|name| name.0),
+            local_name: attribute.local_name.0,
+            value: attribute.value,
+        }
+    }
 }
 
 /// Every node, whatever its class: which one it is follows from the name of the element.
@@ -307,10 +329,7 @@ impl FrameHead {
                 return None;
             }
             super::note_loss("the state of a frame of another process, which loads again");
-            return Some(Self::Elsewhere {
-                name: dom_snapshot::name_of_frame(node),
-                url: SavedUrl(url),
-            });
+            return Some(Self::Elsewhere { url: SavedUrl(url) });
         }
         let content = dom_snapshot::content_document_of_frame(cx, node.cell())?;
         let realm = writer.number_of_realm(realm_of_document(content))?;
@@ -333,15 +352,7 @@ impl NodeToMake {
                 prefix: prefix.map(SavedName),
                 local_name: SavedName(local_name),
                 is_value: is_value.map(SavedName),
-                attributes: attributes
-                    .into_iter()
-                    .map(|attribute| AttributeHead {
-                        namespace: attribute.namespace.map(SavedName),
-                        prefix: attribute.prefix.map(SavedName),
-                        local_name: SavedName(attribute.local_name),
-                        value: attribute.value,
-                    })
-                    .collect(),
+                attributes: attributes.into_iter().map(AttributeHead::from).collect(),
             },
             SavedNode::Text(data) => Self::Text { data },
             SavedNode::Comment(data) => Self::Comment { data },
@@ -447,18 +458,14 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         }
         node_document = document;
     }
-    let frame = match head.frame {
-        None => None,
+    let (frame, url_to_load_again) = match head.frame {
+        None => (None, None),
         Some(FrameHead::Realm { realm }) => {
             let frame = frame_with_realm(loader, realm);
-            Some(frame.ok_or_else(|| Refusal::damaged("an iframe element has the window of another"))?)
+            let frame = frame.ok_or_else(|| Refusal::damaged("an iframe element has the window of another"))?;
+            (Some(frame), None)
         }
-        Some(FrameHead::Elsewhere { name, url }) => {
-            let kind_of_frame = FrameOfSavedPage::OfAnotherProcess;
-            let (element, _) = dom_snapshot::make_frame(cx, node_document.cell(), name.as_ref(), kind_of_frame);
-            dom_snapshot::load_frame_again_later(element, url.0);
-            Some(element)
-        }
+        Some(FrameHead::Elsewhere { url }) => (None, Some(url.0)),
     };
     let has_children = !matches!(
         head.node,
@@ -469,11 +476,12 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
             | NodeToMake::DocumentType { .. }
     );
     let child_count = head.child_count;
-    if (frame.is_some() && !matches!(head.node, NodeToMake::Element { .. })) || (child_count != 0 && !has_children) {
+    let is_element = matches!(head.node, NodeToMake::Element { .. });
+    if ((frame.is_some() || url_to_load_again.is_some()) && !is_element) || (child_count != 0 && !has_children) {
         return Err(Refusal::damaged("a node has what nodes of its type cannot have"));
     }
     // NB: The nodes of the tree are put into such a node once all of them have their state.
-    let collects_children = !matches!(head.node, NodeToMake::Element { .. }) && has_children;
+    let collects_children = !is_element && has_children;
     let node = match head.node {
         NodeToMake::DocumentOfTemplateContents => dom_snapshot::document_of_template_contents(cx, document.cell()),
         NodeToMake::DocumentWithoutWindow => {
@@ -494,6 +502,13 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
             state,
         } => dom_snapshot::make_shadow_root(cx, host.cell(), &state.into_saved())
             .ok_or_else(|| Refusal::new("this build cannot attach a shadow root to an element of the file"))?,
+        NodeToMake::Element { attributes, .. } if url_to_load_again.is_some() => {
+            let attributes = attributes.into_iter().map(SavedAttribute::from).collect();
+            let kind_of_frame = FrameOfSavedPage::OfAnotherProcess;
+            let (element, _) = dom_snapshot::make_frame(cx, node_document.cell(), attributes, kind_of_frame);
+            dom_snapshot::load_frame_again_later(element, url_to_load_again.expect("the guard looked for it"));
+            element
+        }
         node => {
             let saved = match node {
                 NodeToMake::Element {
@@ -507,15 +522,7 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
                     prefix: prefix.map(|name| name.0),
                     local_name: local_name.0,
                     is_value: is_value.map(|name| name.0),
-                    attributes: attributes
-                        .into_iter()
-                        .map(|attribute| SavedAttribute {
-                            namespace: attribute.namespace.map(|name| name.0),
-                            prefix: attribute.prefix.map(|name| name.0),
-                            local_name: attribute.local_name.0,
-                            value: attribute.value,
-                        })
-                        .collect(),
+                    attributes: attributes.into_iter().map(SavedAttribute::from).collect(),
                 },
                 NodeToMake::Text { data } => SavedNode::Text(data),
                 NodeToMake::Comment { data } => SavedNode::Comment(data),

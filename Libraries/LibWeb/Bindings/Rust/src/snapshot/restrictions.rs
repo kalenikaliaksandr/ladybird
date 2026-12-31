@@ -12,6 +12,7 @@
 use core::ffi::c_void;
 
 use ak::{Span, Utf16String};
+use libweb_rust::dom::node_ref::NodeRef;
 
 use super::groups::{Group, NOTHING};
 use super::prelude::*;
@@ -64,6 +65,7 @@ fn first_difference(restrictions: &[Restriction], others: &[Restriction]) -> Opt
 /// What a frame is restricted by that the frame which loading makes in its place would not be, or the other way round.
 pub(super) fn what_a_new_frame_has_otherwise(
     document: &CppDocument,
+    frame: Option<NodeRef>,
     document_around_it: &CppDocument,
     document_of_page: &CppDocument,
 ) -> Option<String> {
@@ -82,6 +84,9 @@ pub(super) fn what_a_new_frame_has_otherwise(
     unsafe {
         web_page_snapshot_restrictions_of_new_frame(
             document.as_ptr(),
+            frame
+                .map_or(core::ptr::null(), |frame| core::ptr::from_ref(frame.cell()))
+                .cast(),
             document_around_it.as_ptr(),
             document_of_page.as_ptr(),
             status,
@@ -111,6 +116,7 @@ unsafe extern "C" {
     fn web_page_snapshot_restrictions(document: *mut c_void, context: *mut c_void, on_restriction: OnRestriction);
     fn web_page_snapshot_restrictions_of_new_frame(
         document_of_frame: *mut c_void,
+        container: *const c_void,
         document_around_it: *mut c_void,
         document_of_page: *mut c_void,
         status: u16,

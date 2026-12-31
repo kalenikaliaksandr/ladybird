@@ -25,7 +25,9 @@ use super::cssom_view;
 use super::element::{
     CustomElementState, as_element, custom_element_state, inline_style_declarations, set_custom_element_state,
 };
-use super::element_core::{ElementStateFlags, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags};
+use super::element_core::{
+    ElementCore, ElementStateFlags, FormFlags, OPTION_DIRTINESS, OPTION_SELECTEDNESS, OptionFlags,
+};
 use super::element_factory::{ElementRegistry, create_an_uncustomized_element, with_qualified_name};
 use super::element_interface::{html_element_interface, mathml_element_interface, svg_element_interface};
 use super::element_visibility::{ContentVisibilityAutoFlags, content_visibility_auto_state};
@@ -327,6 +329,19 @@ fn data_of(node: NodeRef) -> Utf16String {
         .to_utf16_string()
 }
 
+fn attributes_of(core: &ElementCore) -> Vec<SavedAttribute> {
+    let attributes = core.attributes().iter().map(|attribute| {
+        let name = attribute.name().parts();
+        SavedAttribute {
+            namespace: name.namespace().map(|namespace| namespace.to_fly_string()),
+            prefix: name.prefix().map(|prefix| prefix.to_fly_string()),
+            local_name: name.local_name().to_fly_string(),
+            value: attribute.value().to_utf16_string(),
+        }
+    });
+    attributes.collect()
+}
+
 /// What `this` is.
 ///
 /// NB: Reading the style attribute writes to it what script changed in the declarations, which script cannot tell.
@@ -342,19 +357,7 @@ pub fn describe_node(cx: impl OnMainThread, this: &NodeCell) -> SavedNode {
                 prefix: name.prefix().map(|prefix| prefix.to_fly_string()),
                 local_name: name.local_name().to_fly_string(),
                 is_value: is_value(node),
-                attributes: core
-                    .attributes()
-                    .iter()
-                    .map(|attribute| {
-                        let name = attribute.name().parts();
-                        SavedAttribute {
-                            namespace: name.namespace().map(|namespace| namespace.to_fly_string()),
-                            prefix: name.prefix().map(|prefix| prefix.to_fly_string()),
-                            local_name: name.local_name().to_fly_string(),
-                            value: attribute.value().to_utf16_string(),
-                        }
-                    })
-                    .collect(),
+                attributes: attributes_of(core),
             }
         }
         NodeType::TEXT_NODE => SavedNode::Text(data_of(node)),
@@ -404,15 +407,9 @@ pub fn make_node(
             if is_value.is_some() {
                 return None;
             }
-            if let Some(frame) = frame {
-                // NB: Its navigable needed the name.
-                super::attributes::remove_an_attribute_by_name(
-                    main_thread,
-                    frame,
-                    super::strings::BorrowedString::of(&Utf16String::from_utf8("name")),
-                );
-                set_attributes(main_thread, frame, attributes);
-                return Some(frame);
+            if frame.is_some() {
+                // NB: It got its attributes as it was made.
+                return frame;
             }
             let element = with_qualified_name(
                 main_thread,
@@ -1494,20 +1491,18 @@ pub fn container_of_document(cx: impl OnMainThread, document: &NodeCell) -> Opti
     crate::html::navigable_container::container_of_node_navigable(node(cx, document))
 }
 
-pub fn name_of_frame(element: NodeRef) -> Option<Utf16String> {
-    let mut attributes = element.element_core()?.attributes().iter();
-    let name = attributes.find(|attribute| {
-        let name = attribute.name().parts();
-        name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("name")
-    })?;
-    Some(name.value().to_utf16_string())
+pub fn attributes_of_frame(cx: impl OnMainThread, frame: &NodeCell) -> Vec<SavedAttribute> {
+    let (mut main_thread, frame) = main_thread_and_node(cx, frame);
+    synchronize_attribute(&mut main_thread, frame, || true);
+    attributes_of(frame.element_core().expect("a frame is of an element"))
 }
 
-/// Makes an iframe element with a window, and returns both. A frame that is gone only has a document with a window.
+/// Makes an iframe element with a window, and returns both. A frame that is gone only has a document with a window. The
+/// attributes restrict the document from the start, here and in the browser process.
 pub fn make_frame(
     cx: impl OnMainThread,
     parent: &NodeCell,
-    name: Option<&Utf16String>,
+    attributes: Vec<SavedAttribute>,
     frame: FrameOfSavedPage,
 ) -> (NodeRef, NodeRef) {
     let (mut main_thread, parent) = main_thread_and_node(cx, parent);
@@ -1529,15 +1524,7 @@ pub fn make_frame(
             )
         },
     );
-    if let Some(name) = name {
-        let attribute = SavedAttribute {
-            namespace: None,
-            prefix: None,
-            local_name: Utf16FlyString::from_utf8("name"),
-            value: name.clone(),
-        };
-        set_attributes(main_thread, element, vec![attribute]);
-    }
+    set_attributes(main_thread, element, attributes);
     let document = crate::html::navigable_container::make_window_of_loaded_frame(main_thread, element, frame);
     (element, document)
 }
