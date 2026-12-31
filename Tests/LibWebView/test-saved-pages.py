@@ -4034,8 +4034,8 @@ def test_page_with_typed_text_goes_on_whatever_others_do(binary):
                 server.run("open", path)
                 server.wait_for_report(path, "done")
                 if end:
-                    # The browser writes the record again a moment later.
-                    time.sleep(2)
+                    # The browser writes the record again a moment later, and once more if not all had come by then.
+                    time.sleep(4)
                     end(browser)
                     browser.start()
                 server.run("show", "/page#pushed")
@@ -4091,6 +4091,59 @@ def test_page_with_typed_text_has_the_newest_items_after_a_kill(binary):
         after = server.wait_for_report("/page", "later")
         assert (after["life"], after["text"]) == (before["life"], before["text"]), after
         assert (after["numbers"], after["stored_number"]) == ([1, 2], 2), after
+
+
+def test_record_of_a_page_with_typed_text_waits_longer_while_others_keep_writing(binary):
+    hears = """
+        const numbers = [];
+        addEventListener("storage", ({ newValue }) => numbers.push(Number(newValue)));
+        window.describe_worker = () => ({ numbers, stored_number: Number(localStorage.getItem("number")) });
+        document.addEventListener("resume", () => setTimeout(() => tell("later"), 500));
+    """
+    count = (
+        'document.title = Number(localStorage.getItem("number")) + 1; localStorage.setItem("number", document.title);'
+    )
+    pages = {
+        "/page": {"more": USER_TYPED["more"] + hears},
+        "/counts-once": {"more": count, "types_text": False},
+        "/counts": {"more": f"setInterval(() => {{ {count} }}, 100);", "types_text": False},
+    }
+
+    def kill_and_show_page(browser, server, before):
+        browser.kill()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "later")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+        return after
+
+    def times_of_records_until(end, browser):
+        times = set()
+        while time.monotonic() < end:
+            with contextlib.suppress(FileNotFoundError):
+                times |= {record.stat().st_mtime_ns for record in browser.files("record")}
+            time.sleep(0.05)
+        return times
+
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        first_record = {record.stat().st_mtime_ns for record in browser.files("record")}
+        server.run("open", "/counts-once")
+        server.wait_for_report("/counts-once", "loaded")
+        assert len(times_of_records_until(time.monotonic() + 5, browser) - first_record) == 1
+        # The other page counts once more in the next run.
+        assert kill_and_show_page(browser, server, before)["numbers"][0] == 1
+
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        server.run("open", "/counts")
+        server.wait_for_report("/counts", "loaded")
+        # They are due after 1, 3, 7 and 15 seconds.
+        times = times_of_records_until(time.monotonic() + 20, browser)
+        assert 3 <= len(times) <= 6, times
+        number = int(server.run("describe", "/counts#pushed")["title"])
+        after = kill_and_show_page(browser, server, before)
+        assert after["stored_number"] >= number and after["numbers"][-1] >= number, (number, after)
 
 
 def test_page_with_typed_text_goes_on_without_its_shared_worker(binary):

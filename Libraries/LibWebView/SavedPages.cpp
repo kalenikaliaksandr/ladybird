@@ -38,8 +38,10 @@ namespace WebView {
 
 using Web::Fetch::Infrastructure::RequestReferrer;
 
-// What happens at once goes into one record.
-static constexpr auto time_to_write_record_again = AK::Duration::from_seconds(1);
+// What happens at once goes into one record. While more keeps coming, each waits twice as long as the one before, since it
+// has all that came before in it again.
+static constexpr auto shortest_time_until_record_is_due = AK::Duration::from_seconds(1);
+static constexpr auto longest_time_until_record_is_due = AK::Duration::from_seconds(60);
 
 Vector<HTTP::Header> SavedPage::headers_to_keep(HTTP::HeaderList const& headers)
 {
@@ -819,17 +821,41 @@ void SavedPageStore::did_change_what_record_has(SavedPage& page)
         return outdate_record(page);
     if (exchange(page.record_lacks_something, true))
         return;
+    auto now = MonotonicTime::now();
+    auto twice_as_long = page.time_until_record_is_due + page.time_until_record_is_due;
+    auto more_keeps_coming = page.record_is_due_at.has_value() && now - *page.record_is_due_at < twice_as_long;
+    page.time_until_record_is_due = more_keeps_coming ? min(twice_as_long, longest_time_until_record_is_due) : shortest_time_until_record_is_due;
+    page.record_is_due_at = now + page.time_until_record_is_due;
     m_pages_whose_records_lack_something.append(page);
-    if (!m_timer_to_write_records)
-        m_timer_to_write_records = Core::Timer::create_single_shot(time_to_write_record_again, [this] { write_records_that_lack_something(); });
-    if (!m_timer_to_write_records->is_active())
-        m_timer_to_write_records->start();
+    wait_for_next_record_that_is_due();
 }
 
-void SavedPageStore::write_records_that_lack_something()
+void SavedPageStore::wait_for_next_record_that_is_due()
 {
-    for (auto& page : exchange(m_pages_whose_records_lack_something, {})) {
-        if (outlives_the_run(page) && (page_of_earlier_run(page) || PageKeeper::is_in_the_file_of_a_tab(page)))
+    Optional<MonotonicTime> next;
+    for (auto const& page : m_pages_whose_records_lack_something)
+        next = min(next.value_or(*page->record_is_due_at), *page->record_is_due_at);
+    if (!next.has_value())
+        return;
+    if (!m_timer_to_write_records)
+        m_timer_to_write_records = Core::Timer::create_single_shot({}, [this] { write_records_that_are_due(); });
+    m_timer_to_write_records->restart(max(*next - MonotonicTime::now(), AK::Duration::zero()));
+}
+
+void SavedPageStore::write_records_that_are_due()
+{
+    auto now = MonotonicTime::now();
+    Vector<NonnullRefPtr<SavedPage>> pages;
+    m_pages_whose_records_lack_something.remove_all_matching([&](auto const& page) {
+        if (*page->record_is_due_at > now)
+            return false;
+        pages.append(page);
+        return true;
+    });
+    wait_for_next_record_that_is_due();
+    for (auto& page : pages) {
+        // NB: Others may have had it written meanwhile.
+        if (page->record_lacks_something && outlives_the_run(page) && (page_of_earlier_run(page) || PageKeeper::is_in_the_file_of_a_tab(page)))
             complete_record(page, Application::the().default_session());
     }
 }

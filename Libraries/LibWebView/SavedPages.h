@@ -75,6 +75,9 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool has_record { false };
     // Whether the page has something to hear that the record does not have, which a later run would only not tell it.
     bool record_lacks_something { false };
+    // When what it lacks is to be in it, or was for the last time, and how long that waits for more.
+    Optional<MonotonicTime> record_is_due_at;
+    AK::Duration time_until_record_is_due;
     u64 file_size { 0 };
     UnixDateTime saved_at;
 
@@ -314,7 +317,8 @@ private:
     void write_record(RecordBeingWritten, FFI::UnwrittenRecord*);
     void did_write_record(u64 number, bool is_written);
     void let_go_of_page_of_earlier_run(SavedPage&);
-    void write_records_that_lack_something();
+    void write_records_that_are_due();
+    void wait_for_next_record_that_is_due();
 
     ByteString m_directory;
     // Null for a temporary store, from which nothing outlives the run.
