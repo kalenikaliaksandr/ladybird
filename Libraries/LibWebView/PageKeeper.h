@@ -22,6 +22,7 @@
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/PartsAtRest.h>
 #include <LibWebView/SavedPageReceiver.h>
 #include <LibWebView/SavedPages.h>
 
@@ -56,6 +57,11 @@ public:
     void save(Web::AfterSavingPage, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void let_page_go_on();
     void did_take_snapshot(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>);
+    // NB: The processes of the tab stay out of the background for as long as this is so.
+    bool needs_processes_of_tab() const { return is_saving() || m_rests_for_testing; }
+
+    // Ends early once the user comes back to the tab. There is no answer if the tab closes.
+    void bring_parts_to_rest_for_testing(RestsForTesting::Options, Function<void(String report)> on_done);
 
     // The page to load in place of the entry's document, if the tab has one. The page is on its way back from then on.
     struct PageToReturnTo {
@@ -162,6 +168,7 @@ private:
     // How long the next try to save the hidden page waits, if the last one was only refused for then.
     Optional<AK::Duration> m_pause_before_next_try;
     RefPtr<Core::Timer> m_return_timer;
+    OwnPtr<RestsForTesting> m_rests_for_testing;
     Optional<MonotonicTime> m_return_time;
 };
 

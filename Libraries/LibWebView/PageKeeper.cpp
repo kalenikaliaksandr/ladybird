@@ -76,6 +76,7 @@ PageKeeper::~PageKeeper() = default;
 void PageKeeper::tab_will_close()
 {
     stop_returning();
+    m_rests_for_testing = nullptr;
     forget_page("the tab is closed"sv);
     if (!m_saving.has_value())
         return;
@@ -225,6 +226,8 @@ bool PageKeeper::has_same_shared_data_as_saved_page() const
 
 void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
 {
+    if (m_rests_for_testing)
+        return on_done(SavingOutcome::IsRefused, "the page is at rest for a test"sv);
     if (m_is_returning || m_is_left_to_next_run)
         return on_done(SavingOutcome::IsRefused, m_is_returning ? "it is on its way back"sv : "the browser quits"sv);
     if (m_saving.has_value()) {
@@ -616,8 +619,21 @@ void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
     FrameReport::write_if_asked_for(m_view.traversable(), [on_done = move(saving.on_done), outcome, why_not_saved = move(why_not_saved)] { on_done(outcome, why_not_saved); });
 }
 
+void PageKeeper::bring_parts_to_rest_for_testing(RestsForTesting::Options options, Function<void(String)> on_done)
+{
+    if (m_saving.has_value() || m_page_is_frozen || m_rests_for_testing)
+        return on_done("The page is being saved already"_string);
+    m_rests_for_testing = make<RestsForTesting>(m_view.traversable(), options, [this, on_done = move(on_done)](String report) {
+        auto rests = move(m_rests_for_testing);
+        on_done(move(report));
+    });
+    m_rests_for_testing->start();
+}
+
 void PageKeeper::let_page_go_on()
 {
+    if (m_rests_for_testing)
+        m_rests_for_testing->finish();
     if (!exchange(m_page_is_frozen, false))
         return;
     if (m_view.page().is_open())
@@ -786,6 +802,8 @@ void PageKeeper::did_change_active_document()
     if (m_is_left_to_next_run)
         return;
     m_loads_page_once_process_is_gone = false;
+    if (m_rests_for_testing)
+        m_rests_for_testing->finish();
     m_page_is_frozen = false;
     if (m_saving.has_value()) {
         ++m_generation;
@@ -962,6 +980,8 @@ bool PageKeeper::did_lose_process()
         ++m_generation;
         finish_saving(SavingOutcome::IsRefused, "the renderer is gone"sv);
     }
+    if (m_rests_for_testing)
+        m_rests_for_testing->finish();
     m_page_is_frozen = false;
     // NB: The page may be what the process ended of. Any other one stays, since a system that shuts down ends the
     //     renderers first.

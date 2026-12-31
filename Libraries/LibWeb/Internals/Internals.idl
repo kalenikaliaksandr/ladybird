@@ -44,6 +44,10 @@ interface Internals {
     // Collects garbage once the current task is over. With moveCells, the collection moves every cell it can.
     [CreatesPromise] Promise<undefined> gcAsync(optional boolean moveCells = false);
     [CreatesPromise] Promise<undefined> freezePage(unsigned long milliseconds);
+    // Has the documents that all processes have of this tab stand still together a number of times, and go on again. Between
+    // the moment when all do and the moment when they are asked what came meanwhile are timeAtRest milliseconds. Each time
+    // is given up after limit milliseconds. Resolves with JSON that says how each went.
+    Promise<DOMString> bringPartsToRest(unsigned long times, unsigned long timeAtRest, unsigned long limit);
     // Has the 2D canvases of this process, those of its workers included, keep a picture until they are drawn to again.
     undefined takePicturesOfCanvases();
     // Closes the connections of this process to the Compositor, those of its workers included.

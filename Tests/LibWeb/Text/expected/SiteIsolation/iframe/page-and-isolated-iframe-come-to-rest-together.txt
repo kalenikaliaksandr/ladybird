@@ -1,0 +1,7 @@
+common rests: 10
+of two processes: true
+nothing on its way: true
+page: in order: true, got all: true
+page: 10 freeze events, 10 resume events
+iframe: in order: true, got all: true
+iframe: 10 freeze events, 10 resume events

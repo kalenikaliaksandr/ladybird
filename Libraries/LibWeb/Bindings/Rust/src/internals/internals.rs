@@ -2777,6 +2777,17 @@ impl Internals {
         ))
     }
 
+    pub(crate) fn bring_parts_to_rest<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        times: u32,
+        time_at_rest: u32,
+        limit: u32,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let numbers = format!("{times} {time_at_rest} {limit}");
+        Ok(ask(cx, "bring-parts-to-rest", Utf16String::from_utf8(&numbers)))
+    }
+
     pub(crate) fn open_extension_popup<'w>(
         &self,
         cx: &mut BrandedCallContext<'w>,

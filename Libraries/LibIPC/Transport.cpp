@@ -298,6 +298,7 @@ void Transport::wait_until_incoming_is_current()
 
 ErrorOr<void> Transport::post_message(MessageDataType bytes, Vector<Attachment>& attachments)
 {
+    m_number_of_posted_messages.fetch_add(1);
 #if defined(AK_OS_WINDOWS)
     // NB: Every descriptor goes to the Rust transport, which can't hold an invalid one.
     if (!all_of(attachments, [](auto const& attachment) { return attachment.is_valid(); }))

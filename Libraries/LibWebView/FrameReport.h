@@ -22,7 +22,7 @@ namespace WebView {
 // Says of every frame of a page what the process that has it could not save of it, how much of it is on the screen, and
 // whom it exchanged messages with that another process has. This is for finding out what the pages of the web need.
 // With LADYBIRD_DESCRIBE_FRAMES set, each page that is to be saved and can't be gets a line of JSON for each frame in the
-// log, and a last line that counts them.
+// log, one that says whether all processes of the tab come to a common rest, and a last line that counts the frames.
 class FrameReport final : public RefCounted<FrameReport> {
 public:
     static bool is_on();
@@ -54,10 +54,12 @@ private:
     void ask_about_next_root(NonnullRefPtr<WebContentPage> const&);
     void note_answer(size_t index, StringView report);
     void write();
+    void finish(String rests);
 
     static HashMap<Web::HTML::CrossProcessId, NonnullRefPtr<FrameReport>>& reports_under_way();
 
     Web::HTML::CrossProcessId m_traversable;
+    WeakPtr<CanonicalTraversable> m_live_traversable;
     String m_url;
     Function<void()> m_on_done;
     Vector<Frame> m_frames;

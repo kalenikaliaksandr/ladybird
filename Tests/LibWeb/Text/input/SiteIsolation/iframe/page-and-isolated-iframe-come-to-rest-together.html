@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<script src="../../include.js"></script>
+<script>
+    // The page and the iframe are in processes of their own and send each other a numbered message every few milliseconds.
+    // All documents of the tab stand still together ten times. Each time nothing may be on its way between them, and no
+    // message may get lost, come twice or come out of order.
+    promiseTest(async () => {
+        const script = send => `
+            let sent = 0, received = 0, isInOrder = true, freezes = 0, resumes = 0;
+            document.addEventListener("freeze", () => ++freezes);
+            document.addEventListener("resume", () => ++resumes);
+            const timer = setInterval(() => ${send}({ number: ++sent }, "*"), 5);
+            addEventListener("message", ({ data }) => {
+                if (data.number)
+                    isInOrder &&= data.number === ++received;
+            });`;
+        const remoteUrl = new URL(
+            await httpTestServer().createEcho("GET", "/parts-come-to-rest", {
+                status: 200,
+                headers: { "Content-Type": "text/html" },
+                body: `<!DOCTYPE html><script>
+                    ${script("parent.postMessage")}
+                    addEventListener("message", ({ data }) => {
+                        if (data === "stop") {
+                            clearInterval(timer);
+                            parent.postMessage({ sent, received, isInOrder, freezes, resumes }, "*");
+                        }
+                    });
+                <\/script>`,
+            })
+        );
+        remoteUrl.hostname = uniqueLocalhostHostname("parts-come-to-rest");
+        const iframe = document.createElement("iframe");
+        iframe.src = remoteUrl;
+        await new Promise(resolve => {
+            iframe.onload = resolve;
+            document.body.appendChild(iframe);
+        });
+
+        const page = new Function("frame", `${script("frame.postMessage")}
+            return { stop: () => clearInterval(timer), state: () => ({ sent, received, isInOrder, freezes, resumes }) };`)(iframe.contentWindow);
+        const { rests } = JSON.parse(await internals.bringPartsToRest(10, 0, 30000));
+        page.stop();
+        const stateOfIframe = await new Promise(resolve => {
+            addEventListener("message", ({ data }) => "sent" in data && resolve(data));
+            iframe.contentWindow.postMessage("stop", "*");
+        });
+        const stateOfPage = page.state();
+
+        println(`common rests: ${rests.filter(rest => rest.is_common).length}`);
+        println(`of two processes: ${rests.every(rest => rest.processes === 2)}`);
+        println(`nothing on its way: ${rests.every(rest => rest.messages_on_their_way === 0)}`);
+        for (const [name, state, other] of [["page", stateOfPage, stateOfIframe], ["iframe", stateOfIframe, stateOfPage]]) {
+            println(`${name}: in order: ${state.isInOrder}, got all: ${state.received === other.sent}`);
+            println(`${name}: ${state.freezes} freeze events, ${state.resumes} resume events`);
+        }
+    });
+</script>

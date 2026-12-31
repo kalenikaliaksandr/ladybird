@@ -572,7 +572,7 @@ bool WebContentClient::may_run_in_background() const
 
     auto now = MonotonicTime::now();
     auto is_busy_for_the_user = [&](ViewImplementation const& view) {
-        return view.is_loading() || view.has_devtools_client() || view.was_asked_to_close() || view.page_keeper().is_saving()
+        return view.is_loading() || view.has_devtools_client() || view.was_asked_to_close() || view.page_keeper().needs_processes_of_tab()
             || view.discard_blockers_of_activity(now) != DiscardBlockers::None;
     };
     for (auto const& [page_id, page] : m_pages) {
@@ -1293,6 +1293,23 @@ Messages::WebContentClient::DidRequestNavigationsOfPageResponse WebContentClient
     });
     page->view().page_keeper().will_tell_page_of_its_navigations();
     return Optional<Web::HTML::NavigationsOfPage> { move(navigations) };
+}
+
+void WebContentClient::did_request_rests_for_testing(Web::PageId page_id, u32 times, AK::Duration time_at_rest, AK::Duration limit, IPC::Reply<String> answer)
+{
+    if (!renderers_may_synthesize_input_for_testing()) {
+        did_misbehave("did_request_rests_for_testing"sv, "not a test"sv);
+        return;
+    }
+    auto* page = this->page(page_id);
+    auto* view = page ? page->view_if_exists() : nullptr;
+    if (!view) {
+        answer("The page has no view"_string);
+        return;
+    }
+    view->page_keeper().bring_parts_to_rest_for_testing({ .times = times, .time_at_rest = time_at_rest, .limit = limit }, [answer = move(answer)](String report) mutable {
+        answer(move(report));
+    });
 }
 
 void WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId page_id, String extension_id, IPC::Reply<String> answer)

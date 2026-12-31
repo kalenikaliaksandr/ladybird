@@ -98,6 +98,8 @@ public:
     void wait_until_incoming_is_current();
 
     ErrorOr<void> post_message(MessageDataType, Vector<Attachment>& attachments);
+    // Any thread may post one, so this only says whether there were more since the last time.
+    u64 number_of_posted_messages() const { return m_number_of_posted_messages.load(); }
 
     enum class ShouldShutdown {
         No,
@@ -122,6 +124,7 @@ private:
 #endif
 
     FFI::RustTransport* m_transport { nullptr };
+    Atomic<u64> m_number_of_posted_messages { 0 };
 
     Core::Handle m_read_hook_pipe;
     RefPtr<Core::Notifier> m_read_hook_notifier;

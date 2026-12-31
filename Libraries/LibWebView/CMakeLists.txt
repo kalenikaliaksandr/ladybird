@@ -89,6 +89,7 @@ set(SOURCES
     PageKeeper.cpp
     PageTranslation.cpp
     PartitionedRequestServerClient.cpp
+    PartsAtRest.cpp
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     Passkeys.cpp

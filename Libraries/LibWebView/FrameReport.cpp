@@ -16,7 +16,9 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/FrameReport.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/SavedPages.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace WebView {
@@ -24,6 +26,7 @@ namespace WebView {
 // How long a frame may take until it has nothing to do. What it is still busy with is then part of its answer.
 static constexpr auto time_to_come_to_rest = AK::Duration::from_seconds(1);
 static constexpr auto time_for_all_answers = AK::Duration::from_seconds(60);
+static constexpr auto time_for_a_common_rest = AK::Duration::from_seconds(2);
 
 // NB: As TransferType in LibWeb/Bindings/Rust/src/html/structured_serialize/mod.rs. A stream takes a port along.
 enum class TransferType : u8 {
@@ -150,6 +153,7 @@ void FrameReport::write_if_asked_for(CanonicalTraversable const& traversable, Fu
 
 FrameReport::FrameReport(CanonicalTraversable const& traversable, Function<void()> on_done)
     : m_traversable(traversable.id())
+    , m_live_traversable(traversable.make_weak_ptr<CanonicalTraversable>())
     , m_url(traversable.active_document_url().serialize())
     , m_on_done(move(on_done))
 {
@@ -276,6 +280,16 @@ void FrameReport::write()
         frame.description.set("messages_of_earlier_documents"sv, messages_of_earlier_documents);
         dbgln("Frame of the page {}: {}", m_url, frame.description.serialized());
     }
+    if (!m_live_traversable || !m_live_traversable->view().has_value())
+        return finish("the tab is gone"_string);
+    m_live_traversable->view()->page_keeper().bring_parts_to_rest_for_testing({ .times = 50, .time_at_rest = {}, .limit = time_for_a_common_rest }, [report = NonnullRefPtr { *this }](String rests) {
+        report->finish(move(rests));
+    });
+}
+
+void FrameReport::finish(String rests)
+{
+    dbgln("Rests of the page {}: {}", m_url, rests);
     dbgln("Described {} frames of the page {}", m_frames.size(), m_url);
     m_on_done();
 }

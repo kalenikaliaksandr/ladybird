@@ -1857,7 +1857,11 @@ void PageClient::page_did_request_extension_change_for_testing(String const& act
     auto callback = m_requests.track([on_answer = GC::Root { on_answer }](IPC::ReplyOr<String> reply) {
         on_answer->function()(reply.is_error() ? "The page is gone"_string : reply.release_value());
     });
-    if (action == "open-popup"sv)
+    if (action == "bring-parts-to-rest"sv) {
+        auto numbers = argument.bytes_as_string_view().split_view(' ');
+        auto milliseconds = [&](size_t index) { return AK::Duration::from_milliseconds(numbers[index].to_number<u32>().value()); };
+        client().async_did_request_rests_for_testing(m_id, numbers[0].to_number<u32>().value(), milliseconds(1), milliseconds(2), move(callback));
+    } else if (action == "open-popup"sv)
         client().async_did_request_open_extension_popup_for_testing(m_id, argument, move(callback));
     else if (action == "popup-state-change"sv)
         client().async_did_request_extension_popup_state_change_for_testing(m_id, argument, move(callback));
