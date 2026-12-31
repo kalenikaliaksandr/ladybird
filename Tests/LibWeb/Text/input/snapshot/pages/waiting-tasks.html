@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Tasks that wait</title>
+    </head>
+    <body>
+        <details id="more">
+            <summary>more</summary>
+            content
+        </details>
+        <input id="field" value="selected" />
+        <script>
+            // What was already on its way to the page when it was saved arrives after loading, once.
+            const heard = [];
+            const note = name => () => heard.push(name);
+            addEventListener("message", ({ data }) => heard.push(["message", data]));
+            more.ontoggle = ({ oldState, newState }) => heard.push(["toggle", oldState, newState]);
+            field.onselect = note("select");
+            const observer = new MutationObserver(records => heard.push(["mutations", records.length]));
+            observer.observe(more, { attributes: true });
+            function rightBeforeSave() {
+                heard.length = 0;
+                postMessage("one");
+                more.open = true;
+                field.select();
+                postMessage("two");
+                new Promise(resolve => setTimeout(resolve)).then(note("promise"));
+                queueMicrotask(note("microtask"));
+                const reader = new FileReader();
+                reader.onload = ({ target }) => heard.push(["read", target.result]);
+                reader.readAsText(new Blob(["blob"]));
+                createImageBitmap(new ImageData(2, 3)).then(({ width, height }) =>
+                    heard.push(["bitmap", width, height])
+                );
+            }
+            function isReadyFor(step) {
+                return step !== "evenLater" || heard.length >= 9;
+            }
+            function evenLater() {
+                const messages = heard.filter(([name]) => name === "message").map(([, data]) => data);
+                return { messages, all: heard.map(what => [what].flat().join(" ")).sort() };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

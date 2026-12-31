@@ -1,0 +1,9 @@
+afterLoad, secret: ["secret",false,["sign","verify"],{"name":"HMAC","hash":{"name":"SHA-256"},"length":256}]
+afterLoad, privateKey: ["private",false,["sign"]]
+afterLoad, sameAlgorithm: true
+later, sameSignature: true
+later, verifiesOldSignature: true
+later, verifiesNewSignature: true
+later, decrypted: "signed by the page"
+later, exporting: ["InvalidAccessError","InvalidAccessError","InvalidAccessError"]
+later, encryptingWithSecret: "InvalidAccessError"

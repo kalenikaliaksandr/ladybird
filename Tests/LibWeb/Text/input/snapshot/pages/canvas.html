@@ -1,0 +1,85 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Canvases</title>
+    </head>
+    <body>
+        <canvas id="picture" width="40" height="40"></canvas>
+        <canvas id="opaque" width="4" height="4"></canvas>
+        <script>
+            // A 2D canvas comes back with its pixels and all of its state, and the page hears of nothing.
+            const context = picture.getContext("2d"),
+                opaqueContext = opaque.getContext("2d", { alpha: false }),
+                offscreenContext = new OffscreenCanvas(4, 4).getContext("2d"),
+                pixels = new ImageData(new Uint8ClampedArray([1, 2, 3, 255]), 1),
+                corner = new Path2D("M 0 0 h 5 v 5 z"),
+                gradient = context.createLinearGradient(0, 0, 40, 0),
+                heard = [];
+            for (const type of ["contextlost", "contextrestored"])
+                picture.addEventListener(type, () => heard.push(type));
+            const colorAt = (x, y, of = context) => [...of.getImageData(x, y, 1, 1).data].join();
+            const state = () => [
+                context.lineWidth,
+                context.getLineDash().join(),
+                context.globalAlpha,
+                context.font,
+                context.textAlign,
+                context.getTransform().e,
+            ];
+
+            function beforeSave() {
+                context.fillStyle = "rgb(255, 0, 0)";
+                context.fillRect(0, 0, 40, 40);
+                context.lineWidth = 3;
+                context.save();
+                context.beginPath();
+                context.rect(0, 0, 20, 40);
+                context.clip();
+                context.translate(5, 0);
+                context.lineWidth = 7;
+                context.setLineDash([4, 2]);
+                context.globalAlpha = 0.5;
+                context.font = "italic 20px serif";
+                context.textAlign = "center";
+                gradient.addColorStop(0, "rgb(0, 0, 255)");
+                context.beginPath();
+                context.moveTo(0, 0);
+                context.lineTo(10, 0);
+                context.lineTo(10, 10);
+                opaqueContext.clearRect(0, 0, 4, 4);
+                offscreenContext.fillStyle = "rgb(4, 5, 6)";
+                offscreenContext.fillRect(0, 0, 2, 4);
+            }
+            function afterLoad() {
+                const stateInside = state(),
+                    isInUnfinishedPath = [context.isPointInPath(12, 3), context.isPointInPath(6, 9)],
+                    colorBefore = colorAt(1, 1);
+                context.globalAlpha = 1;
+                context.fillStyle = gradient;
+                context.fillRect(-100, -100, 300, 300);
+                const colorsInAndOutOfClip = [colorAt(1, 1), colorAt(30, 1)];
+                context.restore();
+                context.fillRect(30, 0, 10, 40);
+                return {
+                    sameContext: picture.getContext("2d") === context,
+                    stateInside,
+                    isInUnfinishedPath,
+                    colorBefore,
+                    colorsInAndOutOfClip,
+                    stateOutside: state(),
+                    fillStyleOutside: [context.fillStyle, colorAt(35, 1)],
+                    isInPath: context.isPointInPath(corner, 4, 1),
+                    pixels: [...pixels.data],
+                    opaque: [opaqueContext.getContextAttributes().alpha, colorAt(0, 0, opaqueContext)],
+                    offscreen: [colorAt(0, 0, offscreenContext), colorAt(3, 1, offscreenContext)],
+                };
+            }
+            function later() {
+                return { heard };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

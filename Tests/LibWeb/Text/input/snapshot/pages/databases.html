@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Databases and storage</title>
+    </head>
+    <body>
+        <script>
+            // An open connection to a database goes on, and so do the objects that script has of finished requests.
+            const name = `snapshot-${crypto.randomUUID()}`,
+                heard = [];
+            let connection, readRequest, results;
+            const done = request =>
+                new Promise((resolve, reject) => {
+                    request.onsuccess = () => resolve(request.result);
+                    request.onerror = () => reject(request.error);
+                });
+            async function beforeSave() {
+                const opening = indexedDB.open(name, 3);
+                opening.onupgradeneeded = event => {
+                    const store = opening.result.createObjectStore("things", { keyPath: "id", autoIncrement: true });
+                    store.createIndex("byColor", "color", { multiEntry: true });
+                    heard.push(["upgrade", event.oldVersion, event.newVersion]);
+                };
+                const database = await done(opening);
+                database.onversionchange = event => {
+                    heard.push([event.type, event.newVersion]);
+                    database.close();
+                };
+                const store = database.transaction("things", "readwrite").objectStore("things");
+                store.add({ color: ["red", "blue"], when: new Date(5), of: new Map([["a", 1n]]) });
+                await done(store.add({ color: ["blue"] }));
+                readRequest = database.transaction("things").objectStore("things").get(1);
+                await done(readRequest);
+                localStorage.setItem(name, "of the origin");
+                sessionStorage.setItem(name, "of the tab");
+                connection = database;
+            }
+            async function useDatabase() {
+                const transaction = connection.transaction("things", "readwrite"),
+                    store = transaction.objectStore("things");
+                const nextKey = await done(store.add({ color: [] })),
+                    blue = await done(store.index("byColor").count("blue"));
+                await new Promise(resolve => (transaction.oncomplete = resolve));
+                await done(indexedDB.deleteDatabase(name));
+                return { nextKey, blue, heard };
+            }
+            function isReadyFor(step) {
+                return step === "save" ? connection : step !== "later" || results;
+            }
+            function afterLoad() {
+                useDatabase().then(
+                    found => (results = found),
+                    error => (results = String(error))
+                );
+                const { result, source, transaction, readyState } = readRequest,
+                    stored = [localStorage.getItem(name), sessionStorage.getItem(name)];
+                localStorage.removeItem(name);
+                sessionStorage.removeItem(name);
+                return {
+                    connection: [connection.version, [...connection.objectStoreNames]],
+                    request: [readyState, source.name, transaction.mode, transaction.db === connection],
+                    result: [result.color, result.when.getTime(), String(result.of.get("a"))],
+                    stored,
+                };
+            }
+            function later() {
+                return results;
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

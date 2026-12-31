@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Ports and messages</title>
+    </head>
+    <body>
+        <script>
+            // Messages that were sent just before the page is saved arrive once and in their order, before or after it.
+            const { port1, port2 } = new MessageChannel(),
+                { port1: startedPort, port2: itsOtherEnd } = new MessageChannel(),
+                name = `snapshot-${crypto.randomUUID()}`,
+                sender = new BroadcastChannel(name),
+                receiver = new BroadcastChannel(name),
+                heard = { port: [], startedPort: [], channel: [], window: [] };
+            startedPort.onmessage = ({ data }) => heard.startedPort.push(data);
+            receiver.onmessage = ({ data }) => heard.channel.push(data);
+            addEventListener("message", ({ data, source }) => heard.window.push([data, source === window]));
+            function rightBeforeSave() {
+                port2.postMessage({ number: 1, map: new Map([["when", new Date(0)]]) });
+                port2.postMessage({ number: 2, buffer: new Uint8Array([1, 2, 3]).buffer });
+                for (let number = 1; number <= 3; ++number) {
+                    itsOtherEnd.postMessage(number);
+                    sender.postMessage(number);
+                    postMessage(number);
+                }
+            }
+            function isReadyFor(step) {
+                return (
+                    step !== "later" ||
+                    (heard.port.length >= 3 && heard.channel.length >= 4 && heard.window.length >= 4)
+                );
+            }
+            function afterLoad() {
+                port1.onmessage = ({ data: { number, map, buffer } }) =>
+                    heard.port.push([number, map?.get("when").getTime() ?? buffer?.byteLength ?? null]);
+                port2.postMessage({ number: 3 });
+                itsOtherEnd.postMessage(4);
+                sender.postMessage(4);
+                postMessage(4);
+                return heard;
+            }
+            function later() {
+                receiver.close();
+                sender.close();
+                return heard;
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

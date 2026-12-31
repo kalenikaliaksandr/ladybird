@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Lazy loading</title>
+    </head>
+    <body>
+        <div style="height: 20000px"></div>
+        <iframe id="frame" loading="lazy" srcdoc="<p>loaded late</p>"></iframe>
+        <img id="picture" loading="lazy" src="../../../data/snapshot/dot.png?lazy" />
+        <input id="failed" type="image" src="nowhere.png" />
+        <script>
+            // What is far away is not loaded until the user comes near. What failed to load does not fail again.
+            const heard = [];
+            for (const element of [frame, picture, failed])
+                for (const type of ["load", "error"])
+                    element.addEventListener(type, () => heard.push(`${element.id} ${type}`));
+            const isThere = () => [Boolean(frame.contentDocument?.querySelector("p")), picture.naturalWidth > 0];
+            function isReadyFor(step) {
+                if (step === "save") return heard.includes("failed error");
+                return step !== "later" || heard.length === 2;
+            }
+            function afterLoad() {
+                const found = { heard: heard.splice(0), isThere: isThere() };
+                picture.scrollIntoView();
+                return found;
+            }
+            function later() {
+                return { heard: heard.sort(), isThere: isThere() };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

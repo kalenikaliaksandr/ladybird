@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Form controls</title>
+    </head>
+    <body>
+        <form id="form">
+            <input id="typed" name="typed" value="default" />
+            <input id="byScript" name="byScript" value="default" />
+            <input id="untouched" name="untouched" value="default" />
+            <input id="box" name="box" type="checkbox" />
+            <input id="first" name="radio" type="radio" value="first" checked />
+            <input id="second" name="radio" type="radio" value="second" />
+            <select id="several" name="several" multiple>
+                <option value="1">one</option>
+                <option value="2" selected>two</option>
+                <option value="3">three</option>
+            </select>
+            <textarea id="text" name="text">default</textarea>
+            <input id="level" name="level" type="range" min="10" max="50" />
+            <input id="date" name="date" type="date" />
+            <details id="more">
+                <summary>more</summary>
+                content
+            </details>
+        </form>
+        <script>
+            // What the user and script did with form controls is another state than what the attributes say.
+            const pick = id => document.getElementById(id);
+            function beforeSave() {
+                internals.sendText(typed, "typed");
+                byScript.value = "by script";
+                box.checked = true;
+                box.indeterminate = true;
+                second.checked = true;
+                several.options[0].selected = true;
+                several.options[2].selected = true;
+                several.add(new Option("added", "4", false, true));
+                text.value = "line one\nline two";
+                text.setSelectionRange(5, 8, "backward");
+                level.value = 40;
+                date.valueAsDate = new Date(0);
+                byScript.setCustomValidity("not this");
+                more.open = true;
+            }
+            function isReadyFor(step) {
+                return step !== "save" || typed.value === "typed";
+            }
+            const values = () => Object.fromEntries(new FormData(form));
+            function afterLoad() {
+                const before = values(),
+                    states = {
+                        box: [box.checked, box.indeterminate, box.defaultChecked, box.matches(":indeterminate")],
+                        radio: [first.checked, second.checked, form.elements.radio.value],
+                        several: [[...several.selectedOptions].map(({ value }) => value), several.length],
+                        selection: [text.selectionStart, text.selectionEnd, text.selectionDirection],
+                        range: [level.value, level.matches(":in-range")],
+                        validity: [byScript.validity.customError, byScript.validationMessage, form.checkValidity()],
+                        details: more.open,
+                    };
+                // The value of a control that nobody changed follows its attribute, that of another one does not.
+                for (const control of [typed, byScript, untouched]) control.setAttribute("value", "attribute");
+                first.checked = true;
+                const attributes = [typed.value, byScript.value, untouched.value];
+                byScript.setCustomValidity("");
+                form.reset();
+                return { before, ...states, attributes, radioAfterChange: second.checked, afterReset: values() };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

@@ -1,0 +1,9 @@
+afterLoad, sameOrigin: true
+afterLoad, nowGoesOn: true
+afterLoad, mark: [true,5,{"of":"the page"}]
+afterLoad, measure: [5,10]
+afterLoad, navigation: [1,true,"navigate",true]
+afterLoad, timing: [true,true,true]
+afterLoad, sameResources: true
+later, seen: ["own","after"]
+later, paints: ["first-paint","first-contentful-paint"]

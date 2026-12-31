@@ -1,0 +1,78 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Media elements</title>
+    </head>
+    <body>
+        <video id="video" preload="auto" src="../../../../Assets/test-webm.webm">
+            <track id="ofElement" kind="metadata" label="of an element" />
+        </video>
+        <script>
+            // Only what the page and its user did with a media element is in the file. The resource itself is loaded
+            // again.
+            const heard = [];
+            const trackOfElement = ofElement.track;
+            let track;
+            for (const type of [
+                "loadstart",
+                "loadedmetadata",
+                "emptied",
+                "ended",
+                "error",
+                "ratechange",
+                "volumechange",
+            ])
+                video.addEventListener(type, () => heard.push(type));
+            function beforeSave() {
+                track = video.addTextTrack("subtitles", "Own", "en");
+                track.mode = "showing";
+                track.addCue(new VTTCue(0, 100, "always"));
+                track.addCue(new VTTCue(90, 100, "at the end"));
+                trackOfElement.mode = "hidden";
+                video.volume = 0.25;
+                video.muted = true;
+                video.loop = true;
+                video.playbackRate = 1.5;
+                video.preservesPitch = false;
+                video.currentTime = 0.5;
+            }
+            function isReadyFor(step) {
+                if (step === "beforeSave") return video.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA;
+                if (step === "evenLater") return video.currentTime !== 0.5 && !video.seeking;
+                return video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking;
+            }
+            const whatIsThere = () => ({
+                position: [video.currentTime, video.paused, video.ended, video.seeking],
+                settings: [video.volume, video.muted, video.loop, video.playbackRate, video.preservesPitch],
+                defaults: [video.defaultMuted, video.defaultPlaybackRate],
+                resource: [video.currentSrc.split("/").pop(), video.videoWidth, video.videoHeight, video.error],
+                trackOfElement: [
+                    ofElement.track === trackOfElement,
+                    video.textTracks[0] === trackOfElement,
+                    trackOfElement.mode,
+                ],
+                track: [video.textTracks[1] === track, track.mode, track.label, track.cues.length],
+                activeCues: [...track.activeCues].map(cue => cue.text),
+            });
+            function afterLoad() {
+                heard.length = 0;
+                return {
+                    size: [video.videoWidth, video.videoHeight],
+                    position: video.currentTime,
+                    paused: video.paused,
+                };
+            }
+            function later() {
+                const before = whatIsThere();
+                video.currentTime = 0.25;
+                return before;
+            }
+            function evenLater() {
+                return { position: video.currentTime, heard };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

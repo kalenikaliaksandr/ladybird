@@ -1,0 +1,85 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Keys of the Web Cryptography API</title>
+    </head>
+    <body>
+        <script>
+            // A key that script can't read goes on signing and encrypting as before, and still can't be read.
+            const data = new TextEncoder().encode("signed by the page"),
+                iv = new Uint8Array(12);
+            let keys, signature, encrypted, results;
+            async function beforeSave() {
+                const { subtle } = crypto;
+                const made = {
+                    secret: await subtle.importKey(
+                        "raw",
+                        new Uint8Array(32).fill(7),
+                        { name: "HMAC", hash: "SHA-256" },
+                        false,
+                        ["sign", "verify"]
+                    ),
+                    cipher: await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]),
+                    pair: await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]),
+                };
+                signature = await subtle.sign("HMAC", made.secret, data);
+                made.signatureOfPair = await subtle.sign(
+                    { name: "ECDSA", hash: "SHA-256" },
+                    made.pair.privateKey,
+                    data
+                );
+                encrypted = await subtle.encrypt({ name: "AES-GCM", iv }, made.cipher, data);
+                keys = made;
+            }
+            const hex = buffer => new Uint8Array(buffer).toHex();
+            async function useKeys() {
+                const { subtle } = crypto,
+                    { secret, cipher, pair, signatureOfPair } = keys,
+                    ecdsa = { name: "ECDSA", hash: "SHA-256" };
+                const nameOfError = promise =>
+                    promise.then(
+                        () => "none",
+                        error => error.name
+                    );
+                return {
+                    sameSignature: hex(await subtle.sign("HMAC", secret, data)) === hex(signature),
+                    verifiesOldSignature: await subtle.verify(ecdsa, pair.publicKey, signatureOfPair, data),
+                    verifiesNewSignature: await subtle.verify(
+                        ecdsa,
+                        pair.publicKey,
+                        await subtle.sign(ecdsa, pair.privateKey, data),
+                        data
+                    ),
+                    decrypted: new TextDecoder().decode(
+                        await subtle.decrypt({ name: "AES-GCM", iv }, cipher, encrypted)
+                    ),
+                    exporting: await Promise.all(
+                        [secret, cipher, pair.privateKey].map(key => nameOfError(subtle.exportKey("jwk", key)))
+                    ),
+                    encryptingWithSecret: await nameOfError(subtle.encrypt({ name: "AES-GCM", iv }, secret, data)),
+                };
+            }
+            function isReadyFor(step) {
+                return step === "save" ? keys : step !== "later" || results;
+            }
+            function afterLoad() {
+                useKeys().then(
+                    found => (results = found),
+                    error => (results = String(error))
+                );
+                const { secret, pair } = keys;
+                return {
+                    secret: [secret.type, secret.extractable, secret.usages, secret.algorithm],
+                    privateKey: [pair.privateKey.type, pair.privateKey.extractable, pair.privateKey.usages],
+                    sameAlgorithm: secret.algorithm === secret.algorithm,
+                };
+            }
+            function later() {
+                return results;
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

@@ -1,0 +1,12 @@
+afterLoad, size: [854,480]
+afterLoad, position: 0.5
+afterLoad, paused: true
+later, position: [0.5,true,false,false]
+later, settings: [0.25,true,true,1.5,false]
+later, defaults: [false,1]
+later, resource: ["test-webm.webm",854,480,null]
+later, trackOfElement: [true,true,"hidden"]
+later, track: [true,"showing","Own",2]
+later, activeCues: ["always"]
+evenLater, position: 0.25
+evenLater, heard: []

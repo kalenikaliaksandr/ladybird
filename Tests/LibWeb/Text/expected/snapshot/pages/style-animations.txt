@@ -1,0 +1,5 @@
+afterLoad, ended: "100px"
+afterLoad, target: "moved"
+later, heard: ["fading: animationend","moving: transitionend"]
+later, states: [["ended","100px",["finished"]],["moving","50px",[]],["fading","100px",["finished"]]]
+later, endless: ["running"]

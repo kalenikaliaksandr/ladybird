@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Rights of frames</title>
+    </head>
+    <body>
+        <iframe id="sandboxed" sandbox="allow-scripts allow-same-origin" srcdoc="inner"></iframe>
+        <iframe id="withoutRights" allow="fullscreen 'none'" srcdoc="inner"></iframe>
+        <script>
+            // A frame of a loaded page may do no more than before.
+            const { contentWindow: inner } = sandboxed,
+                { contentWindow: innerWithoutRights } = withoutRights;
+            const scriptOfInner = `
+                globalThis.opened = open("about:blank");
+                globalThis.answered = confirm("question");
+                try {
+                    top.location.assign("#moved");
+                    globalThis.navigated = "no error";
+                } catch (error) {
+                    globalThis.navigated = error.name;
+                }`;
+            function whatInnerMayDo() {
+                const { document } = inner;
+                document.body.append(Object.assign(document.createElement("script"), { text: scriptOfInner }));
+                return {
+                    opened: inner.opened,
+                    answered: inner.answered,
+                    navigatesTop: [inner.navigated, location.hash],
+                    domain: (() => {
+                        try {
+                            document.domain = document.domain;
+                            return "may be set";
+                        } catch (error) {
+                            return error.name;
+                        }
+                    })(),
+                    fullscreen: [document.fullscreenEnabled, innerWithoutRights.document.fullscreenEnabled],
+                };
+            }
+            let before;
+            function beforeSave() {
+                before = whatInnerMayDo();
+            }
+            function afterLoad() {
+                const after = whatInnerMayDo();
+                return {
+                    ...after,
+                    sameAsBefore: JSON.stringify(before) === JSON.stringify(after),
+                    sandbox: sandboxed.sandbox.value,
+                };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

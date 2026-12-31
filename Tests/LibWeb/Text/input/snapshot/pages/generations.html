@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>A page that is unloaded again and again</title>
+    </head>
+    <body>
+        <script src="../../include.js"></script>
+        <script>
+            // What a loaded page is made of can be saved as well as what its script and its parser made.
+            const byKey = new Map(),
+                weak = new WeakMap([[byKey, "of the map"]]),
+                list = document.createElement("ul"),
+                listItems = list.getElementsByTagName("li");
+            class Counter {
+                #count = 0;
+                increment = () => ++this.#count;
+            }
+            const counter = new Counter();
+            let ticks = 0;
+            async function* numbers() {
+                for (let number = 1; ; ++number) yield number;
+            }
+            const generator = numbers();
+            document.body.append(list);
+            list.addEventListener("own", ({ detail }) => byKey.set(detail, new Date(detail)));
+            const sheet = new CSSStyleSheet();
+            document.adoptedStyleSheets.push(sheet);
+            setInterval(() => ++ticks, 1);
+            history.replaceState({ halfOfAPair: "\ud800" }, "");
+            const { state } = history;
+
+            promiseTest(async () => {
+                if (document.readyState !== "complete")
+                    await new Promise(resolve => addEventListener("load", resolve, { once: true }));
+                for (let generation = 1; generation <= 4; ++generation) {
+                    list.append(Object.assign(document.createElement("li"), { textContent: generation, generation }));
+                    list.dispatchEvent(new CustomEvent("own", { detail: generation }));
+                    sheet.insertRule(`li { margin-left: ${generation}px }`, sheet.cssRules.length);
+                    const next = generator.next();
+                    const processThatSavesPage = internals.webContentProcessId();
+                    internals.unloadAndLoadThroughUIProcess();
+                    await waitForCondition(() => internals.webContentProcessId() !== processThatSavesPage, 1000, 5);
+                    internals.gc();
+                    const ticksAtReturn = ticks;
+                    await waitForCondition(() => ticks > ticksAtReturn, 1000, 5);
+                    println(
+                        JSON.stringify([
+                            generation,
+                            counter.increment(),
+                            (await next).value,
+                            [...listItems].map(item => item.generation),
+                            [...byKey.values()].map(date => date.getTime()),
+                            weak.get(byKey),
+                            getComputedStyle(list.lastChild).marginLeft,
+                            sheet.cssRules.length,
+                            history.state === state && state.halfOfAPair.charCodeAt().toString(16),
+                            ticks > ticksAtReturn,
+                        ])
+                    );
+                }
+            });
+        </script>
+    </body>
+</html>

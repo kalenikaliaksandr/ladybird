@@ -1,0 +1,11 @@
+afterLoad, before: {"typed":"typeddefault","byScript":"by script","untouched":"default","box":"on","radio":"second","several":"4","text":"line one\nline two","level":"40","date":"1970-01-01"}
+afterLoad, box: [true,true,false,true]
+afterLoad, radio: [false,true,"second"]
+afterLoad, several: [["1","2","3","4"],4]
+afterLoad, selection: [5,8,"backward"]
+afterLoad, range: ["40",true]
+afterLoad, validity: [true,"not this",false]
+afterLoad, details: true
+afterLoad, attributes: ["typeddefault","by script","attribute"]
+afterLoad, radioAfterChange: false
+afterLoad, afterReset: {"typed":"attribute","byScript":"attribute","untouched":"attribute","radio":"first","several":"2","text":"default","level":"30","date":""}

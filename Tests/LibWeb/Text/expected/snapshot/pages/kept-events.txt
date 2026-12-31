@@ -1,0 +1,11 @@
+afterLoad, own: ["own",[1,2],true,true,0,false]
+afterLoad, pressed: ["q","KeyQ",true,true,null]
+afterLoad, pointed: [3,4,5,0.5,1]
+afterLoad, failed: ["broken",7,true]
+afterLoad, message: [true,"https://example.org",0]
+afterLoad, clicked: ["click",false,true,null]
+afterLoad, timeStamps: true
+afterLoad, again: [false,"window, capture","inner, passive","inner, an object, 2, 6","body, with a signal","body, twice"]
+afterLoad, toTargetOfScript: [false,"target of script"]
+afterLoad, clickedAgain: [true,"outer.onclick"]
+afterLoad, withoutSignal: [true,"window, capture","body, twice"]

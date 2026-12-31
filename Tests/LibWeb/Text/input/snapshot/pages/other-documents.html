@@ -1,0 +1,71 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Documents and nodes without a tab</title>
+    </head>
+    <body>
+        <template id="template"><p>in a template</p></template>
+        <iframe
+            id="frame"
+            srcdoc="<meta http-equiv=content-language content=de><base href=https://example.org/a/><p>deutsch</p><a href=b>link</a>"
+        ></iframe>
+        <script>
+            // Documents that script made, nodes outside of any document, and live collections and iterators over them.
+            const parsed = new DOMParser().parseFromString(
+                    "<title>parsed</title><!-- c --><svg xlink:href=x />",
+                    "text/html"
+                ),
+                html = document.implementation.createHTMLDocument("made by script"),
+                fragment = document.createDocumentFragment(),
+                detached = document.createElement("div"),
+                images = html.images,
+                { content } = template,
+                byClass = detached.getElementsByClassName("one");
+            detached.innerHTML = '<p class="one">1</p><p class="two">2</p><p class="one">3</p>';
+            const fixed = detached.querySelectorAll("*"),
+                iterator = document.createNodeIterator(detached, NodeFilter.SHOW_ELEMENT, node =>
+                    node.className === "two" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+                );
+            function beforeSave() {
+                fragment.append(new Text("in a fragment"), new Comment("comment"));
+                html.body.innerHTML = "<base href='https://example.org/a/'><a href='b'>link</a><img name=picture>";
+                iterator.nextNode();
+                iterator.nextNode();
+            }
+            function afterLoad() {
+                const link = html.querySelector("a"),
+                    svg = parsed.body.firstChild;
+                const before = {
+                    parsed: [parsed.title, parsed.compatMode, parsed.defaultView, parsed.head.lastChild.data],
+                    namespaces: [svg.namespaceURI, svg.getAttributeNS("http://www.w3.org/1999/xlink", "href")],
+                    urls: [parsed.URL === document.URL, html.URL, parsed.characterSet],
+                    made: [html.title, html.compatMode, html.contentType],
+                    template: [template.content === content, content.textContent, content.ownerDocument.defaultView],
+                    frame: [
+                        frame.contentDocument.links[0].href,
+                        frame.contentDocument.querySelector("p").matches(":lang(de)"),
+                        frame.contentDocument.URL,
+                    ],
+                    link: [link.href, link.ownerDocument === html],
+                    images: [images.length, images.picture === images[0]],
+                    fragment: [...fragment.childNodes].map(({ data }) => data),
+                    iterator: [iterator.referenceNode.textContent, iterator.pointerBeforeReferenceNode],
+                    counts: [byClass.length, fixed.length],
+                };
+                iterator.referenceNode.remove();
+                detached.insertAdjacentHTML("beforeend", '<p class="one">4</p>');
+                html.body.append(html.createElement("img"));
+                document.body.append(document.adoptNode(link));
+                return {
+                    ...before,
+                    countsLater: [byClass.length, fixed.length, images.length],
+                    next: iterator.nextNode().textContent,
+                    adopted: [link.ownerDocument === document, new URL(link.href).pathname.endsWith("/pages/b")],
+                };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

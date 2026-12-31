@@ -1,0 +1,11 @@
+afterLoad, look: ["10px","99px","4px","rgb(0, 0, 0)"]
+afterLoad, sameRule: [true,true,"p"]
+afterLoad, layerRule: ["base",2,2]
+afterLoad, shared: [true,"all"]
+afterLoad, inShadow: "rgb(1, 2, 3)"
+afterLoad, typedValue: "4px"
+afterLoad, initialValue: "3px"
+afterLoad, wide: [true,false]
+afterLoad, registeringAgain: "InvalidModificationError"
+afterLoad, changed: ["6px","99px","4px","rgb(0, 0, 0)"]
+afterLoad, colorsLater: ["rgb(4, 5, 6)","rgb(4, 5, 6)"]

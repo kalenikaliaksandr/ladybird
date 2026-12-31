@@ -1,0 +1,55 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Selection and live ranges</title>
+    </head>
+    <body>
+        <p id="text" contenteditable>The quick brown fox</p>
+        <script>
+            // The selection, its direction and the ranges of script go on following the document.
+            const { firstChild: node } = text,
+                range = new Range(),
+                empty = new Range(),
+                fixed = new StaticRange({ startContainer: node, startOffset: 1, endContainer: node, endOffset: 3 }),
+                selection = getSelection(),
+                heard = [];
+            function beforeSave() {
+                range.setStart(node, 4);
+                range.setEnd(node, 7);
+                empty.setStart(document.body, 1);
+                text.focus();
+                selection.setBaseAndExtent(node, 9, node, 6);
+            }
+            function afterLoad() {
+                document.onselectionchange = () => heard.push("selectionchange");
+                text.oninput = ({ inputType, data }) => heard.push(`${inputType} ${data}`);
+                const before = {
+                    selection: [
+                        selection.toString(),
+                        selection.anchorOffset,
+                        selection.focusOffset,
+                        selection.direction,
+                    ],
+                    sameSelection: selection === getSelection() && selection.anchorNode === node,
+                    focused: document.activeElement === text,
+                    range: [range.toString(), range.startContainer === node],
+                    fixed: [fixed.startOffset, fixed.endOffset, fixed.startContainer === node],
+                };
+                node.insertData(0, "__");
+                document.body.prepend(document.createElement("i"));
+                const moved = { range: range.startOffset, empty: empty.startOffset, selection: selection.focusOffset };
+                document.execCommand("insertText", false, "NEW");
+                return { ...before, moved, text: text.textContent };
+            }
+            function isReadyFor(step) {
+                return step !== "later" || heard.length >= 2;
+            }
+            function later() {
+                return { heard: [...new Set(heard)], caret: [selection.isCollapsed, selection.focusOffset] };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

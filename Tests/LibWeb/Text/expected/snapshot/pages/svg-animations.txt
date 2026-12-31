@@ -1,0 +1,6 @@
+afterLoad, heardBefore: [["ended","beginEvent"],["ended","endEvent"],["growing","beginEvent"]]
+afterLoad, paused: [true,150,100]
+afterLoad, width: 60
+later, heard: [["growing","endEvent"]]
+later, width: [10,20]
+later, goesOn: true

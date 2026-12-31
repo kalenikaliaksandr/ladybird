@@ -1,0 +1,6 @@
+afterLoad, results: {"eval":"EvalError","Function":"EvalError","text":null,"withNonce":null,"handler":null,"image":null,"style":"rgb(0, 0, 0)","element":"<b onclick=\"ran.push('of markup')\">b</b>","clickElement":null}
+afterLoad, sameAsBefore: true
+afterLoad, nonceIsHidden: ["good","good"]
+later, ran: ["with nonce"]
+later, violations: ["img-src,dot.png","script-src,eval","script-src,eval","script-src-attr,inline","script-src-attr,inline","script-src-elem,inline","style-src-elem,inline"]
+later, sameAsBefore: true

@@ -1,0 +1,9 @@
+afterLoad, memory: [true,131072,0,9,"keet"]
+afterLoad, counted: [16,17,18,18]
+afterLoad, notes: [6,17,18,6]
+afterLoad, grown: [0,196608,"RangeError"]
+afterLoad, sameFunction: [true,true,"of the page"]
+afterLoad, table: [2,true]
+afterLoad, exportsAreFrozen: true
+afterLoad, module: ["memory: memory","count: global","table: table","increment: function"]
+afterLoad, anotherInstance: 6

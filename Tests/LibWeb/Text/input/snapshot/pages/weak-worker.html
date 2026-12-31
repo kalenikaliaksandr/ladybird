@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Objects of a worker</title>
+    </head>
+    <body>
+        <script>
+            // As weak-all.html and marks-all.html, in a worker.
+            const worker = new Worker("../../../data/snapshot/weak-worker.js"),
+                answers = [];
+            worker.onmessage = ({ data }) => answers.push(data);
+            function beforeSave() {
+                worker.postMessage("find");
+            }
+            function isReadyFor(step) {
+                return answers.length >= ({ save: 1, later: 2 }[step] ?? 0);
+            }
+            function afterLoad() {
+                worker.postMessage("check");
+                return answers.splice(0, 1, null)[0];
+            }
+            function later() {
+                worker.terminate();
+                return answers[1];
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

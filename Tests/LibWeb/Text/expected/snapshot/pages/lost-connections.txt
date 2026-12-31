@@ -1,0 +1,6 @@
+afterLoad, protocol: ""
+afterLoad, binaryType: "blob"
+afterLoad, source: "lost-connections"
+later, socket: [["error",null,null,null],["close",null,1006,false]]
+later, source: ["from the server","7"]
+later, readyState: 3

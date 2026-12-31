@@ -1,0 +1,76 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Objects of style sheets</title>
+        <style>
+            @layer base {
+                p {
+                    height: 7px;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <p id="text">text</p>
+        <b>bold</b>
+        <div id="host"></div>
+        <script>
+            // What script did with the objects of CSS is more than what the texts of the style sheets say.
+            const shared = new CSSStyleSheet({ media: "all" }),
+                { sheet } = document.querySelector("style"),
+                wide = matchMedia("(min-width: 1px)"),
+                root = host.attachShadow({ mode: "open" }),
+                [layerRule] = sheet.cssRules;
+            let rule;
+            function beforeSave() {
+                CSS.registerProperty({ name: "--size", syntax: "<length>", inherits: false, initialValue: "3px" });
+                shared.replaceSync("b { color: rgb(1, 2, 3) }");
+                root.innerHTML = "<b>in shadow</b>";
+                root.adoptedStyleSheets = [shared];
+                document.adoptedStyleSheets = [shared];
+                rule = sheet.cssRules[sheet.insertRule("p { width: calc(var(--size) * 2); height: 1px }", 1)];
+                rule.style.setProperty("height", "20px", "important");
+                layerRule.insertRule("p { height: 99px !important }");
+                text.attributeStyleMap.set("margin-left", CSS.px(4));
+                text.style.setProperty("--size", "5px");
+            }
+            const look = () => {
+                const { width, height, marginLeft, color } = getComputedStyle(text);
+                return [width, height, marginLeft, color];
+            };
+            function afterLoad() {
+                const before = {
+                    look: look(),
+                    sameRule: [sheet.cssRules[1] === rule, rule.parentStyleSheet === sheet, rule.selectorText],
+                    layerRule: [layerRule.name, layerRule.cssRules.length, sheet.cssRules.length],
+                    shared: [root.adoptedStyleSheets[0] === shared, shared.media.mediaText],
+                    inShadow: getComputedStyle(root.firstChild).color,
+                    typedValue: String(text.attributeStyleMap.get("margin-left")),
+                    initialValue: getComputedStyle(document.body).getPropertyValue("--size"),
+                    wide: [wide.matches, matchMedia("(max-width: 1px)").matches],
+                };
+                let again;
+                try {
+                    CSS.registerProperty({ name: "--size", syntax: "*", inherits: true });
+                } catch (error) {
+                    again = error.name;
+                }
+                text.style.removeProperty("--size");
+                shared.replaceSync("b { color: rgb(4, 5, 6) }");
+                rule.style.removeProperty("height");
+                rule.selectorText = "#text";
+                return {
+                    ...before,
+                    registeringAgain: again,
+                    changed: look(),
+                    colorsLater: [root.firstChild, document.querySelector("body > b")].map(
+                        e => getComputedStyle(e).color
+                    ),
+                };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

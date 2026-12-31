@@ -1,0 +1,12 @@
+afterLoad, callsBefore: ["constructor","watched,,1","connected"]
+afterLoad, count: 1
+afterLoad, form: true
+afterLoad, states: ["changed"]
+afterLoad, assigned: ["assigned"]
+afterLoad, shadow: [null,true,true]
+afterLoad, color: "rgb(1, 2, 3)"
+afterLoad, matches: [true,true]
+afterLoad, waiting: [false,"HTMLElement"]
+afterLoad, waitingLater: "LateElement"
+afterLoad, colorLater: "rgb(4, 5, 6)"
+later: ["watched,1,2","reset","disconnected","late element connected","connected","defined LateElement"]

@@ -1,0 +1,103 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Requests, responses and blobs</title>
+    </head>
+    <body>
+        <script>
+            // What a page holds of the Fetch and File API standards: bodies that were read, half read or not at all,
+            // and signals.
+            const blob = new Blob(["some ", new Uint8Array([98, 121]), "tes"], { type: "text/x" }),
+                part = blob.slice(5, 8, "a/b"),
+                file = new File(["content"], "näme.txt", { type: "text/plain", lastModified: 12345 }),
+                form = new FormData(),
+                headers = new Headers([
+                    ["b", "2"],
+                    ["A", "1"],
+                    ["a", "3"],
+                ]),
+                request = new Request("elsewhere?1", { method: "POST", headers, body: "body", credentials: "omit" }),
+                response = new Response("answer", { status: 201, statusText: "made", headers: { "X-Own": "yes" } }),
+                usedResponse = new Response("used"),
+                controller = new AbortController(),
+                followed = AbortSignal.any([controller.signal, new AbortController().signal]),
+                abortedBefore = AbortSignal.abort("why"),
+                heard = [];
+            const { headers: headersOfRequest } = request;
+            form.append("key", "value");
+            form.append("file", file);
+            followed.addEventListener("abort", () => heard.push(["followed", followed.reason]));
+            controller.signal.onabort = () => heard.push(["own", controller.signal.reason]);
+            const request2 = new XMLHttpRequest();
+            request2.addEventListener("load", () => heard.push("load"));
+            request2.open("GET", "../../../data/snapshot/count-up.js");
+            const url = URL.createObjectURL(blob);
+            let arrived, clone, halfRead, firstHalf, texts;
+            const textOfNext = async (reader, length) => {
+                const { value } = await reader.read(new Uint8Array(length));
+                return new TextDecoder().decode(value);
+            };
+
+            async function beforeSave() {
+                request2.send();
+                arrived = await fetch("../../../data/snapshot/static.css");
+                clone = arrived.clone();
+                await usedResponse.text();
+                const reader = new Response("half of it").body.getReader({ mode: "byob" });
+                firstHalf = await textOfNext(reader, 5);
+                halfRead = reader;
+            }
+            function isReadyFor(step) {
+                if (step === "save") return halfRead && request2.readyState === 4;
+                return step !== "later" || texts;
+            }
+            async function readAll() {
+                return {
+                    blob: await blob.text(),
+                    part: [part.type, await part.text()],
+                    file: await file.text(),
+                    request: await request.text(),
+                    response: await response.text(),
+                    arrived: (await arrived.text()).split("\n")[0],
+                    clone: (await clone.text()).split("\n")[1].trim(),
+                    halves: [firstHalf, await textOfNext(halfRead, 100)],
+                    form: (await new Response(form).text()).includes('filename="näme.txt"'),
+                    byObjectURL: await (await fetch(url)).text(),
+                    fetchedAfterLoading: (await (await fetch("../../../data/snapshot/static.css")).text()).length,
+                };
+            }
+            function afterLoad() {
+                controller.abort("because");
+                readAll().then(
+                    read => (texts = read),
+                    error => (texts = String(error))
+                );
+                return {
+                    blob: [blob.size, blob.type],
+                    file: [file.name, file.type, file.lastModified, file.size],
+                    form: [...form.keys()],
+                    headers: [...headers],
+                    request: [request.method, request.credentials, request.url.split("/").pop(), request.bodyUsed],
+                    sameHeaders: request.headers === headersOfRequest,
+                    response: [response.status, response.statusText, response.headers.get("x-own"), response.type],
+                    usedResponse: usedResponse.bodyUsed,
+                    arrived: [
+                        arrived.ok,
+                        arrived.type,
+                        arrived.url.split("/").pop(),
+                        arrived.headers.get("content-type"),
+                    ],
+                    XMLHttpRequest: [request2.status, request2.responseText.includes("countUp")],
+                    signals: [abortedBefore.reason, followed.aborted, followed.reason],
+                    heard,
+                };
+            }
+            function later() {
+                return texts;
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

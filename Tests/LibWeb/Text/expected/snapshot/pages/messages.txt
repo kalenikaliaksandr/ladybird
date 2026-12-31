@@ -1,0 +1,8 @@
+afterLoad, port: []
+afterLoad, startedPort: [1,2,3]
+afterLoad, channel: [1,2,3]
+afterLoad, window: [[1,true],[2,true],[3,true]]
+later, port: [[1,0],[2,3],[3,null]]
+later, startedPort: [1,2,3,4]
+later, channel: [1,2,3,4]
+later, window: [[1,true],[2,true],[3,true],[4,true]]

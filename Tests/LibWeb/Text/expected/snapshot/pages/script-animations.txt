@@ -1,0 +1,10 @@
+afterLoad, states: [["paused","paused",false],["finished","finished",false],["running","running",false],["cancelled","idle",false],["reversed","paused",false]]
+afterLoad, lefts: ["25px","100px","0px","25px"]
+afterLoad, heard: ["cancelled rejects with AbortError","finished finishes","cancelled cancels"]
+afterLoad, times: [250,1750,-1]
+afterLoad, goesOn: true
+afterLoad, sameObjects: [true,true,true,true]
+afterLoad, timing: ["slow","steps(4)"]
+afterLoad, withOtherKeyframes: "50px"
+later, heard: ["paused was finished at 1000","paused finishes"]
+later, committed: "200px"

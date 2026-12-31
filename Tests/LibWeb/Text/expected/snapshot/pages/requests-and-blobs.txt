@@ -1,0 +1,23 @@
+afterLoad, blob: [10,"text/x"]
+afterLoad, file: ["näme.txt","text/plain",12345,7]
+afterLoad, form: ["key","file"]
+afterLoad, headers: [["a","1, 3"],["b","2"]]
+afterLoad, request: ["POST","omit","elsewhere?1",false]
+afterLoad, sameHeaders: true
+afterLoad, response: [201,"made","yes","default"]
+afterLoad, usedResponse: true
+afterLoad, arrived: [true,"basic","static.css","text/css"]
+afterLoad, XMLHttpRequest: [200,true]
+afterLoad, signals: ["why",true,"because"]
+afterLoad, heard: ["load",["own","because"],["followed","because"]]
+later, blob: "some bytes"
+later, part: ["a/b","byt"]
+later, file: "content"
+later, request: "body"
+later, response: "answer"
+later, arrived: ".linked {"
+later, clone: "font-weight: bold;"
+later, halves: ["half ","of it"]
+later, form: true
+later, byObjectURL: "some bytes"
+later, fetchedAfterLoading: 107

@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Fonts</title>
+        <style>
+            @font-face {
+                font-family: OfRule;
+                src: url("../../../../Assets/HashSans.woff");
+            }
+        </style>
+    </head>
+    <body>
+        <span
+            id="ofScript"
+            style="
+                font:
+                    20px OfScript,
+                    monospace;
+            "
+            >WWW</span
+        >
+        <span
+            id="ofRule"
+            style="
+                font:
+                    20px OfRule,
+                    monospace;
+            "
+            >WWW</span
+        >
+        <script>
+            // The fonts of rules and those that script added are there again, without being loaded in front of the
+            // user.
+            const face = new FontFace("OfScript", "url(../../../../Assets/HashSans.woff)", { weight: "400" }),
+                notAdded = new FontFace("NotAdded", "url(nowhere.woff)"),
+                heard = [];
+            let widths;
+            const widthsNow = () => [ofScript, ofRule].map(element => element.getBoundingClientRect().width);
+            document.fonts.add(face);
+            Promise.all([face.load(), document.fonts.load("20px OfRule")]).then(() => heard.push("loaded"));
+            function isReadyFor(step) {
+                return step !== "save" || heard.length === 1;
+            }
+            function rightBeforeSave() {
+                widths = widthsNow();
+            }
+            function afterLoad() {
+                const found = {
+                    face: [face.family, face.status, document.fonts.has(face), document.fonts.has(notAdded)],
+                    count: [...document.fonts].filter(face => face.family.startsWith("Of")).length,
+                    check: ["OfScript", "OfRule", "Missing"].map(name => document.fonts.check(`20px ${name}`)),
+                    sameWidths: widthsNow().join() === widths.join(),
+                };
+                document.fonts.delete(face);
+                return { ...found, withoutIt: [document.fonts.has(face), widthsNow()[0] !== widths[0]] };
+            }
+            function later() {
+                return { heard, widthOfRule: widthsNow()[1] === widths[1] };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

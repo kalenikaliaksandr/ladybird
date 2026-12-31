@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>A dedicated worker</title>
+    </head>
+    <body>
+        <script>
+            // A worker is saved with its page and goes on with it. No message between them gets lost or comes twice.
+            const worker = new Worker("../../../data/snapshot/counting-worker.js", { name: "counting" }),
+                { port1, port2 } = new MessageChannel(),
+                answers = [],
+                answersByPort = [];
+            worker.onmessage = ({ data }) => answers.push(data);
+            port1.onmessage = ({ data }) => answersByPort.push(data);
+            const numbers = Array.from({ length: 20 }, (_, i) => i + 1);
+            function beforeSave() {
+                worker.postMessage({ port: port2 }, [port2]);
+                worker.postMessage({ number: 0 });
+            }
+            function rightBeforeSave() {
+                for (const number of numbers) worker.postMessage({ number });
+            }
+            function isReadyFor(step) {
+                if (step === "save") return answers.length === 1;
+                return step !== "later" || (answers.length >= 22 && answersByPort.length && answers[21].ticks);
+            }
+            function afterLoad() {
+                worker.postMessage({ number: 21 });
+                port1.postMessage("by the port");
+            }
+            function later() {
+                worker.terminate();
+                return {
+                    numbers: answers.map(({ number }) => number),
+                    sums: [answers[0].sum, answers.at(-1).sum],
+                    name: answers[0].name,
+                    answersByPort,
+                    startedOnce: new Set(answers.map(({ startedAt }) => startedAt)).size === 1,
+                };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

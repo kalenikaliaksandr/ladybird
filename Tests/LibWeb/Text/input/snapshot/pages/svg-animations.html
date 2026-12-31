@@ -1,0 +1,63 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>SVG animations</title>
+    </head>
+    <body>
+        <svg id="paused" width="200" height="20">
+            <rect id="box" width="10" height="10">
+                <animate id="growing" attributeName="width" from="10" to="110" begin="indefinite" dur="100s" />
+            </rect>
+        </svg>
+        <svg id="running" width="200" height="20">
+            <rect width="10" height="10">
+                <animate id="ended" attributeName="width" from="10" to="20" begin="0s" dur="0.05s" fill="freeze" />
+            </rect>
+        </svg>
+        <script>
+            // The timeline of an SVG goes on from where it was, or stands still there. No event comes twice.
+            const heard = [];
+            for (const type of ["beginEvent", "endEvent"])
+                for (const element of [growing, ended])
+                    element.addEventListener(type, () => heard.push([element.id, type]));
+            const width = element => element.getBoundingClientRect().width;
+            const nowIn = svg => svg.getCurrentTime();
+            let timeWhenSaved,
+                isShown = false;
+            function beforeSave() {
+                paused.pauseAnimations();
+                paused.setCurrentTime(100);
+                growing.beginElement();
+                paused.setCurrentTime(150);
+            }
+            function isReadyFor(step) {
+                if (step === "save") return heard.length >= 3;
+                return step !== "later" || (heard.length >= 1 && isShown);
+            }
+            function rightBeforeSave() {
+                timeWhenSaved = nowIn(running);
+            }
+            function afterLoad() {
+                const heardBefore = heard.splice(0).sort();
+                const found = {
+                    heardBefore,
+                    paused: [paused.animationsPaused(), nowIn(paused), growing.getStartTime()],
+                    width: width(box),
+                };
+                paused.setCurrentTime(201);
+                requestAnimationFrame(() => (isShown = true));
+                return found;
+            }
+            function later() {
+                return {
+                    heard,
+                    width: [width(box), width(running.querySelector("rect"))],
+                    goesOn: nowIn(running) >= timeWhenSaved && nowIn(running) < timeWhenSaved + 60,
+                };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

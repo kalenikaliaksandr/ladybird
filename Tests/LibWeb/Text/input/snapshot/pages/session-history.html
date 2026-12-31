@@ -1,0 +1,55 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Session history</title>
+    </head>
+    <body>
+        <script>
+            // The browser keeps the session history of the tab. The page finds its entries and what it said about them
+            // again.
+            const lengthAtStart = history.length,
+                heard = [];
+            let key, keys, state;
+            addEventListener("popstate", ({ state }) => heard.push(["popstate", state]));
+            navigation.addEventListener("currententrychange", ({ navigationType }) => heard.push([navigationType]));
+            const queryOf = url => new URL(url).search;
+            function beforeSave() {
+                history.replaceState({ step: 1 }, "", "?first");
+                history.pushState({ step: 2, when: new Date(0) }, "", "?second");
+                ({ state } = history);
+                history.scrollRestoration = "manual";
+                navigation.updateCurrentEntry({ state: { of: "the entry" } });
+                window.name = "named by script";
+                ({ key } = navigation.currentEntry);
+                keys = navigation.entries().map(({ key }) => key);
+            }
+            function isReadyFor(step) {
+                return step !== "later" || heard.some(([type]) => type === "popstate");
+            }
+            function afterLoad() {
+                heard.length = 0;
+                const entries = navigation.entries();
+                const found = {
+                    history: [history.length - lengthAtStart, history.scrollRestoration],
+                    state: [history.state === state, history.state.step, history.state.when.getTime()],
+                    query: location.search,
+                    name: window.name,
+                    entries: [
+                        entries.map(({ key }) => key).join() === keys.join(),
+                        entries.slice(-2).map(({ url }) => queryOf(url)),
+                    ],
+                    currentEntry: [navigation.currentEntry.key === key, navigation.currentEntry.getState()],
+                    canGo: [navigation.canGoBack, navigation.canGoForward],
+                };
+                history.back();
+                return found;
+            }
+            function later() {
+                return { heard, query: location.search, state: history.state, canGoForward: navigation.canGoForward };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

@@ -1,0 +1,7 @@
+afterLoad, opened: null
+afterLoad, answered: false
+afterLoad, navigatesTop: ["SecurityError",""]
+afterLoad, domain: "SecurityError"
+afterLoad, fullscreen: [true,false]
+afterLoad, sameAsBefore: true
+afterLoad, sandbox: "allow-scripts allow-same-origin"

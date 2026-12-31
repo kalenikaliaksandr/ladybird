@@ -1,0 +1,104 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Custom elements</title>
+    </head>
+    <body>
+        <script>
+            // Custom elements come back without being made again: no constructor and no reaction runs, and later ones
+            // do.
+            const calls = [],
+                formOfElement = document.createElement("form"),
+                sheet = new CSSStyleSheet();
+            sheet.replaceSync("b { color: rgb(1, 2, 3) }");
+            class KeptElement extends HTMLElement {
+                static formAssociated = true;
+                static observedAttributes = ["watched"];
+                #count = 0;
+                #internals = this.attachInternals();
+                #shadow = this.attachShadow({ mode: "closed", delegatesFocus: true });
+                constructor() {
+                    super();
+                    calls.push("constructor");
+                    this.#shadow.innerHTML = "<b>in shadow</b><slot></slot>";
+                    this.#shadow.adoptedStyleSheets = [sheet];
+                }
+                connectedCallback() {
+                    calls.push("connected");
+                }
+                disconnectedCallback() {
+                    calls.push("disconnected");
+                }
+                attributeChangedCallback(...change) {
+                    calls.push(change.slice(0, 3).join());
+                }
+                formResetCallback() {
+                    calls.push("reset");
+                }
+                change() {
+                    ++this.#count;
+                    this.#internals.states.add("changed");
+                }
+                look() {
+                    const slot = this.#shadow.querySelector("slot");
+                    return {
+                        count: this.#count,
+                        form: this.#internals.form === formOfElement,
+                        states: [...this.#internals.states],
+                        assigned: slot.assignedNodes().map(({ id }) => id),
+                        shadow: [
+                            this.shadowRoot,
+                            this.#shadow.host === this,
+                            this.#shadow.adoptedStyleSheets[0] === sheet,
+                        ],
+                        color: getComputedStyle(this.#shadow.querySelector("b")).color,
+                    };
+                }
+            }
+            customElements.define("kept-element", KeptElement);
+            const element = new KeptElement(),
+                waiting = document.createElement("late-element");
+            customElements.whenDefined("late-element").then(({ name }) => calls.push(`defined ${name}`));
+            function beforeSave() {
+                element.innerHTML = "<i id=assigned></i>";
+                element.setAttribute("watched", "1");
+                formOfElement.append(element);
+                document.body.append(formOfElement, waiting);
+                element.change();
+            }
+            function afterLoad() {
+                const callsBefore = calls.splice(0),
+                    found = {
+                        ...element.look(),
+                        matches: [":state(changed)", ":defined"].map(selector => element.matches(selector)),
+                        waiting: [waiting.matches(":defined"), waiting.constructor.name],
+                    };
+                element.setAttribute("watched", "2");
+                formOfElement.reset();
+                element.remove();
+                customElements.define(
+                    "late-element",
+                    class LateElement extends HTMLElement {
+                        connectedCallback() {
+                            calls.push("late element connected");
+                        }
+                    }
+                );
+                sheet.replaceSync("b { color: rgb(4, 5, 6) }");
+                document.body.append(element);
+                return {
+                    callsBefore,
+                    ...found,
+                    waitingLater: waiting.constructor.name,
+                    colorLater: element.look().color,
+                };
+            }
+            function later() {
+                return calls;
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

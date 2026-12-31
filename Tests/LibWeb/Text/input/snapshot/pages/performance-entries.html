@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Performance entries and clocks</title>
+    </head>
+    <body>
+        <p>What the first paints are about</p>
+        <script>
+            // The clocks of a page go on, and its performance entries stay as they are.
+            const { timeOrigin, timing } = performance,
+                [navigationEntry] = performance.getEntriesByType("navigation"),
+                seen = [];
+            new PerformanceObserver(list =>
+                seen.push(...list.getEntriesByType("mark").map(({ name }) => name))
+            ).observe({
+                entryTypes: ["mark"],
+            });
+            const paints = () => performance.getEntriesByType("paint").map(({ name }) => name);
+            let mark, before;
+            function beforeSave() {
+                mark = performance.mark("own", { startTime: 5, detail: { of: "the page" } });
+                performance.measure("measured", { start: 5, duration: 10 });
+                before = {
+                    now: performance.now(),
+                    resources: performance.getEntriesByType("resource").map(({ name }) => name),
+                    navigationStart: timing.navigationStart,
+                    loadEventEnd: navigationEntry.loadEventEnd,
+                };
+            }
+            function isReadyFor(step) {
+                return { save: seen.length === 1 && paints().length === 2, later: seen.length >= 2 }[step] ?? true;
+            }
+            function afterLoad() {
+                const now = performance.now(),
+                    [measure] = performance.getEntriesByName("measured");
+                performance.mark("after");
+                return {
+                    sameOrigin: performance.timeOrigin === timeOrigin,
+                    nowGoesOn: now > before.now && Math.abs(timeOrigin + now - Date.now()) < 1000,
+                    mark: [performance.getEntriesByName("own")[0] === mark, mark.startTime, mark.detail],
+                    measure: [measure.startTime, measure.duration],
+                    navigation: [
+                        performance.getEntriesByType("navigation").length,
+                        performance.getEntriesByType("navigation")[0] === navigationEntry,
+                        navigationEntry.type,
+                        navigationEntry.loadEventEnd === before.loadEventEnd,
+                    ],
+                    timing: [
+                        performance.timing === timing,
+                        timing.navigationStart === before.navigationStart,
+                        timing.navigationStart > 0,
+                    ],
+                    sameResources: before.resources.every(
+                        (name, i) => performance.getEntriesByType("resource")[i]?.name === name
+                    ),
+                };
+            }
+            function later() {
+                return { seen, paints: paints() };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

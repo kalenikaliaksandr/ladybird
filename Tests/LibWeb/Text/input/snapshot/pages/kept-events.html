@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Events that script holds and listeners</title>
+    </head>
+    <body>
+        <div id="outer"><p id="inner" onclick="heard.push('replaced')">text</p></div>
+        <script>
+            // Events that script keeps can be read and dispatched again, and listeners come back with their options.
+            const heard = [],
+                listen = (target, type, name, options) =>
+                    target.addEventListener(type, () => heard.push(name), options);
+            const own = new CustomEvent("own", { detail: { deep: [1, 2] }, bubbles: true, cancelable: true }),
+                pressed = new KeyboardEvent("keydown", { key: "q", code: "KeyQ", shiftKey: true, repeat: true }),
+                pointed = new PointerEvent("pointerdown", {
+                    clientX: 3,
+                    clientY: 4,
+                    pointerId: 5,
+                    pressure: 0.5,
+                    buttons: 1,
+                }),
+                failed = new ErrorEvent("error", { message: "broken", lineno: 7, error: own.detail }),
+                message = new MessageEvent("message", { data: new Map([[1, own]]), origin: "https://example.org" }),
+                controller = new AbortController(),
+                target = new EventTarget();
+            let clicked;
+            listen(window, "own", "window, capture", true);
+            listen(document, "own", "document, once", { once: true });
+            listen(document.body, "own", "body, with a signal", { signal: controller.signal });
+            listen(document.body, "own", "body, twice");
+            listen(target, "own", "target of script");
+            inner.addEventListener(
+                "own",
+                event => {
+                    heard.push("inner, passive");
+                    event.preventDefault();
+                },
+                { passive: true }
+            );
+            inner.addEventListener("own", {
+                name: "an object",
+                handleEvent(event) {
+                    heard.push(`inner, ${this.name}, ${event.eventPhase}, ${event.composedPath().length}`);
+                    event.preventDefault();
+                },
+            });
+            inner.onclick = event => (clicked = event);
+            outer.onclick = () => heard.push("outer.onclick");
+            function dispatch(on, event) {
+                heard.length = 0;
+                const isNotCanceled = on.dispatchEvent(event);
+                return [isNotCanceled, ...heard];
+            }
+            function beforeSave() {
+                dispatch(inner, own);
+                inner.click();
+                inner.onclick = null;
+            }
+            function afterLoad() {
+                const kept = {
+                    own: [
+                        own.type,
+                        own.detail.deep,
+                        own.defaultPrevented,
+                        own.target === inner,
+                        own.eventPhase,
+                        own.isTrusted,
+                    ],
+                    pressed: [
+                        pressed.key,
+                        pressed.code,
+                        pressed.getModifierState("Shift"),
+                        pressed.repeat,
+                        pressed.view,
+                    ],
+                    pointed: [pointed.clientX, pointed.offsetY, pointed.pointerId, pointed.pressure, pointed.buttons],
+                    failed: [failed.message, failed.lineno, failed.error === own.detail],
+                    message: [message.data.get(1) === own, message.origin, message.ports.length],
+                    clicked: [clicked.type, clicked.isTrusted, clicked.target === inner, clicked.currentTarget],
+                    timeStamps:
+                        own.timeStamp > 0 && own.timeStamp < clicked.timeStamp && clicked.timeStamp < performance.now(),
+                };
+                const dispatched = {
+                    again: dispatch(inner, own),
+                    toTargetOfScript: dispatch(target, own),
+                    clickedAgain: dispatch(inner, clicked),
+                };
+                controller.abort();
+                return { ...kept, ...dispatched, withoutSignal: dispatch(document.body, new CustomEvent("own")) };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

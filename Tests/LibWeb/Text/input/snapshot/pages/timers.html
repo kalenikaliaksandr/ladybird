@@ -1,0 +1,53 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Timers</title>
+    </head>
+    <body>
+        <script>
+            // Timers go on with the time that they had left, in their order. None is lost, none runs twice.
+            const fired = [],
+                note = (...what) => fired.push(what.join(" "));
+            let ticks = 0,
+                ticksAfterLoading = 0,
+                interval,
+                ofTheOldProcess;
+            function rightBeforeSave() {
+                setTimeout(note, 500, "third,", "with two arguments");
+                setTimeout(note, 400, "first");
+                setTimeout("note('second, from text')", 450);
+                setTimeout(() => setTimeout(note, 0, "fourth, from another timer"), 500);
+                const cancelled = setTimeout(note, 420, "cancelled before");
+                clearTimeout(cancelled);
+                interval = setInterval(() => ++ticks, 5);
+                const cancelledLater = setTimeout(note, 60000, "cancelled after"),
+                    frame = requestAnimationFrame(() => note("a frame that was cancelled"));
+                cancelAnimationFrame(frame);
+                requestIdleCallback(deadline => note("when idle,", deadline.timeRemaining() >= 0), { timeout: 60000 });
+                ofTheOldProcess = [interval, cancelledLater];
+            }
+            function isReadyFor(step) {
+                return step !== "later" || (fired.length >= 6 && ticksAfterLoading > 1);
+            }
+            function afterLoad() {
+                const [oldInterval, cancelledLater] = ofTheOldProcess,
+                    ticksAtReturn = ticks;
+                clearTimeout(cancelledLater);
+                setTimeout(note, 900, "fifth, set after loading");
+                const countTicks = setInterval(() => {
+                    ticksAfterLoading = ticks - ticksAtReturn;
+                    if (ticksAfterLoading > 1) clearInterval(countTicks);
+                });
+                return { idIsNew: countTicks > cancelledLater && cancelledLater > oldInterval };
+            }
+            function later() {
+                clearInterval(interval);
+                const idle = fired.findIndex(what => what.startsWith("when idle"));
+                return { idle: fired.splice(idle, 1), fired, intervalGoesOn: ticksAfterLoading > 1 };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

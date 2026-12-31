@@ -1,0 +1,11 @@
+afterLoad, history: [1,"manual"]
+afterLoad, state: [true,2,0]
+afterLoad, query: "?second"
+afterLoad, name: "named by script"
+afterLoad, entries: [true,["?first","?second"]]
+afterLoad, currentEntry: [true,{"of":"the entry"}]
+afterLoad, canGo: [true,false]
+later, heard: [["traverse"],["popstate",{"step":1}]]
+later, query: "?first"
+later, state: {"step":1}
+later, canGoForward: true

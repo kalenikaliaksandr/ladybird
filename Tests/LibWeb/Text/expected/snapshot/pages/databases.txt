@@ -1,0 +1,7 @@
+afterLoad, connection: [3,["things"]]
+afterLoad, request: ["done","things","readonly",true]
+afterLoad, result: [["red","blue"],5,"1"]
+afterLoad, stored: ["of the origin","of the tab"]
+later, nextKey: 3
+later, blue: 2
+later, heard: [["upgrade",0,3],["versionchange",null]]

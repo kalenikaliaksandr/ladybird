@@ -1,0 +1,9 @@
+afterLoad, selection: ["ick",9,6,"backward"]
+afterLoad, sameSelection: true
+afterLoad, focused: true
+afterLoad, range: ["qui",true]
+afterLoad, fixed: [1,3,true]
+afterLoad, moved: {"range":6,"empty":2,"selection":8}
+afterLoad, text: "__The quNEW brown fox"
+later, heard: ["insertText NEW","selectionchange"]
+later, caret: [true,11]

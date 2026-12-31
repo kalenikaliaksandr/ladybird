@@ -1,0 +1,4 @@
+afterLoad, idIsNew: true
+later, idle: ["when idle, true"]
+later, fired: ["first","second, from text","third, with two arguments","fourth, from another timer","fifth, set after loading"]
+later, intervalGoesOn: true

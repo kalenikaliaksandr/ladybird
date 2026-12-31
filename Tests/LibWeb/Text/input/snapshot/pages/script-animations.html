@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Animations of script</title>
+        <style>
+            p {
+                position: relative;
+            }
+        </style>
+    </head>
+    <body>
+        <p id="paused">paused</p>
+        <p id="finished">finished</p>
+        <p id="running">running</p>
+        <p id="cancelled">cancelled</p>
+        <p id="reversed">reversed</p>
+        <script>
+            // Animations that script made are its objects: they come back with their times and go on.
+            const options = { duration: 1000, fill: "both" },
+                toRight = [{ left: "0px" }, { left: "100px" }],
+                heard = [];
+            const animations = {
+                paused: paused.animate(toRight, options),
+                finished: finished.animate(toRight, options),
+                running: running.animate(toRight, { ...options, duration: 1e8, id: "slow", easing: "steps(4)" }),
+                cancelled: cancelled.animate(toRight, options),
+                reversed: reversed.animate(toRight, { ...options, iterations: 2, direction: "alternate" }),
+            };
+            for (const [name, animation] of Object.entries(animations)) {
+                animation.onfinish = () => heard.push(`${name} finishes`);
+                animation.oncancel = () => heard.push(`${name} cancels`);
+            }
+            const { paused: pausedAnimation, running: runningAnimation } = animations,
+                { effect } = pausedAnimation,
+                finishedPromise = pausedAnimation.finished;
+            finishedPromise.then(({ currentTime }) => heard.push(`paused was finished at ${currentTime}`));
+            animations.cancelled.finished.catch(({ name }) => heard.push(`cancelled rejects with ${name}`));
+            let timeBefore;
+            function beforeSave() {
+                pausedAnimation.pause();
+                pausedAnimation.currentTime = 250;
+                animations.finished.finish();
+                animations.cancelled.cancel();
+                animations.reversed.pause();
+                animations.reversed.currentTime = 1750;
+                animations.reversed.playbackRate = -1;
+                timeBefore = runningAnimation.currentTime;
+            }
+            const left = element => getComputedStyle(element).left;
+            function isReadyFor(step) {
+                if (step === "save") return heard.length === 3 && runningAnimation.startTime !== null;
+                return step !== "later" || heard.length >= 5;
+            }
+            function afterLoad() {
+                const states = Object.entries(animations).map(([name, { playState, pending }]) => [
+                        name,
+                        playState,
+                        pending,
+                    ]),
+                    lefts = [paused, finished, cancelled, reversed].map(left);
+                effect.setKeyframes([{ left: "0px" }, { left: "200px" }]);
+                const withOtherKeyframes = left(paused);
+                const found = {
+                    states,
+                    lefts,
+                    heard: heard.splice(0),
+                    times: [
+                        pausedAnimation.currentTime,
+                        animations.reversed.currentTime,
+                        animations.reversed.playbackRate,
+                    ],
+                    goesOn:
+                        runningAnimation.currentTime >= timeBefore && runningAnimation.currentTime < timeBefore + 1e6,
+                    sameObjects: [
+                        document.getAnimations().includes(pausedAnimation),
+                        pausedAnimation.effect === effect,
+                        effect.target === paused,
+                        pausedAnimation.finished === finishedPromise,
+                    ],
+                    timing: [runningAnimation.id, runningAnimation.effect.getTiming().easing],
+                    withOtherKeyframes,
+                };
+                pausedAnimation.finish();
+                return found;
+            }
+            function later() {
+                pausedAnimation.commitStyles();
+                pausedAnimation.cancel();
+                return { heard, committed: paused.style.left };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>

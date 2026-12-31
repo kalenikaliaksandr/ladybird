@@ -1,0 +1,12 @@
+afterLoad, sameContext: true
+afterLoad, stateInside: [7,"4,2",0.5,"italic 20px serif","center",5]
+afterLoad, isInUnfinishedPath: [true,false]
+afterLoad, colorBefore: "255,0,0,255"
+afterLoad, colorsInAndOutOfClip: ["0,0,255,255","255,0,0,255"]
+afterLoad, stateOutside: [3,"",1,"10px sans-serif","start",0]
+afterLoad, fillStyleOutside: ["#ff0000","255,0,0,255"]
+afterLoad, isInPath: true
+afterLoad, pixels: [1,2,3,255]
+afterLoad, opaque: [false,"0,0,0,255"]
+afterLoad, offscreen: ["4,5,6,255","0,0,0,0"]
+later, heard: []

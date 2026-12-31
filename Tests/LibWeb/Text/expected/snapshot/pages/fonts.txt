@@ -1,0 +1,7 @@
+afterLoad, face: ["OfScript","loaded",true,false]
+afterLoad, count: 2
+afterLoad, check: [true,true,true]
+afterLoad, sameWidths: true
+afterLoad, withoutIt: [false,true]
+later, heard: ["loaded"]
+later, widthOfRule: true

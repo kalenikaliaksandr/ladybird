@@ -1,0 +1,4 @@
+afterLoad, heard: ["failed error"]
+afterLoad, isThere: [false,false]
+later, heard: ["frame load","picture load"]
+later, isThere: [true,true]
