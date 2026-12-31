@@ -285,6 +285,9 @@ pub(crate) enum Stage {
     Listeners,
     /// Observers and what the event loop comes back to by itself.
     Observers,
+    /// The images that elements ask for by a URL. One that is in the file is there for the first layout, and one that is
+    /// not begins to load again.
+    Images,
     /// The sizes that the first layout takes from elements whose contents it leaves out. Layout knows an element by what it
     /// gets with its first style, which is there by then. See before_first_layout_of_document_with().
     RememberedSizes,
@@ -935,10 +938,12 @@ fn finish_loading(loader: &mut Loader<'_>) -> Result<(), Refusal> {
         Stage::StyleSheets,
         Stage::Interaction,
         Stage::Listeners,
-        Stage::Observers,
     ] {
         run_stage(loader, stage)?;
     }
+    dom_snapshot::page_has_its_state();
+    run_stage(loader, Stage::Observers)?;
+    run_stage(loader, Stage::Images)?;
     let documents: Vec<_> = page_loader(loader)
         .windows
         .iter()

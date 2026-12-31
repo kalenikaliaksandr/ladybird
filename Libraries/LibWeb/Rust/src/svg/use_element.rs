@@ -375,6 +375,20 @@ fn note_element_instance(main_thread: &mut MainThread<'_>, instance: NodeRef, co
     instances.insert(instance.pointer(), WeakNode::new(instance));
 }
 
+/// The instances of `element` in the shadow trees of use elements.
+pub(crate) fn instances(element: NodeRef) -> Vec<NodeRef> {
+    element_instances(element)
+        .map(|instances| {
+            instances
+                .instances
+                .borrow()
+                .values()
+                .filter_map(WeakNode::get)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn is_use_element(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::SVGUseElement)
 }

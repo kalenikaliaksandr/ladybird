@@ -12,18 +12,20 @@ use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::element::as_element;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::loader_brings_the_image;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::decoded_image::DecodedImageDataRef;
 use crate::html::hyperlink::{href_or_xlink_href_value, svg_href_after_change};
 use crate::html::image::CORS_SETTING_NO_CORS;
 use crate::html::image_hooks::ImageElementFetchEnd;
-use crate::html::image_provider::{fetch_image, shared_resource_request_for_url};
+use crate::html::image_provider::{SharedResourceRequestRef, fetch_image, shared_resource_request_for_url};
 use crate::painting::paint_changes::render_state_visual_context_request_full_rebuild;
 use crate::painting::visual_context::dirty::VisualContextUpdateScope;
 use crate::stage::MainThread;
 use crate::svg::svg_element::note_paint_resources_changed;
 use crate::svg::use_element::{ensure_svg_fe_image_state, svg_fe_image_state};
+use liburl_rust::Url;
 
 pub(crate) fn attribute_change_steps(
     main_thread: &mut MainThread<'_>,
@@ -53,16 +55,18 @@ fn process_href(main_thread: &mut MainThread<'_>, fe_image: NodeRef, href: Optio
     // AD-HOC: An element in a temporary document for fragment parsing does not fetch anything, so that markup parsed
     //         into such a document, for example by the Sanitizer API, causes no network requests for elements that
     //         are never inserted anywhere. The URL is processed once the element is adopted into another document.
-    if is_temporary_document_for_fragment_parsing(fe_image.document()) {
+    if is_temporary_document_for_fragment_parsing(fe_image.document()) || loader_brings_the_image() {
         return;
     }
 
-    let Some(url) = href.and_then(|href| fe_image.document_object().encoding_parse_url(href.as_units())) else {
-        return;
-    };
+    if let Some(url) = href.and_then(|href| fe_image.document_object().encoding_parse_url(href.as_units())) {
+        show_image(main_thread, fe_image, &url);
+    }
+}
 
-    let resource_request =
-        shared_resource_request_for_url(main_thread, fe_image.document(), &url, CORS_SETTING_NO_CORS);
+/// Has `fe_image` show the image of `url`.
+pub(crate) fn show_image(main_thread: &mut MainThread<'_>, fe_image: NodeRef, url: &Url) {
+    let resource_request = shared_resource_request_for_url(main_thread, fe_image.document(), url, CORS_SETTING_NO_CORS);
     ensure_svg_fe_image_state(main_thread, fe_image).set(resource_request);
     fetch_image(main_thread, fe_image, resource_request, 0);
 }
@@ -80,7 +84,12 @@ pub(crate) fn fetch_ended(main_thread: &mut MainThread<'_>, fe_image: NodeRef, f
     request_document_repaint(main_thread, document, DisplayListInvalidation::PaintCommands);
 }
 
+/// The shared resource request of the image that `fe_image` shows, if it has one.
+pub(crate) fn resource_request(fe_image: NodeRef) -> Option<SharedResourceRequestRef> {
+    svg_fe_image_state(fe_image)?.get()
+}
+
 /// The decoded image data of `fe_image`, if it has an image that has loaded.
 pub(crate) fn image_data(fe_image: NodeRef) -> Option<DecodedImageDataRef> {
-    svg_fe_image_state(fe_image)?.get()?.image_data()
+    resource_request(fe_image)?.image_data()
 }

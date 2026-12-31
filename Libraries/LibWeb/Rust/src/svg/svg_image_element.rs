@@ -21,6 +21,7 @@ use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::loader_brings_the_image;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::event_loop::task::{TaskSource, queue_an_element_task};
@@ -141,18 +142,26 @@ fn process_the_url(main_thread: &mut MainThread<'_>, image: NodeRef, href: Optio
     // AD-HOC: An element in a temporary document for fragment parsing does not fetch anything, so that markup parsed
     //         into such a document, for example by the Sanitizer API, causes no network requests for elements that
     //         are never inserted anywhere. The URL is processed once the element is adopted into another document.
-    if is_temporary_document_for_fragment_parsing(image.document()) {
+    if is_temporary_document_for_fragment_parsing(image.document()) || loader_brings_the_image() {
         return;
     }
 
     let state = ensure_svg_image_state(main_thread, image);
     state.image.source_changed();
-    let url = href.and_then(|href| image.document_object().encoding_parse_url(href.as_units()));
-    state.href.replace(url.clone());
-    match url {
-        Some(url) => fetch_the_document(main_thread, image, state, &url),
-        None => abandon_the_current_fetch(main_thread, image, state),
+    match href.and_then(|href| image.document_object().encoding_parse_url(href.as_units())) {
+        Some(url) => show_image(main_thread, image, &url),
+        None => {
+            state.href.replace(None);
+            abandon_the_current_fetch(main_thread, image, state);
+        }
     }
+}
+
+/// Has `image` show the image of `url`.
+pub(crate) fn show_image(main_thread: &mut MainThread<'_>, image: NodeRef, url: &Url) {
+    let state = ensure_svg_image_state(main_thread, image);
+    state.href.replace(Some(url.clone()));
+    fetch_the_document(main_thread, image, state, url);
 }
 
 fn abandon_the_current_fetch(main_thread: &mut MainThread<'_>, image: NodeRef, state: &ImageElementState) {

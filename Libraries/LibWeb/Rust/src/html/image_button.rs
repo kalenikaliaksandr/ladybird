@@ -15,6 +15,7 @@ use core::cell::RefCell;
 
 use libgc_api::Trace;
 use libsnapshot_rust::SnapshotInParts;
+use liburl_rust::Url;
 
 use super::event_loop::task::{TaskSource, queue_an_element_task};
 use super::image::{CORS_SETTING_NO_CORS, Dimensions, default_size_of_image, determine_the_dimensions};
@@ -36,6 +37,7 @@ use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::layout_invalidation::LayoutTreeUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_tree_update;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::loader_brings_the_image;
 use crate::stage::MainThread;
 
 /// The state that an input element keeps once it was in the Image Button state.
@@ -65,6 +67,13 @@ fn image_button_state<'a>(input: NodeRef) -> Option<&'a ImageButtonState> {
 /// The shared resource request of the image that `input` shows, if it has one.
 pub(crate) fn resource_request(input: NodeRef) -> Option<SharedResourceRequestRef> {
     image_button_state(input)?.image.resource_request()
+}
+
+/// The same, unless `input` is no longer in the Image Button state.
+pub(crate) fn resource_request_of_image_button(input: NodeRef) -> Option<SharedResourceRequestRef> {
+    (type_state(input) == INPUT_TYPE_STATE_IMAGE_BUTTON)
+        .then(|| resource_request(input))
+        .flatten()
 }
 
 /// Whether `input` has had the event for its image, if it has an image.
@@ -142,7 +151,7 @@ pub(crate) fn update_image_client(input: NodeRef) {
 
 /// https://html.spec.whatwg.org/multipage/input.html#attr-input-src
 fn handle_src_attribute(main_thread: &mut MainThread<'_>, input: NodeRef, value: ak::Utf16String) {
-    if type_state(input) != INPUT_TYPE_STATE_IMAGE_BUTTON {
+    if type_state(input) != INPUT_TYPE_STATE_IMAGE_BUTTON || loader_brings_the_image() {
         return;
     }
 
@@ -162,15 +171,26 @@ fn handle_src_attribute(main_thread: &mut MainThread<'_>, input: NodeRef, value:
     state.last_src_value.replace(value);
 
     // 2. If url is failure, then return.
-    let Some(url) = url else {
-        return;
-    };
+    if let Some(url) = url {
+        fetch_the_image(main_thread, input, state, &url);
+    }
+}
 
+/// Has `input`, an image button of a saved page, show the image of `url` again.
+pub(crate) fn restore_image(main_thread: &mut MainThread<'_>, input: NodeRef, url: &Url) {
+    let src = src_attribute(main_thread, input).unwrap_or_default();
+    let state = &ensure_input_extras(main_thread, input).image_button;
+    state.last_src_value.replace(src);
+    fetch_the_image(main_thread, input, state, url);
+}
+
+/// The steps of https://html.spec.whatwg.org/multipage/input.html#attr-input-src from the third one on.
+fn fetch_the_image(main_thread: &mut MainThread<'_>, input: NodeRef, state: &ImageButtonState, url: &Url) {
     // 3. Let request be a new request whose URL is url, client is the element's node document's relevant settings
     //    object, destination is "image", initiator type is "input", credentials mode is "include", and whose
     //    use-URL-credentials flag is set.
     // NB: fetch_image() makes the request.
-    let image_request = shared_resource_request_for_url(main_thread, input.document(), &url, CORS_SETTING_NO_CORS);
+    let image_request = shared_resource_request_for_url(main_thread, input.document(), url, CORS_SETTING_NO_CORS);
 
     // 4. Fetch request, with processResponseEndOfBody set to the following steps given response response:
     // NB: Fetching the image must delay the load event of the element's node document until the task that is queued by

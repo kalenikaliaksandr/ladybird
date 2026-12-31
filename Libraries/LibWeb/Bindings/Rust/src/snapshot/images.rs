@@ -43,7 +43,7 @@ use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 pub(super) const GROUP: Group = Group {
     node_parts: &[
         part::<ImageOfElement>(),
-        part::<ImageThatFailed>(),
+        part::<ImageOfUrl>(),
         part::<ShownImages>(),
         part::<SourceInPicture>(),
         part::<StateOfImageElement>(),
@@ -427,25 +427,61 @@ impl NodePart for ImageOfElement {
     }
 }
 
-/// Of an image button or an SVG image element, whose images load again, https://html.spec.whatwg.org/multipage/input.html#attr-input-src
+/// The image of an image button, https://html.spec.whatwg.org/multipage/input.html#attr-input-src, or of an SVG image or
+/// feImage element.
 #[derive(Snapshot)]
-struct ImageThatFailed {}
+struct ImageOfUrl {
+    /// What the attribute named when it was set. The document may have another base URL since.
+    #[snapshot("URL")]
+    url: SavedUrl,
+    #[snapshot("failed to load")]
+    has_failed: bool,
+    /// The image, if it is in the file. The document has it by its URL since it was made.
+    #[snapshot("image")]
+    image: Option<RequestRef>,
+}
 
-impl NodePart for ImageThatFailed {
-    const NAME: &'static str = "image that failed to load";
+impl NodePart for ImageOfUrl {
+    const NAME: &'static str = "image of a URL";
     const CLASS: NodeClassId = NodeClassId::Element;
 
     fn of(writer: &mut Writer<'_>, node: NodeRef) -> Option<Self> {
-        dom_snapshot::image_failed(on_main_thread(writer.vm()), node.cell()).then_some(Self {})
+        let cx = on_main_thread(writer.vm());
+        let request = request_from_ref(dom_snapshot::image_request(cx, node.cell())?);
+        // NB: An element that came from another document still has the request of that one.
+        let document = as_document(node.document());
+        let is_of_window = document.window().is_some() && is_request_of_document(&document, request);
+        let can_be_in_file = is_of_window && request.image_data().is_some();
+        Some(Self {
+            url: SavedUrl(request.url().clone()),
+            has_failed: dom_snapshot::image_failed(cx, node.cell()),
+            image: (can_be_in_file && is_in_file(writer, request)).then_some(request),
+        })
     }
 
     fn restore(self, loader: &mut Loader<'_>, node: NodeRef) -> Result<(), Refusal> {
-        match dom_snapshot::expect_image_to_fail(on_main_thread(loader.vm()), node.cell()) {
-            true => Ok(()),
-            false => Err(Refusal::damaged(
-                "an image that failed to load of an element that shows none",
-            )),
+        let realm = realm_of_document(node.document());
+        if self.image.is_some_and(|image| realm_of_request(image) != realm) {
+            return Err(Refusal::damaged("an element shows an image of another document"));
         }
+        if self.has_failed && !dom_snapshot::expect_image_to_fail(on_main_thread(loader.vm()), node.cell()) {
+            return Err(Refusal::damaged(
+                "an image that failed to load of an element that shows none",
+            ));
+        }
+        after_insertion(
+            loader,
+            Stage::Images,
+            move |loader| match dom_snapshot::restore_image_of_url(
+                on_main_thread(loader.vm()),
+                node.cell(),
+                &self.url.0,
+            ) {
+                true => Ok(()),
+                false => Err(Refusal::damaged("an image of a URL for an element that shows none")),
+            },
+        );
+        Ok(())
     }
 }
 

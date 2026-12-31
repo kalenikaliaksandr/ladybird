@@ -83,7 +83,7 @@ use crate::html::custom_element_registry::{
 use crate::html::focus;
 pub use crate::html::iframe::LazyLoadResumptionSteps;
 use crate::html::image::REFERRER_POLICIES;
-use crate::html::image_provider::{ElementImage, shown_image_data};
+use crate::html::image_provider::{ElementImage, SharedResourceRequestRef, shown_image_data};
 use crate::html::label::LabelFlags;
 use crate::html::link::LinkFlags;
 pub use crate::html::navigable_container::FrameOfSavedPage;
@@ -97,7 +97,7 @@ use crate::layout::layout_changes;
 use crate::namespace;
 use crate::selection::core::{SelectionCore, SelectionDirection, selection_object_of};
 use crate::stage::MainThread;
-use crate::svg::{svg_image_element, use_element};
+use crate::svg::{svg_fe_image_element, svg_image_element, use_element};
 use crate::{CssomDeclarationContext, NativeDeclarationBlock, SharedDeclarationBlock};
 use libsnapshot_rust::bits::FlagsOf;
 use libsnapshot_rust::field::Answers;
@@ -114,14 +114,29 @@ pub use crate::html::dialog::SavedDialog;
 pub use crate::html::image::{SavedImageElement, SavedImageRequest};
 pub use crate::html::media_snapshot::{SavedMedia, SavedSourceSelection, media_state_of_name};
 
+/// What the thread does with a saved page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loading {
+    Nothing,
+    /// The page gets back what it had. Nothing may happen to it: all of that happened before it was saved.
+    PutsBackWhatWasThere,
+    /// The page has its state. It gets its images, its first style and its first layout, which start things of their own.
+    LaysOut,
+}
+
 thread_local! {
-    static IS_LOADING: Cell<bool> = const { Cell::new(false) };
+    static LOADING: Cell<Loading> = const { Cell::new(Loading::Nothing) };
 }
 
 /// Whether a saved page is being loaded. Those who do something else then say why by a function of their own here.
 #[inline]
 fn is_loading_a_page() -> bool {
-    IS_LOADING.get()
+    LOADING.get() != Loading::Nothing
+}
+
+/// Says that the page that is being loaded has its state, so that things may happen to it from now on.
+pub fn page_has_its_state() {
+    LOADING.set(Loading::LaysOut);
 }
 
 /// Whether a style that is not like the one before starts transitions. The elements of a saved page had their styles, and
@@ -135,7 +150,13 @@ pub(crate) fn custom_elements_get_reactions() -> bool {
     !is_loading_a_page()
 }
 
-/// Whether the page hears of the image that an element loads because it got another source. An element of a saved page
+/// Whether an image button, or an SVG image or feImage element, gets its image from the loader, and not as its attributes
+/// say. These may have named another one when they were set, as the page had another base URL.
+pub(crate) fn loader_brings_the_image() -> bool {
+    LOADING.get() == Loading::PutsBackWhatWasThere
+}
+
+/// Whether the page hears of the image that an img element loads because it got another source. An element of a saved page
 /// gets the source that it had.
 pub(crate) fn pages_hear_of_images_with_new_sources() -> bool {
     !is_loading_a_page()
@@ -149,7 +170,7 @@ pub(crate) fn selects_copy_the_options_that_get_selected() -> bool {
 
 /// Whether the tasks that the nodes would queue have run already.
 pub(crate) fn what_nodes_would_queue_has_happened() -> bool {
-    is_loading_a_page()
+    LOADING.get() == Loading::PutsBackWhatWasThere
 }
 
 /// Whether an object is made, and gets its wrapper, before it has its state. All those of a file are, as they refer to
@@ -166,17 +187,20 @@ pub(super) fn copies_take_over_what_policies_blocked() -> bool {
 
 /// Runs `steps` as part of loading a saved page.
 pub fn while_loading_a_page<R>(steps: impl FnOnce() -> R) -> R {
-    let before = IS_LOADING.replace(true);
+    if is_loading_a_page() {
+        return steps();
+    }
+    LOADING.set(Loading::PutsBackWhatWasThere);
     let result = steps();
-    IS_LOADING.set(before);
+    LOADING.set(Loading::Nothing);
     result
 }
 
 /// Runs `steps` in the middle of loading a page as usual, for a document that is parsed for it.
 pub fn outside_of_the_page_being_loaded<R>(steps: impl FnOnce() -> R) -> R {
-    let before = IS_LOADING.replace(false);
+    let before = LOADING.replace(Loading::Nothing);
     let result = steps();
-    IS_LOADING.set(before);
+    LOADING.set(before);
     result
 }
 
@@ -2013,6 +2037,34 @@ pub fn restore_source_in_picture(cx: impl OnMainThread, element: &NodeCell) -> b
         element.replace_is_source_in_picture(true);
     }
     is_source
+}
+
+/// The request for the image of an image button, or of an SVG image or feImage element.
+pub fn image_request(cx: impl OnMainThread, element: &NodeCell) -> Option<SharedResourceRequestRef> {
+    let element = node(cx, element);
+    match element.class_id() {
+        NodeClassId::HTMLInputElement => image_button::resource_request_of_image_button(element),
+        NodeClassId::SVGImageElement => svg_image_element::resource_request(element),
+        NodeClassId::SVGFEImageElement => svg_fe_image_element::resource_request(element),
+        _ => None,
+    }
+}
+
+/// Has an image button, or an SVG image or feImage element with its instances in use elements, show the image of `url`
+/// again. False for others.
+pub fn restore_image_of_url(cx: impl OnMainThread, element: &NodeCell, url: &Url) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let show_image = match element.class_id() {
+        NodeClassId::HTMLInputElement => image_button::restore_image,
+        NodeClassId::SVGImageElement => svg_image_element::show_image,
+        NodeClassId::SVGFEImageElement => svg_fe_image_element::show_image,
+        _ => return false,
+    };
+    show_image(&mut main_thread, element, url);
+    for instance in use_element::instances(element) {
+        show_image(&mut main_thread, instance, url);
+    }
+    true
 }
 
 /// Whether the image of an image button or an SVG image element failed to load.

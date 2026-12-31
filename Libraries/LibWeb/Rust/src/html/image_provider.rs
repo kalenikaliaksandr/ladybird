@@ -25,7 +25,6 @@ use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::page_snapshot::pages_hear_of_images_with_new_sources;
 use crate::dom::trace::WrappableMember;
 use crate::html::animated_image::AnimatedImage;
 use crate::html::bitmap_image::BitmapImage;
@@ -182,12 +181,10 @@ impl ElementImage {
         self.had_failed.get()
     }
 
-    /// For an element that gets another image, unless that is the one that its page was saved with.
+    /// For an element that gets another image.
     pub(crate) fn source_changed(&self) {
-        if pages_hear_of_images_with_new_sources() {
-            self.loads_again_in_silence.set(false);
-            self.had_failed.set(false);
-        }
+        self.loads_again_in_silence.set(false);
+        self.had_failed.set(false);
     }
 
     /// Whether the event that the element gets now, once, is one that the page has had before it was saved.

@@ -280,7 +280,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/incremental_document_parser.rs:TYPE_INFO": "the immutable type info LibGC allocates and dispatches every incremental document parser with",
     f"{RENDER_STATE_CRATE}/src/html/document_lifecycle.rs:TERMINATION_NESTING_LEVEL": "the termination nesting level of the event loop, which only the main thread, which unloads every document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/title.rs:TITLE_TEXT_REPLACEMENT": "the title element whose text the text attribute's setter is replacing, which only the main thread, which owns the DOM, reads and writes, as its token proves",
-    f"{RENDER_STATE_CRATE}/src/dom/page_snapshot.rs:IS_LOADING": "whether a saved page is being loaded, which only the main thread, which loads pages, reads and writes",
+    f"{RENDER_STATE_CRATE}/src/dom/page_snapshot.rs:LOADING": "what the thread does with a saved page, which only the main thread, which loads pages, writes",
     f"{RENDER_STATE_CRATE}/src/dom/page_snapshot.rs:TYPES_OF_NODES": "the types that LibGC tells the cells of nodes from others by, which never change once a thread has read them",
     f"{RENDER_STATE_CRATE}/src/dom/page_snapshot.rs:TYPES_OF_NODES_SO_FAR": "the same types while they are registered, behind a lock and before any node exists",
     f"{CSS_PARSER_CRATE}/src/css/serialize/declarations.rs:SERIALIZES_WITHOUT_LOSS": "per-thread switch that is on while the thread serializes CSS of a page that is saved",
