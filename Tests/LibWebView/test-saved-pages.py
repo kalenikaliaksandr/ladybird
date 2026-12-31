@@ -2423,7 +2423,7 @@ def test_page_that_is_on_its_way_back_gets_no_record(binary):
                 assert browser.files("record") == [], f"after {delay_in_milliseconds} ms"
                 assert time.monotonic() < deadline, awaited
                 with contextlib.suppress(queue.Empty):
-                    report = server.reports.get_nowait()
+                    report = server.reports.get(timeout=0.005)
                     awaited.discard((report["path"], report["why"]))
             answer_may_come.clear()
 
