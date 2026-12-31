@@ -379,6 +379,24 @@ fn hold_carriage_return(units: &ak::Utf16StringUnits<'_>) -> bool {
     }
 }
 
+/// The API value of a textarea element with the raw value `raw_value`, or none where it is the same.
+/// https://html.spec.whatwg.org/multipage/form-elements.html#concept-textarea-api-value
+fn api_value_that_differs(raw_value: &ak::Utf16String) -> Option<ak::Utf16String> {
+    let units = raw_value.as_units();
+    hold_carriage_return(&units).then(|| match units {
+        ak::Utf16StringUnits::Utf16(units) => normalize_newlines(units),
+        ak::Utf16StringUnits::Ascii(_) | ak::Utf16StringUnits::Latin1(_) => normalize_newlines(&raw_value.to_utf16()),
+    })
+}
+
+/// Works out the API value of `text_area`, which a page snapshot gave its raw value.
+pub(crate) fn restore_api_value(text_area: NodeRef) {
+    let core = text_control_core(&text_area);
+    let api_value = api_value_that_differs(&core.value.to_utf16_string());
+    core.set(TEXT_AREA_API_VALUE_DIFFERS, api_value.is_some());
+    text_area_core(&text_area).replace_api_value(api_value.unwrap_or_default());
+}
+
 /// Sets the raw value of `text_area` to `value`.
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-textarea-raw-value
 fn set_raw_value(
@@ -394,13 +412,9 @@ fn set_raw_value(
         return;
     }
     debug_assert!(carriage_returns == CarriageReturns::Possible || !hold_carriage_return(&value.as_units()));
-    let api_value = if carriage_returns == CarriageReturns::Possible && hold_carriage_return(&value.as_units()) {
-        Some(match value.as_units() {
-            ak::Utf16StringUnits::Utf16(units) => normalize_newlines(units),
-            ak::Utf16StringUnits::Ascii(_) | ak::Utf16StringUnits::Latin1(_) => normalize_newlines(&value.to_utf16()),
-        })
-    } else {
-        None
+    let api_value = match carriage_returns {
+        CarriageReturns::Possible => api_value_that_differs(&value),
+        CarriageReturns::Absent => None,
     };
     let old_value = core.replace_value(value);
     core.set(TEXT_AREA_API_VALUE_DIFFERS, api_value.is_some());

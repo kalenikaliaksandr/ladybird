@@ -759,6 +759,9 @@ pub fn restore_text_control(cx: impl OnMainThread, element: &NodeCell, saved: Sa
     }
     // SAFETY: Nothing borrows the value of the control.
     drop(unsafe { core.value.replace(saved.value) });
+    if is_text_area {
+        html_text_area_element::restore_api_value(element);
+    }
     core.selection_direction.set(saved.selection_direction);
     core.selection_start.set(saved.selection_anchor);
     core.selection_end.set(saved.selection_focus);
