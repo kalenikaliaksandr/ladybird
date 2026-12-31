@@ -33,14 +33,6 @@ pub enum WriteOutcome {
     Written,
 }
 
-#[repr(u8)]
-pub enum LoadOutcome {
-    /// The document's own load, of nothing, is not over yet.
-    TooEarly,
-    Refused,
-    Loaded,
-}
-
 /// NB: Laid out as PageFileABI in Page/PageSnapshot.cpp.
 #[repr(C)]
 pub struct PageFileAbi {
@@ -499,14 +491,14 @@ pub unsafe extern "C" fn web_page_snapshot_list_kinds(
     report_to(context, append, &kinds.unwrap_or_else(|refusal| format!("{refusal}\n")));
 }
 
-/// Loads the page of the file into the document, which has loaded nothing. If this refuses, the process has to end: some
-/// cells may have no state.
+/// Loads the page of the file into the document, whose own load, of nothing, is over. Returns whether it did. If not,
+/// the process has to end: some cells may have no state.
 ///
 /// # Safety
 ///
-/// `file` must be a file that the caller owns, which is gone afterwards unless this is too early, and so are the holders
-/// of the ports. `append` and `on_loaded` must be functions that take `context`. The latter is called before anything of
-/// the page or its workers runs, and has to end the process if nothing may.
+/// `file` must be a file that the caller owns, which is gone afterwards, and so are the holders of the ports. `append`
+/// and `on_loaded` must be functions that take `context`. The latter is called before anything of the page or its
+/// workers runs, and has to end the process if nothing may.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_page_snapshot_load(
     document: &LentCppCell<cpp_class::Document>,
@@ -518,12 +510,13 @@ pub unsafe extern "C" fn web_page_snapshot_load(
     context: *mut c_void,
     append: AppendToReport,
     on_loaded: unsafe extern "C" fn(context: *mut c_void),
-) -> LoadOutcome {
+) -> bool {
     let vm = document.vm();
     let document = CppDocument::from_lent(document);
-    if !dom_bindings::document_is_completely_loaded(on_main_thread(vm), document.cell()) {
-        return LoadOutcome::TooEarly;
-    }
+    assert!(dom_bindings::document_is_completely_loaded(
+        on_main_thread(vm),
+        document.cell()
+    ));
     let start = std::time::Instant::now();
     let on_loaded = || {
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
@@ -549,7 +542,7 @@ pub unsafe extern "C" fn web_page_snapshot_load(
     });
     if let Err(refusals) = result {
         report_to(context, append, &format!("not loaded: {}", list_of(&refusals)));
-        return LoadOutcome::Refused;
+        return false;
     }
-    LoadOutcome::Loaded
+    true
 }

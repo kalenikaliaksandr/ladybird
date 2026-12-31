@@ -72,12 +72,6 @@ enum class WriteOutcome : u8 {
     Written,
 };
 
-enum class LoadOutcome : u8 {
-    TooEarly,
-    Refused,
-    Loaded,
-};
-
 using AppendToReport = void (*)(void* context, u8 const* text, size_t length);
 using AddRestrictedFrame = void (*)(void* frames, u32 window_number, HTML::CrossProcessId const& navigable_id, HTML::CrossProcessId const& document_id);
 
@@ -95,7 +89,7 @@ WriteOutcome web_page_snapshot_write(DOM::Document&, bool is_last_try, bool stay
 bool web_page_snapshot_write_file(void* body, PageFileABI const&, void* context, AppendToReport);
 void web_page_snapshot_response(DOM::Document&, void* context, AppendToReport);
 void web_page_snapshot_list_kinds(FlatPtr file, u8 const* key, void* context, AppendToReport);
-LoadOutcome web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, OutsidePortABI const* ports, size_t port_count, bool goes_on_without_what_is_gone, void* context, AppendToReport, void (*on_loaded)(void* context));
+bool web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, OutsidePortABI const* ports, size_t port_count, bool goes_on_without_what_is_gone, void* context, AppendToReport, void (*on_loaded)(void* context));
 void web_page_snapshot_hand_ports_over(void* context, void (*take)(void* context, OutsidePortABI const&));
 bool web_page_snapshot_let_page_go_on(OutsidePortABI const* ports, size_t port_count);
 void web_page_snapshot_end_page();
@@ -691,11 +685,10 @@ private:
         // NB: What the page began to do before it was saved is there again as it loads, and resume comes first.
         m_document->page().freeze_documents();
         Context context { *m_document };
-        auto outcome = with_rust_ports(move(m_saved_page.outside_ports), [&](auto ports) {
+        auto is_loaded = with_rust_ports(move(m_saved_page.outside_ports), [&](auto ports) {
             return web_page_snapshot_load(*m_document, take_native_handle(m_saved_page.file), m_saved_page.key.data(), ports.data(), ports.size(), m_saved_page.goes_on_without_what_is_gone, &context, [](void* context, u8 const* text, size_t length) { append_to_report(&static_cast<Context*>(context)->report, text, length); }, [](void* context) { static_cast<Context*>(context)->tell(true); });
         });
-        VERIFY(outcome != LoadOutcome::TooEarly);
-        if (outcome == LoadOutcome::Refused)
+        if (!is_loaded)
             return context.tell(false);
         auto& page = m_document->page();
         page.did_enter_or_leave_file();
