@@ -93,7 +93,9 @@ const commands = {
         await browser.tabs.update((await tab_at(path)).id, { pinned: true });
     },
     async close({ path }) {
-        await browser.tabs.remove((await tab_at(path)).id);
+        const { id } = await tab_at(path);
+        const has_another_page_by_now = ({ message }) => message.includes("A tab was not closed");
+        while (await browser.tabs.remove(id).then(() => false, error => has_another_page_by_now(error) || Promise.reject(error)));
     },
     // Waits until no other tab of the server is there.
     async wait_for_tabs({ paths }) {
