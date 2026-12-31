@@ -219,10 +219,14 @@ static ErrorOr<EventsWhileAway::Event> missed_event(FFI::FfiMissedEvent const& l
     };
 }
 
+static Utf16String const* lend_text(Optional<Utf16String> const& text)
+{
+    return text.has_value() ? &*text : nullptr;
+}
+
 // `messages` keeps what is not in the events themselves.
 static ErrorOr<Vector<FFI::FfiMissedEvent>> lend_missed_events(EventsWhileAway const& events, Vector<ByteBuffer>& messages)
 {
-    auto text = [](Optional<Utf16String> const& text) -> Utf16String const* { return text.has_value() ? &*text : nullptr; };
     // NB: A small buffer has its bytes in itself, so none may move once it is lent.
     messages.ensure_capacity(events.events().size());
     Vector<FFI::FfiMissedEvent> lent;
@@ -232,9 +236,9 @@ static ErrorOr<Vector<FFI::FfiMissedEvent>> lend_missed_events(EventsWhileAway c
             [&](EventsWhileAway::StorageChanged const& changed) -> ErrorOr<void> {
                 lent_event.storage_key = ffi_bytes(changed.change.storage_key);
                 lent_event.url = ffi_bytes(changed.url);
-                lent_event.key = text(changed.change.key);
-                lent_event.old_value = text(changed.change.old_value);
-                lent_event.new_value = text(changed.change.new_value);
+                lent_event.key = lend_text(changed.change.key);
+                lent_event.old_value = lend_text(changed.change.old_value);
+                lent_event.new_value = lend_text(changed.change.new_value);
                 return {};
             },
             [&](auto const& other) -> ErrorOr<void> {
@@ -631,7 +635,6 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     for (auto const& entry : page->entries_of_frames)
         texts_of_entries.append(texts_of(entry));
     Vector<FFI::FfiEntryOfFrame> entries_of_frames;
-    auto lend = [](Optional<Utf16String> const& text) -> Utf16String const* { return text.has_value() ? &*text : nullptr; };
     for (size_t i = 0; i < texts_of_entries.size(); ++i) {
         auto const& entry = page->entries_of_frames[i];
         auto const& texts = texts_of_entries[i];
@@ -640,8 +643,8 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
             .creation_url_of_document = &texts.creation_url_of_document,
             .request_referrer = &texts.request_referrer,
             .request_referrer_policy = &texts.request_referrer_policy,
-            .initiator_origin = lend(texts.initiator_origin),
-            .about_base_url = lend(texts.about_base_url),
+            .initiator_origin = lend_text(texts.initiator_origin),
+            .about_base_url = lend_text(texts.about_base_url),
             .has_policy_container = entry.has_policy_container,
             .ever_populated = entry.ever_populated,
         });
@@ -674,7 +677,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .response_headers = headers.data(),
         .response_header_count = headers.size(),
         .environment_id = ffi_bytes(page->environment_id.to_string()),
-        .scope_of_service_worker = lend(scope_of_service_worker),
+        .scope_of_service_worker = lend_text(scope_of_service_worker),
         .had_session_cookies = page->had_session_cookies,
         .url = ffi_bytes(url),
         .creation_url = ffi_bytes(creation_url),
@@ -861,7 +864,7 @@ bool SavedPageStore::keep_shared_worker(SavedSharedWorker const& worker, Readonl
         .storage_key = ffi_bytes(worker.storage_key),
         .url = ffi_bytes(url),
         .name = &worker.name,
-        .top_level_site = worker.top_level_site.has_value() ? &*worker.top_level_site : nullptr,
+        .top_level_site = lend_text(worker.top_level_site),
         .has_cross_site_ancestor = worker.has_cross_site_ancestor,
         .is_module = worker.type == Web::HTML::WorkerType::Module,
         .credentials = ffi_bytes(name_of(worker.credentials)),

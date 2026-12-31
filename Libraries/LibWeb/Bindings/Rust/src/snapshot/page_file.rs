@@ -212,12 +212,11 @@ pub unsafe extern "C" fn web_page_snapshot_write_file(
             to_name(page_file.commit, page_file.commit_length),
         )
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let header = container::Header {
         release,
         commit,
         committed_at: page_file.committed_at,
-        saved_at: now.map_or(0, |now| now.as_secs()),
+        saved_at: container::seconds_since_epoch(),
         unpacked_size: body.len() as u64,
     };
     match container::write(&mut file, key, &header, &body) {
@@ -464,12 +463,8 @@ pub unsafe extern "C" fn web_page_snapshot_open_broadcast_channels_of_workers(
 }
 
 fn read_file(file: &mut File, key: &[u8; 32]) -> Result<Vec<u8>, Refusal> {
-    let mut body = Vec::new();
-    let read = container::read(file, key, |chunk| {
-        body.extend_from_slice(chunk);
-        Ok(())
-    });
-    read.map(|_| body)
+    container::read_whole(file, key)
+        .map(|(_, body)| body)
         .map_err(|error| Refusal::new(format!("the file cannot be read: {error:?}")))
 }
 

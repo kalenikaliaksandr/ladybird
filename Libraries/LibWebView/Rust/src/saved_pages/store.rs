@@ -22,7 +22,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use libcrypto_rust::{ShaHashKind, hkdf_derive_key};
 use libsnapshot_rust::container::{self, Header};
@@ -85,12 +84,6 @@ pub struct Store {
     /// The pages and the workers that have a record.
     kept: HashSet<String>,
     outdated: OutdatedRecords,
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |now| now.as_secs())
 }
 
 fn random<const SIZE: usize>() -> [u8; SIZE] {
@@ -350,17 +343,13 @@ impl Store {
             .and_then(|salt| salt.try_into().ok())
             .ok_or("its record does not start as one")?;
         let key = self.key_of_record(name, salt).map_err(|error| error.to_string())?;
-        let mut body = Vec::new();
-        let header = container::read(&mut file, &key, |chunk| {
-            body.extend_from_slice(chunk);
-            Ok(())
-        })
-        .map_err(|error| format!("its record can't be read: {error:?}"))?;
+        let (header, body) =
+            container::read_whole(&mut file, &key).map_err(|error| format!("its record can't be read: {error:?}"))?;
         // FIXME: Read the pages of other builds once every difference between two builds is found by comparing them.
         if (&header.release, &header.commit) != (&self.build.release, &self.build.commit) {
             return Err(format!("it is of the build {} {}", header.release, header.commit));
         }
-        if now().saturating_sub(header.saved_at) > MAXIMUM_AGE_IN_SECONDS {
+        if container::seconds_since_epoch().saturating_sub(header.saved_at) > MAXIMUM_AGE_IN_SECONDS {
             return Err("it is too old".to_string());
         }
         let record = T::from_body(&body)?;
@@ -382,7 +371,7 @@ impl Store {
             release: self.build.release.clone(),
             commit: self.build.commit.clone(),
             committed_at: self.build.committed_at,
-            saved_at: now(),
+            saved_at: container::seconds_since_epoch(),
             unpacked_size: body.len() as u64,
         };
         let salt = random();

@@ -8,6 +8,7 @@
 //! Integers are little endian. Each chunk has a u32 length followed by that many bytes including the tag.
 
 use std::io::{self, Read, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit};
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
@@ -212,6 +213,13 @@ fn open(cipher: &Aes256Gcm, chunk: &Chunk, bytes: &mut Vec<u8>) -> Result<(), Er
         .map_err(|_| Error::AuthenticationFailed)
 }
 
+/// The time as a header has it.
+pub fn seconds_since_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs())
+}
+
 /// Every chunk authenticates the header. Use a fresh Hub key for every attempt.
 pub fn write(output: &mut impl Write, key: &[u8; 32], header: &Header, body: &[u8]) -> Result<(), Error> {
     if header.unpacked_size != body.len() as u64 {
@@ -229,6 +237,16 @@ pub fn read(
     let header = Header::decode(input)?;
     read_chunks(input, key, &header.encode()?, header.unpacked_size, consume)?;
     Ok(header)
+}
+
+/// The same, with the whole body at once.
+pub fn read_whole(input: &mut impl Read, key: &[u8; 32]) -> Result<(Header, Vec<u8>), Error> {
+    let mut body = Vec::new();
+    let header = read(input, key, |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok((header, body))
 }
 
 pub(super) fn write_chunks(output: &mut impl Write, key: &[u8; 32], header: &[u8], body: &[u8]) -> Result<(), Error> {

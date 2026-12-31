@@ -276,7 +276,7 @@ bool PageKeeper::page_may_be_stored() const
             auto cache_control = headers->get("Cache-Control"sv);
             if (cache_control.has_value() && HTTP::contains_cache_control_directive(*cache_control, "no-store"sv))
                 may_be_stored = false;
-        } else if (!came_from_file && document.creation_url().scheme().is_one_of("http"sv, "https"sv)) {
+        } else if (!came_from_file && Web::Fetch::Infrastructure::is_http_or_https_scheme(document.creation_url().scheme())) {
             may_be_stored = false;
         }
         return IterationDecision::Continue;
