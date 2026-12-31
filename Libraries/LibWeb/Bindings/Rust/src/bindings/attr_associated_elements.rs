@@ -9,13 +9,16 @@
 
 use core::cell::RefCell;
 
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Object, Trace, Vm};
+use libjs_rust::api::{DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Object, Trace, Vm};
 use libweb_rust::dom::bindings::{self as dom_bindings, KeptObject, ReflectedElementsAttribute};
 
 use crate::bindings::CallContext;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::world::on_main_thread;
+
+/// What a page snapshot loses: the attributes return other arrays with the same elements once the page is loaded.
+pub(crate) const ARRAYS_OF_ARIA_ATTRIBUTES: &str = "which array of elements an ARIA attribute returned last";
 
 /// The cached attr-associated elements objects of a reflected target: the frozen array that each of its IDL attributes
 /// of type FrozenArray<Element>? returned last in each wrapper world. The contents of an array are the cached
@@ -42,6 +45,14 @@ impl CachedAttrAssociatedElementsObjects {
             objects.len() - 1
         });
         cx.with_brand(|cx| objects[index].1.set(cx, object));
+    }
+
+    pub(crate) fn arrays_for_snapshot(&self, defer_gc: &DeferGc<'_>) -> Vec<Gc<Object>> {
+        let objects = self.objects.borrow();
+        let arrays = objects
+            .iter()
+            .map(|(_, entries)| entries.live_entries_for_snapshot(defer_gc));
+        arrays.flatten().collect()
     }
 }
 

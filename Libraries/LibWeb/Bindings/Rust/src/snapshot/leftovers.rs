@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use libjs_rust::api::{CellHeader, Gc, Object, Promise, PromiseState, PropertyKey};
+use libjs_rust::api::{CellHeader, EmbedderCell, Gc, Object, Promise, PromiseState, PropertyKey};
 use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::page_snapshot as dom_snapshot;
 
@@ -20,6 +20,7 @@ use super::groups::{GROUPS, object};
 use super::interfaces::interface_of;
 use super::prelude::*;
 use super::{PageWriter, cells, name_of_cell, new_realm_for, nodes, page_writer, views, wrappers};
+use crate::bindings::attr_associated_elements::{ARRAYS_OF_ARIA_ATTRIBUTES, CachedAttrAssociatedElementsObjects};
 use crate::bindings::world::on_main_thread;
 use crate::css::font_face_set::FontFaceSet;
 use crate::dom::dom_event_listener::DomEventListener;
@@ -357,6 +358,14 @@ fn state_of(writer: &Writer<'_>, cell: Gc<CellHeader>, name: &str) -> Option<Str
                 owner.as_deref().unwrap_or("something")
             ));
         }
+    }
+    if name == "CachedAttrAssociatedElementsObjects" {
+        let objects = cell.downcast::<EmbedderCell<CachedAttrAssociatedElementsObjects>>()?;
+        let arrays = objects.arrays_for_snapshot(writer.defer_gc());
+        if arrays.into_iter().any(|array| writer.met(array.upcast()).is_some()) {
+            note_loss(ARRAYS_OF_ARIA_ATTRIBUTES);
+        }
+        return None;
     }
     if name == "FontFaceSet" {
         let mut has_iterator = false;

@@ -19,7 +19,7 @@ use libwebcommon_rust::infra::strings::normalize_newlines;
 use super::custom_state_set::CustomStateSet;
 use super::html_label_element::labels_of;
 use super::validity_state::ValidityState;
-use crate::bindings::attr_associated_elements::CachedAttrAssociatedElementsObjects;
+use crate::bindings::attr_associated_elements::{ARRAYS_OF_ARIA_ATTRIBUTES, CachedAttrAssociatedElementsObjects};
 use crate::bindings::conversions::{CppInterface, UsvString};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
@@ -334,7 +334,11 @@ impl SavedInterface for ElementInternals {
     /// The target element.
     type Saved = SavedHTMLElementRef;
 
-    fn to_saved(&self, _: &mut Writer<'_>) -> Self::Saved {
+    fn to_saved(&self, writer: &mut Writer<'_>) -> Self::Saved {
+        let arrays = &self.cached_attr_associated_elements_objects;
+        if !arrays.arrays_for_snapshot(writer.defer_gc()).is_empty() {
+            note_loss(ARRAYS_OF_ARIA_ATTRIBUTES);
+        }
         // SAFETY: The target is an element.
         unsafe { SavedNodeRef::of_cell(&CppCell::of_node(self.target_element.cell())) }.into()
     }
