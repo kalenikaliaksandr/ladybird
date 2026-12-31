@@ -1184,6 +1184,12 @@ void Page::update_had_user_edits()
     client().page_did_change_had_user_edits(m_had_user_edits);
 }
 
+void Page::did_make_user_edit()
+{
+    if (exchange(m_next_user_edit_is_first_since_file, false))
+        client().page_did_edit_saved_page();
+}
+
 void Page::set_top_level_traversable(GC::Ref<HTML::Navigable> navigable)
 {
     VERIFY(!m_top_level_traversable); // Replacement is not allowed!

@@ -43,6 +43,8 @@ public:
     bool is_saving() const { return m_saving.has_value(); }
 
     // A page that is to stay frozen does so until the tab lets go of it, or until let_page_go_on().
+    // NB: A page that goes on keeps its file for a later run, in case this one is cut off. That lasts until the user does
+    //     something in the page: from then on the older page could undo what they did.
     void save(Web::AfterSavingPage, Function<void(bool is_saved)> on_done);
     void let_page_go_on();
     void did_take_snapshot(WebContentPage const&);
@@ -64,8 +66,18 @@ public:
     // A page that heard the message, or would have, is no longer the one in the file.
     static void broadcast_message_was_posted(String const& storage_key);
 
+    bool later_run_may_have_page() const;
+    // The tab is one of the last run, whose page may be there.
+    void find_page_of_earlier_run();
+    // The browser quits. What the tab does from now on changes nothing about its page in the next run.
+    void leave_to_next_run();
+    bool is_left_to_next_run() const { return m_is_left_to_next_run; }
+    // Leaves a page that is on its way back in its file, if the next run may have it.
+    bool take_back_returning_page();
+
     // Whether the tab shows the document of a page that is on its way back.
     bool shows_returning_page() const;
+    bool has_saved_page() const { return !m_saved_page.is_null(); }
     void forget_page(StringView why);
     // NB: Nobody hears any more whether a page that is being saved was. What waits for it has to go on once it lets go of
     //     the callback.
@@ -78,6 +90,7 @@ private:
         Function<void(bool)> on_done;
         SharedDataState shared_data_at_start;
         size_t round { 0 };
+        bool snapshot_is_taken { false };
         bool is_outdated { false };
         NonnullRefPtr<Core::Timer> timer;
     };
@@ -85,6 +98,7 @@ private:
     void start_saving(Web::AfterSavingPage, size_t round, Function<void(bool)> on_done);
     void did_save(Web::PageSavingResult);
     void finish_saving(bool is_saved, StringView report);
+    void forget_older_page();
     String page_for_log() const;
     void stop_returning();
     void fail_to_return(StringView why);
@@ -97,12 +111,15 @@ private:
     u64 m_generation { 0 };
     bool m_page_is_frozen { false };
     RefPtr<SavedPage> m_saved_page;
+    // Whether the page is there to come back, and not in case the browser is cut off.
     bool m_is_to_return { false };
     bool m_is_returning { false };
     // Whether something happened meanwhile that the page can't be told of, or its file is to be forgotten.
     bool m_return_is_outdated { false };
+    bool m_is_left_to_next_run { false };
     bool m_loads_page_once_process_is_gone { false };
     RefPtr<Core::Timer> m_return_timer;
+    Optional<MonotonicTime> m_return_time;
 };
 
 }

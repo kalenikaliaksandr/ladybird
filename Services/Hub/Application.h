@@ -43,6 +43,7 @@ public:
     virtual void notify_webdriver_window_created(String const& handle) override;
     virtual void notify_webdriver_window_closed(String const& handle) override;
     virtual void extensions_did_change() override;
+    virtual void did_keep_page_of_session_tab() override;
     void set_ui_info(Hub::UIInfo);
     Hub::UIInfo const* ui_info() const;
     StringView ui_mach_server_name() const { return m_ui_arguments.mach_server_name; }

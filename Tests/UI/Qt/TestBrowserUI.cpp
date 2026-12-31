@@ -8,6 +8,7 @@
 #include "BrowserTest.h"
 #include <AK/AnyOf.h>
 #include <AK/Atomic.h>
+#include <AK/Find.h>
 #include <AK/ScopeGuard.h>
 #include <AK/TemporaryChange.h>
 #include <Hub/LaunchArguments.h>
@@ -62,6 +63,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QEnterEvent>
 #include <QEventLoop>
 #include <QFileDialog>
@@ -95,6 +97,7 @@
 #include <QtCore/qtestsupport_core.h>
 #include <QtGui/qtestsupport_gui.h>
 #include <QtWidgets/qtestsupport_widgets.h>
+#include <signal.h>
 
 using namespace Ladybird;
 
@@ -133,6 +136,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         "--"sv,
         "about:blank"sv,
     };
+    // NB: The test mode gives each page a position, which no file of a page has.
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES"))
+        argument_strings[1] = "--enable-page-snapshots"sv;
     return Test::run_browser_tests(arguments, argument_strings);
 }
 
@@ -5028,23 +5034,144 @@ TEST_CASE(a_reloading_tab_does_not_cancel_a_window_close)
     close_with_reloading_tab(CloseRequest::Window);
 }
 
+// Quitting ends the whole application, which the other tests share, so a test that quits runs in a process of its own.
+static QProcess::ExitStatus run_test_in_new_process(QString const& name, QProcessEnvironment environment)
+{
+    QProcess process;
+    process.setProcessEnvironment(environment);
+    process.setProcessChannelMode(QProcess::ForwardedChannels);
+    process.start(QCoreApplication::applicationFilePath(), { "-j", "1", name });
+    EXPECT(process.waitForFinished(60'000));
+    if (process.exitStatus() == QProcess::NormalExit)
+        EXPECT_EQ(process.exitCode(), 0);
+    return process.exitStatus();
+}
+
 TEST_CASE(a_reloading_tab_does_not_cancel_quit)
 {
-    // Quitting ends the whole application, which the other tests share.
     if (qEnvironmentVariableIsSet("LADYBIRD_TEST_QUIT")) {
         close_with_reloading_tab(CloseRequest::Quit);
         return;
     }
-    QProcess process;
     auto environment = QProcessEnvironment::systemEnvironment();
     environment.insert("LADYBIRD_TEST_QUIT", "1");
-    process.setProcessEnvironment(environment);
-    process.setProcessChannelMode(QProcess::ForwardedChannels);
-    process.start(QCoreApplication::applicationFilePath(), { "-j", "1", "a_reloading_tab_does_not_cancel_quit" });
-    EXPECT(process.waitForFinished());
-    EXPECT(process.exitStatus() == QProcess::NormalExit);
-    EXPECT_EQ(process.exitCode(), 0);
+    EXPECT_EQ(run_test_in_new_process("a_reloading_tab_does_not_cancel_quit", environment), QProcess::NormalExit);
 }
+
+static void stop_while_an_unloaded_page_comes_back()
+{
+    size_t loads = 0;
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/"sv)
+            ++loads;
+        // A page of some size is long enough on its way.
+        return Test::PageResponse {
+            .body = R"~~~(
+                <title>Loaded</title>
+                <script>
+                    const many = Array.from({ length: 100000 }, (_, index) => ({ index }));
+                    let times = 0;
+                    document.addEventListener("resume", () => document.title = `Back ${++times} with ${many.length}`);
+                </script>
+            )~~~"sv,
+        };
+    } };
+    auto& window = new_window_with_blank_tabs(2);
+    auto* tab = window.current_tab();
+    auto other_tab = window.tab_index(tab) == 0 ? 1 : 0;
+    tab->view().load(server.url("127.0.0.1"sv, "/"sv));
+    VERIFY(QTest::qWaitFor([&] { return tab->title().startsWith("Loaded") && !tab->view().is_loading(); }));
+
+    // The page is on its way for some tens of milliseconds.
+    for (int times = 1; times <= 15; ++times) {
+        window.activate_tab(other_tab);
+        window.unload_tab(*tab);
+        VERIFY(QTest::qWaitFor([&] { return tab->is_unloaded(); }));
+
+        window.activate_tab(window.tab_index(tab));
+        QTest::qWait(5 * times);
+        tab->view().stop_loading();
+        // The user looks elsewhere, and comes back once more.
+        QTest::qWait(200);
+        window.activate_tab(other_tab);
+        window.activate_tab(window.tab_index(tab));
+        auto is_back = QTest::qWaitFor([&] { return tab->title().startsWith(qformatted("Back {} with 100000", times)); });
+        EXPECT(is_back);
+        if (!is_back)
+            break;
+    }
+    EXPECT_EQ(loads, 1u);
+}
+
+TEST_CASE(stopping_the_return_of_an_unloaded_page_does_not_lose_it)
+{
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES")) {
+        stop_while_an_unloaded_page_comes_back();
+        return;
+    }
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    EXPECT_EQ(run_test_in_new_process("stopping_the_return_of_an_unloaded_page_does_not_lose_it", environment), QProcess::NormalExit);
+}
+
+#if !defined(AK_OS_WINDOWS)
+TEST_CASE(tabs_restored_after_a_crash_bring_their_pages_back)
+{
+    auto run = qEnvironmentVariable("LADYBIRD_TEST_QUIT");
+    auto& application = Application::the();
+    if (run == "first") {
+        Test::PageServer server { [&](StringView) {
+            return Test::PageResponse {
+                .cache_control = "max-age=0"sv,
+                .body = "<title>Loaded</title><script>document.onresume = () => document.title = 'Back';</script>"sv,
+            };
+        } };
+        auto& window = new_window_with_blank_tabs(2);
+        window.view().load(server.url("127.0.0.1"sv, "/"sv));
+        VERIFY(QTest::qWaitFor([&] { return window.windowTitle().startsWith("Loaded") && !window.view().is_loading(); }));
+        window.activate_tab(1);
+        // The browser saves the page once it was hidden for some seconds.
+        VERIFY(QTest::qWaitFor([&] { return QDirIterator(qEnvironmentVariable("LADYBIRD_TEST_PROFILE"), { "*.record" }, QDir::Files, QDirIterator::Subdirectories).hasNext(); }, 30'000));
+        // The session is written every few seconds.
+        QTest::qWait(5'000);
+        raise(SIGKILL);
+    }
+    if (run == "second") {
+        // The server is gone, so the page can only come from its file.
+        application.offer_to_restore_unexpectedly_closed_tabs();
+        auto* card_button = [&] -> QPushButton* {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                for (auto* button : widget->findChildren<QPushButton*>()) {
+                    if (button->text() == "Restore tabs")
+                        return button;
+                }
+            }
+            return nullptr;
+        }();
+        VERIFY(card_button);
+        card_button->click();
+        QPointer<BrowserWindow> window;
+        VERIFY(QTest::qWaitFor([&] {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                if (auto* candidate = as_if<BrowserWindow>(widget); candidate && candidate->tab_count() == 2)
+                    window = candidate;
+            }
+            return !window.isNull();
+        }));
+        window->activate_tab(0);
+        EXPECT(QTest::qWaitFor([&] { return window && window->windowTitle().startsWith("Back"); }));
+        return;
+    }
+    QTemporaryDir profile;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+    environment.insert("LADYBIRD_TEST_PROFILE", profile.path());
+    environment.insert("LADYBIRD_TEST_QUIT", "first");
+    EXPECT_EQ(run_test_in_new_process("tabs_restored_after_a_crash_bring_their_pages_back", environment), QProcess::CrashExit);
+    environment.insert("LADYBIRD_TEST_QUIT", "second");
+    EXPECT_EQ(run_test_in_new_process("tabs_restored_after_a_crash_bring_their_pages_back", environment), QProcess::NormalExit);
+}
+#endif
 
 TEST_CASE(a_reloading_tab_does_not_cancel_a_private_session_restart)
 {
@@ -5302,6 +5429,87 @@ TEST_CASE(a_page_loaded_while_the_update_installer_starts_is_asked_before_the_wi
     ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpToDate, {}, {}, WebView::InstallMethod::Installer, false, WebView::UpdateCheckTrigger::Automatic);
     if (auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget()))
         popup->close_immediately();
+}
+
+static void quit_with_a_page_that_tells_what_it_hears(bool installs_update)
+{
+    Vector<ByteString> heard;
+    Test::PageServer server { [&](StringView path) {
+        if (path.is_one_of("/freeze"sv, "/pagehide"sv))
+            heard.append(path);
+        if (path != "/"sv)
+            return Test::PageResponse { .status = "204 No Content"sv };
+        return Test::PageResponse {
+            .cache_control = "max-age=0"sv,
+            .body = R"~~~(
+                <title>Ready</title>
+                <script>
+                    // The process of the page ends right after this, so it has to wait until the server has heard.
+                    const tell = path => {
+                        const request = new XMLHttpRequest();
+                        request.open("GET", path, false);
+                        request.send();
+                    };
+                    document.addEventListener("freeze", () => tell("/freeze"));
+                    addEventListener("pagehide", () => tell("/pagehide"));
+                </script>
+            )~~~"sv,
+        };
+    } };
+    auto& application = Application::the();
+    QPointer window = &new_window_with_blank_tabs(1);
+    // The next run opens a pinned tab without being asked to.
+    WebView::WindowRequest pin;
+    pin.kind = WebView::WindowRequest::Kind::SetTabPinned;
+    pin.view_id = window->view().view_id();
+    pin.pinned = true;
+    VERIFY(!do_window_request(pin).has_value());
+    window->view().load(server.url("127.0.0.1"sv, "/"sv));
+    VERIFY(QTest::qWaitFor([&] { return window->windowTitle().startsWith("Ready") && !window->view().is_loading(); }));
+
+    if (installs_update) {
+        application.run_update_installer = [](ByteString const&, StringView) -> ErrorOr<RunningUpdateInstaller> {
+            return RunningUpdateInstaller { .waits_for_browser_to_end = [] { return true; }, .has_ended = [] { return false; } };
+        };
+        auto click = [](QString const& label) {
+            auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget());
+            VERIFY(popup);
+            auto buttons = popup->findChildren<QPushButton*>();
+            auto button = find_if(buttons.begin(), buttons.end(), [&](auto* button) { return button->text() == label; });
+            VERIFY(button != buttons.end());
+            (*button)->click();
+            popup->close_immediately();
+        };
+        HubClientStub& ui = HubConnection::the();
+        auto find_update = [&] {
+            ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Installer, true, WebView::UpdateCheckTrigger::UserInitiated);
+        };
+        find_update();
+        click("Install update");
+        ui.app_finish_update_download("1.2.3"_string, WebView::UpdateDownloadResult::Ready, "installer.exe"sv);
+        find_update();
+        click("Restart");
+    } else {
+        application.quit();
+    }
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+    EXPECT(QTest::qWaitFor([&] { return !heard.is_empty(); }));
+    QTest::qWait(100);
+    EXPECT_EQ(heard, Vector<ByteString> { installs_update ? "/pagehide"sv : "/freeze"sv });
+}
+
+TEST_CASE(pages_are_left_to_the_next_run_unless_it_is_another_build)
+{
+    if (auto kind = qEnvironmentVariable("LADYBIRD_TEST_QUIT"); !kind.isEmpty()) {
+        quit_with_a_page_that_tells_what_it_hears(kind == "update");
+        return;
+    }
+    for (auto const* kind : { "user", "update" }) {
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("LADYBIRD_TEST_SAVED_PAGES", "1");
+        environment.insert("LADYBIRD_TEST_QUIT", kind);
+        EXPECT_EQ(run_test_in_new_process("pages_are_left_to_the_next_run_unless_it_is_another_build", environment), QProcess::NormalExit);
+    }
 }
 #endif
 

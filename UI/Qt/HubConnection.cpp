@@ -358,6 +358,11 @@ void HubConnection::app_clear_history_since(UnixDateTime since, IPC::Reply<bool>
     reply(Application::the().clear_history_since(since));
 }
 
+void HubConnection::app_write_session()
+{
+    Application::session_store(WebView::IsPrivate::No).flush_dirty_state();
+}
+
 void HubConnection::app_quit_for_signal()
 {
     Application::the().quit_for_signal();

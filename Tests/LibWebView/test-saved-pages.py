@@ -12,12 +12,15 @@ of the test how they are.
 
 import contextlib
 import ctypes
+import functools
 import http.server
 import importlib
 import json
 import os
 import queue
+import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,7 @@ import urllib.parse
 from pathlib import Path
 
 webdriver = importlib.import_module("test-webdriver-delete-session")
+BiDiConnection = importlib.import_module("test-webdriver-bidi").BiDiConnection
 install_extension = importlib.import_module("test-webdriver-user-scripts").install_extension
 
 TIMEOUT = 60
@@ -75,8 +79,27 @@ const commands = {
     async open({ path }) {
         await browser.tabs.create({ active: true, url: server + path });
     },
+    async go({ path, to }) {
+        await browser.tabs.update((await tab_at(path)).id, { url: server + to });
+    },
+    async go_back({ path, steps }) {
+        const { id } = await tab_at(path);
+        await Promise.all(Array.from({ length: steps }, () => browser.tabs.goBack(id)));
+    },
+    async reload({ path }) {
+        await browser.tabs.reload((await tab_at(path)).id);
+    },
+    async pin({ path }) {
+        await browser.tabs.update((await tab_at(path)).id, { pinned: true });
+    },
     async close({ path }) {
         await browser.tabs.remove((await tab_at(path)).id);
+    },
+    // Waits until no other tab of the server is there.
+    async wait_for_tabs({ paths }) {
+        const is_other = ({ url }) => url.startsWith(server) && !paths.includes(url.slice(server.length));
+        while ((await browser.tabs.query({})).some(is_other))
+            await new Promise(resolve => setTimeout(resolve, 20));
     },
     async describe({ path }) {
         const { title, discarded } = await tab_at(path);
@@ -106,6 +129,7 @@ PAGE = """<!doctype html>
 <ul id="list"></ul>
 <script>
     const heard = [];
+    const life = Math.random();
     let counter = 0;
     class Box {
         #value = 0;
@@ -122,6 +146,7 @@ PAGE = """<!doctype html>
     };
     const describe = why => ({
         why,
+        life,
         path: location.pathname,
         title: document.title,
         counter,
@@ -184,8 +209,8 @@ PAGE = """<!doctype html>
 """
 
 
-def wait_until(condition, what):
-    deadline = time.monotonic() + TIMEOUT
+def wait_until(condition, what, timeout=TIMEOUT):
+    deadline = time.monotonic() + timeout
     while not condition():
         assert time.monotonic() < deadline, f"waited in vain until {what}"
         time.sleep(0.05)
@@ -199,11 +224,13 @@ class Server(webdriver.LocalHTTPServer):
         self.reports = queue.Queue()
         self.commands = queue.Queue()
         self.answers = queue.Queue()
+        self.permissions_to_act = queue.Queue()
         self.browser_count = 0
         self.daemon_threads = True
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
-    def add_page(self, path, more="", headers=(), types_text=True, contents=None):
+    def add_page(self, path, more="", headers=(), types_text=True, contents=None, content_type="text/html"):
+        headers = [("Content-Type", content_type), *headers]
         if contents:
             self.pages[path] = (contents, headers)
             return
@@ -220,6 +247,17 @@ class Server(webdriver.LocalHTTPServer):
         report = self.reports.get(timeout=TIMEOUT)
         assert (report["path"], report["why"]) == (path, why), report
         return report
+
+    # For tabs that hear of being shown at their own time.
+    def wait_for_report(self, path, why):
+        while (report := self.reports.get(timeout=TIMEOUT)) and (report["path"], report["why"]) != (path, why):
+            pass
+
+    def lives_that_reported(self):
+        reports = []
+        while not self.reports.empty():
+            reports.append(self.reports.get_nowait())
+        return {report["life"] for report in reports}
 
     def requests_for_pages(self):
         requests = []
@@ -256,11 +294,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/report?"):
             self.answer(204)
             return server.reports.put(json.loads(urllib.parse.unquote(self.path.partition("?")[2])))
+        if self.path == "/act":
+            server.permissions_to_act.get()
         if self.path not in server.pages:
             return self.answer(204)
         server.requests.put(self.path)
         page, headers = server.pages[self.path]
-        self.answer(200, page.encode(), [("Content-Type", "text/html"), *headers])
+        self.answer(200, page.encode(), headers)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -273,26 +313,31 @@ class Browser:
     def __init__(self, binary, directory, server):
         self.binary = binary
         self.server = server
-        self.profile = directory / "profile"
-        self.profile.mkdir()
-        with install_extension(self.profile, MANIFEST) as archive:
-            archive.writestr("background.js", BACKGROUND.replace("PORT", str(server.server_port)))
-        settings_path = self.profile / "config" / "Settings.json"
-        settings = {**json.loads(settings_path.read_text()), "restorePreviousSession": True}
-        settings_path.write_text(json.dumps(settings))
-        self.saved_pages = self.profile / "cache" / "SavedPages"
-        self.crash_reports = self.profile / "data" / "CrashReports"
-        self.pid_file = self.profile / "runtime" / "Ladybird.pid"
         self.log = directory / "log"
         self.process = None
+        self.use_new_profile(directory / "profile")
 
-    def start(self, *paths, environment=None):
+    def use_new_profile(self, profile):
+        self.profile = profile
+        self.profile.mkdir()
+        with install_extension(self.profile, MANIFEST) as archive:
+            archive.writestr("background.js", BACKGROUND.replace("PORT", str(self.server.server_port)))
+        self.change_settings(restorePreviousSession=True)
+        self.saved_pages = self.profile / "cache" / "SavedPages"
+        self.session_database = self.profile / "data" / "Sessions.db"
+        self.crash_reports = self.profile / "data" / "CrashReports"
+        self.pid_file = self.profile / "runtime" / "Ladybird.pid"
+
+    def change_settings(self, **changes):
+        settings_path = self.profile / "config" / "Settings.json"
+        settings_path.write_text(json.dumps({**json.loads(settings_path.read_text()), **changes}))
+
+    def start(self, *paths, environment=None, options=()):
         arguments = [
             self.binary,
-            f"--profile-path={self.profile}",
-            "--enable-page-snapshots",
-            "--expose-internals-object",
+            *self.options(),
             "--force-cpu-painting",
+            *options,
             *(f"http://127.0.0.1:{self.server.server_port}{path}" for path in paths),
         ]
         environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen", **(environment or {})}
@@ -301,6 +346,34 @@ class Browser:
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(arguments, env=environment, stdout=log, stderr=log, start_new_session=True)
 
+    def options(self):
+        return f"--profile-path={self.profile}", "--enable-page-snapshots", "--expose-internals-object"
+
+    @contextlib.contextmanager
+    def under_webdriver(self):
+        driver = Path(self.binary).with_name("ladybird-driver")
+        environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+        self.server.browser_count += 1
+        self.server.commands.put(None)
+        with self.log.open("w+b") as log:
+            self.process, port = webdriver.launch_webdriver(
+                str(driver), *self.options(), output=log, stderr=log, env=environment, start_new_session=True
+            )
+        capabilities = {"alwaysMatch": {"ladybird:headless": False, "webSocketUrl": True}}
+        status, payload, response = webdriver.request(port, "POST", "/session", {"capabilities": capabilities})
+        assert status == 200, response
+        session = f"/session/{payload['value']['sessionId']}"
+        with contextlib.closing(BiDiConnection(payload["value"]["capabilities"]["webSocketUrl"])) as bidi:
+            yield lambda method, path, body=None: webdriver.request(port, method, session + path, body), bidi
+        (browser_process,) = Path(f"/proc/{self.process.pid}/task/{self.process.pid}/children").read_text().split()
+        # The driver leaves the browser as a zombie, which has no command line.
+        command_line = Path(f"/proc/{browser_process}/cmdline")
+        assert command_line.read_bytes(), "the browser has ended by itself"
+        status, _, response = webdriver.request(port, "DELETE", session)
+        assert status == 200, response
+        wait_until(lambda: not command_line.read_bytes(), "the browser has ended")
+        self.kill()
+
     def stop(self):
         assert self.process
         self.process.terminate()
@@ -308,6 +381,11 @@ class Browser:
         self.check_that_no_process_crashed()
         assert status == 0, status
         assert not self.pid_file.exists(), "the browser did not end in order"
+        self.process = None
+
+    def kill(self):
+        self.send_kill_signal()
+        self.check_that_no_process_crashed()
         self.process = None
 
     def send_kill_signal(self):
@@ -341,8 +419,35 @@ class Browser:
         crashed += [report.name for report in self.crash_reports.glob("*.txt")]
         assert not crashed, crashed
 
-    def files(self):
-        return sorted(self.saved_pages.glob("*.page"))
+    def forget_that_it_was_killed(self):
+        # The browser restores nothing by itself after two unclean ends in a row.
+        with contextlib.closing(sqlite3.connect(self.session_database)) as database, database:
+            database.execute("UPDATE SessionLifecycle SET consecutive_unclean_exits = 0")
+
+    def renderers_of_failed_loads(self):
+        # A renderer says so as the last thing it does.
+        log = self.log.read_text(errors="replace")
+        return re.findall(r"\((\d+)\).*: This process ends, since the saved page did not load", log)
+
+    def wait_until_renderer_of_failed_load_ended(self):
+        (process,) = self.renderers_of_failed_loads()
+        wait_until(lambda: not Path(f"/proc/{process}").exists(), "the renderer of the page has ended")
+
+    def files(self, extension="page"):
+        return sorted(self.saved_pages.glob(f"*.{extension}"))
+
+    def wait_for_session(self, url, column):
+        # The browser writes its tabs every few seconds. A tab that is pinned, or selected, has a 1 in the column.
+        def is_written():
+            with contextlib.closing(sqlite3.connect(self.session_database)) as database:
+                query = f"""
+                    SELECT 1 FROM SessionTabs JOIN Sessions ON session_id = Sessions.id
+                    WHERE active_url = ? AND {column}
+                """
+                address = f"http://127.0.0.1:{self.server.server_port}{url}"
+                return database.execute(query, (address,)).fetchone()
+
+        wait_until(is_written, f"{url} is in the session")
 
 
 @contextlib.contextmanager
@@ -353,10 +458,12 @@ def running_browser(binary, *paths, pages):
             server.add_page(path, **arguments)
         browser = Browser(binary, Path(directory), server)
         try:
-            browser.start(*paths)
+            if paths:
+                browser.start(*paths)
             yield browser, server
             # What a test did to a page can still be in the way of a browser that ends.
-            browser.stop()
+            if browser.process:
+                browser.stop()
         finally:
             if browser.process:
                 browser.send_kill_signal()
@@ -475,15 +582,276 @@ def test_page_that_cannot_come_back_is_loaded_again(binary):
             assert (after["turn"], after["counter"]) == (1, 2), (change.__name__, before, after)
             assert server.requests_for_pages() == ["/page"], change.__name__
             assert page not in browser.files(), change.__name__
+            if change is damage_page:
+                browser.wait_until_renderer_of_failed_load_ended()
+
+
+# A page does not come back without the caches that it has, which shows once some of its objects are there.
+HOLDS_CACHE = """
+    caches.open("box").then(cache => {
+        window.cache_of_page = cache;
+        next_frame(() => next_frame(() => tell("cached")));
+    });
+"""
+DELETES_CACHE = {"more": 'caches.delete("box").then(() => tell("deleted")); return;', "types_text": False}
+TAKES_LONG_TO_LOAD = "window.many = Array.from({ length: 300000 }, (_, index) => ({ index }));"
+
+
+def test_page_that_loads_halfway_is_loaded_again_by_another_process(binary):
+    pages = {"/page": {"more": HOLDS_CACHE + "return;"}, "/deletes-cache": DELETES_CACHE}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "cached")
+        assert server.run("unload", "/page#pushed") is True
+        server.run("open", "/deletes-cache")
+        server.report("/deletes-cache", "deleted")
+        server.requests_for_pages()
+        server.run("show", "/page#pushed")
+        after = server.report("/page", "cached")
+        assert (after["turn"], after["counter"]) == (1, 2), after
+        assert after["life"] != before["life"], (before, after)
+        assert server.requests_for_pages() == ["/page"]
+        browser.wait_until_renderer_of_failed_load_ended()
+
+
+# A clock that stood still tells that the script goes on after it was saved.
+TELLS_WHEN_IT_GOES_ON = """
+    let last_time = Date.now();
+    setInterval(() => {
+        const time = Date.now();
+        if (time - last_time > 300)
+            tell("went on");
+        last_time = time;
+    }, 10);
+"""
+WORKER = (
+    """
+    const life = Math.random();
+    const tell = why => fetch(`/report?${encodeURIComponent(JSON.stringify({ why, life, path: location.pathname }))}`);
+    tell("ready");
+"""
+    + TELLS_WHEN_IT_GOES_ON
+)
+
+
+def lives_that_are_ready(server):
+    lives = {}
+    while len(lives) < 3:
+        report = server.reports.get(timeout=TIMEOUT)
+        if report["why"] == "ready":
+            lives[report["path"]] = report["life"]
+    return set(lives.values())
+
+
+def test_page_does_not_go_on_without_its_worker(binary):
+    has_workers = """
+        let ready = 0;
+        window.workers = ["/worker", "/other-worker"].map(url => new Worker(url));
+        for (const worker of workers) {
+            worker.onmessage = () => {
+                if (++ready !== workers.length)
+                    return;
+                tell("ready");
+                internals.savePage("PATH");
+            };
+        }
+    """
+    keeps_new_interface = 'self.kept = self.ManagedMediaSource; postMessage("ready");'
+    with running_browser(binary, pages={}) as (browser, server):
+        path = browser.profile.with_name("saved-page")
+        result = path.with_name("saved-page.result")
+        more = has_workers.replace("PATH", str(path)) + TELLS_WHEN_IT_GOES_ON + "return;"
+        server.add_page("/page", more=more)
+        server.add_page("/worker", contents=WORKER + 'postMessage("ready");', content_type="text/javascript")
+        server.add_page("/other-worker", contents=WORKER + keeps_new_interface, content_type="text/javascript")
+
+        # NB: A renderer in its sandbox can't write the file.
+        browser.start("/page", options=["--disable-sandbox", "--expose-experimental-interfaces"])
+        lives_before = lives_that_are_ready(server)
+        wait_until(result.exists, "the page is saved")
+        assert result.read_text().startswith("saved "), result.read_text()
+        browser.stop()
+        server.lives_that_reported()
+        server.requests_for_pages()
+
+        # The page and one worker are as they have to be. The other one keeps an interface that this browser has none of.
+        browser.use_new_profile(browser.profile.with_name("other-profile"))
+        browser.start("/page#pushed", environment={"LADYBIRD_LOAD_PAGE": str(path)}, options=["--disable-sandbox"])
+        lives_after = lives_that_are_ready(server)
+        assert not lives_before & lives_after, (lives_before, lives_after)
+        report = path.with_name("saved-page.load-result").read_text()
+        assert report.startswith("not loaded: in a worker: ") and "ManagedMediaSource" in report, report
+        assert sorted(server.requests_for_pages()) == ["/other-worker", "/page", "/worker"]
+        browser.wait_until_renderer_of_failed_load_ended()
+        assert server.lives_that_reported() <= lives_after
+
+
+def test_user_input_during_a_failed_load_reaches_no_page(binary):
+    hears_of_input = """
+        for (const name of ["pointermove", "mousedown", "click", "keydown", "input", "beforeunload", "pagehide"])
+            addEventListener(name, () => tell(name), true);
+        return;
+    """
+    pages = {"/page": {"more": TAKES_LONG_TO_LOAD + HOLDS_CACHE + hears_of_input}, "/deletes-cache": DELETES_CACHE}
+    mouse = [
+        {"type": "pointerMove", "origin": "viewport", "x": 20, "y": 20},
+        {"type": "pointerDown", "button": 0},
+        {"type": "pointerUp", "button": 0},
+    ]
+    actions = [
+        {"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": mouse},
+        {"type": "key", "id": "keys", "actions": [{"type": "keyDown", "value": "a"}, {"type": "keyUp", "value": "a"}]},
+    ]
+    with running_browser(binary, pages=pages) as (browser, server):
+        with browser.under_webdriver() as (request, bidi):
+
+            def windows():
+                _, payload, _ = request("GET", "/window/handles")
+                return set(payload["value"])
+
+            (first_window,) = windows()
+            unloaded_lives = set()
+            # The user is early, in the middle of it, or late.
+            for delay_in_milliseconds in range(0, 200, 10):
+                windows_before = windows()
+                server.run("open", "/page")
+                unloaded_lives.add(server.report("/page", "cached")["life"])
+                (window,) = windows() - windows_before
+                request("POST", "/window", {"handle": window})
+                assert server.run("unload", "/page#pushed") is True
+                server.lives_that_reported()
+                server.run("open", "/deletes-cache")
+                server.report("/deletes-cache", "deleted")
+
+                server.run("show", "/page#pushed")
+                # NB: It gets an answer once the page has had the input, or never can.
+                user = threading.Thread(target=request, args=("POST", "/actions", {"actions": actions}))
+                user.start()
+                time.sleep(delay_in_milliseconds / 1000)
+                bidi.command("browsingContext.close", {"context": window, "promptUnload": True})
+                user.join()
+                request("POST", "/window", {"handle": first_window})
+                is_gone = functools.partial(lambda window: window not in windows(), window)
+                wait_until(is_gone, f"the tab that was closed after {delay_in_milliseconds} ms is gone")
+                server.run("close", "/deletes-cache#pushed")
+                assert not server.lives_that_reported() & unloaded_lives, delay_in_milliseconds
+        assert browser.renderers_of_failed_loads()
+
+
+def test_what_the_user_does_during_a_failed_load_is_not_lost(binary):
+    pages = {
+        "/page": {"more": TAKES_LONG_TO_LOAD + HOLDS_CACHE + "return;"},
+        "/deletes-cache": DELETES_CACHE,
+        "/elsewhere": {},
+        "/first": {},
+    }
+    with running_browser(binary, "/first", pages=pages) as (browser, server):
+        server.report("/first", "loaded")
+
+        def go_to_another_page():
+            server.run("go", "/page#pushed", to="/elsewhere")
+
+        def go_back():
+            # The entry before is of the same document.
+            server.run("go_back", "/page#pushed", steps=2)
+
+        def close():
+            server.run("close", "/page#pushed")
+
+        def reload():
+            server.run("reload", "/page#pushed")
+
+        def start_to_show_page_that_fails():
+            server.run("open", "/elsewhere")
+            server.wait_for_report("/elsewhere", "loaded")
+            server.run("go", "/elsewhere#pushed", to="/page")
+            server.wait_for_report("/page", "cached")
+            assert server.run("unload", "/page#pushed") is True
+            server.run("open", "/deletes-cache")
+            server.wait_for_report("/deletes-cache", "deleted")
+            server.run("show", "/page#pushed")
+            return time.monotonic()
+
+        def wait_for_report_of(path):
+            # NB: The page can have been loaded again before.
+            while server.reports.get(timeout=TIMEOUT)["path"] != path:
+                pass
+
+        def close_tabs(*paths):
+            for path in paths:
+                server.run("close", path)
+            server.run("wait_for_tabs", None, paths=["/first#pushed"])
+            server.lives_that_reported()
+
+        # The process of the page ends some time after the user came back, and that is the moment that matters.
+        times = []
+        for _ in range(3):
+            failures = len(browser.renderers_of_failed_loads())
+            start = start_to_show_page_that_fails()
+            while len(browser.renderers_of_failed_loads()) == failures:
+                assert time.monotonic() - start < TIMEOUT
+                time.sleep(0.001)
+            times.append(time.monotonic() - start)
+            wait_for_report_of("/page")
+            close_tabs("/page#pushed", "/deletes-cache#pushed")
+
+        for action in (go_to_another_page, go_back, close, reload):
+            for milliseconds in range(-20, 20, 2):
+                start = start_to_show_page_that_fails()
+                time.sleep(max(0, start + sorted(times)[1] + milliseconds / 1000 - time.monotonic()))
+                action()
+                if action is close:
+                    close_tabs("/deletes-cache#pushed")
+                    continue
+                path = "/page" if action is reload else "/elsewhere"
+                wait_for_report_of(path)
+                close_tabs(f"{path}#pushed", "/deletes-cache#pushed")
+
+
+def test_page_hears_of_what_happens_while_it_comes_back(binary):
+    hears_of_others = """
+        new BroadcastChannel("news").onmessage = () => tell("heard");
+        addEventListener("storage", () => tell("heard"));
+        next_frame(() => next_frame(() => tell("listens")));
+        return;
+    """
+    page = {"more": TAKES_LONG_TO_LOAD + hears_of_others}
+    for action in (
+        'localStorage.setItem("key", String(Math.random()))',
+        'new BroadcastChannel("news").postMessage("")',
+    ):
+        other_page = {"more": f'fetch("/act").then(() => {action});', "types_text": False}
+        with running_browser(binary, "/page", pages={"/page": page, "/other": other_page}) as (browser, server):
+            server.report("/page", "listens")
+            for delay_in_milliseconds in range(0, 200, 10):
+                assert server.run("unload", "/page#pushed") is True
+                server.run("open", "/other")
+                server.report("/other", "loaded")
+                server.run("show", "/page#pushed")
+                time.sleep(delay_in_milliseconds / 1000)
+                server.permissions_to_act.put(None)
+                while server.reports.get(timeout=TIMEOUT)["why"] not in ("listens", "heard"):
+                    pass
+                server.run("close", "/other#pushed")
+                server.run("wait_for_tabs", None, paths=["/page#pushed"])
+                server.lives_that_reported()
+            # The page was loaded again at least once, since it can't be told of anything before it is there.
+            log = browser.log.read_text(errors="replace")
+            assert "is loaded again: something changed while it was on its way back" in log, action
+
+
+HOLDS_WHAT_NO_FILE_HAS = 'window.drop = new DragEvent("drop", { dataTransfer: new DataTransfer() });'
+
+
+# What script writes into a field by itself is no input of the user.
+USER_TYPED = {"more": 'internals.sendText(field, "!");'}
 
 
 def test_page_that_cannot_be_saved(binary):
-    has_what_no_file_has = 'window.drop = new DragEvent("drop", { dataTransfer: new DataTransfer() });'
     pages = {
-        "/drop": {"more": has_what_no_file_has, "types_text": False},
+        "/drop": {"more": HOLDS_WHAT_NO_FILE_HAS, "types_text": False},
         "/worker": {"more": 'window.worker = new Worker("data:text/javascript,");', "types_text": False},
         "/typed": {
-            "more": has_what_no_file_has + 'internals.sendText(field, "typed");',
+            "more": HOLDS_WHAT_NO_FILE_HAS + 'internals.sendText(field, "typed");',
             "types_text": False,
         },
     }
@@ -500,13 +868,179 @@ def test_page_that_cannot_be_saved(binary):
             assert server.requests_for_pages() == ([path] if is_unloaded else []), path
 
 
+def unload_for_next_run(browser, server):
+    before = server.report("/page", "loaded")
+    assert server.run("unload", "/page#pushed") is True
+    assert len(browser.files("record")) == 1
+    # The next run opens a pinned tab without being asked to.
+    server.run("pin", "/page#pushed")
+    browser.wait_for_session("/page#pushed", "pinned")
+    server.requests_for_pages()
+    return before
+
+
+def test_page_goes_on_after_a_kill(binary):
+    with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        for _ in range(3):
+            browser.kill()
+            browser.forget_that_it_was_killed()
+            browser.start()
+            server.run("show", "/page#pushed")
+            after = server.report("/page", "shown")
+            check_that_page_went_on(before, after)
+            # The page keeps its file, since the browser may be cut off again.
+            assert len(browser.files("record")) == 1
+        assert server.requests_for_pages() == []
+
+
+def test_page_that_cannot_come_back_after_a_kill_is_loaded_again(binary):
+    def damage_page(browser):
+        damage(*browser.files())
+
+    def damage_record(browser):
+        damage(*browser.files("record"))
+
+    def remove_page(browser):
+        browser.files()[0].unlink()
+
+    def remove_record(browser):
+        browser.files("record")[0].unlink()
+
+    def nothing(browser):
+        pass
+
+    pages = {"/page": {}, "/writes-database": WRITES_DATABASE, "/secret": {"headers": [("Cache-Control", "no-store")]}}
+    another_build = {"LADYBIRD_COMMIT_FOR_TESTING": "another"}
+    for change, environment, other_page in (
+        (damage_page, None, None),
+        (damage_record, None, None),
+        (remove_page, None, None),
+        (remove_record, None, None),
+        (nothing, another_build, None),
+        (nothing, None, "/writes-database"),
+    ):
+        case = (change.__name__, environment, other_page)
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            unload_for_next_run(browser, server)
+            if other_page:
+                server.run("open", other_page)
+                server.report(other_page, "stored")
+            (page,) = browser.files()
+            browser.kill()
+            server.requests_for_pages()
+            change(browser)
+            browser.start(environment=environment)
+            after = server.report("/page", "loaded")
+            # NB: The response can come from the HTTP cache.
+            assert (after["turn"], after["counter"]) == (1, 2), (case, after)
+            assert page not in browser.files(), case
+
+
+def test_page_that_may_not_be_stored_goes_on_in_the_same_run_only(binary):
+    pages = {"/page": {"headers": [("Cache-Control", "private, no-store")]}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        assert browser.files("record") == []
+        server.run("show", "/page#pushed")
+        check_that_page_went_on(before, server.report("/page", "shown"))
+
+        assert server.run("unload", "/page#pushed") is True
+        server.run("pin", "/page#pushed")
+        browser.wait_for_session("/page#pushed", "pinned")
+        assert server.requests_for_pages() == ["/page"]
+        browser.kill()
+        assert len(browser.files()) == 1
+        browser.start()
+        assert server.report("/page", "loaded")["turn"] == 1
+        assert browser.files() == []
+
+
+def test_tab_in_which_the_user_typed_is_not_unloaded_by_itself(binary):
+    pages = {"/typed": USER_TYPED, "/page": {"types_text": False}, "/other": {"types_text": False}}
+    with running_browser(binary, pages=pages) as (browser, server):
+        tabs = json.loads((browser.profile / "config" / "Settings.json").read_text()).get("tabs", {})
+        browser.change_settings(tabs={**tabs, "discardHiddenTabsAfterMinutes": 1})
+        browser.start("/typed")
+        server.report("/typed", "loaded")
+        for path in ("/page", "/other"):
+            server.run("open", path)
+            server.wait_for_report(path, "loaded")
+
+        def is_unloaded(path):
+            return server.run("describe", f"{path}#pushed")["discarded"]
+
+        wait_until(lambda: is_unloaded("/page"), "the other tab is unloaded", timeout=2 * TIMEOUT)
+        assert not is_unloaded("/typed")
+        assert server.run("unload", "/typed#pushed") is True
+
+
+def test_page_whose_login_ended_with_the_session_is_loaded_again(binary):
+    for cookie, restores_session, comes_back in (
+        ("login=1; HttpOnly", False, False),
+        ("login=1; HttpOnly", True, True),
+        ("login=1; HttpOnly; Max-Age=1000", False, True),
+    ):
+        with running_browser(binary, "/page", pages={"/page": {"headers": [("Set-Cookie", cookie)]}}) as (
+            browser,
+            server,
+        ):
+            before = unload_for_next_run(browser, server)
+            browser.kill()
+            browser.change_settings(restorePreviousSession=restores_session)
+            browser.start()
+            server.run("show", "/page#pushed")
+            after = server.reports.get(timeout=TIMEOUT)
+            assert (after["life"] == before["life"]) is comes_back, (cookie, restores_session, after)
+
+
+def test_page_goes_on_after_a_quit(binary):
+    with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
+        before = server.report("/page", "loaded")
+        for _ in range(2):
+            browser.stop()
+            assert len(browser.files("record")) == 1
+            browser.start()
+            after = server.report("/page", "resumed")
+            assert after["heard"] == ["freeze", "resume"], after
+            assert (after["turn"], after["text"]) == (before["turn"] + 1, before["text"]), after
+            before = after
+        assert server.requests_for_pages() == ["/page"]
+
+
 def test_closed_tab_leaves_no_page(binary):
     with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
         server.report("/page", "loaded")
         assert server.run("unload", "/page#pushed") is True
-        assert len(browser.files()) == 1
+        assert len(browser.files("record")) == 1
         server.run("close", "/page#pushed")
-        wait_until(lambda: not browser.files(), "the file is gone")
+        wait_until(lambda: not browser.files() and not browser.files("record"), "the files are gone")
+
+
+def test_closed_tab_whose_page_came_back_leaves_no_page(binary):
+    with running_browser(binary, "/page", pages={"/page": {}}) as (browser, server):
+        server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        server.run("show", "/page#pushed")
+        server.report("/page", "shown")
+        # The page is still there for the next run, in case the browser is cut off.
+        wait_until(lambda: browser.files("record"), "the page is back")
+        server.run("close", "/page#pushed")
+        wait_until(lambda: not browser.files() and not browser.files("record"), "the files are gone")
+
+
+def test_page_that_hangs_does_not_keep_the_browser_from_quitting(binary):
+    hangs = 'document.addEventListener("freeze", () => { for (;;); });'
+    with running_browser(binary, "/page", pages={"/page": {"more": hangs}}) as (browser, server):
+        server.report("/page", "loaded")
+        start = time.monotonic()
+        browser.stop()
+        # The page gets three seconds.
+        assert time.monotonic() - start < 10
+        assert browser.files() == []
+        browser.start()
+        assert server.report("/page", "loaded")["turn"] == 1
 
 
 def main():

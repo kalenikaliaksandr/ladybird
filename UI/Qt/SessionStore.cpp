@@ -2472,6 +2472,34 @@ bool SessionStore::has_closed_units() const
     return m_transient_storage.has_closed_units();
 }
 
+Vector<SessionTabId> SessionStore::tabs_of_last_run() const
+{
+    Vector<SessionTabId> tabs;
+    for (auto const& window : m_launch_plan) {
+        for (auto const& tab : window.tabs)
+            tabs.append(tab.tab_id);
+    }
+    for (auto const& unit : m_transient_storage.closed_units()) {
+        if (unit.origin != ClosedSessionUnit::Origin::StartupRecovery)
+            continue;
+        for (auto const& tab : unit.tabs)
+            tabs.append(tab.tab_id);
+    }
+    return tabs;
+}
+
+Vector<SessionTabId> SessionStore::tabs_of_next_run(SessionLaunchPolicy policy) const
+{
+    Vector<SessionTabId> tabs;
+    if (!is_persistent())
+        return tabs;
+    m_transient_storage.for_each_tab([&](SessionTabId id, OpenTab const& tab) {
+        if (policy == SessionLaunchPolicy::Everything || (policy == SessionLaunchPolicy::PinnedOnly && tab.pinned))
+            tabs.append(id);
+    });
+    return tabs;
+}
+
 Vector<RestoredSessionWindow> SessionStore::take_launch_plan()
 {
     return move(m_launch_plan);

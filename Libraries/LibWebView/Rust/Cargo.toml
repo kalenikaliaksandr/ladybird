@@ -17,7 +17,9 @@ crc32fast = "1.5.5"
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
 libcompress_rust = { path = "../../LibCompress/Rust" }
 libcrypto_rust = { path = "../../LibCrypto/Rust" }
+libgc_api = { path = "../../LibGC/RustAPI" }
 libhttp_rust = { path = "../../LibHTTP/Rust" }
+libsnapshot_rust = { path = "../../LibSnapshot/Rust" }
 libwebcommon_rust = { path = "../../LibWebCommon/Rust" }
 libunicode_rust = { path = "../../LibUnicode/Rust", features = ["idna"] }
 liburl_rust = { path = "../../LibURL/Rust", default-features = false }

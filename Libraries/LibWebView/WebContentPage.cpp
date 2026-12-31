@@ -1433,6 +1433,12 @@ bool WebContentPage::did_load_saved_page(Web::HTML::CrossProcessId document_id, 
     return has_traversable() && displays_tab() && view().page_keeper().did_load_saved_page(document_id, is_loaded, report);
 }
 
+void WebContentPage::did_edit_saved_page()
+{
+    if (auto* view = view_if_exists())
+        view->page_keeper().page_went_on("the user edited it"sv);
+}
+
 void WebContentPage::did_save_session_history_entry_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state)
 {
     if (!has_traversable())
@@ -1450,6 +1456,8 @@ static constexpr auto transient_activation_duration = AK::Duration::from_seconds
 void WebContentPage::give_user_activation()
 {
     m_last_user_activation = MonotonicTime::now();
+    if (auto* view = view_if_exists())
+        view->page_keeper().page_went_on("the user did something in the page"sv);
 }
 
 void WebContentPage::give_sticky_activation_to_window_of(Web::HTML::CrossProcessId document_id)
@@ -5326,6 +5334,12 @@ void WebContentPage::did_request_cache_storage_operation(Web::HTML::EnvironmentI
         .connection = ServiceWorkerClientConnection { client() },
         .settings = *settings,
     };
+    auto may_write = request.operation.visit(
+        [](Web::ServiceWorker::CacheStorageNameRequest const& name_request) { return first_is_one_of(name_request.operation, Web::ServiceWorker::CacheStorageNameOperation::Open, Web::ServiceWorker::CacheStorageNameOperation::Delete); },
+        [](Web::ServiceWorker::CacheBatchRequest const&) { return true; },
+        [](auto const&) { return false; });
+    if (auto* view = view_if_exists(); view && may_write)
+        view->page_keeper().page_went_on("it wrote to its caches"sv);
     client().session().service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 
@@ -5596,6 +5610,10 @@ Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentPage
     auto* store = client().session().file_system_store.ptr();
     if (!canonical_key.has_value() || !store)
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+    auto only_reads = first_is_one_of(request.operation, Web::FileSystem::Operation::NextChild, Web::FileSystem::Operation::OpenForReading, Web::FileSystem::Operation::ReleaseEnvironment)
+        || (request.operation == Web::FileSystem::Operation::GetChild && !request.flag);
+    if (auto* view = view_if_exists(); view && !only_reads)
+        view->page_keeper().page_went_on("it wrote to its private files"sv);
     return store->handle_request(*canonical_key, bit_cast<FlatPtr>(&client()), environment_id, request);
 }
 

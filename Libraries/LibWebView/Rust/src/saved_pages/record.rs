@@ -1,0 +1,154 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! What the browser process has to know of a saved page to have it come back.
+//!
+//! The fields go by their names in the file, and a later build compares them with its own before it reads any of them, as
+//! it does with those of the page itself. A field that comes or goes needs a reason, or older records are refused.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use ak::Utf16String;
+use libgc_api::DefersCollections;
+use libsnapshot_rust::kind::{PlaceOf, no_head};
+use libsnapshot_rust::writer::Cells;
+use libsnapshot_rust::{AnyCell, Kind, Loader, Part, Refusal, Rule, Snapshot, SnapshotField, Wire, Writer};
+
+/// Bytes that are not text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+impl SnapshotField for Bytes {
+    fn wire() -> Wire {
+        Wire::Bytes
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_bytes(&self.0);
+    }
+
+    fn read(loader: &mut Loader<'_>, _: &Wire) -> Result<Self, Refusal> {
+        loader.read_bytes().map(|bytes| Self(bytes.to_vec()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+pub struct ResponseHeader {
+    #[snapshot("name")]
+    pub name: Bytes,
+    #[snapshot("value")]
+    pub value: Bytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+pub struct SessionStorageItem {
+    #[snapshot("key")]
+    pub key: Utf16String,
+    #[snapshot("value")]
+    pub value: Utf16String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+#[snapshot(kind = "saved page of a tab")]
+pub struct PageRecord {
+    /// The tab, by its number in the session.
+    #[snapshot("tab")]
+    pub tab: i64,
+    /// The history entry that the page is of, by its navigation API ID.
+    #[snapshot("history entry")]
+    pub history_entry: Utf16String,
+    #[snapshot("size of the page file")]
+    pub page_file_size: u64,
+    #[snapshot("key of the page file")]
+    pub page_key: Bytes,
+    #[snapshot("response status")]
+    pub response_status: u16,
+    #[snapshot("response headers")]
+    pub response_headers: Vec<ResponseHeader>,
+    #[snapshot("had session cookies")]
+    pub had_session_cookies: bool,
+    #[snapshot("storage key")]
+    pub storage_key: Utf16String,
+    #[snapshot("state of IndexedDB")]
+    pub indexed_db: Utf16String,
+    #[snapshot("digest of local storage")]
+    pub local_storage: Utf16String,
+    #[snapshot("session storage")]
+    pub session_storage: Vec<SessionStorageItem>,
+    #[snapshot("tab was visible")]
+    pub was_visible: bool,
+    #[snapshot("window had focus")]
+    pub had_system_focus: bool,
+    #[snapshot("had user edits")]
+    pub had_user_edits: bool,
+}
+
+struct Whole;
+
+impl PlaceOf<PageRecord> for Whole {
+    fn place(cell: AnyCell) -> Option<*mut PageRecord> {
+        Some(cell.cast().as_ptr())
+    }
+}
+
+static RECORD: Kind = Kind {
+    name: PageRecord::KIND,
+    meaning: PageRecord::MEANING,
+    head: no_head,
+    retired: PageRecord::RETIRED,
+    parts: const { &[Part::of::<PageRecord, Whole>()] },
+    make: |loader| {
+        // NB: from_body() takes it back. A record that is refused halfway leaves it, since not every field has a value.
+        let place = NonNull::from(Box::leak(Box::<PageRecord>::new_zeroed())).cast::<PageRecord>();
+        // SAFETY: The storage is new and zeroed.
+        unsafe { PageRecord::initialize(place.as_ptr(), core::ptr::null(), loader) };
+        Ok(place.cast())
+    },
+    after_load: |_, _| Ok(()),
+};
+
+/// A record is written and read as the one cell of a snapshot.
+struct OnlyTheRecord;
+
+// SAFETY: The browser process has no heap that is collected.
+unsafe impl DefersCollections for OnlyTheRecord {}
+
+impl Cells for OnlyTheRecord {
+    fn rule_of(&self, _: AnyCell) -> Rule {
+        Rule::Written(&RECORD)
+    }
+
+    fn vm(&self) -> *const c_void {
+        core::ptr::null()
+    }
+}
+
+fn list_of(refusals: &[Refusal]) -> String {
+    let refusals: Vec<_> = refusals.iter().map(ToString::to_string).collect();
+    refusals.join(", ")
+}
+
+impl PageRecord {
+    pub fn to_body(&self) -> Result<Vec<u8>, String> {
+        Writer::new(&OnlyTheRecord, &OnlyTheRecord, &[])
+            .write(&[NonNull::from(self).cast()])
+            .map_err(|refusals| list_of(&refusals))
+    }
+
+    pub fn from_body(body: &[u8]) -> Result<Self, String> {
+        let find_kind = |name: &str| (name == RECORD.name).then_some(&RECORD);
+        let mut loader =
+            Loader::new(&OnlyTheRecord, core::ptr::null(), body, &find_kind).map_err(|refusals| list_of(&refusals))?;
+        // SAFETY: A record refers to nothing, and nobody sees one that is refused.
+        unsafe { loader.load() }.map_err(|refusal| refusal.to_string())?;
+        let &[record] = loader.cells_of(&RECORD) else {
+            return Err("it is not one record".to_string());
+        };
+        // SAFETY: make() boxed it, and every field has its value.
+        Ok(*unsafe { Box::from_raw(record.cast::<Self>().as_ptr()) })
+    }
+}

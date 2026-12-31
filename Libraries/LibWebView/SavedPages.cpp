@@ -60,20 +60,61 @@ Web::SavedPageBuild const& SavedPageStore::build()
     return *build;
 }
 
+ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory, ByteString const& path_of_secret)
+{
+    HashMap<i64, NonnullRefPtr<SavedPage>> pages;
+    auto const& build = SavedPageStore::build();
+    auto* store = FFI::saved_pages_open(ffi_bytes(directory), ffi_bytes(path_of_secret), ffi_bytes(build.release), ffi_bytes(build.commit), build.committed_at, &pages,
+        [](void* context, FFI::FfiBytes name, FFI::FfiPageRecord const* record) {
+            auto page = adopt_ref(*new SavedPage);
+            if (record->page_key.length != page->key.size())
+                return;
+            page->name = string_view(name);
+            ReadonlyBytes { record->page_key.data, record->page_key.length }.copy_to(page->key.span());
+            page->may_outlive_the_run = true;
+            page->has_record = true;
+            page->session_tab_id = record->tab;
+            page->history_entry_id = *record->history_entry;
+            page->response_status = record->response_status;
+            for (auto const& header : ReadonlySpan<FFI::FfiResponseHeader> { record->response_headers, record->response_header_count })
+                page->response_headers.append({ string_view(header.name), string_view(header.value) });
+            page->had_session_cookies = record->had_session_cookies;
+            page->storage_key = MUST(String::from_utf8(string_view(record->storage_key)));
+            page->shared_data = SharedDataState {
+                .indexed_db = MUST(String::from_utf8(string_view(record->indexed_db))),
+                .local_storage = MUST(String::from_utf8(string_view(record->local_storage))),
+            };
+            for (auto const& item : ReadonlySpan<FFI::FfiSessionStorageItem> { record->session_storage, record->session_storage_count })
+                page->session_storage.append({ *item.key, *item.value });
+            page->was_visible = record->was_visible;
+            page->had_system_focus = record->had_system_focus;
+            page->had_user_edits = record->had_user_edits;
+            static_cast<HashMap<i64, NonnullRefPtr<SavedPage>>*>(context)->set(record->tab, move(page));
+        });
+    if (!store)
+        return Error::from_string_literal("The store cannot be opened");
+    auto pages_store = adopt_own(*new SavedPageStore(move(directory), store));
+    pages_store->m_pages_of_earlier_runs = move(pages);
+    return pages_store;
+}
+
 ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::create_temporary(ByteString directory)
 {
     TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes, 0700));
-    return adopt_own(*new SavedPageStore(move(directory)));
+    return adopt_own(*new SavedPageStore(move(directory), nullptr));
 }
 
-SavedPageStore::SavedPageStore(ByteString directory)
+SavedPageStore::SavedPageStore(ByteString directory, FFI::Store* store)
     : m_directory(move(directory))
+    , m_store(store)
 {
 }
 
 SavedPageStore::~SavedPageStore()
 {
-    if (auto result = FileSystem::remove(m_directory, FileSystem::RecursionMode::Allowed); result.is_error())
+    if (m_store)
+        FFI::saved_pages_close(m_store);
+    else if (auto result = FileSystem::remove(m_directory, FileSystem::RecursionMode::Allowed); result.is_error())
         warnln("Unable to remove the saved pages in {}: {}", m_directory, result.error());
 }
 
@@ -98,8 +139,110 @@ ErrorOr<IPC::File> SavedPageStore::open_page(SavedPage const& page) const
 
 void SavedPageStore::remove_page(SavedPage const& page)
 {
+    if (m_is_left_to_the_next_run && page.has_record)
+        return;
+    if (m_store)
+        return FFI::saved_pages_remove(m_store, ffi_bytes(page.name));
     if (auto result = FileSystem::remove(path_of(page), FileSystem::RecursionMode::Disallowed); result.is_error() && result.error().code() != ENOENT)
         warnln("Unable to remove a saved page: {}", result.error());
+}
+
+// What the pages may take of the disk, which is less when it is nearly full.
+static u64 budget(ByteString const& directory)
+{
+    static constexpr u64 maximum_size = 4 * GiB;
+    auto disk_space = FileSystem::compute_disk_space(LexicalPath { directory });
+    if (disk_space.is_error())
+        return maximum_size;
+    return static_cast<u64>(HTTP::compute_maximum_disk_cache_size(disk_space.value().free_bytes, maximum_size));
+}
+
+bool SavedPageStore::outlives_the_run(SavedPage const& page) const
+{
+    return m_store && page.may_outlive_the_run && page.session_tab_id.has_value();
+}
+
+bool SavedPageStore::keep_page(SavedPage& page)
+{
+    if (!outlives_the_run(page) || !page.shared_data.has_value())
+        return false;
+    Vector<FFI::FfiResponseHeader> headers;
+    for (auto const& header : page.response_headers)
+        headers.append({ ffi_bytes(header.name), ffi_bytes(header.value) });
+    Vector<FFI::FfiSessionStorageItem> session_storage;
+    for (auto const& item : page.session_storage)
+        session_storage.append({ &item.key, &item.value });
+    FFI::FfiPageRecord record {
+        .tab = *page.session_tab_id,
+        .history_entry = &page.history_entry_id,
+        .page_file_size = 0,
+        .page_key = { page.key.data(), page.key.size() },
+        .response_status = page.response_status,
+        .response_headers = headers.data(),
+        .response_header_count = headers.size(),
+        .had_session_cookies = page.had_session_cookies,
+        .storage_key = ffi_bytes(page.storage_key),
+        .indexed_db = ffi_bytes(page.shared_data->indexed_db),
+        .local_storage = ffi_bytes(page.shared_data->local_storage),
+        .session_storage = session_storage.data(),
+        .session_storage_count = session_storage.size(),
+        .was_visible = page.was_visible,
+        .had_system_focus = page.had_system_focus,
+        .had_user_edits = page.had_user_edits,
+    };
+    page.has_record = FFI::saved_pages_keep(m_store, ffi_bytes(page.name), &record, budget(m_directory));
+    return page.has_record;
+}
+
+void SavedPageStore::did_start_to_return(SavedPage const& page)
+{
+    if (m_store)
+        (void)FFI::saved_pages_did_start_to_return(m_store, ffi_bytes(page.name));
+}
+
+void SavedPageStore::did_return(SavedPage const& page)
+{
+    if (m_store)
+        (void)FFI::saved_pages_did_return(m_store, ffi_bytes(page.name));
+}
+
+RefPtr<SavedPage> SavedPageStore::take_page_of_tab(i64 session_tab_id)
+{
+    if (auto page = m_pages_of_earlier_runs.take(session_tab_id); page.has_value())
+        return page.release_value();
+    return nullptr;
+}
+
+void SavedPageStore::keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids)
+{
+    m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto const& page) {
+        if (session_tab_ids.contains_slow(session_tab_id))
+            return false;
+        remove_page(page);
+        return true;
+    });
+}
+
+void SavedPageStore::remove_pages_with_session_cookies()
+{
+    m_pages_of_earlier_runs.remove_all_matching([&](auto, auto const& page) {
+        if (!page->had_session_cookies)
+            return false;
+        dbgln("A saved page of an earlier run is gone: its session cookies are");
+        remove_page(page);
+        return true;
+    });
+}
+
+void SavedPageStore::remove_page_of_tab(i64 session_tab_id)
+{
+    if (auto page = take_page_of_tab(session_tab_id))
+        remove_page(*page);
+}
+
+void SavedPageStore::remove_all_pages_of_earlier_runs()
+{
+    keep_only_pages_of_tabs({});
 }
 
 }

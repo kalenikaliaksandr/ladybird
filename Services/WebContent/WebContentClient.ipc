@@ -224,6 +224,8 @@ endpoint WebContentClient routed by Web::PageId page_id
     [NotRouted] did_close_browsing_context(Web::PageId page_id) =|
     did_change_needs_beforeunload_check(Web::PageId page_id, bool needs_beforeunload_check) =|
     did_change_had_user_edits(Web::PageId page_id, bool had_user_edits) =|
+    // The first time after the page was saved, or came back.
+    did_edit_saved_page(Web::PageId page_id) =|
     did_save_session_history_entry_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state) =|
     did_consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption consumption) =|
     did_notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) =|

@@ -38,8 +38,10 @@ inline ErrorOr<int> run_browser_tests(Main::Arguments arguments, Span<StringView
 {
     QTemporaryDir directory;
     VERIFY(directory.isValid());
-    qputenv("XDG_DATA_HOME", directory.path().toUtf8());
-    qputenv("XDG_CACHE_HOME", directory.path().toUtf8());
+    // A test that starts the browser once more on the same profile says where that is.
+    auto profile_path = qEnvironmentVariable("LADYBIRD_TEST_PROFILE", directory.path());
+    qputenv("XDG_DATA_HOME", profile_path.toUtf8());
+    qputenv("XDG_CACHE_HOME", profile_path.toUtf8());
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
 

@@ -358,6 +358,7 @@ struct Hub::InitialState {
     ByteString data_directory;
     bool persists_sessions;
     bool uses_sql_database;
+    bool saves_pages;
     String user_agent;
     Web::NavigatorCompatibilityMode navigator_compatibility_mode;
     bool scripting_enabled;
@@ -554,6 +555,8 @@ endpoint HubClient
     app_update_tabs_display() =|
     app_clear_history_since(UnixDateTime since) => async (bool success)
     app_quit_for_signal() =|
+    // A page was saved that a later run finds only if the session says that its tab is on it.
+    app_write_session() =|
     app_did_enable_devtools(u16 port) =|
     app_did_disable_devtools() =|
     app_gpu_painting_changed(bool gpu_painting_enabled) =|

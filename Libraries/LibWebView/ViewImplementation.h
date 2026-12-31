@@ -411,6 +411,9 @@ public:
 
     // A view whose windows and tabs the application keeps tells it of each change to its session history.
     void set_reports_session_history(bool);
+    // The number of the tab in the UI's session, if it is one of it. The view then reports its history.
+    Optional<i64> session_tab_id() const { return m_session_tab_id; }
+    void set_session_tab_id(Optional<i64>);
 
     void zoom_in();
     void zoom_out();
@@ -992,6 +995,8 @@ public:
     PageTranslation& page_translation() { return *m_page_translation; }
     PageKeeper& page_keeper() { return *m_page_keeper; }
     PageKeeper const& page_keeper() const { return *m_page_keeper; }
+    // Saves the page and closes it, for the next run of the browser to have it.
+    void leave_page_to_next_run(Function<void()> on_done);
     bool has_pending_permission_prompt() const { return !m_pending_permission_prompts.is_empty(); }
 
     WebContentPage& page() const;
@@ -1525,6 +1530,7 @@ protected:
 
     CanonicalTraversable* m_top_level_traversable { nullptr };
     bool m_reports_session_history { false };
+    Optional<i64> m_session_tab_id;
     struct ReportedSessionHistory {
         SessionHistorySnapshot history;
         URL::URL url;

@@ -3139,17 +3139,17 @@ ErrorOr<void> Application::launch_services()
     auto might_share_profile = m_browser_options.headless_mode.has_value() || m_browser_options.webdriver_browser_endpoint.has_value() || m_stats_log;
 
     if (m_browser_options.enable_page_snapshots == EnablePageSnapshots::Yes) {
-        auto directory = might_share_profile
-            ? LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("ladybird-saved-pages-{:016x}", get_random<u64>())).string()
-            : LexicalPath::join(profile().paths().cache, "SavedPages"sv).string();
-        // NB: Nobody has the keys of what an earlier run left there.
-        if (FileSystem::exists(directory))
-            (void)FileSystem::remove(directory, FileSystem::RecursionMode::Allowed);
-        auto store = SavedPageStore::create_temporary(move(directory));
+        // NB: What outlives the run belongs to the tabs of the session, which only a browser that keeps one has.
+        auto store = might_share_profile || m_browser_options.disable_sql_database == DisableSQLDatabase::Yes
+            ? SavedPageStore::create_temporary(LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("ladybird-saved-pages-{:016x}", get_random<u64>())).string())
+            : SavedPageStore::open(LexicalPath::join(profile().paths().cache, "SavedPages"sv).string(), LexicalPath::join(profile().paths().data, "SavedPages.key"sv).string());
         if (store.is_error())
             warnln("Unable to save the pages of unloaded tabs, so they are loaded again: {}", store.error());
         else
             m_saved_page_store = store.release_value();
+    } else if (auto directory = LexicalPath::join(profile().paths().cache, "SavedPages"sv).string(); !might_share_profile && FileSystem::exists(directory)) {
+        if (auto result = FileSystem::remove(directory, FileSystem::RecursionMode::Allowed); result.is_error())
+            warnln("Unable to remove the saved pages of earlier runs: {}", result.error());
     }
 
     if (m_browser_options.disable_sql_database == DisableSQLDatabase::No) {
@@ -3202,6 +3202,7 @@ ErrorOr<void> Application::launch_services()
             service_workers_outcome = Database::MigrationOutcome::DatabaseTooNew;
         }
 
+        auto session_cookies_are_kept = false;
         if (cookies_outcome == Database::MigrationOutcome::Success) {
             // FIXME: The UI decides which windows to restore after the Hub opens the jar. Account for an explicit
             //        restart and for recovery stopping after repeated crashes.
@@ -3211,9 +3212,12 @@ ErrorOr<void> Application::launch_services()
             else if (m_settings->restore_previous_session())
                 previous_session_cookies = CookieJar::PreviousSessionCookies::Restore;
             m_default_session->cookie_jar = TRY(CookieJar::create(database, previous_session_cookies));
+            session_cookies_are_kept = previous_session_cookies == CookieJar::PreviousSessionCookies::Restore;
         } else {
             m_default_session->cookie_jar = CookieJar::create();
         }
+        if (m_saved_page_store && !session_cookies_are_kept)
+            m_saved_page_store->remove_pages_with_session_cookies();
 
         if (hsts_outcome == Database::MigrationOutcome::Success)
             m_default_session->hsts_store = TRY(HSTSStore::create(database));
@@ -4615,6 +4619,69 @@ static void clear_http_memory_caches()
     });
 }
 
+void Application::session_tabs_of_last_run(Vector<i64> session_tab_ids)
+{
+    if (m_saved_page_store)
+        m_saved_page_store->keep_only_pages_of_tabs(session_tab_ids);
+}
+
+void Application::session_tab_did_close(i64 session_tab_id)
+{
+    if (m_saved_page_store)
+        m_saved_page_store->remove_page_of_tab(session_tab_id);
+}
+
+// NB: A process that takes longer than this holds up the user, who wants to quit.
+static constexpr auto time_to_leave_pages = AK::Duration::from_seconds(3);
+
+void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Function<void()> on_done)
+{
+    if (!m_saved_page_store)
+        return on_done();
+
+    // NB: Each tab holds this until its page is saved, or until the tab is gone.
+    struct Leaving : public RefCounted<Leaving> {
+        ~Leaving() { finish(); }
+
+        void finish()
+        {
+            timer->stop();
+            if (auto on_done = move(this->on_done))
+                on_done();
+        }
+
+        Function<void()> on_done;
+        RefPtr<Core::Timer> timer;
+    };
+    auto leaving = adopt_ref(*new Leaving);
+    leaving->on_done = [this, on_done = move(on_done)] {
+        ViewImplementation::for_each_view([](ViewImplementation& view) {
+            view.page_keeper().leave_to_next_run();
+            return IterationDecision::Continue;
+        });
+        m_saved_page_store->leave_to_next_run();
+        on_done();
+    };
+    leaving->timer = Core::Timer::create_single_shot(time_to_leave_pages, [leaving = leaving.ptr()] { leaving->finish(); });
+    leaving->timer->start();
+
+    Vector<ViewImplementation&> views;
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        views.append(view);
+        return IterationDecision::Continue;
+    });
+    for (auto& view : views) {
+        auto id = view.session_tab_id();
+        if (view.is_private() == IsPrivate::Yes || !id.has_value() || !session_tab_ids.contains_slow(*id)) {
+            view.page_keeper().forget_page("the next run does not have the tab"sv);
+            continue;
+        }
+        if (view.is_discarded())
+            continue;
+        view.leave_page_to_next_run([leaving] { });
+    }
+}
+
 NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsingDataOptions const& options)
 {
     RefPtr<Core::Promise<Empty>> cache_clear;
@@ -4642,6 +4709,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
             view.page_keeper().forget_page("the browsing data is cleared"sv);
             return IterationDecision::Continue;
         });
+        m_saved_page_store->remove_all_pages_of_earlier_runs();
     }
 
     if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {

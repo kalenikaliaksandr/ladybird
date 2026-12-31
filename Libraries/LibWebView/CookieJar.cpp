@@ -675,6 +675,19 @@ void CookieJar::expire_cookies_with_time_offset(AK::Duration offset)
     m_transient_storage.purge_expired_cookies(offset);
 }
 
+bool CookieJar::has_session_cookies_of_host(URL::URL const& url)
+{
+    auto host = HTTP::Cookie::canonicalize_domain(url);
+    if (!host.has_value())
+        return false;
+    auto has_any = false;
+    m_transient_storage.for_each_cookie([&](HTTP::Cookie::Cookie const& cookie) {
+        has_any = !cookie.persistent && (cookie.host_only ? cookie.domain == *host : HTTP::Cookie::domain_matches(*host, cookie.domain));
+        return has_any ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    return has_any;
+}
+
 void CookieJar::delete_all_cookies(URL::URL const& url)
 {
     for (auto& cookie : get_all_cookies_webdriver(url)) {

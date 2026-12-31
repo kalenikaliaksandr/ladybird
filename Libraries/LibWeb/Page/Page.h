@@ -381,6 +381,9 @@ public:
     void update_needs_beforeunload_check();
     bool had_user_edits() const { return m_had_user_edits; }
     void update_had_user_edits();
+    void did_make_user_edit();
+    // The first edit of the user after this makes the file of the page outdated.
+    void did_enter_or_leave_file() { m_next_user_edit_is_first_since_file = true; }
 
     bool is_webdriver_active() const { return m_is_webdriver_active; }
     void set_is_webdriver_active(bool b) { m_is_webdriver_active = b; }
@@ -698,6 +701,7 @@ private:
     GC::Weak<DOM::Node> m_keyboard_scroll_dom_target;
     bool m_needs_beforeunload_check { true };
     bool m_had_user_edits { false };
+    bool m_next_user_edit_is_first_since_file { false };
 
     // https://w3c.github.io/webdriver/#dfn-webdriver-active-flag
     // The webdriver-active flag is set to true when the user agent is under remote control. It is initially false.
@@ -946,6 +950,7 @@ public:
     virtual void page_did_request_traversable_close(bool) { VERIFY_NOT_REACHED(); }
     virtual void page_did_change_needs_beforeunload_check([[maybe_unused]] bool needs_beforeunload_check) { }
     virtual void page_did_change_had_user_edits([[maybe_unused]] bool had_user_edits) { }
+    virtual void page_did_edit_saved_page() { }
     virtual void page_did_consume_user_activation([[maybe_unused]] HTML::UserActivationConsumption consumption) { }
     virtual void page_did_notify_about_user_activation([[maybe_unused]] HTML::CrossProcessId document_id) { }
 

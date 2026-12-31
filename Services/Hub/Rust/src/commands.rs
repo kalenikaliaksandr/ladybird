@@ -298,6 +298,15 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
+    fn leave_pages_to_next_run(
+        &mut self,
+        message: messages::LeavePagesToNextRun,
+        reply: Reply<messages::LeavePagesToNextRunResponse>,
+    ) -> Result<(), Misbehavior> {
+        message.apply(reply);
+        Ok(())
+    }
+
     fn request_platform_features_description(
         &mut self,
         message: messages::RequestPlatformFeaturesDescription,
@@ -559,7 +568,10 @@ impl Handler for Rc<Service> {
         history_page_visited => HistoryPageVisited,
         history_title_changed => HistoryTitleChanged,
         history_pages_removed => HistoryPagesRemoved,
-        closed_sessions_changed => ClosedSessionsChanged,
+        closed_tabs_changed => ClosedTabsChanged,
+        session_tabs_of_last_run => SessionTabsOfLastRun,
+        session_tab_did_close => SessionTabDidClose,
+        extension_keep_session_values => ExtensionKeepSessionValues,
         extension_release_session_values => ExtensionReleaseSessionValues,
         update_settings => UpdateSettings,
         set_private_force_dark_for_host => SetPrivateForceDarkForHost,
@@ -582,7 +594,7 @@ impl Handler for Rc<Service> {
         view_learn_misspelling => ViewLearnMisspelling,
         view_do_context_menu_navigation_action => ViewDoContextMenuNavigationAction,
         view_hide_extension_menu => ViewHideExtensionMenu,
-        view_set_reports_session_history => ViewSetReportsSessionHistory,
+        view_set_session_tab_id => ViewSetSessionTabId,
         view_set_compositor_layer_hidden => ViewSetCompositorLayerHidden,
         view_set_selected_compositor_layers => ViewSetSelectedCompositorLayers,
         view_set_hovered_compositor_layer => ViewSetHoveredCompositorLayer,

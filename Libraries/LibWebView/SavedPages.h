@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/ByteString.h>
+#include <AK/HashMap.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
@@ -21,8 +22,15 @@
 #include <LibIPC/File.h>
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/StorageJar.h>
 
 namespace WebView {
+
+namespace FFI {
+
+struct Store;
+
+}
 
 // The data that a page shares with others of its origin, as it was at one moment. A page that comes back to other data
 // could write its older copy over it, so it doesn't.
@@ -39,17 +47,27 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // Of its files in the store.
     ByteString name;
     Web::SavedPageKey key;
+    // Whether a later run may have the key. A site that forbids storing its pages gets them back in this run only.
+    bool may_outlive_the_run { false };
+    // Whether a later run finds it.
+    bool has_record { false };
 
+    // The tab in the UI's session, which has the same number in a later run.
+    Optional<i64> session_tab_id;
     // The history entry that the page is of, by its navigation API ID, which no other entry has had or gets.
     Utf16String history_entry_id;
     // The response that its document came with, from which the origin and the policies follow.
     u16 response_status { 200 };
     Vector<HTTP::Header> response_headers;
     bool is_controlled_by_service_worker { false };
+    // Whether the page, or a frame in it, may show what belongs to a login that ends with the session.
+    bool had_session_cookies { false };
 
     // Whose shared data the page uses.
     String storage_key;
     Optional<SharedDataState> shared_data;
+    // What the tab keeps for the page in this run.
+    Vector<StorageItem> session_storage;
 
     bool was_visible { false };
     bool had_system_focus { false };
@@ -59,7 +77,7 @@ struct SavedPage final : public RefCounted<SavedPage> {
     static Vector<HTTP::Header> headers_to_keep(HTTP::HeaderList const&);
 };
 
-// The files of saved pages.
+// The files of saved pages, and what an earlier run of the browser left of them.
 class WEBVIEW_API SavedPageStore {
     AK_MAKE_NONCOPYABLE(SavedPageStore);
     AK_MAKE_NONMOVABLE(SavedPageStore);
@@ -67,11 +85,16 @@ class WEBVIEW_API SavedPageStore {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    // The directory goes with the store.
+    // For the browser that has the profile for itself. The secret of the profile, which seals what a later run needs, is
+    // in a file that only the user can read.
+    // FIXME: Have the system keep the secret where it has a keyring.
+    static ErrorOr<NonnullOwnPtr<SavedPageStore>> open(ByteString directory, ByteString const& path_of_secret);
+    // For a browser that may share its profile. The directory goes with the store.
     static ErrorOr<NonnullOwnPtr<SavedPageStore>> create_temporary(ByteString directory);
     ~SavedPageStore();
 
     static Web::SavedPageBuild const& build();
+    bool is_temporary() const { return !m_store; }
 
     // Makes a page with a new file and a new key.
     struct NewPage {
@@ -82,11 +105,34 @@ public:
     ErrorOr<IPC::File> open_page(SavedPage const&) const;
     void remove_page(SavedPage const&);
 
+    // Has a later run find the page. Returns false if it can't.
+    bool keep_page(SavedPage&);
+    bool outlives_the_run(SavedPage const&) const;
+    // The browser quits. The tabs that close from now on have their pages in the next run.
+    void leave_to_next_run() { m_is_left_to_the_next_run = true; }
+    bool is_left_to_next_run() const { return m_is_left_to_the_next_run; }
+    // If the browser ends while a page is on its way back, the page may be why, and no later run tries it again.
+    void did_start_to_return(SavedPage const&);
+    void did_return(SavedPage const&);
+
+    // The page that an earlier run left of the tab.
+    RefPtr<SavedPage> take_page_of_tab(i64 session_tab_id);
+    // Removes what earlier runs left of any other tab.
+    void keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids);
+    void remove_page_of_tab(i64 session_tab_id);
+    void remove_all_pages_of_earlier_runs();
+    // The cookies of the last session are gone, and so are the logins that they stood for.
+    void remove_pages_with_session_cookies();
+
 private:
-    explicit SavedPageStore(ByteString directory);
+    SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(SavedPage const&) const;
 
     ByteString m_directory;
+    // Null for a temporary store, from which nothing outlives the run.
+    FFI::Store* m_store { nullptr };
+    HashMap<i64, NonnullRefPtr<SavedPage>> m_pages_of_earlier_runs;
+    bool m_is_left_to_the_next_run { false };
 };
 
 }

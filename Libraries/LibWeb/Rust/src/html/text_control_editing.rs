@@ -418,10 +418,7 @@ fn did_edit_text_node(
 ) {
     // NB: Typing into a control that is at its maximum length, or deleting at its start or end, changes nothing. A
     //     listener for the input event may undo the edit, so this checks before it runs.
-    // OPTIMIZATION: Only a document that has not recorded a user edit records one for a change, so the data is not
-    //               compared for one that has.
-    let data_changed = !control.document().document_core().had_user_edits()
-        && !units_equal(text_node.read(main_thread).data().units(), previous_data.as_units());
+    let data_changed = !units_equal(text_node.read(main_thread).data().units(), previous_data.as_units());
     let core = text_control_core(&control);
     if control.class_id() == NodeClassId::HTMLTextAreaElement {
         let data = text_node.read(main_thread).data().to_utf16_string();

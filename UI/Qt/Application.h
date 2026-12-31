@@ -308,6 +308,7 @@ private:
     void ask_next_window_to_close_for_quit();
     bool ask_windows_yet_to_agree_to_quit(bool recheck_documents = false);
     void finish_quit();
+    void leave_pages_to_next_run(Function<void()> on_done);
     void cancel_quit();
 
     void will_create_event_loop(Main::Arguments&);
@@ -555,6 +556,7 @@ private:
     DownloadPrompt* m_download_prompt { nullptr };
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
+    bool m_hub_saves_pages { false };
     Vector<QPointer<QWidget>> m_windows_awaiting_quit_preflight;
     Function<void()> m_stop_downloads_for_quit;
 

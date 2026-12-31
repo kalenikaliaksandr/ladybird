@@ -1701,6 +1701,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
             dbgln("Unable to record the closed tab in the session store: {}", result.error());
         // NB: The view may still report its history until it's deleted, and reopening the tab reuses its id.
         tab->clear_session_tab_id();
+        tell_hub_that_session_tab_closed(*session_tab_id);
     }
     Application::the().update_reopen_recently_closed_actions();
     if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
@@ -3176,12 +3177,23 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         }
         if (auto result = session().window_closing(AK::move(closing)); result.is_error())
             dbgln("Unable to record the closing window in the session store: {}", result.error());
-        for (int i = 0; i < m_tabs_container->count(); ++i)
+        for (int i = 0; i < m_tabs_container->count(); ++i) {
+            auto id = m_tabs_container->tab(i)->session_tab_id();
             m_tabs_container->tab(i)->clear_session_tab_id();
+            if (id.has_value())
+                tell_hub_that_session_tab_closed(*id);
+        }
         Application::the().update_reopen_recently_closed_actions();
         if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
             hub->async_closed_sessions_changed();
     }
+}
+
+void BrowserWindow::tell_hub_that_session_tab_closed(SessionTabId session_tab_id)
+{
+    // NB: Tabs of private windows have numbers of their own.
+    if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No && !Application::the().is_finishing_quit())
+        hub->async_session_tab_did_close(session_tab_id);
 }
 
 bool BrowserWindow::is_window_close_approved() const

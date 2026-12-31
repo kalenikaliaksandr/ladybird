@@ -257,6 +257,7 @@ public:
     Tab* tab_for_view(RemoteView const&) const;
     Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id);
     virtual bool is_window_close_approved() const override;
+    void tell_hub_that_session_tab_closed(SessionTabId);
     void report_activation_to_session_store();
     virtual void cancel_window_close_preflight() override;
     void on_tab_navigated_by_user(Tab&);

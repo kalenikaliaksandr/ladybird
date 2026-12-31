@@ -86,8 +86,9 @@ public:
     Optional<HTTP::Cookie::Cookie> get_named_cookie(URL::URL const& url, StringView name);
     void expire_cookies_with_time_offset(AK::Duration);
     void delete_all_cookies(URL::URL const&);
-    ErrorOr<void> remove_cookies_created_since(UnixDateTime since, Optional<HashTable<String>> const& domains);
-    ErrorOr<void> expire_cookies_accessed_since(UnixDateTime since);
+    // Whether there is a cookie that ends with the session, whatever the path that it is for and whoever may read it.
+    bool has_session_cookies_of_host(URL::URL const&);
+    void expire_cookies_accessed_since(UnixDateTime since);
     Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
     void set_lax_allowing_unsafe(HTTP::Cookie::LaxAllowingUnsafe lax_allowing_unsafe) { m_lax_allowing_unsafe = lax_allowing_unsafe; }

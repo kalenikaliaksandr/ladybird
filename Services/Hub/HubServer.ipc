@@ -143,6 +143,11 @@ endpoint HubServer
     create_view(Hub::NewViewRequest request) => (u64 view_id, Hub::ViewState state)
     view_description(u64 view_id) => (Hub::ViewState state)
     ui_did_start() =|
+    // The tabs that the last run left, all of which may come back. The saved pages of other tabs go.
+    session_tabs_of_last_run(Vector<i64> session_tab_ids) =|
+    session_tab_did_close(i64 session_tab_id) =|
+    // The browser quits, and these are the tabs that the next run has.
+    leave_pages_to_next_run(Vector<i64> session_tab_ids) => async ()
     add_web_ui_page(String host, String title) =|
     send_web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_consume_user_activation(u64 web_ui_id) => (bool consumed)
@@ -207,7 +212,8 @@ endpoint HubServer
     view_click_extension_menu_item(u64 view_id, u64 item_id, u32 modifiers) =|
     view_hide_extension_menu(u64 view_id, u64 request_id) =|
     view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate) =|
-    view_set_reports_session_history(u64 view_id, bool reports_session_history) =|
+    // The number of the view's tab in the session, if it is one of it. The view then reports its history.
+    view_set_session_tab_id(u64 view_id, Optional<i64> session_tab_id) =|
     view_set_compositor_layer_hidden(u64 view_id, u64 layer_id, bool hidden) =|
     view_set_selected_compositor_layers(u64 view_id, Vector<u64> layer_ids) =|
     view_set_hovered_compositor_layer(u64 view_id, Optional<u64> layer_id) =|

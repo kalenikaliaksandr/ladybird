@@ -820,6 +820,9 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
 
     m_settings = adopt_own(*new WebView::Settings(WebView::Settings::create_from_json(state.settings_json)));
     create_session_store(state.data_directory, state.persists_sessions);
+    m_hub_saves_pages = state.saves_pages;
+    if (m_hub_saves_pages)
+        m_hub_connection->async_session_tabs_of_last_run(m_session_store->tabs_of_last_run());
     create_history_store(state.data_directory, state.uses_sql_database);
     m_bookmark_store = make<WebView::BookmarkStore>(WebView::BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
 
@@ -1706,7 +1709,9 @@ void Application::quit_for_signal()
     //     wait for them, so this ends the event loop directly.
     m_quit_is_finishing = true;
     session_store(WebView::IsPrivate::No).application_quitting();
-    Core::EventLoop::current().quit(0);
+    leave_pages_to_next_run([] {
+        Core::EventLoop::current().quit(0);
+    });
 }
 
 static WindowConfiguration window_configuration_for(SessionWindowGeometry const& geometry)
@@ -2251,12 +2256,30 @@ void Application::finish_quit()
     m_quit_is_finishing = true;
     session_store(WebView::IsPrivate::No).application_quitting();
 
-    // Each window's pages agreed, so it closes at once; the active window goes last, so no close activates another.
-    auto windows = windows_to_quit(m_active_window);
-    for (auto* window : windows.in_reverse())
-        window->close_after_checks();
+    leave_pages_to_next_run([this] {
+        // Each window's pages agreed, so it closes at once; the active window goes last, so no close activates another.
+        auto windows = windows_to_quit(m_active_window);
+        for (auto* window : windows.in_reverse())
+            window->close_after_checks();
 
-    QApplication::quit();
+        QApplication::quit();
+    });
+}
+
+// Has the Hub save the pages of the tabs that the next launch brings back, which it does only if it was started to.
+void Application::leave_pages_to_next_run(Function<void()> on_done)
+{
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub || !m_hub_saves_pages)
+        return on_done();
+    // The next build refuses the files of this one. So the pages close as they do without files, and hear of it.
+    // FIXME: Leave them to the next build as well once it takes them.
+    auto next_run_is_another_build = first_is_one_of(m_restart, Restart::ByUpdater, Restart::ByInstaller) || m_installation_replaced;
+    auto policy = m_restart == Restart::None ? launch_restore_policy() : SessionLaunchPolicy::Everything;
+    auto tabs = next_run_is_another_build ? Vector<i64> {} : session_store(WebView::IsPrivate::No).tabs_of_next_run(policy);
+    hub->async_leave_pages_to_next_run(tabs, [on_done = AK::move(on_done)](auto) {
+        on_done();
+    });
 }
 
 void Application::cancel_quit()

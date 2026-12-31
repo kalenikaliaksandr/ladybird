@@ -153,6 +153,7 @@ private:
     virtual void app_update_tabs_display() override;
     virtual void app_clear_history_since(UnixDateTime since, IPC::Reply<bool>) override;
     virtual void app_quit_for_signal() override;
+    virtual void app_write_session() override;
     virtual void app_did_enable_devtools(u16 port) override;
     virtual void app_did_disable_devtools() override;
     virtual void app_gpu_painting_changed(bool gpu_painting_enabled) override;

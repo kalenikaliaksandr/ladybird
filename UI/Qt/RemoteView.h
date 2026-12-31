@@ -134,12 +134,12 @@ public:
     void set_session_tab_id(SessionTabId session_tab_id)
     {
         m_session_tab_id = session_tab_id;
-        HubConnection::the().async_view_set_reports_session_history(view_id(), true);
+        HubConnection::the().async_view_set_session_tab_id(view_id(), session_tab_id);
     }
     void clear_session_tab_id()
     {
         m_session_tab_id = {};
-        HubConnection::the().async_view_set_reports_session_history(view_id(), false);
+        HubConnection::the().async_view_set_session_tab_id(view_id(), {});
     }
     void did_change_session_history(WebView::SessionHistorySnapshot, URL::URL);
     void zoom_in() { HubConnection::the().async_view_zoom_in(view_id()); }

@@ -161,8 +161,10 @@ private:
         StringBuilder report;
         void* body = nullptr;
         auto outcome = web_page_snapshot_write(*m_document, is_last_try(), &body, &report, append_to_report);
-        if (outcome == WriteOutcome::Written)
+        if (outcome == WriteOutcome::Written) {
+            page().did_enter_or_leave_file();
             page().client().page_did_take_snapshot();
+        }
         if (outcome != WriteOutcome::Written || m_after_saving == AfterSavingPage::GoOn)
             thaw();
         if (outcome == WriteOutcome::Busy)
@@ -326,6 +328,7 @@ private:
         // NB: The process ends with a page that can't be loaded.
         if (!is_loaded)
             return;
+        page.did_enter_or_leave_file();
 
         // NB: The page hears that it goes on before anything else, so no task of it may come first.
         page.tell_documents_to_resume();

@@ -82,6 +82,10 @@ namespace FFI {
 
 void hub_quit()
 {
+    // NB: The UI is gone. Unless it crashed, it closed its tabs before, or said which ones the next run has. A crash leaves
+    //     tabs that the user did not close and may want back.
+    if (auto* store = Application::the().saved_page_store())
+        store->leave_to_next_run();
     Core::EventLoop::current().quit(0);
 }
 
@@ -196,6 +200,7 @@ void hub_initialize(void* reply)
     state.data_directory = profile.paths().data;
     state.persists_sessions = Application::the().persists_sessions();
     state.uses_sql_database = options.disable_sql_database == WebView::DisableSQLDatabase::No;
+    state.saves_pages = Application::the().saved_page_store() != nullptr;
     state.profile_identifier = profile.identifier();
     state.profile_identity = profile.paths().identity;
     state.profile_is_temporary = profile.is_temporary();
@@ -577,6 +582,11 @@ void hub_view_request_close_preflight(View* view, PendingReply* reply)
 void hub_view_request_page_dumps(View* view, PendingReply* reply)
 {
     WebView::WebCompatReport::request_page_dumps(*view)->when_resolved([reply = Answer { reply }](String& dumps) mutable { reply(dumps); });
+}
+
+void hub_leave_pages_to_next_run(Arguments::LeavePagesToNextRun& arguments, PendingReply* reply)
+{
+    Application::the().leave_pages_to_next_run(arguments.session_tab_ids, [reply = Answer { reply }]() mutable { reply({}); });
 }
 
 void hub_request_platform_features_description(PendingReply* reply)

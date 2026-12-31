@@ -305,6 +305,14 @@ public:
     void platform_contrast_preference_changed();
     // Null unless the pages of unloaded tabs are saved.
     SavedPageStore* saved_page_store() { return m_saved_page_store.ptr(); }
+    // A later run finds the page only if it knows that the tab was on it.
+    virtual void did_keep_page_of_session_tab() { }
+    // The tabs that the last run left, all of which may come back. The saved pages of other tabs go.
+    void session_tabs_of_last_run(Vector<i64> session_tab_ids);
+    void session_tab_did_close(i64 session_tab_id);
+    // Saves the pages of the tabs, by their numbers in the session, for the next run, and gives up on those that take too
+    // long. The pages are closed then.
+    void leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Function<void()> on_done);
     // The system theme of the browser's windows, as the UI gave it last, which the pages that no window shows have too,
     // so that they see the colors and the color scheme that the user sees.
     Core::AnonymousBuffer const& browser_system_theme() const { return m_browser_system_theme; }

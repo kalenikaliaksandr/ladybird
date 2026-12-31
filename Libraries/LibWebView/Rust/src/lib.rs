@@ -39,6 +39,7 @@ pub mod permissions;
 pub mod permissions_ffi;
 pub mod qr_code;
 pub mod reports;
+pub mod saved_pages;
 pub mod security_key;
 pub mod settings;
 #[cfg(windows)]

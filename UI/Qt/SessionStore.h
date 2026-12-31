@@ -277,6 +277,10 @@ public:
 
     // The windows startup recovery kept open, in activation order with the frontmost last. It's handed over once.
     Vector<RestoredSessionWindow> take_launch_plan();
+    // The tabs of the launch plan, and those that the user is offered to restore.
+    Vector<SessionTabId> tabs_of_last_run() const;
+    // The tabs that a launch after this run brings back by itself.
+    Vector<SessionTabId> tabs_of_next_run(SessionLaunchPolicy) const;
 
     // A tab's history: the store's own copy if it holds a newer one than the tab's rows, and otherwise the rows'.
     Optional<WebView::SessionHistorySnapshot> load_tab_history(SessionTabId);

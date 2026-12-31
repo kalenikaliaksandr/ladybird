@@ -97,6 +97,8 @@ APPLICATION_METHODS = {
     "set_extension_pinned",
     "extension_sidebar_opened",
     "destroy_view",
+    "session_tabs_of_last_run",
+    "session_tab_did_close",
 }
 
 DOWNLOAD_METHODS = {

@@ -191,6 +191,12 @@ void Application::send_extension_shortcuts_to_ui()
     ui->send<Messages::HubClient::ExtensionShortcutsChanged>(move(shortcuts.normal), move(shortcuts.private_windows), move(keywords));
 }
 
+void Application::did_keep_page_of_session_tab()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::AppWriteSession>();
+}
+
 void Application::extensions_did_change()
 {
     send_extension_actions_to_ui();

@@ -64,6 +64,7 @@
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/TabDiscarder.h>
 #include <LibWebView/TabPerformanceMonitor.h>
@@ -1348,6 +1349,9 @@ void ViewImplementation::load_if_deferred()
     }
     if (!has_discarded_document() || is_loading() || m_waiting_to_restore_discarded_document)
         return;
+    // NB: The windows of a browser that quits select one tab after the other as they close.
+    if (auto* store = Application::the().saved_page_store(); store && store->is_left_to_next_run())
+        return;
 
     // Let a queued Back or Forward load its target first. If it has no target,
     // the selected tab still needs its discarded document restored. Repeated
@@ -2109,6 +2113,8 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     // to a child frame goes to the page hosting that frame once it does. The input gives activation while the page
     // handles it, and the pages keep it for the transient activation duration once the page finishes.
     auto gives_user_activation = is_activation_triggering_input_event(event);
+    if (event.has<Web::DragEvent>())
+        m_page_keeper->page_went_on("the user dragged something over it"sv);
 
     if (mouse_event && mouse_event->type == Web::MouseEvent::Type::MouseWheel) {
         mouse_event->wheel_delta_x /= zoom_level();
@@ -6010,6 +6016,7 @@ SessionHistorySnapshot ViewImplementation::session_history_snapshot() const
 ErrorOr<void> ViewImplementation::restore_session_history_from_snapshot(SessionHistorySnapshot snapshot)
 {
     TRY(traversable().restore_session_history_from_ui_snapshot(move(snapshot)));
+    m_page_keeper->find_page_of_earlier_run();
 
     reconstruct_current_session_history_entry_with_history_operation("restored-session-history-from-ui-snapshot"sv);
     update_navigation_action_state();
@@ -6116,6 +6123,21 @@ void ViewImplementation::close_page_to_discard()
     end_discard_request();
 }
 
+void ViewImplementation::leave_page_to_next_run(Function<void()> on_done)
+{
+    end_discard_request();
+    if (m_page_keeper->take_back_returning_page() || !m_page_keeper->later_run_may_have_page())
+        return on_done();
+    // NB: The page would hear that it is closed otherwise, and change what it shares with others.
+    m_page_keeper->save(Web::AfterSavingPage::StayFrozen, [this, on_done = move(on_done)](bool is_saved) {
+        if (is_saved)
+            discard_document();
+        else
+            m_page_keeper->let_page_go_on();
+        on_done();
+    });
+}
+
 void ViewImplementation::unregister_view()
 {
     all_views().remove(m_view_id);
@@ -6172,6 +6194,15 @@ String ViewImplementation::reported_session_history_for_testing(Badge<WebContent
     serialized.set("entries"sv, history_json_entries(history.entries, current_top_level_history_entry_index_for_step(history.entries, current_step)));
     serialized.set("usedSteps"sv, history_json_steps(history.used_steps, history.current_used_step_index));
     return serialized.serialized();
+}
+
+void ViewImplementation::set_session_tab_id(Optional<i64> session_tab_id)
+{
+    // NB: The file of a page names its tab.
+    if (m_session_tab_id.has_value() && m_session_tab_id != session_tab_id)
+        m_page_keeper->forget_page("the tab leaves the session"sv);
+    m_session_tab_id = session_tab_id;
+    set_reports_session_history(session_tab_id.has_value());
 }
 
 void ViewImplementation::set_reports_session_history(bool reports_session_history)
@@ -6323,6 +6354,10 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         Restore,
         PrepareForNextNavigation,
     };
+
+    // NB: The process of a page that was on its way back ends when the browser quits.
+    if (m_page_keeper->is_left_to_next_run())
+        return;
 
     auto recovery_mode = RecoveryMode::ShowOverlay;
     if (auto const& headless_mode = Application::browser_options().headless_mode; headless_mode.has_value())

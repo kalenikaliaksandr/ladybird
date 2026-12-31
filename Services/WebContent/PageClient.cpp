@@ -2227,6 +2227,11 @@ void PageClient::page_did_change_needs_beforeunload_check(bool needs_beforeunloa
     client().async_did_change_needs_beforeunload_check(m_id, needs_beforeunload_check);
 }
 
+void PageClient::page_did_edit_saved_page()
+{
+    client().async_did_edit_saved_page(m_id);
+}
+
 void PageClient::page_did_change_had_user_edits(bool had_user_edits)
 {
     client().async_did_change_had_user_edits(m_id, had_user_edits);
