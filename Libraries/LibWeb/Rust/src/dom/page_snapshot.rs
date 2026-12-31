@@ -1589,9 +1589,16 @@ fn css_pixel_point_of_raw_values((x, y): (i32, i32)) -> CssPixelPoint {
     }
 }
 
+/// The element whose box scrolls for `element`. The file has no node for the box that the text of an input scrolls in.
+fn element_for_scrolling(element: NodeRef) -> NodeRef {
+    let is_input = element.class_id() == NodeClassId::HTMLInputElement;
+    let inner_text = is_input.then(|| crate::html::input_shadow_tree::inner_text_element(element));
+    inner_text.flatten().unwrap_or(element)
+}
+
 /// The raw value of what an element has scrolled to.
 pub fn element_scroll_offset(cx: impl OnMainThread, element: &NodeCell) -> (i32, i32) {
-    let offset = cssom_view::element_scroll_offset(node(cx, element));
+    let offset = cssom_view::element_scroll_offset(element_for_scrolling(node(cx, element)));
     (offset.x.raw_value(), offset.y.raw_value())
 }
 
@@ -1623,6 +1630,10 @@ pub fn restore_snapped_areas(cx: impl OnMainThread, document: &NodeCell, areas: 
 pub fn restore_element_scroll_offset(cx: impl OnMainThread, element: &NodeCell, offset: (i32, i32)) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
     let offset = css_pixel_point_of_raw_values(offset);
+    if element.class_id() == NodeClassId::HTMLInputElement {
+        crate::html::input_shadow_tree::create_shadow_tree_if_needed(&mut main_thread, element);
+    }
+    let element = element_for_scrolling(element);
     cssom_view::restore_element_scroll_offset(&mut main_thread, element, offset);
     keep_in_range_while_loading(element.document(), element, offset);
 }
