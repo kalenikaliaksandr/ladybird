@@ -48,6 +48,7 @@ pub use kinds::{
     Embedder, EmbedderDecision, ExtraState, HiddenObject, InCell, KindByHand, StateOfEmbedderCell, embedder, header,
     kind_by_hand, kind_of_embedder_cell, kind_of_embedder_cell_with, of as kind_of, set_embedder,
 };
+pub use libsnapshot_rust::field::{Answers, FieldAnswer};
 pub use libsnapshot_rust::writer::MAGIC;
 pub use libsnapshot_rust::{
     AnyCell, Context, Field, Kept, Kind, Loader, Part, Refusal, Snapshot as SnapshotState, Snapshot, SnapshotField,

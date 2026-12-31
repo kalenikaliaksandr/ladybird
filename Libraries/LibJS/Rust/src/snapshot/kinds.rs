@@ -9,7 +9,7 @@
 use core::marker::PhantomData;
 use std::sync::OnceLock;
 
-use super::{Field, JsLoader, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
+use super::{Answers, Field, FieldAnswer, JsLoader, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer};
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::class_id::ClassId;
 use crate::gc::embedder_cell::{EmbedderCell, EmbedderValue};
@@ -69,6 +69,7 @@ pub const fn kind_with_extra_state<T: SnapshotState + GcCell + Extends<CellHeade
             &[
                 Part::of::<T, InCell>(),
                 Part {
+                    answers: &[],
                     count: 1,
                     fields: |fields| fields.push(Field::new(T::NAME, T::wire())),
                     write: |cell, writer| {
@@ -119,6 +120,7 @@ pub const fn kind_of_embedder_cell<T: EmbedderValue + SnapshotField>(
 
     impl<T: EmbedderValue + SnapshotField> StateOfEmbedderCell for ByItself<T> {
         type Value = T;
+        const ANSWERS: Answers = T::ANSWERS;
 
         fn wire() -> Wire {
             T::wire()
@@ -143,6 +145,7 @@ pub const fn kind_of_embedder_cell<T: EmbedderValue + SnapshotField>(
 /// kinds.
 pub trait StateOfEmbedderCell {
     type Value: EmbedderValue;
+    const ANSWERS: Answers = &[];
 
     fn wire() -> Wire;
     fn write(value: &Self::Value, writer: &mut Writer<'_>);
@@ -157,6 +160,7 @@ pub const fn kind_of_embedder_cell_with<S: StateOfEmbedderCell>(name: &'static s
         retired: &[],
         parts: const {
             &[Part {
+                answers: &[("state", FieldAnswer::Written("state", || S::ANSWERS))],
                 count: 1,
                 fields: |fields| fields.push(Field::new("state", S::wire())),
                 write: |cell, writer| {
@@ -217,6 +221,7 @@ pub const fn kind_by_hand<K: KindByHand>() -> Kind {
         retired: K::RETIRED,
         parts: const {
             &[Part {
+                answers: &[],
                 count: K::FIELD_COUNT,
                 fields: K::fields,
                 write: |cell, writer| K::write(writer, header(cell)),

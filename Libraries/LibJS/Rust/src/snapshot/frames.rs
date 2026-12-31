@@ -710,6 +710,7 @@ pub const PROPERTY_ENUMERATION: Kind = Kind {
     head: || Wire::list(Wire::PropertyKey),
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 0,
         fields: |_| {},
         write: |cell, writer| {

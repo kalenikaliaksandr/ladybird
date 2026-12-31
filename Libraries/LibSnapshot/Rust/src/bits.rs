@@ -9,7 +9,7 @@
 use core::cell::Cell;
 use core::marker::PhantomData;
 
-use crate::field::{SnapshotField, StandsFor};
+use crate::field::{Answers, FieldAnswer, SnapshotField, StandsFor};
 use crate::kind::Refusal;
 use crate::loader::Loader;
 use crate::wire::{Field, Wire};
@@ -92,6 +92,8 @@ impl<F: Flags> FlagsOf<F> {
 }
 
 impl<F: Flags> SnapshotField for FlagsOf<F> {
+    const ANSWERS: Answers = &[("flags", FieldAnswer::Flags(F::BITS))];
+
     fn wire() -> Wire {
         wire_of(F::BITS)
     }
@@ -405,6 +407,7 @@ macro_rules! state_bits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SnapshotInParts;
 
     state_bits! {
         pub struct Common: u16 {
@@ -508,6 +511,49 @@ mod tests {
             ["Busy", "StepRuns Door"]
         );
         assert_eq!(sent::<DoorFlags, DoorFlags>(IS_OPEN | IS_LOCKED | HAS_BEEN_OPEN), Ok(0));
+    }
+
+    #[derive(SnapshotInParts)]
+    struct Bell {
+        #[snapshot(quiet = "Ringing")]
+        rings_left: Cell<u32>,
+    }
+
+    #[derive(SnapshotInParts)]
+    struct Cottage {
+        #[snapshot(flags = DoorFlags)]
+        door: Cell<u8>,
+        #[snapshot(in_parts)]
+        bell: Bell,
+        #[snapshot(made_again = "the sun does")]
+        #[allow(dead_code)]
+        warmth: Cell<u32>,
+        #[snapshot(unanswered = "who are they")]
+        guests: Vec<u32>,
+    }
+
+    #[test]
+    fn types_in_parts_name_what_is_not_at_rest() {
+        let house = Cottage {
+            door: Cell::new(IS_OPEN),
+            bell: Bell {
+                rings_left: Cell::new(0),
+            },
+            warmth: Cell::new(20),
+            guests: Vec::new(),
+        };
+        let mut names = Vec::new();
+        house.name_what_is_not_at_rest(&mut names);
+        assert_eq!(names, [""; 0]);
+
+        house.door.set(IS_OPEN | IS_MOVING);
+        house.bell.rings_left.set(2);
+        let house = Cottage {
+            guests: vec![1],
+            ..house
+        };
+        house.name_what_is_not_at_rest(&mut names);
+        assert_eq!(names, ["StepRuns Door", "Ringing", "unanswered: who are they"]);
     }
 
     #[test]

@@ -11,10 +11,33 @@ use std::collections::VecDeque;
 
 use ak::{Utf16FlyString, Utf16String};
 
+use crate::bits::Bit;
 use crate::kind::Refusal;
 use crate::loader::Loader;
 use crate::wire::{Field, Wire};
 use crate::writer::Writer;
+
+/// What a field says that a page snapshot does with it, see the derives of Snapshot and SnapshotInParts.
+#[derive(Clone, Copy)]
+pub enum FieldAnswer {
+    /// The name that the field has in a file, and the answers of the type that is written.
+    Written(&'static str, fn() -> Answers),
+    MadeAgain(&'static str),
+    Quiet(&'static str),
+    InPart(&'static str),
+    Refused(&'static str),
+    Lost(&'static str),
+    Unanswered(&'static str),
+    /// Each flag of the word has an answer of its own.
+    Flags(&'static [Bit]),
+    /// Each flag of the one of these words that the class of the object has.
+    FlagsByClass(&'static [(&'static str, &'static [Bit])]),
+    /// Each field of the type of the field has.
+    InParts(fn() -> Answers),
+}
+
+/// The answers of the fields of a type, by the names that the fields have in the type.
+pub type Answers = &'static [(&'static str, FieldAnswer)];
 
 /// A part of the state of a cell. `wire()` names its form in the file, which the file repeats, so that another build can
 /// tell whether it reads the same thing.
@@ -24,6 +47,9 @@ use crate::writer::Writer;
     note = "derive Snapshot for the type, or say #[snapshot(made_again = \"...\")] if loading makes the field again"
 )]
 pub trait SnapshotField: Sized {
+    /// Those of the fields, if the type is a record, or those of what it holds.
+    const ANSWERS: Answers = &[];
+
     fn wire() -> Wire;
     fn write(&self, writer: &mut Writer<'_>);
     /// `wire` is the type that the file gives the field, which plan_for() compared with this one.
@@ -44,6 +70,24 @@ pub trait StandsFor<F>: SnapshotField {
 /// State that a page at rest does not have, for fields that are `quiet`.
 pub trait AtRest {
     fn is_at_rest(&self) -> bool;
+}
+
+/// A type that no record has as a whole. Its derive asks each field what becomes of it.
+pub trait SnapshotInParts {
+    const ANSWERS: Answers;
+
+    /// Adds the names of what refuses a page, because a field is not as it is in a page at rest.
+    fn name_what_is_not_at_rest(&self, names: &mut Vec<&'static str>);
+}
+
+impl<T: SnapshotInParts> SnapshotInParts for OnceCell<Box<T>> {
+    const ANSWERS: Answers = T::ANSWERS;
+
+    fn name_what_is_not_at_rest(&self, names: &mut Vec<&'static str>) {
+        if let Some(value) = self.get() {
+            value.name_what_is_not_at_rest(names);
+        }
+    }
 }
 
 macro_rules! integer_fields {
@@ -160,6 +204,8 @@ impl SnapshotField for Utf16FlyString {
 }
 
 impl<T: SnapshotField> SnapshotField for Option<T> {
+    const ANSWERS: Answers = T::ANSWERS;
+
     fn wire() -> Wire {
         Wire::Optional(Box::new(T::wire()))
     }
@@ -187,6 +233,8 @@ macro_rules! list_fields {
     ($($list:ident),*) => {
         $(
             impl<T: SnapshotField> SnapshotField for $list<T> {
+                const ANSWERS: Answers = T::ANSWERS;
+
                 fn wire() -> Wire {
                     Wire::List(Box::new(T::wire()))
                 }
@@ -216,6 +264,8 @@ macro_rules! list_fields {
 list_fields!(Vec, VecDeque);
 
 impl<T: SnapshotField> SnapshotField for Box<[T]> {
+    const ANSWERS: Answers = T::ANSWERS;
+
     fn wire() -> Wire {
         Vec::<T>::wire()
     }
@@ -235,6 +285,8 @@ macro_rules! holders {
     ($($holder:ident<$type:ident $(: $bound:ident)?>: $get:expr, $make:expr;)*) => {
         $(
             impl<$type: SnapshotField $(+ $bound)?> SnapshotField for $holder<$type> {
+                const ANSWERS: Answers = $type::ANSWERS;
+
                 fn wire() -> Wire {
                     $type::wire()
                 }
@@ -268,6 +320,8 @@ holders! {
 }
 
 impl<T: SnapshotField> SnapshotField for OnceCell<T> {
+    const ANSWERS: Answers = T::ANSWERS;
+
     fn wire() -> Wire {
         Wire::Optional(Box::new(T::wire()))
     }
@@ -285,6 +339,11 @@ impl<T: SnapshotField> SnapshotField for OnceCell<T> {
 }
 
 impl<A: SnapshotField, B: SnapshotField> SnapshotField for (A, B) {
+    const ANSWERS: Answers = &[
+        ("0", FieldAnswer::Written("0", || A::ANSWERS)),
+        ("1", FieldAnswer::Written("1", || B::ANSWERS)),
+    ];
+
     fn wire() -> Wire {
         Wire::Record(vec![Field::new("0", A::wire()), Field::new("1", B::wire())])
     }

@@ -1704,6 +1704,7 @@ pub const DECLARATIVE_ENVIRONMENT: Kind = Kind {
     },
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 3,
         fields: |fields| {
             fields.push(Field::new(VALUES.0, VALUES.1()));
@@ -1738,6 +1739,7 @@ pub const FUNCTION_ENVIRONMENT: Kind = Kind {
     head: DECLARATIVE_ENVIRONMENT.head,
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 7,
         fields: |fields| {
             (DECLARATIVE_ENVIRONMENT.parts[0].fields)(fields);
@@ -1811,6 +1813,7 @@ pub const SOURCE_TEXT_MODULE: Kind = Kind {
     },
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 2,
         fields: |fields| {
             fields.push(Field::new("evaluated module", EvaluatedModule::wire()));
@@ -1880,6 +1883,7 @@ pub const PRIVATE_ENVIRONMENT: Kind = Kind {
     head: no_head,
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 2,
         fields: |fields| {
             fields.push(Field::new(
@@ -1929,6 +1933,7 @@ pub const FUNCTION: Kind = Kind {
     },
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 4,
         fields: |fields| {
             fields.push(Field::new("[[PrivateEnvironment]]", Wire::optional(Wire::Reference)));
@@ -2017,6 +2022,7 @@ pub const SCRIPT: Kind = Kind {
     head: || Wire::Record(vec![Field::new("source", Wire::Unsigned)]),
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 2,
         fields: |fields| {
             fields.push(Field::new("[[LoadedModules]]", SavedModules::wire()));

@@ -760,6 +760,7 @@ pub const BUILTIN: Kind = Kind {
     },
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 8,
         fields: |fields| {
             fields.push(Field::new(

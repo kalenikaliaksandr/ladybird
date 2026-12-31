@@ -4,7 +4,8 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Every flag in a LibWeb file with state_bits! must say what a saved page does with it, and what it says must be there."""
+"""Every flag in a LibWeb file with state_bits! must say what a saved page does with it. What flags and the fields of types
+with SnapshotInParts say must be there."""
 
 import pathlib
 import re
@@ -30,7 +31,11 @@ OTHER_BITS = {
 
 LIBRARIES_WITH_FLAGS = ("Libraries/LibJS/*.rs", "Libraries/LibWeb/*.rs")
 STATE_BITS = re.compile(r"\bstate_bits! \{.*?^(?P<indent> *)\}$", re.DOTALL | re.MULTILINE)
-ANSWER = re.compile(r'\b(in_part|refused)\s+"([^"]*)"')
+TYPE_IN_PARTS = re.compile(
+    r"#\[derive\([^)]*\bSnapshotInParts\b[^)]*\)\][^{]*\bstruct \w+[^{]*\{.*?^\}$", re.DOTALL | re.MULTILINE
+)
+ANSWER = re.compile(r'\b(in_part|refused|quiet)\s+(?:= )?"([^"]*)"')
+WINDOW_PART = re.compile(r'\bWindowPart \{\s*(?://[^\n]*\n\s*)*name: "([^"]*)"')
 RECORD = re.compile(r"\b(?:struct|enum) (\w+)[^;{]*\{\n(.*?)^ *\}$", re.DOTALL | re.MULTILINE)
 RECORD_WITHOUT_FIELDS = re.compile(r"\bstruct (\w+) \{\}$", re.MULTILINE)
 NAMED_FIELD = re.compile(r'#\[snapshot\("([^"]*)"')
@@ -40,18 +45,25 @@ LOOSE_BIT = re.compile(r"\bconst\s+(\w+)\s*:\s*u\d+\s*=\s*\(?\s*1(?:_?u\d+)?\s*<
 
 
 def check_answers(sources):
-    """Finds the flags whose `in_part` names no field of a record, and whose `refused` no refusal."""
+    """Finds each `in_part` that names no field of a record, and each `refused` that no refusal is about."""
     answers = []
     fields = {}
     refusals = []
     for file, source in sources.items():
-        for flags in STATE_BITS.finditer(source):
-            for answer in ANSWER.finditer(flags[0]):
-                line = source.count("\n", 0, flags.start() + answer.start()) + 1
-                answers.append((f"{file}:{line}", *answer.groups()))
-        refusals.append(STATE_BITS.sub("", source) if "state_bits!" in source else source)
+        rest = source
+        for has_answers in (STATE_BITS, TYPE_IN_PARTS):
+            for body in has_answers.finditer(source):
+                for answer in ANSWER.finditer(body[0]):
+                    line = source.count("\n", 0, body.start() + answer.start()) + 1
+                    if answer[1] == "quiet":
+                        refusals.append(answer[0])
+                    else:
+                        answers.append((f"{file}:{line}", *answer.groups()))
+            rest = has_answers.sub("", rest)
+        refusals.append(rest)
         if "Snapshot" not in source:
             continue
+        fields.setdefault("window", set()).update(WINDOW_PART.findall(source))
         for record in RECORD_WITHOUT_FIELDS.findall(source):
             fields.setdefault(record, set()).add("")
         for record, body in RECORD.findall(source):

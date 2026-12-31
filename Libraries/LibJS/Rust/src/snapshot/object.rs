@@ -650,6 +650,7 @@ pub const ARRAY: Kind = Kind {
     head: no_head,
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 2,
         fields: |fields| {
             fields.push(Field::new("[[Writable]] of length", Wire::Boolean));

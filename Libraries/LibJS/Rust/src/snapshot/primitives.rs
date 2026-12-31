@@ -42,6 +42,7 @@ macro_rules! made_whole {
             head: $head,
             retired: &[],
             parts: &[Part {
+                answers: &[],
                 count: 0,
                 fields: |_| {},
                 write: |cell, writer| {
@@ -234,6 +235,7 @@ pub const GLOBAL_ENVIRONMENT: Kind = Kind {
     head: no_head,
     retired: &[],
     parts: &[Part {
+        answers: &[],
         count: 1,
         fields: |fields| {
             fields.push(Field::new(

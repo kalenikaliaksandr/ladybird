@@ -726,6 +726,7 @@ fn a_changed_head_refuses_and_an_undescribed_one_is_not_written() {
         head: || Wire::Text,
         retired: &[],
         parts: &[Part {
+            answers: &[],
             fields: |_| {},
             count: 0,
             write: |_, writer| writer.write_head(|writer| writer.write_text(Utf16String::from_utf8("a").as_units())),
@@ -754,6 +755,7 @@ fn a_changed_head_refuses_and_an_undescribed_one_is_not_written() {
         head: no_head,
         retired: &[],
         parts: &[Part {
+            answers: &[],
             fields: |_| {},
             count: 0,
             write: |_, writer| writer.write_head(|writer| writer.write_text(Utf16String::from_utf8("a").as_units())),
@@ -801,6 +803,7 @@ fn what_is_written_is_what_the_kind_says() {
         head: no_head,
         retired: &[],
         parts: &[Part {
+            answers: &[],
             fields: |fields| fields.push(Field::new("count", Wire::Unsigned)),
             count: 1,
             write: |_, writer| writer.write_double(1.0),

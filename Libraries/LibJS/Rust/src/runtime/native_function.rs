@@ -39,7 +39,8 @@ use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethod
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::snapshot::{
-    Field, InCell, JsLoader, JsWriter, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer, kind_of,
+    Field, FieldAnswer, InCell, JsLoader, JsWriter, Loader, Refusal, SnapshotField, SnapshotState, Wire, Writer,
+    kind_of,
 };
 
 /// The methods of a NativeFunction that the classes extending it override.
@@ -619,6 +620,7 @@ pub const fn kind_of_native_function<S: NativeClosure + SnapshotField>(name: &'s
             &[
                 Part::of::<CapturingNativeFunction, InCell>(),
                 Part {
+                    answers: &[("captures", FieldAnswer::Written("captures", || S::ANSWERS))],
                     count: 1,
                     fields: |fields| fields.push(Field::new("captures", S::wire())),
                     write: |cell, writer| {

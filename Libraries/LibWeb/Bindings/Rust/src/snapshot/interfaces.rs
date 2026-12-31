@@ -6,7 +6,9 @@
 
 //! The cells of LibWeb with a state of their own: objects of interfaces, and what the standards keep beside them.
 
-use libjs_rust::api::snapshot::{AnyCell, Class, GcCell, Part, class_of, header, kind_by_hand, kind_of_embedder_cell};
+use libjs_rust::api::snapshot::{
+    Answers, AnyCell, Class, GcCell, Part, class_of, header, kind_by_hand, kind_of_embedder_cell,
+};
 use libjs_rust::api::{CellHeader, EmbedderCell, EmbedderValue, Gc, Object, Realm, Value, Vm};
 use libweb_rust::dom::page_snapshot::is_loading_a_page;
 
@@ -138,6 +140,8 @@ macro_rules! saved_by_its_fields {
 pub(crate) use saved_by_its_fields;
 
 impl<T: SavedInterface> SnapshotField for Wrapped<T> {
+    const ANSWERS: Answers = T::Saved::ANSWERS;
+
     fn wire() -> Wire {
         T::Saved::wire()
     }

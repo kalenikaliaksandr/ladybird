@@ -9,6 +9,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Expr, Fields, Index, LitInt, LitStr, Member, Path, Token, Type, parse_macro_input};
 
@@ -32,6 +33,7 @@ use syn::{Data, DeriveInput, Expr, Fields, Index, LitInt, LitStr, Member, Path, 
 ///   field goes into the record in its place. With `absent_before = "why"`, a file without the field is read, and the
 ///   field starts out as `init = EXPR`, or as the default of its type.
 /// - `#[snapshot(made_again = "why")]`: the snapshot does not have it. It starts out as above.
+/// - `#[snapshot(lost = "what")]`: likewise, and script or the user can tell.
 /// - `#[snapshot(quiet = "Name")]`: a page at rest has nothing here. If it has, it is refused by that name.
 /// - `base` and `header` are the cell it extends and the header of the cell.
 #[proc_macro_derive(Snapshot, attributes(snapshot))]
@@ -40,13 +42,201 @@ pub fn derive_snapshot(input: TokenStream) -> TokenStream {
     expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
+/// Says what becomes of each field of a type that no record has as a whole, as the core of an element, whose state others
+/// write piece by piece.
+///
+/// Every field has to say what it is, or the type does not compile:
+/// - `#[snapshot(in_part = "Record: field")]`: this field of this record has it. Meta/Linters/check_state_bits.py looks
+///   whether there is such a field.
+/// - `#[snapshot(refused = "text")]`: something else refuses a page where it is set, with this text, which the same
+///   linter looks for.
+/// - `#[snapshot(made_again = "why")]`: a loaded page works it out again.
+/// - `#[snapshot(quiet = "Name")]`: a page at rest has nothing here. If it has, it is refused by that name.
+/// - `#[snapshot(lost = "what")]`: a loaded page goes on without it, which script or the user could tell.
+/// - `#[snapshot(unanswered = "question")]`: nobody knows yet, so a page that has something here is refused.
+/// - `#[snapshot(flags = WORD)]`: a word of `state_bits!`, whose flags say it for themselves.
+/// - `#[snapshot(flags_by_class = [WORD, WORD])]`: which of these words it is depends on the class of the object, so
+///   `flags_at_rest!` has to ask for them.
+/// - `#[snapshot(in_parts)]`: the type of the field derives this, too.
+#[proc_macro_derive(SnapshotInParts, attributes(snapshot))]
+pub fn derive_snapshot_in_parts(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    in_parts(&input).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// The constant with the answers of the fields of a type, by the names that the fields have in the type.
+fn constant_with_answers<'a>(answers: impl Iterator<Item = (&'a Member, TokenStream2)>) -> TokenStream2 {
+    let answers = answers.map(|(member, answer)| {
+        let member = match member {
+            Member::Named(name) => name.unraw().to_string(),
+            Member::Unnamed(index) => index.index.to_string(),
+        };
+        quote!((#member, ::libsnapshot_rust::field::FieldAnswer::#answer))
+    });
+    quote!(const ANSWERS: ::libsnapshot_rust::field::Answers = &[#(#answers),*];)
+}
+
+fn constant_with_answers_of_fields(infos: &[FieldInfo]) -> TokenStream2 {
+    constant_with_answers(infos.iter().map(|field| {
+        let answer = match &field.answer {
+            Answer::Written { name, with, .. } => {
+                let ty = with.as_deref().unwrap_or(&field.ty);
+                quote!(Written(#name, || <#ty as ::libsnapshot_rust::SnapshotField>::ANSWERS))
+            }
+            Answer::MadeAgain(why) => quote!(MadeAgain(#why)),
+            Answer::Lost(what) => quote!(Lost(#what)),
+            Answer::Quiet(name) => quote!(Quiet(#name)),
+        };
+        (&field.member, answer)
+    }))
+}
+
+struct AnswerInParts {
+    member: Member,
+    answer: TokenStream2,
+    /// Adds the names of what is not at rest.
+    check: TokenStream2,
+    word_of_flags: Option<Type>,
+}
+
+fn answer_in_parts(index: usize, field: &syn::Field) -> syn::Result<AnswerInParts> {
+    let member = field
+        .ident
+        .clone()
+        .map_or_else(|| Member::Unnamed(Index::from(index)), Member::Named);
+    let refuse_unless_at_rest = |name: &str| {
+        quote! {
+            if !::libsnapshot_rust::field::AtRest::is_at_rest(&self.#member) {
+                names.push(#name);
+            }
+        }
+    };
+    let mut answers = Vec::new();
+    for_each_item(
+        &field.attrs,
+        |text| {
+            Err(syn::Error::new_spanned(
+                text,
+                "no record has the type, so say in which part the field is",
+            ))
+        },
+        |word, input| {
+            let none = TokenStream2::new;
+            let (answer, check, word_of_flags) = match word.to_string().as_str() {
+                "in_part" => {
+                    let field = text(input)?;
+                    (quote!(InPart(#field)), none(), None)
+                }
+                "refused" => {
+                    let refusal = text(input)?;
+                    (quote!(Refused(#refusal)), none(), None)
+                }
+                "made_again" => {
+                    let why = text(input)?;
+                    (quote!(MadeAgain(#why)), none(), None)
+                }
+                "lost" => {
+                    let what = text(input)?;
+                    (quote!(Lost(#what)), none(), None)
+                }
+                "quiet" => {
+                    let name = text(input)?;
+                    (quote!(Quiet(#name)), refuse_unless_at_rest(&name), None)
+                }
+                "unanswered" => {
+                    let question = text(input)?;
+                    let refusal = format!("unanswered: {question}");
+                    (quote!(Unanswered(#question)), refuse_unless_at_rest(&refusal), None)
+                }
+                "flags" => {
+                    input.parse::<Token![=]>()?;
+                    let word: Type = input.parse()?;
+                    let check = quote!(names.extend(
+                        ::libsnapshot_rust::bits::names_of_flags_not_at_rest::<#word>(self.#member.get())););
+                    let answer = quote!(Flags(<#word as ::libsnapshot_rust::bits::Flags>::BITS));
+                    (answer, check, Some(word))
+                }
+                "flags_by_class" => {
+                    input.parse::<Token![=]>()?;
+                    let words;
+                    syn::bracketed!(words in input);
+                    let words = words.parse_terminated(<Type as syn::parse::Parse>::parse, Token![,])?;
+                    let words = words.iter();
+                    let answer = quote!(FlagsByClass(&[
+                        #((stringify!(#words), <#words as ::libsnapshot_rust::bits::Flags>::BITS)),*
+                    ]));
+                    (answer, none(), None)
+                }
+                "in_parts" => {
+                    let ty = &field.ty;
+                    let trait_name = quote!(::libsnapshot_rust::SnapshotInParts);
+                    let check = quote!(#trait_name::name_what_is_not_at_rest(&self.#member, names););
+                    (quote!(InParts(|| <#ty as #trait_name>::ANSWERS)), check, None)
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        word,
+                        "this is not one of the answers of a field in parts",
+                    ));
+                }
+            };
+            answers.push(AnswerInParts {
+                member: member.clone(),
+                answer,
+                check,
+                word_of_flags,
+            });
+            Ok(())
+        },
+    )?;
+    match (answers.pop(), answers.is_empty()) {
+        (Some(answer), true) => Ok(answer),
+        _ => Err(syn::Error::new(
+            field.span(),
+            "say what becomes of this field when a page is saved and loaded, with one of #[snapshot(in_part = \"Record: \
+             field\")], refused, made_again, quiet, lost, unanswered, flags, flags_by_class and in_parts",
+        )),
+    }
+}
+
+fn in_parts(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new_spanned(&input.ident, "only a struct has parts"));
+    };
+    let fields = data.fields.iter().enumerate();
+    let answers = all_or_errors(fields.map(|(index, field)| answer_in_parts(index, field)))?;
+    let checks = answers.iter().map(|answer| &answer.check);
+    let words = answers.iter().filter_map(|answer| answer.word_of_flags.as_ref());
+    let constant = constant_with_answers(answers.iter().map(|answer| (&answer.member, answer.answer.clone())));
+    let name = &input.ident;
+    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #impl_generics ::libsnapshot_rust::SnapshotInParts for #name #type_generics #where_clause {
+            #constant
+
+            #[allow(unused_variables)]
+            fn name_what_is_not_at_rest(&self, names: &mut ::std::vec::Vec<&'static str>) {
+                #(#checks)*
+            }
+        }
+
+        #[cfg(ladybird_gc_lints)]
+        const _: () = {
+            #[allow(dead_code)]
+            struct Words(::core::marker::PhantomData<(#(#words,)*)>);
+            impl ::libsnapshot_rust::bits::LookedAt for Words {}
+        };
+    })
+}
+
 enum Answer {
     Written {
         name: String,
         with: Option<Box<Type>>,
         absent_before: Option<String>,
     },
-    MadeAgain,
+    MadeAgain(String),
+    Lost(String),
     Quiet(String),
 }
 
@@ -124,10 +314,8 @@ fn field_info(index: usize, field: &syn::Field) -> syn::Result<FieldInfo> {
                     initial = Some(quote!(#value));
                 }
                 "absent_before" => absent_before = Some(text(input)?),
-                "made_again" => {
-                    text(input)?;
-                    other = Some(Answer::MadeAgain);
-                }
+                "made_again" => other = Some(Answer::MadeAgain(text(input)?)),
+                "lost" => other = Some(Answer::Lost(text(input)?)),
                 "quiet" => other = Some(Answer::Quiet(text(input)?)),
                 _ => return Err(syn::Error::new_spanned(word, "this is not one of a field's answers")),
             }
@@ -145,7 +333,7 @@ fn field_info(index: usize, field: &syn::Field) -> syn::Result<FieldInfo> {
             return Err(syn::Error::new(
                 field.span(),
                 "say what a page snapshot does with this field: #[snapshot(\"name\")] writes it, \
-                 #[snapshot(made_again = \"why\")] leaves it out, and #[snapshot(quiet = \"Name\")] refuses a page in \
+                 #[snapshot(made_again = \"why\")] and #[snapshot(lost = \"what\")] leave it out, and #[snapshot(quiet = \"Name\")] refuses a page in \
                  which it is set",
             ));
         }
@@ -162,16 +350,21 @@ fn field_info(index: usize, field: &syn::Field) -> syn::Result<FieldInfo> {
 }
 
 fn field_infos<'a>(fields: impl Iterator<Item = (usize, &'a syn::Field)>) -> syn::Result<Vec<FieldInfo>> {
-    let mut infos = Vec::new();
+    all_or_errors(fields.map(|(index, field)| field_info(index, field)))
+}
+
+/// All values, or all errors as one.
+fn all_or_errors<T>(results: impl Iterator<Item = syn::Result<T>>) -> syn::Result<Vec<T>> {
+    let mut values = Vec::new();
     let mut errors: Option<syn::Error> = None;
-    for (index, field) in fields {
-        match (field_info(index, field), &mut errors) {
-            (Ok(info), _) => infos.push(info),
+    for result in results {
+        match (result, &mut errors) {
+            (Ok(value), _) => values.push(value),
             (Err(error), Some(errors)) => errors.combine(error),
             (Err(error), None) => errors = Some(error),
         }
     }
-    errors.map_or(Ok(infos), Err)
+    errors.map_or(Ok(values), Err)
 }
 
 fn type_info(input: &DeriveInput) -> syn::Result<TypeInfo> {
@@ -332,7 +525,7 @@ fn writes(infos: &[FieldInfo]) -> Vec<TokenStream2> {
                     writer.refuse(#name);
                 }
             }),
-            Answer::MadeAgain => None,
+            Answer::MadeAgain(_) | Answer::Lost(_) => None,
         }
     });
     writes.collect()
@@ -428,6 +621,7 @@ fn state_of_cell(input: &DeriveInput, info: &TypeInfo, kind: &str, fields: &Fiel
         }
     });
     let written_types = written_types_of_fields(input, &infos);
+    let answers = constant_with_answers_of_fields(&infos);
     Ok(quote! {
         #written_types
 
@@ -436,6 +630,7 @@ fn state_of_cell(input: &DeriveInput, info: &TypeInfo, kind: &str, fields: &Fiel
         unsafe impl #impl_generics ::libsnapshot_rust::Snapshot for #name #type_generics #where_clause {
             const KIND: &'static str = #kind;
             const FIELD_COUNT: usize = #base_count + #count;
+            #answers
             #meaning
             #retired
 
@@ -569,10 +764,13 @@ fn record(input: &DeriveInput, info: &TypeInfo, fields: &Fields) -> syn::Result<
         .iter()
         .map(|field| quote!(::libsnapshot_rust::Field::retired #field));
     let written_types = written_types_of_fields(input, &infos);
+    let answers = constant_with_answers_of_fields(&infos);
     Ok(quote! {
         #written_types
 
         impl #impl_generics ::libsnapshot_rust::SnapshotField for #name #type_generics #where_clause {
+            #answers
+
             fn wire() -> ::libsnapshot_rust::Wire {
                 ::libsnapshot_rust::Wire::RecordByName(::std::vec![#(#wires,)* #(#retired,)*])
             }
@@ -599,6 +797,7 @@ fn choice(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2
     let name = &input.ident;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let (mut wires, mut writes, mut reads) = (Vec::new(), Vec::new(), Vec::new());
+    let mut answers = Vec::new();
     for (index, variant) in data.variants.iter().enumerate() {
         let ident = &variant.ident;
         let mut variant_name = ident.to_string();
@@ -637,6 +836,15 @@ fn choice(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2
         let types: Vec<&Type> = fields.iter().map(|(_, _, ty)| *ty).collect();
         let bindings: Vec<_> = (0..members.len()).map(|index| format_ident!("field_{index}")).collect();
         let places = 0..members.len();
+        answers.extend(fields.iter().map(|(name, member, ty)| {
+            let member = match member {
+                Member::Named(member) => format!("{ident}.{}", member.unraw()),
+                Member::Unnamed(index) => format!("{ident}.{}", index.index),
+            };
+            let name = format!("{variant_name}.{name}");
+            quote!((#member, ::libsnapshot_rust::field::FieldAnswer::Written(
+                #name, || <#ty as ::libsnapshot_rust::SnapshotField>::ANSWERS)))
+        }));
         wires.push(
             quote!(::libsnapshot_rust::Field::new(#variant_name, ::libsnapshot_rust::Wire::Record(
                 ::std::vec![#(::libsnapshot_rust::Field::new(
@@ -661,6 +869,8 @@ fn choice(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2
         #written_types
 
         impl #impl_generics ::libsnapshot_rust::SnapshotField for #name #type_generics #where_clause {
+            const ANSWERS: ::libsnapshot_rust::field::Answers = &[#(#answers),*];
+
             fn wire() -> ::libsnapshot_rust::Wire {
                 ::libsnapshot_rust::Wire::Choice(::std::vec![#(#wires),*])
             }

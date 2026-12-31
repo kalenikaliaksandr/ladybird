@@ -8,6 +8,7 @@ use core::ffi::c_void;
 use core::fmt::{self, Display, Formatter};
 use core::ptr::NonNull;
 
+use crate::field::Answers;
 use crate::loader::Loader;
 use crate::wire::{Field, Wire};
 use crate::writer::Writer;
@@ -87,6 +88,7 @@ pub enum Rule {
 /// NB: Part::of() is the way to make one. State in C++ has one whose functions are written by hand.
 #[derive(Clone, Copy)]
 pub struct Part {
+    pub answers: Answers,
     pub fields: fn(&mut Vec<Field>),
     pub count: usize,
     pub write: fn(AnyCell, &mut Writer<'_>),
@@ -137,6 +139,8 @@ pub unsafe trait Snapshot: Sized {
     const MEANING: u32 = 1;
     const RETIRED: &'static [(&'static str, &'static str)] = &[];
     const FIELD_COUNT: usize = 0;
+    /// Those of its own fields, without the ones of the type that it extends.
+    const ANSWERS: Answers = &[];
     /// The answer for a type that has no records.
     const WITHOUT_RECORDS: Option<Rule> = None;
 
@@ -192,6 +196,7 @@ pub trait PlaceOf<T> {
 impl Part {
     pub const fn of<T: Snapshot, P: PlaceOf<T>>() -> Self {
         Self {
+            answers: T::ANSWERS,
             fields: T::fields,
             count: T::FIELD_COUNT,
             write: |cell, writer| {
@@ -228,6 +233,7 @@ impl Part {
     /// has the names and the tree in one place: which cell the record is about.
     /// The head of such a kind is `|| Wire::Reference`.
     pub const ABOUT: Self = Self {
+        answers: &[],
         fields: |_| {},
         count: 0,
         write: |cell, writer| writer.write_head(|writer| writer.write_reference(cell)),
