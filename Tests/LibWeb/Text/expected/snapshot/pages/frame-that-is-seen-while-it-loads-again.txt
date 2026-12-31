@@ -1,0 +1,5 @@
+afterLoad, heardBefore: ["load"]
+later, heard: []
+later, firstLoadedAgain: true
+evenLater, heard: ["load"]
+evenLater, secondLoaded: true

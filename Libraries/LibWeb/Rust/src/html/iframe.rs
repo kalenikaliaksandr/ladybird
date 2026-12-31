@@ -120,6 +120,8 @@ struct SilentLoad {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SilentLoadStage {
     Document,
+    /// The navigation to it is over or gave way to another one, but its document may be on its way.
+    DocumentThatMayStillCome,
     LoadEvent,
     /// The document sent the page a message, so it runs script that may wait for an answer.
     LoadEventWhileDocumentTalks,
@@ -340,9 +342,6 @@ fn process_the_iframe_attributes(
     iframe: NodeRef,
     initial_insertion: InitialInsertion,
 ) {
-    // NB: The page set a new destination, of which it hears.
-    end_silent_load(main_thread, iframe);
-
     // NB: What the frame shows is in the file of the page.
     if crate::dom::page_snapshot::is_loading_a_page() {
         return;
@@ -552,8 +551,14 @@ pub(crate) fn run_iframe_load_event_steps(main_thread: &mut MainThread<'_>, ifra
     match silent_load_stage(iframe) {
         None => {}
         // NB: The event is that of the empty document that the frame has until then.
-        Some(SilentLoadStage::Document) if child_document.is_some_and(is_initial_about_blank) => return,
-        Some(SilentLoadStage::Document) => end_silent_load(main_thread, iframe),
+        Some(SilentLoadStage::Document | SilentLoadStage::DocumentThatMayStillCome)
+            if child_document.is_some_and(is_initial_about_blank) =>
+        {
+            return;
+        }
+        Some(SilentLoadStage::Document | SilentLoadStage::DocumentThatMayStillCome) => {
+            end_silent_load(main_thread, iframe);
+        }
         Some(SilentLoadStage::LoadEvent | SilentLoadStage::LoadEventWhileDocumentTalks) => {
             take_silent_load(iframe);
             (navigation_hooks::hooks(main_thread).post_messages_for_frame_that_loaded_again)(iframe.cell());
@@ -733,7 +738,7 @@ fn take_silent_load(iframe: NodeRef) -> bool {
     true
 }
 
-/// The document that the page knew will not come, as another navigation took its place or its own gave none.
+/// The document that the page knew will not come, as the frame has another one or goes away.
 pub(super) fn end_silent_load(main_thread: &mut MainThread<'_>, iframe: NodeRef) {
     if take_silent_load(iframe) {
         report_whether_frame_loads_again(main_thread, iframe);
@@ -750,7 +755,9 @@ pub(super) fn ongoing_navigation_of_frame_changed(
         && silent_load_stage(container) == Some(SilentLoadStage::Document)
         && !is_navigation_of_silent_load(container, navigation_id)
     {
-        end_silent_load(main_thread, container);
+        set_silent_load_stage(container, SilentLoadStage::DocumentThatMayStillCome);
+        report_whether_frame_loads_again(main_thread, container);
+        (navigation_hooks::hooks(main_thread).discard_messages_for_frame_that_loads_again)(container.cell());
     }
 }
 
@@ -767,6 +774,9 @@ fn frame_has_document_of_navigation(
     let is_error_page = navigation_id.is_none()
         && active_document_of_content_navigable(iframe).is_some_and(|document| !is_initial_about_blank(document));
     match stage {
+        SilentLoadStage::DocumentThatMayStillCome if is_awaited_document => {
+            set_silent_load_stage(iframe, SilentLoadStage::LoadEvent);
+        }
         SilentLoadStage::Document if is_awaited_document || is_error_page => {
             set_silent_load_stage(iframe, SilentLoadStage::LoadEvent);
             report_whether_frame_loads_again(main_thread, iframe);
@@ -774,6 +784,7 @@ fn frame_has_document_of_navigation(
         _ if is_awaited_document => {}
         // NB: What the frame has until its document is there comes from no navigation.
         SilentLoadStage::Document if navigation_id.is_none() => {}
+        SilentLoadStage::DocumentThatMayStillCome if navigation_id.is_none() && !is_error_page => {}
         _ => end_silent_load(main_thread, iframe),
     }
 }
@@ -811,7 +822,7 @@ pub extern "C" fn rust_html_iframe_element_waits_for_document_that_loads_again(i
 
 /// Whether the page has had the load event of the document that the frame waits for or shows.
 pub(crate) fn loads_again_in_silence(iframe: NodeRef) -> bool {
-    silent_load_stage(iframe).is_some()
+    silent_load_stage(iframe).is_some_and(|stage| stage != SilentLoadStage::DocumentThatMayStillCome)
 }
 
 /// Whether what the page sends to the frame has to wait. The document that the page knew had loaded and listened, so its

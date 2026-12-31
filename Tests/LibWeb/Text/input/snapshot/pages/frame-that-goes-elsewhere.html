@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Frame that goes elsewhere while it loads again</title>
+    </head>
+    <body>
+        <div id="above"></div>
+        <iframe id="frame" loading="lazy" width="200" height="60"></iframe>
+        <script src="../../../data/snapshot/document-of-another-site.js"></script>
+        <script>
+            // The page has heard that the document of the frame loaded. While that loads again, the page says what the frame
+            // is to show once it is seen. The page hears nothing before that.
+            const heard = [];
+            frame.addEventListener("load", () => heard.push("load"));
+            let first,
+                second,
+                turnsSinceThen = 0;
+            addEventListener("load", async () => {
+                second = await documentOfAnotherSite("second");
+                first = await documentOfAnotherSite("first");
+                frame.src = first.url;
+            });
+            function beforeSave() {
+                above.style.height = "20000px";
+                above.getBoundingClientRect();
+            }
+            function isReadyFor(step) {
+                if (step === "beforeSave") return heard.length === 1 && first.wasRequestedTimes(1);
+                if (step === "later") return first.wasRequestedTimes(2) && ++turnsSinceThen > 100;
+                return step !== "evenLater" || (heard.length === 1 && second.wasRequestedTimes(1));
+            }
+            function afterLoad() {
+                frame.src = second.url;
+                return { heardBefore: heard.splice(0) };
+            }
+            function later() {
+                const found = { heard: heard.splice(0), firstLoadedAgain: first.wasRequestedTimes(2) };
+                frame.scrollIntoView();
+                return found;
+            }
+            function evenLater() {
+                return { heard, secondLoaded: second.wasRequestedTimes(1) };
+            }
+        </script>
+        <script src="../../include.js"></script>
+        <script src="saved-page.js"></script>
+    </body>
+</html>
