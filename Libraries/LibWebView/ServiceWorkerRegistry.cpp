@@ -233,6 +233,11 @@ bool ServiceWorkerRegistry::any_service_worker_client_is_using(Registration cons
     return any_of(m_controlled_clients, [&](ControlledClient const& client) { return is_using(client, registration); });
 }
 
+bool ServiceWorkerRegistry::HostedClient::is_away() const
+{
+    return !process || process->waits_for_saved_page();
+}
+
 void ServiceWorkerRegistry::for_each_hosted_client(Function<IterationDecision(HostedClient const&)> const& callback) const
 {
     auto decision = IterationDecision::Continue;
@@ -247,6 +252,8 @@ void ServiceWorkerRegistry::for_each_hosted_client(Function<IterationDecision(Ho
                     .is_window = true,
                     .agent_type = {},
                     .outside_settings_id = {},
+                    .process = &client,
+                    .is_page = settings.id() == page.traversable().active_document().relevant_global_object().relevant_settings_object().id(),
                 });
                 return decision;
             });
@@ -267,6 +274,7 @@ void ServiceWorkerRegistry::for_each_hosted_client(Function<IterationDecision(Ho
             .is_window = true,
             .agent_type = {},
             .outside_settings_id = {},
+            .is_page = true,
         });
         return decision;
     });
@@ -282,6 +290,8 @@ void ServiceWorkerRegistry::for_each_hosted_client(Function<IterationDecision(Ho
             .is_window = false,
             .agent_type = agent_type,
             .outside_settings_id = settings.outside_settings_id(),
+            .process = client.host(),
+            .worker = &client,
         });
     });
 }
@@ -342,21 +352,28 @@ Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_f
     return handle_fetch(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request, move(frame), move(on_complete));
 }
 
-void ServiceWorkerRegistry::control_client_of_saved_page(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, URL::URL const& url)
+void ServiceWorkerRegistry::control_client_of_saved_page(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, SavedPage const& page)
 {
-    // NB: In the same run it is still the client that it was, and its service worker may be another one by now.
-    if (active_service_worker_of_client(reserved_client.id).has_value())
-        return;
     auto partition = partition_of_reserved_client_of_navigation(reserved_client);
-    if (!partition.has_value() || !url.origin().is_same_origin(partition->storage_key.origin))
+    if (!partition.has_value() || !page.creation_url.origin().is_same_origin(partition->storage_key.origin))
         return;
-    auto const* registration = match_service_worker_registration(*partition, url);
-    if (!registration || !registration->active_worker.has_value())
+    // NB: In the same run it is still the client that it was, and its service worker may be another one by now.
+    if (!active_service_worker_of_client(reserved_client.id).has_value()) {
+        auto const* registration = registration_that_controls(*partition, page);
+        if (!registration)
+            return;
+        m_controlled_clients.append(ControlledClient {
+            .id = reserved_client.id,
+            .active_service_worker = *registration->active_worker,
+        });
+    }
+    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == reserved_client.id; });
+    auto const* claim = page.events.claim_of_page();
+    if (client == m_controlled_clients.end() || !claim)
         return;
-    m_controlled_clients.append(ControlledClient {
-        .id = reserved_client.id,
-        .active_service_worker = *registration->active_worker,
-    });
+    auto const* earlier_registration = claim->scope_url_of_earlier_service_worker.has_value() ? get_registration(*partition, *claim->scope_url_of_earlier_service_worker) : nullptr;
+    client->is_news_to_page = true;
+    client->earlier_active_service_worker = earlier_registration ? earlier_registration->active_worker : OptionalNone {};
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
@@ -684,11 +701,13 @@ Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::client_inherits_active_
         auto creator = registry->m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == creator_id; });
         if (creator == registry->m_controlled_clients.end())
             continue;
-        auto active_service_worker = creator->active_service_worker;
+        auto active_service_worker = creator->active_service_worker_that_page_knows();
+        if (!active_service_worker.has_value())
+            break;
         registry->m_controlled_clients.remove_all_matching([&](ControlledClient const& client) { return client.id == client_id; });
         registry->m_controlled_clients.append(ControlledClient {
             .id = client_id,
-            .active_service_worker = active_service_worker,
+            .active_service_worker = *active_service_worker,
         });
         return registry->descriptor_of(active_service_worker);
     }
@@ -785,7 +804,7 @@ Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::reserved_client_became_
             //      reservedEnvironment's target browsing context, and active service worker to reservedEnvironment's
             //      active service worker.
             client.id = window_id;
-            active_service_worker = registry->descriptor_of(client.active_service_worker);
+            active_service_worker = registry->descriptor_of(client.active_service_worker_that_page_knows());
             break;
         }
     }
@@ -818,12 +837,33 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(S
     };
 }
 
+Optional<URL::URL> ServiceWorkerRegistry::scope_url_of_service_worker_of_client(Web::HTML::EnvironmentId const& client_id)
+{
+    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == client_id; });
+    if (client == m_controlled_clients.end())
+        return {};
+    auto worker = m_service_workers.get(client->active_service_worker);
+    auto const* registration = worker.has_value() ? registration_by_id((*worker)->registration_id) : nullptr;
+    return registration ? registration->scope_url : Optional<URL::URL> {};
+}
+
+// That of a page of an earlier run once it is back.
+ServiceWorkerRegistry::Registration* ServiceWorkerRegistry::registration_that_controls(Partition const& partition, SavedPage const& page)
+{
+    if (!page.scope_url_of_service_worker.has_value())
+        return nullptr;
+    auto* registration = get_registration(partition, *page.scope_url_of_service_worker);
+    if (!registration || !registration->active_worker.has_value())
+        registration = match_service_worker_registration(partition, page.creation_url);
+    return registration && registration->active_worker.has_value() ? registration : nullptr;
+}
+
 // Whether the page of an earlier run has the service worker as its controller once it is back.
 bool ServiceWorkerRegistry::will_control(ServiceWorkerRecord const& worker, SavedPage const& page)
 {
-    if (!page.is_controlled_by_service_worker || partition_of(page) != worker.partition)
+    if (partition_of(page) != worker.partition)
         return false;
-    auto const* registration = match_service_worker_registration(worker.partition, page.creation_url);
+    auto const* registration = registration_that_controls(worker.partition, page);
     return registration && registration->active_worker == worker.id;
 }
 
@@ -2860,6 +2900,22 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
     //    1. For each service worker client client where the result of running obtain a storage key given client equals
     //       the service worker's containing service worker registration's storage key:
     // AD-HOC: Only the clients in the partition of the worker's registration are clients of the worker.
+    // NB: A page that is in a file, or on its way back from there, is one from now on, but hears of it only once it is back.
+    //     So do the frames and workers that come back with it.
+    PageKeeper::service_worker_claimed_clients(m_session, [&](auto const& page) { return claim_for_page_that_is_away(*registration, page); });
+    WorkerAgentManager::the().service_worker_claimed_clients(m_session, claim_of(*registration));
+    claim_clients(*registration, [](auto const& client) { return !client.is_away() || client.is_page; });
+
+    //    2. Queue a task on promise's relevant settings object's responsible event loop using the DOM manipulation task
+    //       source to resolve promise with undefined.
+    // NB: The worker's process queues the task.
+    reply(true);
+}
+
+// https://w3c.github.io/ServiceWorker/#clients-claim
+void ServiceWorkerRegistry::claim_clients(Registration const& registration, Function<bool(HostedClient const&)> const& may_claim)
+{
+    auto worker_id = *registration.active_worker;
     struct CreationURL {
         Web::HTML::EnvironmentId client;
         Optional<URL::URL> url;
@@ -2883,14 +2939,18 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
         return url;
     };
 
-    Vector<Web::HTML::EnvironmentId> clients_to_claim;
+    struct ClientToClaim {
+        Web::HTML::EnvironmentId id;
+        bool is_away { false };
+    };
+    Vector<ClientToClaim> clients_to_claim;
     for_each_hosted_client([&](HostedClient const& client) {
-        if (partition_of(client.settings) != worker->partition)
+        if (!may_claim(client) || partition_of(client.settings) != registration.key.partition)
             return IterationDecision::Continue;
 
         // 1. If client's execution ready flag is unset or client's discarded flag is set, continue.
-        // NB: A client that is discarded is not hosted.
-        if (!client.settings.execution_ready_flag())
+        // NB: A client that is discarded is not hosted, and a page has been ready before it went away.
+        if (!client.settings.execution_ready_flag() && !client.is_away())
             return IterationDecision::Continue;
 
         // 2. If client is not a secure context, continue.
@@ -2905,50 +2965,103 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
         auto creation_url = creation_url_to_match(client);
         if (!creation_url.has_value())
             return IterationDecision::Continue;
-        auto* matched_registration = match_service_worker_registration(worker->partition, *creation_url);
+        auto* matched_registration = match_service_worker_registration(registration.key.partition, *creation_url);
 
         // 5. If registration is not the service worker's containing service worker registration, continue.
         // NOTE: registration will be null if the service worker's containing service worker registration is
         //       unregistered.
-        if (matched_registration != registration)
+        if (matched_registration != &registration)
             return IterationDecision::Continue;
 
         // 6. If client's active service worker is not the service worker, then:
         auto controlled_client = m_controlled_clients.find_if([&](ControlledClient const& controlled_client) { return controlled_client.id == client.settings.id(); });
         if (controlled_client == m_controlled_clients.end() || controlled_client->active_service_worker != worker_id)
-            clients_to_claim.append(client.settings.id());
+            clients_to_claim.append({ client.settings.id(), client.is_away() });
         return IterationDecision::Continue;
     });
 
     auto descriptor = *descriptor_of(worker_id);
     for (auto const& client : clients_to_claim) {
+        auto controlled_client = m_controlled_clients.find_if([&](auto const& controlled_client) { return controlled_client.id == client.id; });
+        auto active_service_worker_that_page_knows = controlled_client != m_controlled_clients.end() ? controlled_client->active_service_worker_that_page_knows() : OptionalNone {};
+
         // 1. Invoke Handle Service Worker Client Unload with client as the argument.
-        handle_service_worker_client_unload(client);
+        handle_service_worker_client_unload(client.id);
 
         // 2. Set client's active service worker to service worker.
         m_controlled_clients.append(ControlledClient {
-            .id = client,
+            .id = client.id,
             .active_service_worker = worker_id,
+            .is_news_to_page = client.is_away,
+            .earlier_active_service_worker = active_service_worker_that_page_knows,
         });
 
         // 3. Invoke Notify Controller Change algorithm with client as the argument.
-        notify_controller_change(client, descriptor);
-        PageKeeper::service_worker_took_over_page(client);
+        if (!client.is_away)
+            notify_controller_change(client.id, descriptor);
     }
+}
+
+EventsWhileAway::ServiceWorkerClaimedClients ServiceWorkerRegistry::claim_of(Registration const& registration)
+{
+    auto const& partition = registration.key.partition;
+    return {
+        .storage_key = partition.storage_key,
+        .top_level_site = partition.top_level_site,
+        .has_cross_site_ancestor = partition.has_cross_site_ancestor,
+        .scope_url = registration.scope_url,
+        .takes_page = false,
+        .scope_url_of_earlier_service_worker = {},
+    };
+}
+
+EventsWhileAway::ServiceWorkerClaimedClients ServiceWorkerRegistry::claim_for_page_that_is_away(Registration const& registration, SavedPage const& page)
+{
+    auto claim = claim_of(registration);
+    if (partition_of(page) != registration.key.partition || match_service_worker_registration(registration.key.partition, page.creation_url) != &registration)
+        return claim;
     // NB: A page of an earlier run becomes a controlled client once it is back.
-    Vector<Web::HTML::EnvironmentId> pages_of_earlier_runs_to_claim;
-    PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
-        if (partition_of(page) == worker->partition && match_service_worker_registration(worker->partition, page.creation_url) == registration)
-            pages_of_earlier_runs_to_claim.append(page.environment_id);
+    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == page.environment_id; });
+    claim.takes_page = client != m_controlled_clients.end() ? client->active_service_worker != *registration.active_worker : page.scope_url_of_service_worker != registration.scope_url;
+    if (claim.takes_page)
+        claim.scope_url_of_earlier_service_worker = page.scope_url_of_service_worker;
+    return claim;
+}
+
+void ServiceWorkerRegistry::page_hears_of_claim(WebContentClient const& process, Web::HTML::EnvironmentId const& page, EventsWhileAway::ServiceWorkerClaimedClients const& claim)
+{
+    auto client = m_controlled_clients.find_if([&](auto const& client) { return client.id == page; });
+    if (claim.takes_page && client != m_controlled_clients.end()) {
+        client->is_news_to_page = false;
+        if (auto controller = descriptor_of(client->active_service_worker); controller.has_value())
+            notify_controller_change(page, *controller);
+    }
+    hear_of_claim(claim, [&](auto const& client) { return client.process == &process; });
+}
+
+void ServiceWorkerRegistry::shared_worker_hears_of_claim(WebWorkerClient const& shared_worker, EventsWhileAway::ServiceWorkerClaimedClients const& claim)
+{
+    hear_of_claim(claim, [&](auto const& client) { return client.worker && (client.worker == &shared_worker || shared_worker.has_dedicated_worker(*client.worker)); });
+}
+
+void ServiceWorkerRegistry::hear_of_claim(EventsWhileAway::ServiceWorkerClaimedClients const& claim, Function<bool(HostedClient const&)> const& is_back)
+{
+    Partition const partition { .storage_key = claim.storage_key, .top_level_site = claim.top_level_site, .has_cross_site_ancestor = claim.has_cross_site_ancestor };
+    auto const* registration = get_registration(partition, claim.scope_url);
+    if (!registration || !registration->active_worker.has_value())
+        return;
+    claim_clients(*registration, is_back);
+
+    // NB: A worker says over a connection of its own that it is back, which can take longer.
+    for_each_hosted_client([&](HostedClient const& client) {
+        if (client.worker && !client.settings.execution_ready_flag() && is_back(client)) {
+            client.worker->run_once_execution_ready([weak_this = make_weak_ptr(), claim, id = client.settings.id()] {
+                if (weak_this)
+                    weak_this->hear_of_claim(claim, [&](auto const& client) { return client.settings.id() == id; });
+            });
+        }
         return IterationDecision::Continue;
     });
-    for (auto const& client : pages_of_earlier_runs_to_claim)
-        PageKeeper::service_worker_took_over_page(client);
-
-    //    2. Queue a task on promise's relevant settings object's responsible event loop using the DOM manipulation task
-    //       source to resolve promise with undefined.
-    // NB: The worker's process queues the task.
-    reply(true);
 }
 
 void ServiceWorkerRegistry::service_worker_did_request_clients(Web::HTML::WorkerAgentId agent_id, String const& client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply)

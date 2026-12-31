@@ -21,6 +21,7 @@
 #include <LibIPC/Connection.h>
 #include <LibThreading/ThreadPool.h>
 #include <LibURL/Parser.h>
+#include <LibURL/Site.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/BuildInformation.h>
@@ -76,7 +77,9 @@ bool SavedPage::hears_of(EventsWhileAway::Event const& event) const
         [&](EventsWhileAway::BroadcastMessagePosted const& message) {
             return contains_thing_of_site(open_broadcast_channels, message.storage_key.to_string(), Utf16String::from_utf16(message.channel_name.view()));
         },
-        [&](EventsWhileAway::ServiceWorkerMessagePosted const& message) { return message.client_id == environment_id; });
+        [&](EventsWhileAway::ServiceWorkerMessagePosted const& message) { return message.client_id == environment_id; },
+        // NB: A frame of another origin can have the service worker of that.
+        [&](EventsWhileAway::ServiceWorkerClaimedClients const& claim) { return claim.top_level_site == URL::Site::serialize_for_partitioning(url.origin()); });
 }
 
 bool SavedPage::has_worker_that_hears_of(EventsWhileAway::Event const& event) const
@@ -355,7 +358,11 @@ static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 save
     page->response_status = record->response_status;
     page->response_headers = headers_from_ffi(record->response_headers, record->response_header_count);
     page->environment_id = Web::HTML::EnvironmentId::from_string(MUST(String::from_utf8(string_view(record->environment_id))));
-    page->is_controlled_by_service_worker = record->is_controlled_by_service_worker;
+    if (record->scope_of_service_worker) {
+        page->scope_url_of_service_worker = URL::Parser::basic_parse(*record->scope_of_service_worker);
+        if (!page->scope_url_of_service_worker.has_value())
+            return;
+    }
     page->had_session_cookies = record->had_session_cookies;
     auto url = URL::Parser::basic_parse(string_view(record->url));
     if (!url.has_value())
@@ -651,6 +658,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     auto databases = lend_things_of_sites(page->open_databases);
     auto url = page->url.serialize();
     auto creation_url = page->creation_url.serialize();
+    auto scope_of_service_worker = page->scope_url_of_service_worker.map([](auto const& scope_url) { return Utf16String::from_utf8(scope_url.serialize()); });
     Vector<ByteBuffer> messages;
     auto missed_events = lend_missed_events(page->events, messages);
     if (missed_events.is_error()) {
@@ -666,7 +674,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
         .response_headers = headers.data(),
         .response_header_count = headers.size(),
         .environment_id = ffi_bytes(page->environment_id.to_string()),
-        .is_controlled_by_service_worker = page->is_controlled_by_service_worker,
+        .scope_of_service_worker = lend(scope_of_service_worker),
         .had_session_cookies = page->had_session_cookies,
         .url = ffi_bytes(url),
         .creation_url = ffi_bytes(creation_url),
@@ -940,6 +948,14 @@ void SavedPageStore::note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWh
             return true;
         }
         return page->hears_of(event->event) && !add_missed_event(session_tab_id, page, event);
+    });
+}
+
+void SavedPageStore::note_claim_for_pages_of_earlier_runs(Function<NonnullRefPtr<EventsWhileAway::SharedEvent const>(SavedPage&)> const& claim_for)
+{
+    m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
+        auto claim = claim_for(*page);
+        return page->hears_of(claim->event) && !add_missed_event(session_tab_id, page, claim);
     });
 }
 

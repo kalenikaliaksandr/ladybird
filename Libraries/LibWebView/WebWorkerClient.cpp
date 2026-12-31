@@ -129,6 +129,8 @@ void WebWorkerClient::did_set_execution_ready_flag(Optional<URL::URL> creation_u
     // 9. Set inside settings's execution ready flag.
     m_inside_settings->set_execution_ready_flag(true);
     ServiceWorkerRegistry::environment_became_execution_ready(m_inside_settings->id());
+    for (auto& steps : exchange(m_steps_once_execution_ready, {}))
+        steps();
 }
 
 void WebWorkerClient::did_finish_loading_worker_script()

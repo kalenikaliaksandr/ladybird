@@ -83,6 +83,7 @@ public:
     bool may_read_local_files() const { return m_may_read_local_files; }
     // The worker of a saved page fetches no script, so what it was started with is what its file says.
     void set_goes_on_from_saved_state() { m_goes_on_from_saved_state = true; }
+    void run_once_execution_ready(Function<void()> steps) { m_steps_once_execution_ready.append(move(steps)); }
     void keep_script_blob_url_until_script_loads(BlobURLHandle handle) { m_script_blob_url = move(handle); }
 
     virtual void did_close_worker() override;
@@ -165,6 +166,7 @@ private:
     Optional<URL::Origin> m_top_level_origin;
     bool m_may_read_local_files { false };
     bool m_goes_on_from_saved_state { false };
+    Vector<Function<void()>> m_steps_once_execution_ready;
     // Keeps the blob URL entry of the worker's script alive until the script is loaded, so that the owner can
     // revoke the URL right after constructing the worker.
     BlobURLHandle m_script_blob_url;

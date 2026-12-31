@@ -470,6 +470,12 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     if (worker_that_is_away) {
         agent.was_away = true;
         agent.worker_in_file = worker_that_is_away;
+        for (auto const& page : worker_that_is_away->owners) {
+            for (auto const& event : page->events.events()) {
+                if (auto const* claim = event->event.get_pointer<EventsWhileAway::ServiceWorkerClaimedClients>())
+                    agent.claims_while_away.append(*claim);
+            }
+        }
         agent.owners_that_are_away = move(worker_that_is_away->owners);
         m_shared_workers_that_are_away.remove_first_matching([&](auto const& other) { return other.ptr() == worker_that_is_away.ptr(); });
     }
@@ -1774,6 +1780,21 @@ void WorkerAgentManager::note_broadcast_message_for_workers_that_are_away(Web::H
     }
 }
 
+void WorkerAgentManager::service_worker_claimed_clients(BrowsingSession const& session, EventsWhileAway::ServiceWorkerClaimedClients const& claim)
+{
+    for (auto& entry : m_agents) {
+        auto& agent = entry.value;
+        if (agent.client->session() != &session)
+            continue;
+        if (agent.being_saved.has_value())
+            agent.being_saved->is_outdated = true;
+        if (agent.is_loading_its_state)
+            agent.claims_while_away.append(claim);
+        else if (agent.worker_in_file)
+            agent.worker_in_file->missed_something = true;
+    }
+}
+
 void WorkerAgentManager::database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name)
 {
     for (auto& entry : m_agents) {
@@ -1974,11 +1995,17 @@ void WorkerAgentManager::worker_did_finish_loading_script(Web::HTML::WorkerAgent
     if (auto worker = agent.is_loading_its_state ? exchange(agent.worker_in_file, nullptr) : nullptr)
         remove_file_of(*worker);
     agent.is_loading_its_state = false;
+    NonnullRefPtr client = agent.client;
     for (auto& waiting : agent.owners_that_wait) {
         if (waiting.request.of_saved_page == Web::HTML::SharedWorkerOfSavedPage::No)
             agent.client->async_connect_shared_worker(move(waiting.request.outside_port), move(waiting.outside_settings));
     }
     agent.owners_that_wait.clear();
+    auto session = agent.client->session();
+    for (auto const& claim : exchange(agent.claims_while_away, {})) {
+        if (session)
+            session->service_worker_registry->shared_worker_hears_of_claim(client, claim);
+    }
 }
 
 void WorkerAgentManager::worker_did_fail_loading_script(Web::HTML::WorkerAgentId agent_id)

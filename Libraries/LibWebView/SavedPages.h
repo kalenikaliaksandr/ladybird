@@ -90,7 +90,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     Vector<HTTP::Header> response_headers;
     // The environment of its window, by which its service worker knows it.
     Web::HTML::EnvironmentId environment_id;
-    bool is_controlled_by_service_worker { false };
+    // That of the registration whose service worker controls it.
+    Optional<URL::URL> scope_url_of_service_worker;
     // The answer to what the page sent its service worker may still come. A later run could not say whether it did.
     bool may_get_answer_of_service_worker { false };
     // Whether the page, or a frame in it, may show what belongs to a login that ends with the session.
@@ -280,6 +281,7 @@ public:
     HashMap<i64, NonnullRefPtr<SavedPage>> const& pages_of_earlier_runs() const { return m_pages_of_earlier_runs; }
     // NB: A tab that the user has not selected yet may have no view, which would hear of things for its page.
     void note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
+    void note_claim_for_pages_of_earlier_runs(Function<NonnullRefPtr<EventsWhileAway::SharedEvent const>(SavedPage&)> const& claim_for);
     void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
     // Writes the record again if the page has something to hear, or if its shared data changed.

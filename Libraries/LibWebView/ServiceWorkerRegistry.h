@@ -32,6 +32,7 @@
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/EventsWhileAway.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/ServiceWorkerCacheStorage.h>
@@ -99,9 +100,13 @@ public:
 
     void cancel_navigation_preload(HubFetchEventId);
 
-    // Gives the client of a saved page that had a controller the active worker of the registration that matches its URL now.
-    void control_client_of_saved_page(Web::Fetch::Infrastructure::ReservedClientContext const&, URL::URL const&);
+    // Gives the client of a saved page that had a controller the active worker that its registration has now.
+    void control_client_of_saved_page(Web::Fetch::Infrastructure::ReservedClientContext const&, SavedPage const&);
+    // What came back from a file hears of a claim that was made while it was in there.
+    void page_hears_of_claim(WebContentClient const& process, Web::HTML::EnvironmentId const& page, EventsWhileAway::ServiceWorkerClaimedClients const&);
+    void shared_worker_hears_of_claim(WebWorkerClient const& shared_worker, EventsWhileAway::ServiceWorkerClaimedClients const&);
     Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match_reserved_client_of_worker(ServiceWorkerClientEnvironment const&, URL::URL const& url);
+    Optional<URL::URL> scope_url_of_service_worker_of_client(Web::HTML::EnvironmentId const&);
     static Optional<Web::ServiceWorker::ServiceWorkerDescriptor> reserved_client_became_window(Web::HTML::EnvironmentId const& reserved_client_id, Web::HTML::EnvironmentId const& window_id);
     static void environment_became_execution_ready(Web::HTML::EnvironmentId const&);
     static void navigable_did_activate_document(CanonicalNavigable const&, Optional<Utf16String const&> navigation_id);
@@ -250,6 +255,12 @@ private:
     struct ControlledClient {
         Web::HTML::EnvironmentId id;
         Web::ServiceWorker::ServiceWorkerId active_service_worker { 0 };
+        // Whether it took over a page that is away or on its way back, which goes on with the one that it had until it hears
+        // of this.
+        bool is_news_to_page { false };
+        Optional<Web::ServiceWorker::ServiceWorkerId> earlier_active_service_worker {};
+
+        Optional<Web::ServiceWorker::ServiceWorkerId> active_service_worker_that_page_knows() const { return is_news_to_page ? earlier_active_service_worker : active_service_worker; }
     };
 
     struct PartitionTermination {
@@ -375,8 +386,18 @@ private:
         bool is_window { false };
         Optional<Web::HTML::AgentType> agent_type;
         Optional<Web::HTML::EnvironmentId> outside_settings_id;
+        // Null for a page that is in a file.
+        WebContentClient const* process { nullptr };
+        WebWorkerClient* worker { nullptr };
+        bool is_page { false };
+
+        bool is_away() const;
     };
     void for_each_hosted_client(Function<IterationDecision(HostedClient const&)> const&) const;
+    void claim_clients(Registration const&, Function<bool(HostedClient const&)> const& may_claim);
+    static EventsWhileAway::ServiceWorkerClaimedClients claim_of(Registration const&);
+    EventsWhileAway::ServiceWorkerClaimedClients claim_for_page_that_is_away(Registration const&, SavedPage const&);
+    void hear_of_claim(EventsWhileAway::ServiceWorkerClaimedClients const&, Function<bool(HostedClient const&)> const& is_back);
     bool is_active_service_worker_of_hosted_client(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerId) const;
     Optional<ServiceWorkerClientConnection> connection_of_client(Web::HTML::EnvironmentId const&) const;
 
@@ -465,6 +486,7 @@ private:
 
     static Optional<Partition> partition_of(CanonicalEnvironmentSettingsObject const&);
     static Optional<Partition> partition_of(SavedPage const&);
+    Registration* registration_that_controls(Partition const&, SavedPage const&);
     bool will_control(ServiceWorkerRecord const&, SavedPage const&);
     static RegistrationKey registration_key(Partition const&, URL::URL const& scope_url);
 

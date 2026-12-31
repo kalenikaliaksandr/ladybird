@@ -131,7 +131,7 @@ public:
     static void service_worker_message_waits_for_page(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord);
     static void service_worker_has_no_more_to_answer();
     static void service_worker_ended_at_work();
-    static void service_worker_took_over_page(Web::HTML::EnvironmentId const& client_id);
+    static void service_worker_claimed_clients(BrowsingSession const&, Function<EventsWhileAway::ServiceWorkerClaimedClients(SavedPage const&)> const& claim_for);
     void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
     // The tabs of these pages do not have the URLs yet that say which cookies are theirs.
     static void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
@@ -238,7 +238,7 @@ private:
         // Each with its number among those that the renderer was sent.
         EventsWhileAway events_before_snapshot;
         Vector<u64> numbers_of_events_before_snapshot {};
-        u64 number_of_last_event_that_hands_something_over { 0 };
+        u64 number_of_last_event_that_cannot_be_told_again { 0 };
         bool has_to_start_over { false };
         bool renderer_miscounts { false };
         bool renderer_names_what_it_does_not_host { false };

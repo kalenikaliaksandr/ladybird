@@ -432,7 +432,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
         saved_page.had_session_cookies |= m_view.session().cookie_jar->has_session_cookies_of_site(navigable.active_document().creation_url());
         return IterationDecision::Continue;
     });
-    saved_page.is_controlled_by_service_worker = id_of_service_worker_of(m_view.traversable().active_document()).has_value();
+    saved_page.scope_url_of_service_worker = m_view.session().service_worker_registry->scope_url_of_service_worker_of_client(environment_id_of(m_view.traversable().active_document()));
     saved_page.may_get_answer_of_service_worker = m_view.session().service_worker_registry->clients_may_get_answer(saved_page.storage_key);
     auto& client = page.client();
     for (auto const& area : StorageAreaRegistry::the().areas_of(client)) {
@@ -476,7 +476,7 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
     // NB: The page did not hear yet of what was still on its way to the renderer. It never will if it stays in its file, so
     //     it has to be told with all that happens from now on.
     auto const& earlier = m_saving->events_before_snapshot;
-    m_saving->has_to_start_over = !earlier.are_complete() || m_saving->number_of_last_event_that_hands_something_over > number_of_received_events;
+    m_saving->has_to_start_over = !earlier.are_complete() || m_saving->number_of_last_event_that_cannot_be_told_again > number_of_received_events;
     for (size_t i = 0; i < earlier.events().size(); ++i) {
         auto const& event = earlier.events()[i];
         auto page_missed_it = m_saving->numbers_of_events_before_snapshot[i] > number_of_received_events && saved_page.hears_of(event->event);
@@ -919,7 +919,7 @@ static ErrorOr<PageKeeper::PageToReturnTo> open_page_for_testing(ByteString cons
     for (auto line : lines.span().slice(1)) {
         // NB: No header has no name.
         if (line.starts_with(':')) {
-            page->is_controlled_by_service_worker = true;
+            page->scope_url_of_service_worker = url;
             continue;
         }
         auto colon = line.find(':');
@@ -1482,7 +1482,7 @@ void PageKeeper::service_worker_message_was_posted(Web::HTML::EnvironmentId cons
             if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken)
                 keeper.m_saving->is_outdated = true;
             else if (keeper.m_saving.has_value())
-                keeper.m_saving->number_of_last_event_that_hands_something_over = number;
+                keeper.m_saving->number_of_last_event_that_cannot_be_told_again = number;
             if (keeper.m_saved_page && keeper.m_is_to_return)
                 keeper.forget_page("a service worker handed something over to it"sv);
             else if (keeper.m_saved_page)
@@ -1539,30 +1539,30 @@ void PageKeeper::service_worker_ended_at_work()
     });
 }
 
-void PageKeeper::service_worker_took_over_page(Web::HTML::EnvironmentId const& client_id)
+void PageKeeper::service_worker_claimed_clients(BrowsingSession const& session, Function<EventsWhileAway::ServiceWorkerClaimedClients(SavedPage const&)> const& claim_for)
 {
     if (!any_page_is_in_a_file())
         return;
-    // NB: The page finds out who controls it once it is back, if its record says that somebody does.
-    auto is_controlled_from_now_on = [&](SavedPage& page) { return page.environment_id == client_id && !exchange(page.is_controlled_by_service_worker, true); };
+    auto note_claim_for = [&](SavedPage& page) -> NonnullRefPtr<EventsWhileAway::SharedEvent const> {
+        auto claim = claim_for(page);
+        if (claim.takes_page)
+            page.scope_url_of_service_worker = claim.scope_url;
+        return EventsWhileAway::share(move(claim));
+    };
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         auto& keeper = view.page_keeper();
-        if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken && is_controlled_from_now_on(keeper.m_saving->page))
-            keeper.store().did_change_what_record_has(keeper.m_saving->page);
-        if (!keeper.m_saved_page || !is_controlled_from_now_on(*keeper.m_saved_page))
+        if (&view.session() != &session)
             return IterationDecision::Continue;
-        keeper.store().did_change_what_record_has(*keeper.m_saved_page);
-        if (!keeper.m_is_to_return)
-            keeper.forget_copy_of_living_page("a service worker took it over since"sv);
+        if (keeper.m_saving.has_value() && !keeper.m_saving->snapshot_is_taken)
+            keeper.m_saving->number_of_last_event_that_cannot_be_told_again = NumericLimits<u64>::max();
+        if (keeper.m_saving.has_value())
+            keeper.note_event(note_claim_for(keeper.m_saving->page), 0);
+        else if (keeper.m_saved_page)
+            keeper.note_event(note_claim_for(*keeper.m_saved_page), 0);
         return IterationDecision::Continue;
     });
-    auto* store = store_if_any();
-    if (!store)
-        return;
-    for (auto const& page : store->pages_of_earlier_runs()) {
-        if (is_controlled_from_now_on(*page.value))
-            store->did_change_what_record_has(*page.value);
-    }
+    if (auto* store = store_if_any(); store && &Application::the().default_session() == &session)
+        store->note_claim_for_pages_of_earlier_runs(move(note_claim_for));
 }
 
 void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16String const& url, BlobURLEntryOwner const& revoked_by)
@@ -1758,6 +1758,9 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
                     posted.handed_over->give_to(message);
                 client.will_send_event();
                 client.async_service_worker_message_to_client(environment_id_of(m_view.traversable().active_document()), posted.source, posted.origin, move(message));
+            },
+            [&](EventsWhileAway::ServiceWorkerClaimedClients const& claim) {
+                m_view.session().service_worker_registry->page_hears_of_claim(client, environment_id_of(m_view.traversable().active_document()), claim);
             });
     }
     // NB: A page that has no listener for them was told of no change, and reads its own copy of what is stored.

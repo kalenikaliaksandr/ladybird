@@ -109,7 +109,8 @@ void EventsWhileAway::add(NonnullRefPtr<SharedEvent const> event)
             if (!message.handed_over)
                 return m_room.add(message.serialized_message.size());
             return m_room.add(message.serialized_message.size() + message.handed_over->size(), message.handed_over->attachment_count());
-        });
+        },
+        [&](ServiceWorkerClaimedClients const&) { return m_room.add(0); });
     // NB: The page gets all items of an area as it comes back, so that it only misses the events of a reset.
     if (auto const* changed = event->event.get_pointer<StorageChanged>(); m_keeps_all && changed && changed->change.type == StorageChange::Type::Reset)
         return;
@@ -119,10 +120,20 @@ void EventsWhileAway::add(NonnullRefPtr<SharedEvent const> event)
     m_events.clear();
 }
 
+EventsWhileAway::ServiceWorkerClaimedClients const* EventsWhileAway::claim_of_page() const
+{
+    for (auto const& event : m_events) {
+        if (auto const* claim = event->event.get_pointer<ServiceWorkerClaimedClients>(); claim && claim->takes_page)
+            return claim;
+    }
+    return nullptr;
+}
+
 enum class KindOfMessage : u8 {
     CookiesChanged,
     BroadcastMessagePosted,
     ServiceWorkerMessagePosted,
+    ServiceWorkerClaimedClients,
 };
 
 ErrorOr<ByteBuffer> EventsWhileAway::encode(Message const& message)
@@ -132,7 +143,8 @@ ErrorOr<ByteBuffer> EventsWhileAway::encode(Message const& message)
     TRY(encoder.encode(message.visit(
         [](CookiesChanged const&) { return KindOfMessage::CookiesChanged; },
         [](BroadcastMessagePosted const&) { return KindOfMessage::BroadcastMessagePosted; },
-        [](ServiceWorkerMessagePosted const&) { return KindOfMessage::ServiceWorkerMessagePosted; })));
+        [](ServiceWorkerMessagePosted const&) { return KindOfMessage::ServiceWorkerMessagePosted; },
+        [](ServiceWorkerClaimedClients const&) { return KindOfMessage::ServiceWorkerClaimedClients; })));
     TRY(message.visit(
         [&](CookiesChanged const& changed) { return encoder.encode(changed.cookies); },
         [&](BroadcastMessagePosted const& posted) -> ErrorOr<void> {
@@ -148,6 +160,14 @@ ErrorOr<ByteBuffer> EventsWhileAway::encode(Message const& message)
             TRY(encoder.encode(posted.source));
             TRY(encoder.encode(posted.origin));
             return encoder.encode(posted.serialized_message);
+        },
+        [&](ServiceWorkerClaimedClients const& claim) -> ErrorOr<void> {
+            TRY(encoder.encode(claim.storage_key));
+            TRY(encoder.encode(claim.top_level_site));
+            TRY(encoder.encode(claim.has_cross_site_ancestor));
+            TRY(encoder.encode(claim.scope_url));
+            TRY(encoder.encode(claim.takes_page));
+            return encoder.encode(claim.scope_url_of_earlier_service_worker);
         }));
     return ByteBuffer::copy(buffer.data().span());
 }
@@ -174,6 +194,15 @@ ErrorOr<EventsWhileAway::Event> EventsWhileAway::decode(ReadonlyBytes bytes)
             .origin = TRY(decoder.decode<URL::Origin>()),
             .serialized_message = TRY(decoder.decode<ByteBuffer>()),
             .handed_over = nullptr,
+        };
+    case KindOfMessage::ServiceWorkerClaimedClients:
+        return ServiceWorkerClaimedClients {
+            .storage_key = TRY(decoder.decode<Web::StorageAPI::StorageKey>()),
+            .top_level_site = TRY(decoder.decode<Optional<Utf16String>>()),
+            .has_cross_site_ancestor = TRY(decoder.decode<bool>()),
+            .scope_url = TRY(decoder.decode<URL::URL>()),
+            .takes_page = TRY(decoder.decode<bool>()),
+            .scope_url_of_earlier_service_worker = TRY(decoder.decode<Optional<URL::URL>>()),
         };
     }
     return Error::from_string_literal("A message of another kind");

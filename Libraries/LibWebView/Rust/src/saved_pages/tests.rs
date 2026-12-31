@@ -97,7 +97,7 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
             value: Bytes(b"text/html;\xff".to_vec()),
         }],
         environment_id: text("an environment"),
-        is_controlled_by_service_worker: true,
+        scope_of_service_worker: Some(text("https://example.com/")),
         had_session_cookies: true,
         url: text("https://example.com/page?query#fragment"),
         creation_url: text("https://example.com/"),

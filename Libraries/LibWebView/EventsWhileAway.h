@@ -18,6 +18,7 @@
 #include <AK/Vector.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
@@ -80,9 +81,23 @@ public:
         ByteBuffer serialized_message;
         RefPtr<HandedOver> handed_over;
     };
-    using Event = Variant<StorageChanged, CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted>;
+    // The frames and workers of a page have no environments while it is away, so nobody can say which of them the claim is
+    // for until they are back.
+    struct ServiceWorkerClaimedClients {
+        // Of the service worker's registration.
+        Web::StorageAPI::StorageKey storage_key;
+        Optional<Utf16String> top_level_site;
+        bool has_cross_site_ancestor { false };
+        URL::URL scope_url;
+
+        // Whether the page itself is one of them. It goes on with the service worker that it had before, if any, until it
+        // hears of this.
+        bool takes_page { false };
+        Optional<URL::URL> scope_url_of_earlier_service_worker;
+    };
+    using Event = Variant<StorageChanged, CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted, ServiceWorkerClaimedClients>;
     // Those with contents that only a process of the same build can read.
-    using Message = Variant<CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted>;
+    using Message = Variant<CookiesChanged, BroadcastMessagePosted, ServiceWorkerMessagePosted, ServiceWorkerClaimedClients>;
 
     // All tabs of a site share the copies of what happened.
     struct SharedEvent final : public RefCounted<SharedEvent> {
@@ -109,6 +124,8 @@ public:
     bool is_empty() const { return m_events.is_empty(); }
 
     Vector<NonnullRefPtr<SharedEvent const>> const& events() const { return m_events; }
+    // The first of those that took the page.
+    ServiceWorkerClaimedClients const* claim_of_page() const;
 
 private:
     Vector<NonnullRefPtr<SharedEvent const>> m_events;

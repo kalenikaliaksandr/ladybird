@@ -2090,6 +2090,214 @@ def test_page_hears_of_the_service_worker_that_took_over_while_it_was_away(binar
         assert after["heard"][-2:] == ["another controller", "version 2"], after
 
 
+# The page sends its answers and that it is loaded at once, so either can be the first to arrive.
+def first_answers_of_loaded_page(server, path):
+    reports = {}
+    while not {"answers", "loaded"} <= reports.keys():
+        report = server.reports.get(timeout=TIMEOUT)
+        if report["path"] == path:
+            reports[report["why"].partition(" ")[0]] = report
+    return reports["answers"]
+
+
+# A frame or worker has the service worker of its own URL then, whatever the page has. One of about:blank has none, and one of
+# a blob URL that of the page.
+def test_all_of_a_page_hears_of_the_service_worker_that_took_over_while_it_was_away(binary):
+    asks_who_answers = """
+        while (document.hidden)
+            await new Promise(resolve => document.addEventListener("visibilitychange", resolve, { once: true }));
+        const address = new URL("/who", location).href;
+        const questions = { page: async () => (await fetch(address)).text() };
+        const add_frame = async (name, url) => {
+            const frame = document.createElement("iframe");
+            const frame_is_loaded = new Promise(resolve => frame.onload = resolve);
+            frame.src = url;
+            document.body.append(frame);
+            await frame_is_loaded;
+            questions[name] = async () => (await frame.contentWindow.fetch(address)).text();
+        };
+        const add_worker = (name, port) => {
+            questions[name] = () => new Promise(resolve => {
+                port.onmessage = ({ data }) => resolve(data);
+                port.postMessage(address);
+            });
+        };
+        const news = [];
+        const ask_all = async () => {
+            const answers = [];
+            for (const [name, ask] of Object.entries(questions))
+                answers.push(`${name}: ${await ask()}`);
+            tell(`answers ${JSON.stringify([...news, ...answers])}`);
+        };
+        const service_workers = navigator.serviceWorker;
+        service_workers.addEventListener("controllerchange", () => news.push("controllerchange"));
+        service_workers.addEventListener("message", ({ data, source }) => news.push(`${data} from ${source === service_workers.controller ? "the controller" : "another"}`));
+        service_workers.startMessages();
+        document.addEventListener("visibilitychange", () => document.hidden || ask_all());
+    """
+    in_scope = """
+        await add_frame("frame in scope", "/app/frame");
+        await add_frame("other frame", "/frame");
+        await add_frame("blank frame", "about:blank");
+        add_worker("worker in scope", new Worker("/app/worker.js"));
+        add_worker("other worker", new Worker("/worker.js"));
+        const source = await (await fetch("/worker.js")).text();
+        add_worker("worker of a blob", new Worker(URL.createObjectURL(new Blob([source]))));
+        await ask_all();
+    """
+    not_in_scope = """
+        await add_frame("frame in scope", "/app/frame");
+        add_worker("worker in scope", new Worker("/app/worker.js"));
+        add_worker("shared worker in scope", new SharedWorker("/app/shared.js").port);
+        await ask_all();
+    """
+    claims_clients = """
+        const { installing } = await navigator.serviceWorker.register("/app/claims.js");
+        while (installing.state !== "activated")
+            await new Promise(resolve => setTimeout(resolve, 10));
+    """
+    service_worker_that_claims = """
+        onfetch = event => {
+            if (event.request.url.endsWith("/who"))
+                event.respondWith(new Response("the service worker"));
+        };
+        const claim = async () => {
+            await clients.claim();
+            for (const client of await clients.matchAll())
+                client.postMessage("a message");
+        };
+        onactivate = event => event.waitUntil(claim());
+    """
+    answers = "answer = async address => (await fetch(address)).text();"
+    javascript = {"content_type": "text/javascript"}
+    pages = {
+        "/other": {"more": claims_clients, "types_text": False},
+        "/who": {"contents": "the network"},
+        "/app/claims.js": {"contents": service_worker_that_claims, **javascript},
+        **{path: {"contents": "<!doctype html><p>a frame</p>"} for path in ("/frame", "/app/frame")},
+        **{
+            path: {
+                "contents": f"{answers} onmessage = async ({{ data }}) => postMessage(await answer(data));",
+                **javascript,
+            }
+            for path in ("/worker.js", "/app/worker.js")
+        },
+        "/app/shared.js": {
+            "contents": f"{answers} onconnect = ({{ ports: [port] }}) => port.onmessage = async ({{ data }}) => port.postMessage(await answer(data));",
+            **javascript,
+        },
+    }
+    cases = {
+        "/app/page": (in_scope, ["page", "frame in scope", "worker in scope", "worker of a blob"]),
+        "/page": (not_in_scope, ["frame in scope", "worker in scope", "shared worker in scope"]),
+    }
+    for (path, (adds_others, taken)), where in itertools.product(
+        cases.items(), ("hidden", "file", "file of the last run")
+    ):
+        page = {"more": asks_who_answers + adds_others}
+        with running_browser(binary, path, pages={path: page, **pages}) as (browser, server):
+            before = first_answers_of_loaded_page(server, path)
+            answers_before = json.loads(before["why"].removeprefix("answers "))
+            questions = [answer.removesuffix(": the network") for answer in answers_before]
+            assert set(taken) < set(questions), before
+            if where != "hidden":
+                assert server.run("unload", f"{path}#pushed") is True
+                if "shared worker in scope" in taken:
+                    wait_until(lambda: len(browser.files("worker")) == 1, "the shared worker is in a file as well")
+            if where == "file of the last run":
+                wait_until(lambda: len(browser.files("record")) == 1, "a later run may have the page")
+                browser.stop()
+                browser.start()
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            if where == "file of the last run":
+                close_tabs_beside_unopened_page(server, "/other#pushed")
+            else:
+                server.run("show", f"{path}#pushed")
+            after = server.wait_for_report_that_starts_with(path, "answers ")
+            assert (after["life"], after["text"]) == (before["life"], "typed by the user"), (path, where, after)
+            news = ["controllerchange", "a message from the controller"] if "page" in taken else []
+            answers_now = [
+                f"{question}: {'the service worker' if question in taken else 'the network'}" for question in questions
+            ]
+            assert json.loads(after["why"].removeprefix("answers ")) == news + answers_now, (path, where, after)
+
+
+def test_frames_keep_their_service_worker_as_another_one_takes_over_the_page_while_it_is_away(binary):
+    page = """
+        while (document.hidden)
+            await new Promise(resolve => document.addEventListener("visibilitychange", resolve, { once: true }));
+        const address = new URL("/who", location).href;
+        const frame = document.createElement("iframe");
+        const frame_is_loaded = new Promise(resolve => frame.onload = resolve);
+        frame.src = "/app/frame";
+        document.body.append(frame);
+        await frame_is_loaded;
+        let changes = 0;
+        navigator.serviceWorker.addEventListener("controllerchange", () => ++changes);
+        const ask = async () => {
+            const answers = [];
+            for (const { fetch } of [window, frame.contentWindow])
+                answers.push(await (await fetch(address)).text());
+            tell(`answers ${JSON.stringify([...answers, changes])}`);
+        };
+        document.addEventListener("visibilitychange", () => document.hidden || ask());
+        await ask();
+    """
+
+    def service_worker_named(name, claims):
+        return {
+            "contents": f"""
+                onfetch = event => {{
+                    if (event.request.url.endsWith("/who"))
+                        event.respondWith(new Response("{name}"));
+                }};
+                onactivate = event => event.waitUntil({"clients.claim()" if claims else "undefined"});
+            """,
+            "content_type": "text/javascript",
+        }
+
+    def registers(url):
+        more = f"""
+            const {{ installing }} = await navigator.serviceWorker.register("{url}");
+            while (installing.state !== "activated")
+                await new Promise(resolve => setTimeout(resolve, 10));
+        """
+        return {"more": more, "types_text": False}
+
+    for claims, where in itertools.product((True, False), ("hidden", "file", "file of the last run")):
+        pages = {
+            "/registers-outer": registers("/app/outer.js"),
+            "/registers-inner": registers("/app/page/inner.js"),
+            "/app/page/": {"more": page},
+            "/app/frame": {"contents": "<!doctype html><p>a frame</p>"},
+            "/app/outer.js": service_worker_named("outer", True),
+            "/app/page/inner.js": service_worker_named("inner", claims),
+        }
+        with running_browser(binary, "/registers-outer", pages=pages) as (browser, server):
+            server.wait_for_report("/registers-outer", "loaded")
+            server.run("open", "/app/page/")
+            before = first_answers_of_loaded_page(server, "/app/page/")
+            assert before["why"] == 'answers ["outer","outer",0]', before
+            if where != "hidden":
+                assert server.run("unload", "/app/page/#pushed") is True
+            if where == "file of the last run":
+                wait_until(lambda: len(browser.files("record")) == 1, "a later run may have the page")
+                server.run("close", "/registers-outer#pushed")
+                browser.stop()
+                browser.start()
+            server.run("open", "/registers-inner")
+            server.wait_for_report("/registers-inner", "loaded")
+            if where == "file of the last run":
+                close_tabs_beside_unopened_page(server, "/registers-inner#pushed")
+            else:
+                server.run("show", "/app/page/#pushed")
+            after = server.wait_for_report_that_starts_with("/app/page/", "answers ")
+            assert after["life"] == before["life"], (claims, where, after)
+            answers = ["inner", "outer", 1] if claims else ["outer", "outer", 0]
+            assert json.loads(after["why"].removeprefix("answers ")) == answers, (claims, where, after)
+
+
 def test_page_goes_on_after_its_service_worker_answered_at_once(binary):
     answers_at_once = 'onmessage = ({ source }) => source.postMessage("an answer");'
     asks_twice = (
@@ -2694,15 +2902,26 @@ def test_page_that_has_something_to_hear_is_loaded_again_after_a_kill(binary):
 
 def test_page_hears_in_the_next_run_of_what_others_did_before(binary):
     pages = {"/page": {"more": HEARS_OF_OTHERS}, "/teller": {"more": TELLS_OTHERS, "types_text": False}}
-    with running_browser(binary, "/page", pages=pages) as (browser, server):
-        before = unload_and_tell(browser, server)
-        browser.stop()
-        browser.start()
-        server.run("show", "/page#pushed")
-        after = next_report(server, "/page", "heard")
-        assert after["life"] == before["life"], after
-        assert sorted(after["log"]) == sorted(what_teller_did(server)), after["log"]
-        assert "/page" not in server.requests_for_pages()
+    for tab_is_not_opened_yet in (False, True):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            if tab_is_not_opened_yet:
+                before = server.report("/page", "loaded")
+                assert server.run("unload", "/page#pushed") is True
+                browser.stop()
+                browser.start()
+                server.run("open", "/teller")
+                next_report(server, "/teller", "told")
+                server.requests_for_pages()
+                close_tabs_beside_unopened_page(server, "/teller#pushed")
+            else:
+                before = unload_and_tell(browser, server)
+                browser.stop()
+                browser.start()
+                server.run("show", "/page#pushed")
+            after = next_report(server, "/page", "heard")
+            assert after["life"] == before["life"], after
+            assert sorted(after["log"]) == sorted(what_teller_did(server)), after["log"]
+            assert "/page" not in server.requests_for_pages()
 
 
 def test_page_hears_what_it_missed_before_what_it_does_once_it_is_visible(binary):

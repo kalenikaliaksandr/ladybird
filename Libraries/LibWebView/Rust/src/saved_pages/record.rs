@@ -142,8 +142,9 @@ pub struct PageRecord {
     /// The ID of the environment of its window.
     #[snapshot("environment")]
     pub environment_id: Utf16String,
-    #[snapshot("is controlled by a service worker")]
-    pub is_controlled_by_service_worker: bool,
+    /// The scope URL of the registration whose service worker controls the page.
+    #[snapshot("scope of its service worker")]
+    pub scope_of_service_worker: Option<Utf16String>,
     #[snapshot("had session cookies")]
     pub had_session_cookies: bool,
     #[snapshot("URL")]

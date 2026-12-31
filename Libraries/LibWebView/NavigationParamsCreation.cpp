@@ -360,8 +360,7 @@ void NavigationParamsCreation::create_navigation_params_of_a_saved_page(PageKeep
     auto const& id_when_saved = page.page->environment_id;
     auto is_id_free = !CanonicalEnvironmentSettingsObject::id_is_in_use(id_when_saved) || m_navigable.active_document().relevant_global_object().relevant_settings_object().id() == id_when_saved;
     auto reserved_client = create_a_navigation_reserved_client(m_navigable, creation_url, !id_when_saved.is_empty() && is_id_free ? id_when_saved : Web::HTML::EnvironmentId::generate());
-    if (page.page->is_controlled_by_service_worker)
-        m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, creation_url);
+    m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, *page.page);
     auto is_a_non_secure_context = reserved_client.context->is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::No;
     auto response_policy_container = Web::HTML::create_a_policy_container_from_a_fetch_response(*response, {}, is_a_non_secure_context);
     auto sandboxing_flags = target_snapshot_params.sandboxing_flags | response_policy_container->csp_list.csp_derived_sandboxing_flags();

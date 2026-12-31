@@ -146,6 +146,7 @@ public:
     void shared_worker_was_saved(Web::HTML::WorkerAgentId, Web::WorkerSavingResult, AnswerToSavedWorker);
 
     // As PageKeeper::database_was_replaced(), for the workers that are away.
+    void service_worker_claimed_clients(BrowsingSession const&, EventsWhileAway::ServiceWorkerClaimedClients const&);
     void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
 
     void take_shared_workers_of_earlier_runs(SavedPageStore&, BrowsingSession&);
@@ -324,6 +325,7 @@ private:
         Optional<AnswerToSavedWorker> answer_once_all_are_at_rest {};
         bool is_too_late_for_next_run { false };
         Vector<OwnerThatWaits> owners_that_wait {};
+        Vector<EventsWhileAway::ServiceWorkerClaimedClients> claims_while_away {};
         RefPtr<Core::Timer> timer_to_save {};
         AK::Duration time_until_next_try_to_save {};
         Optional<WorkerBeingSaved> being_saved {};
