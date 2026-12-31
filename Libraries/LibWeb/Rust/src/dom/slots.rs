@@ -1092,6 +1092,11 @@ fn slot_assignment_changed(main_thread: &mut MainThread<'_>, slot: NodeRef) {
 
 /// https://dom.spec.whatwg.org/#signal-a-slot-change
 fn signal_a_slot_change(slot: NodeRef) {
+    // NB: The slots of a saved page had these nodes already, and script has heard of it.
+    if super::page_snapshot::is_loading_a_page() {
+        return;
+    }
+
     // To signal a slot change, for a slot slot:
     // 1. Append slot to slot's relevant agent's signal slots.
     // 2. Queue a mutation observer microtask.
