@@ -134,7 +134,9 @@ pub fn css_property_names() -> impl Iterator<Item = (&'static str, u16)> {
 }
 pub use css::canvas_values;
 pub use css::image_resource_key;
-pub use css::serialize::{TextSink, is_serializing_without_loss, while_serializing_without_loss};
+pub use css::serialize::{
+    TextSink, is_serializing_without_loss, while_serializing_each_longhand_without_loss, while_serializing_without_loss,
+};
 pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
 pub use svg::animation as svg_animation;

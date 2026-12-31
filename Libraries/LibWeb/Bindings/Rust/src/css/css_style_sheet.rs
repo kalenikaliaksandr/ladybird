@@ -12,10 +12,10 @@ use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::fonts::ScopeSheet;
-use libweb_rust::while_serializing_without_loss;
 use libweb_rust::{
     NativeMediaList, NativeRuleList, NativeRuleType, NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource, domurl,
 };
+use libweb_rust::{while_serializing_each_longhand_without_loss, while_serializing_without_loss};
 
 use super::css_grouping_rule::{insertion_error, validate_rule_removal};
 use super::css_import_rule::CSSImportRule;
@@ -463,28 +463,34 @@ impl CSSStyleSheet {
             let texts = (0..rules.native_length()).map(|index| rules.rule_at(vm, index).serialized(vm));
             texts.collect()
         };
-        let rules = while_serializing_without_loss(|| texts(self));
-        let mut text = RuleText::default();
-        for rule in &rules {
-            text.push(rule);
-            text.push_str("\n");
-        }
-        let text = text.finish();
-        let options = CSSStyleSheetInit {
-            base_url: None,
-            media: MediaListOrDOMString::DOMString(Utf16String::default()),
-            disabled: false,
+        let joined = |rules: &[Utf16String]| {
+            let mut text = RuleText::default();
+            for rule in rules {
+                text.push(rule);
+                text.push_str("\n");
+            }
+            text.finish()
         };
-        let copy = Self::create_constructed(
-            on_main_thread(),
-            realm_window_associated_document(writer.realm()),
-            options,
-        );
-        let is_same = copy.is_ok_and(|copy| {
-            copy.set_rules_from_text(vm, on_main_thread(), text.clone());
-            while_serializing_without_loss(|| texts(&copy)) == rules && texts(&copy) == texts(self)
-        });
-        if !is_same {
+        let document = realm_window_associated_document(writer.realm());
+        let rules_with_each_longhand = while_serializing_each_longhand_without_loss(|| texts(self));
+        let makes_the_same_rules = |text: &Utf16String| {
+            let options = CSSStyleSheetInit {
+                base_url: None,
+                media: MediaListOrDOMString::DOMString(Utf16String::default()),
+                disabled: false,
+            };
+            Self::create_constructed(on_main_thread(), &document, options).is_ok_and(|copy| {
+                copy.set_rules_from_text(vm, on_main_thread(), text.clone());
+                while_serializing_each_longhand_without_loss(|| texts(&copy)) == rules_with_each_longhand
+                    && texts(&copy) == texts(self)
+            })
+        };
+        let text = joined(&while_serializing_without_loss(|| texts(self)));
+        if makes_the_same_rules(&text) {
+            return text;
+        }
+        let text = joined(&rules_with_each_longhand);
+        if !makes_the_same_rules(&text) {
             writer.refuse("a style sheet changed by script whose rules do not survive their serialization");
         }
         text

@@ -233,22 +233,39 @@ pub(crate) fn required_webkit_box_alias(property: u16, value: &StyleValueData) -
     required.then_some(alias)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum WithoutLoss {
+    No,
+    Yes,
+    WithEachLonghand,
+}
+
 thread_local! {
-    static SERIALIZES_WITHOUT_LOSS: Cell<bool> = const { Cell::new(false) };
+    static SERIALIZES_WITHOUT_LOSS: Cell<WithoutLoss> = const { Cell::new(WithoutLoss::No) };
+}
+
+fn while_serializing<R>(without_loss: WithoutLoss, steps: impl FnOnce() -> R) -> R {
+    let before = SERIALIZES_WITHOUT_LOSS.replace(without_loss);
+    let result = steps();
+    SERIALIZES_WITHOUT_LOSS.set(before);
+    result
 }
 
 /// Runs `steps`, for which CSS serializes to what parses as the same again, for a page that is saved. The text of CSSOM
 /// rounds numbers and colors, and has nothing for the longhands that wait for the variables of a shorthand which a later
 /// declaration overrides in part.
 pub fn while_serializing_without_loss<R>(steps: impl FnOnce() -> R) -> R {
-    let before = SERIALIZES_WITHOUT_LOSS.replace(true);
-    let result = steps();
-    SERIALIZES_WITHOUT_LOSS.set(before);
-    result
+    while_serializing(WithoutLoss::Yes, steps)
 }
 
 pub fn is_serializing_without_loss() -> bool {
-    SERIALIZES_WITHOUT_LOSS.get()
+    SERIALIZES_WITHOUT_LOSS.get() != WithoutLoss::No
+}
+
+/// Runs `steps` as while_serializing_without_loss() does, but with a declaration for each longhand. That tells their
+/// order, which shorthands do not keep.
+pub fn while_serializing_each_longhand_without_loss<R>(steps: impl FnOnce() -> R) -> R {
+    while_serializing(WithoutLoss::WithEachLonghand, steps)
 }
 
 /// The shorthands that longhands of the block wait for, with their values as written and whether they are important.
@@ -337,7 +354,11 @@ pub fn serialize_a_css_declaration_block(block: &DeclarationBlockHeader) -> Text
 
         // 3. If property maps to one or more shorthand properties, let shorthands be an array of those shorthand
         //    properties, in preferred order.
-        let shorthands = shorthands_for_longhand(property);
+        let shorthands = if SERIALIZES_WITHOUT_LOSS.get() == WithoutLoss::WithEachLonghand {
+            &[]
+        } else {
+            shorthands_for_longhand(property)
+        };
 
         // 4. Shorthand loop: For each shorthand in shorthands, follow these substeps:
         for &shorthand in shorthands {
