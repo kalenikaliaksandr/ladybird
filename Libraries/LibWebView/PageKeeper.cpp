@@ -1324,6 +1324,9 @@ void PageKeeper::run_what_waited(PageHadTimeForInput page_had_time_for_input)
 
 void PageKeeper::fail_to_return(StringView why)
 {
+    // NB: The process of the tab is gone already then, and did_lose_process() has the page loaded again.
+    if (!m_view.page().is_open())
+        return;
     dbgln("The page {} is loaded again: {}", page_for_log(), why);
     stop_returning(PageIsBack::No);
     forget_page(why);
