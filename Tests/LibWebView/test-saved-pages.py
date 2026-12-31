@@ -1093,7 +1093,8 @@ def test_selection_in_a_text_control_comes_back(binary):
         };
     """
     select_what_is_beside = "getSelection().selectAllChildren(document.querySelector('p'));"
-    keep_range = "window.range = getSelection().getRangeAt(0);"
+    keep_range = "window.range = getSelection().getRangeAt(0); window.node = getSelection().anchorNode;"
+    range_is_kept = "return range === getSelection().getRangeAt(0) && node === getSelection().anchorNode;"
 
     with running_browser(binary, pages=pages) as (browser, server):
         with browser.under_webdriver() as (request, _):
@@ -1113,31 +1114,46 @@ def test_selection_in_a_text_control_comes_back(binary):
                 return tab
 
             for path in pages:
-                for script in ("", select_what_is_beside):
+                for script in ("", keep_range, select_what_is_beside):
                     tab = open_and_drag_over_text(path)
                     tab.run(script)
                     before = tab.run(describe)
                     assert before["focused"] == "control", before
-                    assert (before["selection"][1] == "P") == bool(script), before
+                    assert (before["selection"][1] == "P") == (script == select_what_is_beside), before
                     assert server.run("unload", path) is True
                     server.run("show", path)
                     tab.wait_until_loaded()
                     assert server.requests_for_pages() == [path], (path, script)
                     after = tab.run(describe)
                     assert after == before, (path, script, before, after)
-                    if not script:
+                    if script == keep_range:
+                        assert tab.run(range_is_kept) is True, path
+                    if script != select_what_is_beside:
                         tab.type_key("!")
                         start, end, _ = before["offsets"]
                         assert tab.run(describe)["text"] == f"{text[:start]}!{text[end:]}", (path, before)
                     server.run("close", path)
 
-            # No file has the nodes inside of the control, so script would have another range afterwards.
-            tab = open_and_drag_over_text("/input")
-            tab.run(keep_range)
-            assert server.run("unload", "/input") is True
-            server.run("show", "/input")
-            tab.wait_until_loaded()
-            assert server.requests_for_pages() == ["/input", "/input"]
+            describe_range = """
+                const { startContainer, startOffset, endContainer, endOffset } = range;
+                return [startContainer.nodeName, startOffset, endContainer.nodeName, endOffset];
+            """
+            for path in ("/input", "/textarea"):
+                for keep_control in ("", "window.removed = document.getElementById('control');"):
+                    tab = open_and_drag_over_text(path)
+                    tab.run(f"{keep_range} {keep_control} document.getElementById('control').remove();")
+                    before = tab.run(describe_range)
+                    assert before == ["BODY", 0, "BODY", 0], before
+                    assert tab.run(range_is_kept) is True, path
+                    assert server.run("unload", path) is True
+                    server.run("show", path)
+                    tab.wait_until_loaded()
+                    assert server.requests_for_pages() == [path], path
+                    assert tab.run(describe_range) == before, path
+                    assert tab.run(range_is_kept) is True, path
+                    tab.run("range.selectNodeContents(document.querySelector('p'));")
+                    assert tab.run("return `${getSelection()}`;") == "beside it", path
+                    server.run("close", path)
 
 
 def test_mouse_leaves_a_page_before_it_is_unloaded(binary):

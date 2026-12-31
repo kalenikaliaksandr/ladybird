@@ -448,13 +448,15 @@ impl SelectionCore {
         }
     }
 
-    pub(crate) fn restore_new_range(
+    /// Gives the selection of a loaded page what is selected in a shadow tree of the user agent, once it has the range
+    /// that script sees.
+    pub(crate) fn restore_range_in_user_agent_shadow_tree(
         &self,
         main_thread: &mut MainThread<'_>,
         (start, end): (BoundaryPoint, BoundaryPoint),
     ) {
         let range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
-        let range_for_script = create_range_for_script(main_thread, start);
+        let range_for_script = self.range().or_else(|| create_range_for_script(main_thread, start));
         self.restore_range(main_thread, Some(range));
         self.set_range_for_script(range_for_script);
     }

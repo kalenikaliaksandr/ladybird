@@ -1068,12 +1068,12 @@ const SELECTION_DIRECTIONS: [(SelectionDirection, &str); 3] = [
     (SelectionDirection::Directionless, "directionless"),
 ];
 
-/// The range of a selection, whether it spans trees, and its direction.
+/// The range of a selection as script sees it, whether the selection spans trees, and its direction.
 pub fn saved_selection(selection: &SelectionCore) -> (Option<NonNull<RangeCell>>, bool, &'static str) {
     let direction = selection.direction();
     let name = SELECTION_DIRECTIONS.iter().find(|(value, _)| *value == direction);
     (
-        selection.range(),
+        selection.range_for_script(),
         selection.has_composed_range(),
         name.expect("every direction has a name").1,
     )
@@ -1113,7 +1113,12 @@ fn way_from_root(node: NodeRef) -> Vec<u32> {
     way
 }
 
-/// The text control that the selection is in, as it is once the user pressed there, and where it starts and ends.
+/// Whether the selection is in a shadow tree of the user agent, as it is once the user pressed in a text control.
+pub fn selection_is_in_user_agent_shadow_tree(selection: &SelectionCore) -> bool {
+    selection.range() != selection.range_for_script()
+}
+
+/// The text control that the selection is in, and where it starts and ends.
 pub fn saved_selection_in_control(
     cx: impl OnMainThread,
     selection: &SelectionCore,
@@ -1156,10 +1161,13 @@ pub fn restore_selection_in_control(
     if !is_text_control(&control) {
         return false;
     }
-    // NB: The style of an input has it make its shadow tree, and the loaded page has none yet.
+    // NB: The style of an input has it make its shadow tree, and the loaded page has none yet. A textarea makes its own once
+    //     it is inserted, which one that was removed since is not.
     if control.class_id() == NodeClassId::HTMLInputElement {
         input_shadow_tree::create_shadow_tree_if_needed(&mut main_thread, control);
         let _ = input_shadow_tree::ensure_text_node(&mut main_thread, control);
+    } else {
+        html_text_area_element::create_shadow_tree_if_needed(&mut main_thread, control);
     }
     let node_at = |place: &PlaceInControl| {
         let node = match &place.part {
@@ -1177,7 +1185,7 @@ pub fn restore_selection_in_control(
     if !are_in_order(cx, (start.0.cell(), start.1), (end.0.cell(), end.1)) {
         return false;
     }
-    selection.restore_new_range(&mut main_thread, (start, end));
+    selection.restore_range_in_user_agent_shadow_tree(&mut main_thread, (start, end));
     true
 }
 

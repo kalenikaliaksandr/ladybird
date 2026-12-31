@@ -541,7 +541,9 @@ impl KindByHand for SelectionKind {
         }
         let cx = crate::bindings::world::on_main_thread(writer.vm());
         let in_control = dom_snapshot::saved_selection_in_control(cx, &selection.core);
-        let range = range.filter(|_| in_control.is_none());
+        if in_control.is_none() && dom_snapshot::selection_is_in_user_agent_shadow_tree(&selection.core) {
+            writer.refuse("a selection in a shadow tree of the user agent");
+        }
         writer.write_optional_reference(range.map(|range| {
             // SAFETY: The selection keeps its range alive.
             unsafe { libjs_rust::api::Gc::from_non_null(range.cast()) }

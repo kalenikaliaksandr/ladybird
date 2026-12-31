@@ -674,7 +674,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, text_area: NodeR
     record_current_state(main_thread, text_area, StateFact::PlaceholderShown);
 }
 
-fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, text_area: NodeRef) {
+pub(crate) fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, text_area: NodeRef) {
     if text_area.shadow_root().is_some() {
         return;
     }
