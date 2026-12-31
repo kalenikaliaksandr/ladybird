@@ -137,6 +137,7 @@ pub(super) fn refuse_what_nobody_decided_about(writer: &mut Writer<'_>) {
     };
     cells::for_each_cell(&mut count);
     wrappers::refuse_changed_objects_that_were_not_met(writer);
+    wrappers::refuse_changed_functions_of_other_origins(writer);
     for &cell in writer.js().alive_for_unknown_reasons.iter() {
         REFUSED.with_borrow_mut(|refused| refused.push((name_of_cell(cell), cell.as_ptr() as usize)));
     }

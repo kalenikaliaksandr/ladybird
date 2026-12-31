@@ -9,6 +9,7 @@
 #include <AK/Vector.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/SerializedPolicyContainer.h>
@@ -27,6 +28,7 @@ struct DocumentRestrictions {
     PermissionsPolicy::PermissionsPolicy permissions_policy;
     // NB: This has no integrity policies.
     SerializedPolicyContainer policy_container;
+    OpenerPolicy opener_policy;
 };
 
 }

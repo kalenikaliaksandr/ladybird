@@ -15,8 +15,8 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    Gc, Object, PropertyDescriptor, PropertyKey, RawNativeFunction, Throw, ThrowCompletionOr, Utf16View, Value, Vm,
-    call, host_data_of, set_host_data, utf16_formatted,
+    Gc, MarkedVec, Object, PropertyDescriptor, PropertyKey, RawNativeFunction, Realm, Throw, ThrowCompletionOr,
+    Utf16View, Value, Vm, call, host_data_of, set_host_data, utf16_formatted,
 };
 
 use crate::bindings::Exception;
@@ -82,15 +82,10 @@ fn cross_origin_property_descriptor_map(platform_object: Gc<Object>) -> (*mut c_
             });
         return (map.as_ptr(), core::ptr::null_mut());
     }
-    let location = implementation_if_wrapper::<Location>(platform_object);
-    let existing_map = match &location {
-        Some(location) => location.cross_origin_property_descriptor_map.get(),
-        None => host_data_of(&platform_object),
-    };
-    let map = existing_map.unwrap_or_else(|| {
+    let map = existing_descriptor_map(platform_object).unwrap_or_else(|| {
         // SAFETY: C++ returns a live map, which the Location or the object keeps alive once it holds it.
         let map = unsafe { web_html_create_cross_origin_property_descriptor_map() };
-        match &location {
+        match implementation_if_wrapper::<Location>(platform_object) {
             // SAFETY: The map is a live cell.
             Some(location) => unsafe { location.cross_origin_property_descriptor_map.set(Some(map)) },
             // SAFETY: The map is a live cell, and nothing else lives in the host data of a Window object.
@@ -100,6 +95,62 @@ fn cross_origin_property_descriptor_map(platform_object: Gc<Object>) -> (*mut c_
     });
     // NB: The relevant settings object of O, as the key identifies it, is the settings object of its realm.
     (map.as_ptr(), relevant_settings_object(platform_object).as_ptr())
+}
+
+/// The map of a Location or a Window object of this process, if its first use was already.
+fn existing_descriptor_map(platform_object: Gc<Object>) -> Option<NonNull<c_void>> {
+    match implementation_if_wrapper::<Location>(platform_object) {
+        Some(location) => location.cross_origin_property_descriptor_map.get(),
+        None => host_data_of(&platform_object),
+    }
+}
+
+/// The functions that the scripts of a realm got for the properties of a Location or a Window object of this process that
+/// has another origin, each with a new one of the current realm that does the same.
+pub(crate) fn cross_origin_functions_of_scripts(
+    vm: &Vm,
+    realm_of_scripts: Gc<Realm>,
+    platform_object: Gc<Object>,
+) -> MarkedVec<'_, (Gc<Object>, Gc<Object>)> {
+    let functions = MarkedVec::new(vm);
+    let object = match implementation_if_wrapper::<Location>(platform_object) {
+        Some(_) => CrossOriginObject::Location,
+        None => CrossOriginObject::Window,
+    };
+    let Some(map) = existing_descriptor_map(platform_object) else {
+        return functions;
+    };
+    let relevant_settings_object = relevant_settings_object(platform_object).as_ptr();
+    for (index, entry) in cross_origin_properties(object).iter().enumerate() {
+        let (mut first, mut second) = (0, 0);
+        // SAFETY: The map, the realm and the settings object are live.
+        let is_there = unsafe {
+            web_html_cross_origin_property_descriptor_map_get(
+                map.as_ptr(),
+                realm_of_scripts.as_ptr().cast(),
+                relevant_settings_object,
+                index as u8,
+                &mut first,
+                &mut second,
+            )
+        };
+        if !is_there {
+            continue;
+        }
+        let kinds = match entry.needs_get.is_none() && entry.needs_set.is_none() {
+            true => [SecurityCheckType::Method, SecurityCheckType::Method],
+            false => [SecurityCheckType::Getter, SecurityCheckType::Setter],
+        };
+        for (function, kind) in [first, second].into_iter().zip(kinds) {
+            // SAFETY: The map keeps the values of its entries alive.
+            let function = unsafe { Value::from_raw(function) };
+            if function.is_object() {
+                let new_function = create_cross_origin_function(vm, object, entry, kind);
+                functions.push((function.as_object(), new_function.upcast()));
+            }
+        }
+    }
+    functions
 }
 
 /// Whether O is a Location or a Window object, which is all that the cross-origin abstract operations need to know of

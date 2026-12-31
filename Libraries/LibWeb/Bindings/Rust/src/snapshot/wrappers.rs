@@ -33,11 +33,12 @@ use super::{
 };
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object, window_proxy_of_realm};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
-use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::implementation_if_wrapper;
+use crate::bindings::global_object::{CppWindow, window_from_global_object};
+use crate::bindings::interface::{implementation_if_wrapper, with_temporary_execution_context};
 use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::bindings::wrapper::preserve_wrapper_and_allow_cached_additions;
 use crate::dom::element::get_attribute_node_ns;
+use crate::html::cross_origin::cross_origin_functions_of_scripts;
 use crate::html::location::Location;
 use crate::html::window_proxy::{
     WINDOW_PROXY_CLASS, origin_of_remote_window, window_in_this_process, window_proxy_core,
@@ -213,6 +214,34 @@ pub(super) fn refuse_changed_objects_that_were_not_met(writer: &mut Writer<'_>) 
                 writer.refuse(format!(
                     "{name}: one that script changed, and nothing in the page's file leads to it"
                 ));
+            }
+        }
+    }
+}
+
+/// Refuses functions of objects of another origin that script changed. A window keeps those that it gave out, and a loaded
+/// one makes them anew.
+pub(super) fn refuse_changed_functions_of_other_origins(writer: &mut Writer<'_>) {
+    let mut realms = writer.js().realms.clone();
+    realms.retain(|realm| window_from_global_object(realm.global_object()).is_some());
+    for &realm in &realms {
+        let is_location = |object: &Gc<Object>| implementation_if_wrapper::<Location>(*object).is_some();
+        let mut platform_objects: Vec<_> = cells::known_cells(writer).host_objects_of(realm).collect();
+        platform_objects.retain(is_location);
+        platform_objects.push(realm.global_object());
+        for &realm_of_scripts in &realms {
+            let new_realm = new_realm_for(writer, realm_of_scripts);
+            let vm = writer.vm();
+            let is_changed = platform_objects.iter().any(|&object| {
+                let functions = with_temporary_execution_context(new_realm, || {
+                    cross_origin_functions_of_scripts(vm, realm_of_scripts, object)
+                });
+                let functions = functions.values();
+                let mut functions = functions.iter();
+                functions.any(|&(function, new_function)| snapshot::has_changes(writer, function, new_function))
+            });
+            if is_changed {
+                writer.refuse("a function of a window of another origin that script changed");
             }
         }
     }

@@ -45,6 +45,7 @@ GENERATED_HEADERS = {
     "LibWebCommon/DOM/AncestorOriginsCodecs.h",
     "LibWebCommon/Export.h",
     "LibWebCommon/HTML/CORSSettingAttributeCodecs.h",
+    "LibWebCommon/HTML/CrossOrigin/OpenerPolicyCodecs.h",
     "LibWebCommon/HTML/CrossProcessIdCodecs.h",
     "LibWebCommon/HTML/NavigationParamsDescriptorCodecs.h",
     "LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObjectCodecs.h",

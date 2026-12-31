@@ -235,6 +235,19 @@ void web_page_snapshot_policies_of_loaded_page(Document&, u16 status, ReadonlySp
 void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, Element const* container, Document& container_document, Document& document_of_page, u16 status, ReadonlySpan<LentHeader>, void* context, Restrictions::Callback);
 }
 
+// NB: Windows that a nested document opens have no opener if it has a policy and another origin than the page. That is all
+//     it is asked for.
+static bool opener_policy_says_something_of(Document const& document)
+{
+    auto navigable = document.navigable();
+    if (!navigable)
+        return false;
+    if (!navigable->parent())
+        return true;
+    auto top_level_origin = document.relevant_settings_object().top_level_origin();
+    return !top_level_origin.has_value() || !document.origin().is_same_origin(*top_level_origin);
+}
+
 // The names are those of the standards as far as they have one, as files keep them.
 void web_page_snapshot_restrictions(Document& document, void* context, Restrictions::Callback callback)
 {
@@ -242,8 +255,7 @@ void web_page_snapshot_restrictions(Document& document, void* context, Restricti
     restrictions.add_sandboxing_flags("sandboxing flags"sv, document.active_sandboxing_flag_set());
     restrictions.add_policy_container(*document.policy_container());
     restrictions.add_permissions_policy(document.permissions_policy());
-    // NB: An opener policy says nothing of a document that is nested in another.
-    if (auto navigable = document.navigable(); navigable && !navigable->parent())
+    if (opener_policy_says_something_of(document))
         restrictions.add_opener_policy(document.opener_policy());
 
     // NB: A page cannot give itself these: they come from the browser process, or from the agent.
@@ -292,6 +304,8 @@ void web_page_snapshot_restrictions_in_the_browser_process(HTML::DocumentRestric
     restrictions.add_sandboxing_flags("sandboxing flags"sv, of_document.sandboxing_flags);
     restrictions.add_policy_container(policy_container);
     restrictions.add_permissions_policy(of_document.permissions_policy);
+    if (opener_policy_says_something_of(document))
+        restrictions.add_opener_policy(of_document.opener_policy);
     restrictions.add_origin(of_document.origin);
     restrictions.add_ancestor_origins(of_document.ancestor_origins);
 }
@@ -316,6 +330,10 @@ void web_page_snapshot_restrictions_of_new_frame(Document& document_of_frame, El
         restrictions.add_permissions_policy(PermissionsPolicy::create_a_permissions_policy_for_a_navigable(
             PermissionsPolicy::NavigableContainerPolicyInputs { container_document.permissions_policy(), container_document.origin(), {} }, document_of_frame.origin()));
     }
+
+    // NB: A new document in a document of the page's origin takes the policy of the page.
+    if (opener_policy_says_something_of(document_of_frame))
+        restrictions.add_opener_policy(container_document.origin().is_same_origin(document_of_page.origin()) ? document_of_page.opener_policy() : HTML::OpenerPolicy {});
 
     if (!container)
         return;

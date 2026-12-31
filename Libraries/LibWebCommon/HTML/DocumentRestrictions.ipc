@@ -11,4 +11,5 @@ struct Web::HTML::DocumentRestrictions {
     Web::HTML::SandboxingFlagSet sandboxing_flags;
     Web::PermissionsPolicy::PermissionsPolicy permissions_policy;
     Web::HTML::SerializedPolicyContainer policy_container;
+    Web::HTML::OpenerPolicy opener_policy;
 }

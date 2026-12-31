@@ -213,14 +213,19 @@ unsafe fn create_a_new_browsing_context_and_document(
     // NB: This step runs as document is initialized.
 
     // 9. Let agent be the result of obtaining a similar-origin window agent given origin, group, and false.
-    // NB: The Hub process obtains the agent. For creator's origin, that is creator's agent. Any other origin is a new
-    //     opaque one, whose agent cluster nothing else can reach. Either agent cluster has the cross-origin isolation
-    //     mode of group, which is creator's group.
+    // NB: The Hub process obtains the agent. For creator's origin, that is creator's agent, and also for the other
+    //     origins of its site, which only the frames of a saved page have, unless creator's agent is that of its origin.
+    //     Any other origin is a new opaque one, whose agent cluster nothing else can reach. Either agent cluster has the
+    //     cross-origin isolation mode of group, which is creator's group.
     let creator_settings = creator.map(CppDocument::relevant_settings_object);
-    let settings_in_agent = creator_settings.as_ref().filter(|_| {
-        creator_origin
+    let has_origin_of_creator = creator_origin
+        .as_ref()
+        .is_some_and(|creator_origin| origin.is_same_origin(creator_origin));
+    let settings_in_agent = creator_settings.as_ref().filter(|settings| {
+        let has_site_of_creator = creator_origin
             .as_ref()
-            .is_some_and(|creator_origin| origin.is_same_origin(creator_origin))
+            .is_some_and(|creator_origin| origin.is_same_site(creator_origin));
+        has_origin_of_creator || (has_site_of_creator && !settings.agent_cluster_is_origin_keyed())
     });
     let agent_cluster_id = settings_in_agent.and_then(|settings| settings.core().agent_cluster_id());
     let agent_cluster_cross_origin_isolation_mode = creator_settings
@@ -311,7 +316,9 @@ unsafe fn create_a_new_browsing_context_and_document(
     // If the browsing context's initial active document's origin is an opaque origin, the window client's active
     // service worker is set to null. Otherwise, it is set to the creator document's service worker client's active
     // service worker.
+    // NB: The service workers of creator are not those of another origin, which only the frames of a saved page have.
     if let Some(creator_settings) = &creator_settings
+        && has_origin_of_creator
         && !origin.is_opaque()
     {
         // SAFETY: The settings objects are live.

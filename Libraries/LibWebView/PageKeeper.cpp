@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/HashTable.h>
 #include <AK/MemoryStream.h>
 #include <AK/Queue.h>
@@ -189,6 +190,39 @@ Optional<SharedDataState> PageKeeper::shared_data_of(String const& storage_key) 
     };
 }
 
+// None if the data of a frame can't be read. Frames of other processes load again, and with that read their data again.
+Optional<HashMap<String, SharedDataState>> PageKeeper::shared_data_of_frames(String const& storage_key_of_page) const
+{
+    HashMap<String, SharedDataState> shared_data;
+    auto is_readable = true;
+    m_view.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        auto const& document = navigable.active_document();
+        if (document.host() != &m_view.page())
+            return IterationDecision::Continue;
+        auto storage_key = obtain_a_storage_key(document.relevant_global_object().relevant_settings_object());
+        // NB: A document with an opaque origin has no storage.
+        if (!storage_key.has_value())
+            return IterationDecision::Continue;
+        auto key = storage_key->to_string();
+        if (key == storage_key_of_page || shared_data.contains(key))
+            return IterationDecision::Continue;
+        auto state = shared_data_of(key);
+        is_readable = state.has_value();
+        if (is_readable)
+            shared_data.set(move(key), state.release_value());
+        return is_readable ? IterationDecision::Continue : IterationDecision::Break;
+    });
+    if (!is_readable)
+        return {};
+    return shared_data;
+}
+
+bool PageKeeper::has_same_shared_data_as_saved_page() const
+{
+    return shared_data_of(m_saved_page->storage_key) == m_saved_page->shared_data
+        && all_of(m_saved_page->shared_data_of_frames, [&](auto const& of_frame) { return shared_data_of(of_frame.key) == of_frame.value; });
+}
+
 void PageKeeper::save(Web::AfterSavingPage after_saving, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
 {
     if (m_is_returning || m_is_left_to_next_run)
@@ -260,12 +294,13 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     auto const& document = traversable.active_document();
     auto storage_key = obtain_a_storage_key(document.relevant_global_object().relevant_settings_object());
     auto shared_data = storage_key.has_value() ? shared_data_of(storage_key->to_string()) : Optional<SharedDataState> {};
+    auto shared_data_of_frames = shared_data.has_value() ? this->shared_data_of_frames(storage_key->to_string()) : Optional<HashMap<String, SharedDataState>> {};
     auto fail = [&](StringView why) {
         dbgln("The page {} is not saved: {}", page_for_log(), why);
         forget_older_page();
         on_done(SavingOutcome::IsRefused, why);
     };
-    if (!shared_data.has_value())
+    if (!shared_data_of_frames.has_value())
         return fail("its storage can't be read"sv);
     auto limits = store().limits();
     if (!limits.has_value())
@@ -308,6 +343,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
         .after_saving = after_saving,
         .on_done = move(on_done),
         .shared_data_at_start = shared_data.release_value(),
+        .shared_data_of_frames_at_start = shared_data_of_frames.release_value(),
         .round = round,
         .timer = move(timer),
         .receiver = move(started.value().receiver),
@@ -369,9 +405,13 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
         saved_page.restricted_frames = frames.release_value();
     else
         m_saving->is_outdated = true;
-    if (!saved_page.restricted_frames.is_empty())
-        saved_page.may_outlive_the_run = false;
     saved_page.shared_data = shared_data_of(saved_page.storage_key);
+    if (auto of_frames = shared_data_of_frames(saved_page.storage_key); of_frames.has_value())
+        saved_page.shared_data_of_frames = of_frames.release_value();
+    else
+        m_saving->is_outdated = true;
+    if (!saved_page.restricted_frames.is_empty() || !saved_page.shared_data_of_frames.is_empty())
+        saved_page.may_outlive_the_run = false;
     m_view.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
         saved_page.had_session_cookies |= m_view.session().cookie_jar->has_session_cookies_of_site(navigable.active_document().creation_url());
         return IterationDecision::Continue;
@@ -459,7 +499,8 @@ void PageKeeper::keep_page_once_complete()
     if (auto obstacle = what_happened_since_snapshot(); obstacle.has_value())
         return finish_saving(obstacle->outcome, obstacle->report);
     // Somebody else may have changed the data without the page having heard of it yet.
-    if (has_moved_in_history_since_snapshot() || saving.page->shared_data != saving.shared_data_at_start) {
+    auto shared_data_changed = saving.page->shared_data != saving.shared_data_at_start || saving.page->shared_data_of_frames != saving.shared_data_of_frames_at_start;
+    if (has_moved_in_history_since_snapshot() || shared_data_changed) {
         if (saving.round == maximum_rounds)
             return finish_saving(SavingOutcome::IsRefusedForNow, "its history or its storage keeps changing"sv);
         auto last_round = m_saving.release_value();
@@ -690,7 +731,7 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
             return Error::from_string_literal("it was on its way back already");
         if (entry.navigation_api_id != m_saved_page->history_entry_id)
             return Error::from_string_literal("the tab goes on to another page");
-        if (shared_data_of(m_saved_page->storage_key) != m_saved_page->shared_data)
+        if (!has_same_shared_data_as_saved_page())
             return Error::from_string_literal("its storage was changed since");
         auto file = TRY(store().open_page(*m_saved_page));
         return PageToReturnTo {
@@ -774,7 +815,7 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
             warnln("Unable to say what became of the page {}", *path);
     }
     // NB: The page hears of nothing that happened before this.
-    auto is_outdated = m_return_is_outdated || (m_saved_page && shared_data_of(m_saved_page->storage_key) != m_saved_page->shared_data);
+    auto is_outdated = m_return_is_outdated || (m_saved_page && !has_same_shared_data_as_saved_page());
     if (!is_loaded || is_outdated) {
         fail_to_return(is_loaded ? "something changed while it was on its way back"sv : report);
         return false;
@@ -845,9 +886,9 @@ void PageKeeper::broadcast_message_was_posted(String const& storage_key)
         return;
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         auto& keeper = view.page_keeper();
-        if (keeper.m_saving.has_value() && keeper.m_saving->page->storage_key == storage_key)
+        if (keeper.m_saving.has_value() && (keeper.m_saving->page->uses_storage_key(storage_key) || keeper.m_saving->shared_data_of_frames_at_start.contains(storage_key)))
             keeper.m_saving->is_outdated = true;
-        if (keeper.m_saved_page && keeper.m_saved_page->storage_key == storage_key)
+        if (keeper.m_saved_page && keeper.m_saved_page->uses_storage_key(storage_key))
             keeper.forget_page("a page of its site sent a message"sv);
         return IterationDecision::Continue;
     });

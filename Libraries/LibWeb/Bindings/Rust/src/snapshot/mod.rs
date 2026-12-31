@@ -387,10 +387,10 @@ fn has_to_be_restricted_by_the_browser_process(
     frame: NodeRef,
 ) -> Result<bool, String> {
     let document_around_it = as_document(frame.document());
-    if !document.origin().is_same_origin(&document_around_it.origin())
-        && !is_first_document_of_sandboxed_frame(writer.vm(), document)
-    {
-        return Err("a frame of another origin".to_string());
+    let has_another_origin = !document.origin().is_same_origin(&document_around_it.origin())
+        && !is_first_document_of_sandboxed_frame(writer.vm(), document);
+    if has_another_origin && !share_the_agent_of_their_site(document, &document_around_it) {
+        return Err("a frame of another origin that does not share the agent of its site".to_string());
     }
     let difference = what_a_new_frame_has_otherwise(writer, document, Some(frame), &document_around_it);
     let page = page_writer(writer);
@@ -401,7 +401,7 @@ fn has_to_be_restricted_by_the_browser_process(
                 .as_ref()
                 .is_some_and(|document| core::ptr::eq(document.cell(), document_around_it.cell()))
     });
-    if difference.is_none() && !frame_takes_after_one_that_is_restricted {
+    if difference.is_none() && !frame_takes_after_one_that_is_restricted && !has_another_origin {
         return Ok(false);
     }
     // NB: Only the sandbox gives a document an opaque origin.
@@ -416,6 +416,20 @@ fn has_to_be_restricted_by_the_browser_process(
     };
     restrictions::what_is_not_as_created(document, in_the_browser_process)
         .map_or(Ok(true), |name| Err(would_not_be_given_back(&name)))
+}
+
+/// Whether the origins of both documents are of one site, and both are in the agent that was chosen by it.
+fn share_the_agent_of_their_site(document: &CppDocument, other_document: &CppDocument) -> bool {
+    let (settings, other_settings) = (
+        document.relevant_settings_object(),
+        other_document.relevant_settings_object(),
+    );
+    document.origin().is_same_site(&other_document.origin())
+        && !document.origin().is_opaque()
+        && settings.agent_cluster().is_some()
+        && settings.agent_cluster() == other_settings.agent_cluster()
+        && !settings.agent_cluster_is_origin_keyed()
+        && !other_settings.agent_cluster_is_origin_keyed()
 }
 
 /// Whether the document is that of the page itself, and not one of a frame.

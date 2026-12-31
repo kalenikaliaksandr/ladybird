@@ -1101,6 +1101,12 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
         client().did_misbehave("did_create_child_frame"sv, "frame of a saved page with another origin than before"sv);
         return;
     }
+    // NB: The renderer only saves frames that have the agent of the document around them. The tab can have shown the
+    //     origin of the frame with an agent of its own meanwhile.
+    if (restrictions_when_saved.has_value() && !document->origin().is_opaque() && &document->relevant_global_object().agent() != &container_document->relevant_global_object().agent()) {
+        view().page_keeper().fail_to_return("a frame has another agent than before"sv);
+        return;
+    }
 
     // 6. Let documentState be a new document state, with
     //    document: document

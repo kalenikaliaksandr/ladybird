@@ -71,6 +71,7 @@ Web::HTML::DocumentRestrictions CanonicalDocument::restrictions() const
         .sandboxing_flags = m_active_sandboxing_flag_set,
         .permissions_policy = m_permissions_policy,
         .policy_container = m_policy_container_at_creation,
+        .opener_policy = m_opener_policy,
     };
 }
 
@@ -86,6 +87,7 @@ bool CanonicalDocument::restrict_as_when_saved(Web::HTML::DocumentRestrictions c
     m_permissions_policy = restrictions.permissions_policy;
     m_policy_container_at_creation = restrictions.policy_container;
     m_embedder_policy = restrictions.policy_container.embedder_policy;
+    m_opener_policy = restrictions.opener_policy;
     m_csp_derived_sandboxing_flags = Web::HTML::create_a_policy_container_from_serialized_policy_container(restrictions.policy_container)->csp_list.csp_derived_sandboxing_flags();
     return true;
 }

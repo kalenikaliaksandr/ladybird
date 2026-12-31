@@ -64,7 +64,7 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     auto about_blank = URL::about_blank();
     auto origin = determined_origin.has_value()
         ? determined_origin.release_value()
-        : Web::HTML::determine_the_origin(about_blank, sandbox_flags, move(creator_origin), sandboxed_origin_nonce);
+        : Web::HTML::determine_the_origin(about_blank, sandbox_flags, creator_origin, sandboxed_origin_nonce);
 
     // 8. Let permissionsPolicy be the result of creating a permissions policy given embedder and origin.
     // NB: embedder's node document is creator, and the process holding embedder reports its container policy.
@@ -99,7 +99,8 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     // If the browsing context's initial active document's origin is an opaque origin, the window client's active
     // service worker is set to null. Otherwise, it is set to the creator document's service worker client's active
     // service worker.
-    if (creator && !origin.is_opaque())
+    // NB: The service workers of creator are not those of another origin, which only the frames of a saved page have.
+    if (creator && !origin.is_opaque() && origin.is_same_origin(*creator_origin))
         (void)ServiceWorkerRegistry::client_inherits_active_service_worker(window->relevant_settings_object().id(), creator->relevant_global_object().relevant_settings_object().id());
 
     // 15. Let document be a new Document, with:

@@ -39,3 +39,5 @@ struct OpenerPolicy {
 WEBCOMMON_API OpenerPolicy obtain_an_opener_policy(HTTP::HeaderList const&, bool reserved_environment_is_a_non_secure_context);
 
 }
+
+#include <LibWebCommon/HTML/CrossOrigin/OpenerPolicyCodecs.h>

@@ -1,0 +1,11 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+#include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
+
+[ExistingCpp]
+struct Web::HTML::OpenerPolicy {
+    Web::HTML::OpenerPolicyValue value;
+    Optional<Utf16String> reporting_endpoint;
+    Web::HTML::OpenerPolicyValue report_only_value;
+    Optional<Utf16String> report_only_reporting_endpoint;
+}

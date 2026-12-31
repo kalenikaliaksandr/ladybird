@@ -76,6 +76,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // Whose shared data the page uses.
     String storage_key;
     Optional<SharedDataState> shared_data;
+    // The same for the frames of other origins, by storage key. A page that has any comes back in this run only.
+    HashMap<String, SharedDataState> shared_data_of_frames;
     // What the history entry of a frame has from the navigation to its document, and a reload of the frame goes by.
     struct EntryOfFrame {
         // The navigation API ID of the entry, which it has again from the file.
@@ -97,6 +99,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool was_visible { false };
     bool had_system_focus { false };
     bool had_user_edits { false };
+
+    bool uses_storage_key(String const& key) const { return key == storage_key || shared_data_of_frames.contains(key); }
 
     // Leaves out the headers that did their work when the page was loaded, or that say how the response came.
     static Vector<HTTP::Header> headers_to_keep(HTTP::HeaderList const&);

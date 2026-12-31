@@ -107,6 +107,7 @@ private:
         Web::AfterSavingPage after_saving;
         Function<void(SavingOutcome, StringView why_not_saved)> on_done;
         SharedDataState shared_data_at_start;
+        HashMap<String, SharedDataState> shared_data_of_frames_at_start;
         size_t round { 0 };
         bool snapshot_is_taken { false };
         Vector<StringView> refusals_at_snapshot {};
@@ -138,6 +139,8 @@ private:
     bool page_may_be_stored() const;
     static bool make_room_for(SavedPage const&, Web::AfterSavingPage, u64 size_of_all_files);
     Optional<SharedDataState> shared_data_of(String const& storage_key) const;
+    Optional<HashMap<String, SharedDataState>> shared_data_of_frames(String const& storage_key_of_page) const;
+    bool has_same_shared_data_as_saved_page() const;
     SavedPageStore& store() const;
 
     ViewImplementation& m_view;

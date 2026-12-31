@@ -950,6 +950,11 @@ impl NodePart for DocumentState {
         if is_document_that_the_browser_navigated_to(loader, node) {
             refuse_page_of_another_url(&url, &dom_bindings::document_url(cx, node.cell()))?;
         } else {
+            // NB: An about: URL says nothing of the origin.
+            let origin_of_url = url.origin();
+            if !origin_of_url.is_opaque() && !origin_of_url.is_same_origin(&as_document(node).origin()) {
+                return Err(Refusal::damaged("a frame has a URL of another origin than its own"));
+            }
             dom_snapshot::restore_document_url(cx, node.cell(), url.clone());
             let document = as_document(node);
             once_loaded(loader, move |vm, _| {

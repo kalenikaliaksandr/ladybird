@@ -373,6 +373,7 @@ bool web_page_snapshot_restrict_document_of_frame(DOM::Document& document, u32 w
         return false;
     document.set_permissions_policy(move(restrictions.permissions_policy));
     document.set_policy_container(HTML::create_a_policy_container_from_serialized_policy_container(restrictions.policy_container));
+    document.set_opener_policy(move(restrictions.opener_policy));
     sandboxing_flags = restrictions.sandboxing_flags;
     for (auto const& ancestor_origin : restrictions.ancestor_origins)
         URL::RustIntegration::lend_origin_to_ffi(ancestor_origin, [&](auto const& ffi_origin) { on_ancestor_origin(ancestor_origins, &ffi_origin); });
