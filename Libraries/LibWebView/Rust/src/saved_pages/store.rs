@@ -175,8 +175,7 @@ impl UnwrittenRecord {
         write_whole(&self.path, waits_for_disk, |file| {
             file.write_all(START_OF_RECORD)?;
             file.write_all(&self.salt)?;
-            container::write(file, &self.key, &self.header, |output| output.push(&self.body))
-                .map_err(|error| failed(&error))
+            container::write(file, &self.key, &self.header, &self.body).map_err(|error| failed(&error))
         })
     }
 }

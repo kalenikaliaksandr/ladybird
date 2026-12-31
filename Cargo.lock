@@ -2343,7 +2343,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "ak",
- "crc32fast",
  "flate2",
  "getrandom 0.4.4",
  "hex",

@@ -220,7 +220,7 @@ pub unsafe extern "C" fn web_page_snapshot_write_file(
         saved_at: now.map_or(0, |now| now.as_secs()),
         unpacked_size: body.len() as u64,
     };
-    match container::write(&mut file, key, &header, |output| output.push(&body)) {
+    match container::write(&mut file, key, &header, &body) {
         Ok(()) => true,
         // NB: The browser process closes its end of the pipe at the limit for the size of a file.
         Err(container::Error::Io(std::io::ErrorKind::BrokenPipe)) => {
