@@ -228,6 +228,25 @@ pub fn new_static_range_core(cx: impl OnMainThread, start: (&NodeCell, u32), end
 
 /// The caller passes the core to register_live_range() once the object that holds it is allocated.
 pub fn new_live_range_core(cx: impl OnMainThread, start: (&NodeCell, u32), end: (&NodeCell, u32)) -> LiveRangeCore {
+    assert!(is_in_its_node(cx, start));
+    assert!(is_in_its_node(cx, end));
+    new_live_range_core_in_nodes_without_children_yet(cx, start, end)
+}
+
+/// Whether the node of the boundary point is as long as its offset.
+pub fn is_in_its_node(cx: impl OnMainThread, (node, offset): (&NodeCell, u32)) -> bool {
+    let main_thread = MainThread::of(cx);
+    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
+    let node = unsafe { Node::from_cell(node, &main_thread) };
+    offset as usize <= node.length()
+}
+
+/// The caller asks is_in_its_node() once the nodes have their children, before it registers the range.
+pub fn new_live_range_core_in_nodes_without_children_yet(
+    cx: impl OnMainThread,
+    start: (&NodeCell, u32),
+    end: (&NodeCell, u32),
+) -> LiveRangeCore {
     let main_thread = MainThread::of(cx);
     // SAFETY: The nodes are live, and nothing changes the DOM while the token is borrowed.
     let (start_node, end_node) = unsafe {
@@ -236,8 +255,6 @@ pub fn new_live_range_core(cx: impl OnMainThread, start: (&NodeCell, u32), end: 
             Node::from_cell(end.0, &main_thread),
         )
     };
-    assert!(start.1 as usize <= start_node.length());
-    assert!(end.1 as usize <= end_node.length());
     LiveRangeCore {
         range: RangeCore::new(
             (start_node.pointer(), start.1),

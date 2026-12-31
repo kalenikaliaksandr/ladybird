@@ -22,8 +22,10 @@ use libweb_rust::dom::bindings::{
 };
 use libweb_rust::dom::cssom_view::ClientRect;
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::node_class::NodeClassId;
-use libweb_rust::dom::range::{LiveRangeCore, RangeCore, new_live_range_core, register_live_range};
+use libweb_rust::dom::range::{
+    LiveRangeCore, RangeCore, is_in_its_node, new_live_range_core, new_live_range_core_in_nodes_without_children_yet,
+    register_live_range,
+};
 
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::dom_node::{
@@ -557,15 +559,23 @@ impl SavedInterface for Range {
     }
 
     fn from_saved(saved: Self::Saved, loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        let cx = crate::bindings::world::on_main_thread(loader.vm());
         let (start, end) = saved.boundary_points();
+        // NB: Documents, fragments and shadow roots get their children once all nodes are there.
         Ok(Self {
-            core: new_live_range_core(crate::bindings::world::on_main_thread(loader.vm()), start, end),
+            core: new_live_range_core_in_nodes_without_children_yet(cx, start, end),
         })
     }
 
     fn after_load(this: Ref<Self>, loader: &mut Loader<'_>) -> Result<(), Refusal> {
         // NB: Inserting nodes would move a range that is live already.
-        after_insertion(loader, Stage::Elements, move |_| {
+        after_insertion(loader, Stage::Elements, move |loader| {
+            let cx = crate::bindings::world::on_main_thread(loader.vm());
+            let range = SavedRange::of(loader.vm(), this.core.range());
+            let (start, end) = range.boundary_points();
+            if !is_in_its_node(cx, start) || !is_in_its_node(cx, end) {
+                return Err(Refusal::damaged("a range begins or ends behind the end of a node"));
+            }
             // SAFETY: The range is live, and holds the core.
             unsafe { register_live_range(this.as_non_null().cast(), &this.core) };
             Ok(())

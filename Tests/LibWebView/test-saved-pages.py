@@ -537,6 +537,42 @@ def test_page_goes_on_with_its_frame(binary):
         assert server.requests_for_pages() == ["/page", "/frame"]
 
 
+def test_page_goes_on_with_ranges_over_what_a_root_has(binary):
+    has_ranges = """
+        const shadow_root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "open" });
+        const roots = [document, shadow_root, document.createElement("template").content, new DocumentFragment()];
+        const ranges = roots.map(root => {
+            if (root !== document)
+                root.append("one", "two");
+            const range = document.createRange();
+            range.selectNodeContents(root);
+            return range;
+        });
+        getSelection().setBaseAndExtent(shadow_root, 1, shadow_root, 2);
+        const offsets = () => {
+            const [selected] = getSelection().getComposedRanges({ shadowRoots: [shadow_root] });
+            const is_in_shadow_root = selected.startContainer === shadow_root && selected.endContainer === shadow_root;
+            return [...ranges, is_in_shadow_root && selected].map(range => [range.startOffset, range.endOffset]);
+        };
+        document.addEventListener("resume", () => {
+            heard.push(offsets());
+            // The ranges follow what happens to their nodes.
+            for (const root of roots)
+                root.prepend(document.createComment(""));
+            heard.push(offsets());
+        });
+    """
+    with running_browser(binary, "/page", pages={"/page": {"more": has_ranges}}) as (browser, server):
+        server.report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        server.run("show", "/page#pushed")
+        heard = server.report("/page", "shown")["heard"]
+        before_insertions = [*[[0, 2]] * 4, [1, 2]]
+        after_insertions = [*[[0, 3]] * 4, [2, 3]]
+        assert heard == ["hidden", "freeze", "resume", before_insertions, after_insertions, "visible"], heard
+        assert server.requests_for_pages() == ["/page"]
+
+
 def count_from(number):
     return {"contents": f"<!doctype html><script>let calls = {number}; window.count = () => ++calls;</script>"}
 
