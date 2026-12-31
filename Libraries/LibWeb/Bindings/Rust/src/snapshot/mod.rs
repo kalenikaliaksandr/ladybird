@@ -364,12 +364,16 @@ fn add_realm(writer: &mut Writer<'_>, realm: Gc<Realm>) -> Option<Gc<Realm>> {
     } else if document.browsing_context().is_some() {
         writer.refuse("a window that no frame of the page has, and that is not closed");
         return None;
-    } else if let Some(document_of_page) = page_writer(writer).windows[0].document.clone()
-        && let Some(name) = what_a_new_frame_has_otherwise(writer, &document, None, &document_of_page)
-    {
-        // NB: The browser process has nothing of a frame that is gone.
-        writer.refuse(would_not_be_given_back(&name));
-        return None;
+    } else if let Some(document_of_page) = page_writer(writer).windows[0].document.clone() {
+        if !document.origin().is_same_origin(&document_of_page.origin()) {
+            writer.refuse("a window of another origin whose frame is gone");
+            return None;
+        }
+        if let Some(name) = what_a_new_frame_has_otherwise(writer, &document, None, &document_of_page) {
+            // NB: The browser process has nothing of a frame that is gone.
+            writer.refuse(would_not_be_given_back(&name));
+            return None;
+        }
     }
     let new_realm = make_realm_to_compare_with(writer.vm(), realm);
     page_writer(writer).windows.push(PageWindow {
