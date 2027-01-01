@@ -6119,6 +6119,36 @@ def test_extension_that_clears_data_takes_all_pages_but_those_with_typed_text(bi
         assert (after["life"], after["text"]) == (before["life"], before["text"]), after
 
 
+def test_copy_of_a_hidden_page_goes_for_what_it_had_the_browser_do(binary):
+    registers = 'await navigator.serviceWorker.register("/worker.js"); await navigator.serviceWorker.ready;'
+    for prepares, acts in (
+        ("", 'navigator.serviceWorker.register("/worker.js");'),
+        # A page that has the object for it could not be saved.
+        (registers, "navigator.serviceWorker.ready.then(({ navigationPreload }) => navigationPreload.enable());"),
+        ("", 'new Notification("news");'),
+        # The server has nothing there, so nothing is stored.
+        ("", 'Object.assign(document.createElement("a"), { href: "/nothing", download: "" }).click();'),
+    ):
+        pages = {
+            "/page": {
+                "more": f'{prepares} document.addEventListener("resume", () => {{ {acts} tell("acted"); }});',
+                "types_text": False,
+            },
+            "/worker.js": {"contents": "// does nothing", "content_type": "text/javascript"},
+            "/other": {"types_text": False},
+        }
+        with running_browser(binary, pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+            may_notify = {"origin": server.address_of("/")[:-1], "permission": "notifications", "decision": "allow"}
+            permissions = {"version": 1, "decisions": [may_notify], "embargoes": []}
+            (browser.profile / "config" / "Permissions.json").write_text(json.dumps(permissions))
+            browser.start("/page")
+            server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            server.wait_for_report("/page", "acted")
+            wait_until_copy_is_gone_since_page_went_on(browser, acts)
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}

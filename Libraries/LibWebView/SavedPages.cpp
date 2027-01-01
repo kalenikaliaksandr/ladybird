@@ -1170,7 +1170,7 @@ void SavedPageStore::broadcast_message_was_posted(Web::HTML::BroadcastChannelMes
             return;
         // NB: What the page did before its snapshot is in the file.
         if (page.keeper && page.keeper->is_of_page(source))
-            page.keeper->page_acted("it sent a message"sv);
+            page.keeper->page_did(PageKeeper::Act::PostedBroadcastMessage);
         else
             tell(page, event, page.keeper ? page.keeper->number_of_last_event_sent() : 0);
     });

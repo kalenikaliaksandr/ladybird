@@ -114,15 +114,27 @@ public:
     // Of a page with something that the user typed. It finds them closed.
     bool page_goes_on_without_its_shared_workers() const;
 
+    // What a page, or a worker of it, did that others can see. What is in a file from before knows nothing of it.
+    enum class Act : u8 {
+        SentToServer,
+        PostedBroadcastMessage,
+        PostedMessageToServiceWorker,
+        ChangedServiceWorkers,
+        WroteToCaches,
+        WroteToDatabase,
+        WroteToPrivateFiles,
+        SetCookie,
+        ShowedNotification,
+        StartedDownload,
+    };
+    static void did_act(WebContentPage&, Act);
+    // NB: The workers of a page are in its file as well.
+    static void did_act(WebWorkerClient const&, Act);
+    void page_did(Act);
     // The living page is another one than in its file, by more than time.
     void page_went_on(StringView why);
-    // The page did something that it does not mind having done already, if it comes back as it was before.
-    void page_acted(StringView why);
     void did_change_document_of_frame();
     void will_tell_page_of_its_navigations();
-    // Its workers are in its file as well.
-    static void worker_went_on(WebWorkerClient const&, StringView why);
-    static void worker_acted(WebWorkerClient const&, StringView why);
     static bool writes_to_caches(Web::ServiceWorker::CacheStorageRequest const&);
     static bool writes_to_private_files(Web::FileSystem::Request const&);
     // NB: That of a tab of the last run is another one until the page is on its way back.

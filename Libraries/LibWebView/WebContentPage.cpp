@@ -3158,6 +3158,7 @@ void WebContentPage::did_request_show_notification(u64 notification_id, Web::HTM
     RefPtr<Gfx::Bitmap const> icon_bitmap;
     if (icon.has_value() && icon->is_valid())
         icon_bitmap = icon->bitmap();
+    PageKeeper::did_act(*this, PageKeeper::Act::ShowedNotification);
     NotificationManager::the().show(*this, notification_id, document_id, *document->top_level_origin(), move(data), move(icon_bitmap), move(reply));
 }
 
@@ -4453,6 +4454,7 @@ void WebContentPage::did_request_hyperlink_download(Web::HTML::SerializedEnviron
     // 8. Optionally, the user agent may return, if it believes doing so would safeguard the user from a potentially
     //    hostile download.
 
+    PageKeeper::did_act(*this, PageKeeper::Act::StartedDownload);
     client().rebind_named_blob_url_entry(url);
     fetch_hyperlink_download(source.release_value(), fetch_client, move(url), move(proposed_filename), referrer_policy, StartedInBrowserUI::No, {});
 }
@@ -4683,6 +4685,7 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
         report_download_finished(0, nullptr, "Navigation download was rejected"sv);
         return;
     }
+    PageKeeper::did_act(*this, PageKeeper::Act::StartedDownload);
 
     //          1. Handle as a download navigationParams's response with navigable and navigationId.
     if (auto const* bytes = navigation_params.response_body.get_pointer<ByteBuffer>()) {
@@ -5383,6 +5386,7 @@ void WebContentPage::did_schedule_service_worker_job(Web::ServiceWorker::Service
         client_environment.navigable_id = navigable->id();
         client_environment.top_level_traversable_id = navigable->top_level_traversable().id();
     }
+    PageKeeper::did_act(*this, PageKeeper::Act::ChangedServiceWorkers);
     client().session().service_worker_registry->schedule_job(client_environment, move(request), move(reply));
 }
 
@@ -5428,8 +5432,7 @@ void WebContentPage::did_request_service_worker_ready(Web::HTML::EnvironmentId e
 
 void WebContentPage::did_send_to_server()
 {
-    if (auto* page_keeper = page_keeper_if_any())
-        page_keeper->page_acted("it sent something to a server"sv);
+    PageKeeper::did_act(*this, PageKeeper::Act::SentToServer);
 }
 
 void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message)
@@ -5441,8 +5444,7 @@ void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::Serv
         client().did_misbehave("did_post_message_to_service_worker"sv, "a page sent a message from a client that is not a window"sv);
         return;
     }
-    if (auto* page_keeper = page_keeper_if_any())
-        page_keeper->page_acted("it sent its service worker a message"sv);
+    PageKeeper::did_act(*this, PageKeeper::Act::PostedMessageToServiceWorker);
     if (auto navigable = navigable_of_hosted_environment(source.id); FrameReport::is_on() && navigable.has_value())
         FrameReport::note_message(navigable->active_document(), "service worker"sv, message);
     ServiceWorkerClientEnvironment client_environment {
@@ -5464,8 +5466,8 @@ void WebContentPage::did_request_cache_storage_operation(Web::HTML::EnvironmentI
         .connection = ServiceWorkerClientConnection { client() },
         .settings = *settings,
     };
-    if (auto* page_keeper = page_keeper_if_any(); page_keeper && PageKeeper::writes_to_caches(request))
-        page_keeper->page_acted("it wrote to its caches"sv);
+    if (PageKeeper::writes_to_caches(request))
+        PageKeeper::did_act(*this, PageKeeper::Act::WroteToCaches);
     client().session().service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 
@@ -5486,6 +5488,8 @@ void WebContentPage::did_request_navigation_preload(Web::HTML::EnvironmentId env
         .connection = ServiceWorkerClientConnection { client() },
         .settings = *settings,
     };
+    if (operation != Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation::GetState)
+        PageKeeper::did_act(*this, PageKeeper::Act::ChangedServiceWorkers);
     client().session().service_worker_registry->navigation_preload(client_environment, registration_id, operation, move(header_value), move(reply));
 }
 
@@ -5736,8 +5740,8 @@ Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentPage
     auto* store = client().session().file_system_store.ptr();
     if (!canonical_key.has_value() || !store)
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
-    if (auto* page_keeper = page_keeper_if_any(); page_keeper && PageKeeper::writes_to_private_files(request))
-        page_keeper->page_went_on("it wrote to its private files"sv);
+    if (PageKeeper::writes_to_private_files(request))
+        PageKeeper::did_act(*this, PageKeeper::Act::WroteToPrivateFiles);
     return store->handle_request(*canonical_key, bit_cast<FlatPtr>(&client()), environment_id, request);
 }
 
@@ -5825,8 +5829,7 @@ void WebContentPage::did_set_cookie(Optional<Web::HTML::EnvironmentId> environme
     if (!partition_context.has_value())
         return;
 
-    if (auto* view = view_if_exists())
-        view->page_keeper().page_acted("it set a cookie"sv);
+    PageKeeper::did_act(*this, PageKeeper::Act::SetCookie);
     client().session().cookie_jar->set_cookie(url, cookie, source, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
 }
 

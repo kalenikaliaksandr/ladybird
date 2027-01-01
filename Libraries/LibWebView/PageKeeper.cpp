@@ -1399,10 +1399,39 @@ void PageKeeper::page_went_on(StringView why)
         let_go_of_saved_page(why);
 }
 
-void PageKeeper::page_acted(StringView why)
+static StringView description_of(PageKeeper::Act act)
 {
-    if (!m_view.had_user_edits())
-        return page_went_on(why);
+    switch (act) {
+    case PageKeeper::Act::SentToServer:
+        return "it sent something to a server"sv;
+    case PageKeeper::Act::PostedBroadcastMessage:
+        return "it posted a message"sv;
+    case PageKeeper::Act::PostedMessageToServiceWorker:
+        return "it posted a message to a service worker"sv;
+    case PageKeeper::Act::ChangedServiceWorkers:
+        return "it changed a service worker registration"sv;
+    case PageKeeper::Act::WroteToCaches:
+        return "it wrote to its caches"sv;
+    case PageKeeper::Act::WroteToDatabase:
+        return "it wrote to a database"sv;
+    case PageKeeper::Act::WroteToPrivateFiles:
+        return "it wrote to its private files"sv;
+    case PageKeeper::Act::SetCookie:
+        return "it set a cookie"sv;
+    case PageKeeper::Act::ShowedNotification:
+        return "it showed a notification"sv;
+    case PageKeeper::Act::StartedDownload:
+        return "it started a download"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void PageKeeper::page_did(Act act)
+{
+    // NB: What the user typed can come back beside the most that a page did, but not with handles to files that are other
+    //     ones by now.
+    if (!m_view.had_user_edits() || act == Act::WroteToPrivateFiles)
+        return page_went_on(description_of(act));
     if (m_saving.has_value() && m_saving->snapshot_is_taken && m_saving->after_saving == Web::AfterSavingPage::StayFrozen)
         m_saving->is_outdated = true;
     copy_lacks_what_page_did();
@@ -1465,25 +1494,21 @@ void PageKeeper::will_tell_page_of_its_navigations()
     m_saving->page->entries_of_frames = entries_of_frames_in(m_view.page(), m_view.traversable());
 }
 
-static void for_each_keeper_of_a_page_with(WebWorkerClient const& worker, Function<void(PageKeeper&)> const& callback)
+void PageKeeper::did_act(WebContentPage& page, Act act)
 {
-    if (auto* host = worker.host()) {
-        host->for_each_page([&](WebContentPage& page) {
-            if (auto* view = page.view_if_exists())
-                callback(view->page_keeper());
-            return IterationDecision::Continue;
-        });
-    }
+    if (auto* view = page.view_if_exists())
+        view->page_keeper().page_did(act);
 }
 
-void PageKeeper::worker_went_on(WebWorkerClient const& worker, StringView why)
+void PageKeeper::did_act(WebWorkerClient const& worker, Act act)
 {
-    for_each_keeper_of_a_page_with(worker, [&](PageKeeper& keeper) { keeper.page_went_on(why); });
-}
-
-void PageKeeper::worker_acted(WebWorkerClient const& worker, StringView why)
-{
-    for_each_keeper_of_a_page_with(worker, [&](PageKeeper& keeper) { keeper.page_acted(why); });
+    auto* host = worker.host();
+    if (!host)
+        return;
+    host->for_each_page([&](WebContentPage& page) {
+        did_act(page, act);
+        return IterationDecision::Continue;
+    });
 }
 
 bool PageKeeper::writes_to_caches(Web::ServiceWorker::CacheStorageRequest const& request)

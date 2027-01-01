@@ -273,7 +273,7 @@ void WebWorkerClient::did_set_cookie(Web::HTML::EnvironmentId environment_id, UR
     if (!partition_context.has_value())
         return;
 
-    PageKeeper::worker_acted(*this, "a worker of it set a cookie"sv);
+    PageKeeper::did_act(*this, PageKeeper::Act::SetCookie);
     session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::NonHttp, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
 }
 
@@ -289,7 +289,7 @@ Messages::WebWorkerClient::DidRequestFileSystemOperationResponse WebWorkerClient
     if (!storage_key.has_value())
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
     if (PageKeeper::writes_to_private_files(request))
-        PageKeeper::worker_went_on(*this, "a worker of it wrote to its private files"sv);
+        PageKeeper::did_act(*this, PageKeeper::Act::WroteToPrivateFiles);
     return session->file_system_store->handle_request(storage_key->to_string(), bit_cast<FlatPtr>(this), environment_id, request);
 }
 
@@ -452,6 +452,7 @@ void WebWorkerClient::did_schedule_service_worker_job(Web::ServiceWorker::Servic
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
     };
+    PageKeeper::did_act(*this, PageKeeper::Act::ChangedServiceWorkers);
     session->service_worker_registry->schedule_job(client_environment, move(request), move(reply));
 }
 
@@ -496,7 +497,7 @@ void WebWorkerClient::did_request_service_worker_ready(Web::HTML::EnvironmentId 
 
 void WebWorkerClient::did_send_to_server()
 {
-    PageKeeper::worker_acted(*this, "a worker of it sent something to a server"sv);
+    PageKeeper::did_act(*this, PageKeeper::Act::SentToServer);
 }
 
 void WebWorkerClient::did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message)
@@ -518,7 +519,7 @@ void WebWorkerClient::did_post_message_to_service_worker(Web::ServiceWorker::Ser
         return;
     }
 
-    PageKeeper::worker_acted(*this, "a worker of it sent a service worker a message"sv);
+    PageKeeper::did_act(*this, PageKeeper::Act::PostedMessageToServiceWorker);
     // This process knows which kind of worker the client is.
     source.type = m_agent_type == Web::HTML::AgentType::SharedWorker ? Web::Bindings::ClientType::Sharedworker : Web::Bindings::ClientType::Worker;
     ServiceWorkerClientEnvironment client_environment {
@@ -552,7 +553,7 @@ void WebWorkerClient::did_request_cache_storage_operation(Web::HTML::Environment
         .settings = *settings,
     };
     if (PageKeeper::writes_to_caches(request))
-        PageKeeper::worker_acted(*this, "a worker of it wrote to its caches"sv);
+        PageKeeper::did_act(*this, PageKeeper::Act::WroteToCaches);
     session->service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 
@@ -566,6 +567,8 @@ void WebWorkerClient::did_request_navigation_preload(Web::HTML::EnvironmentId en
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
     };
+    if (operation != Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation::GetState)
+        PageKeeper::did_act(*this, PageKeeper::Act::ChangedServiceWorkers);
     session->service_worker_registry->navigation_preload(client_environment, registration_id, operation, move(header_value), move(reply));
 }
 
@@ -719,7 +722,7 @@ void WebWorkerClient::indexed_db_events(u64 client_id, ByteBuffer events)
 
 void WebWorkerClient::indexed_db_client_wrote(Optional<Web::PageId>)
 {
-    PageKeeper::worker_acted(*this, "a worker of it wrote to a database"sv);
+    PageKeeper::did_act(*this, PageKeeper::Act::WroteToDatabase);
 }
 
 }
