@@ -264,15 +264,16 @@ static Utf16String const* lend_text(Optional<Utf16String> const& text)
     return text.has_value() ? &*text : nullptr;
 }
 
-// `messages` keeps what is not in the events themselves.
-static ErrorOr<Vector<FFI::FfiMissedEvent>> lend_missed_events(EventsWhileAway const& events, Vector<ByteBuffer>& messages)
+// `messages` keeps what is not in the events themselves. A page with what the user typed rather misses one event than all.
+static ErrorOr<Vector<FFI::FfiMissedEvent>> lend_missed_events(SavedPage const& page, Vector<ByteBuffer>& messages)
 {
+    auto const& events = page.events;
     // NB: A small buffer has its bytes in itself, so none may move once it is lent.
     messages.ensure_capacity(events.events().size());
     Vector<FFI::FfiMissedEvent> lent;
     for (auto const& shared_event : events.events()) {
         FFI::FfiMissedEvent lent_event {};
-        TRY(shared_event->event.visit(
+        auto result = shared_event->event.visit(
             [&](EventsWhileAway::StorageChanged const& changed) -> ErrorOr<void> {
                 lent_event.storage_key = ffi_bytes(changed.change.storage_key);
                 lent_event.url = ffi_bytes(changed.url);
@@ -285,7 +286,13 @@ static ErrorOr<Vector<FFI::FfiMissedEvent>> lend_missed_events(EventsWhileAway c
                 messages.unchecked_append(TRY(EventsWhileAway::encode(other)));
                 lent_event.message = { messages.last().data(), messages.last().size() };
                 return {};
-            }));
+            });
+        if (result.is_error()) {
+            if (!page.had_user_edits)
+                return result.release_error();
+            warnln("The next run can't tell a saved page of something: {}", result.error());
+            continue;
+        }
         lent.append(lent_event);
     }
     return lent;
@@ -850,7 +857,7 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     auto creation_url = page->creation_url.serialize();
     auto scope_of_service_worker = page->scope_url_of_service_worker.map([](auto const& scope_url) { return Utf16String::from_utf8(scope_url.serialize()); });
     Vector<ByteBuffer> messages;
-    auto missed_events = lend_missed_events(page->events, messages);
+    auto missed_events = lend_missed_events(page, messages);
     if (missed_events.is_error()) {
         warnln("Unable to keep a saved page beyond this run: {}", missed_events.error());
         return on_done(false);

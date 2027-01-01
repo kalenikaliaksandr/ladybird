@@ -6456,6 +6456,40 @@ def test_tab_does_not_go_back_to_a_page_with_typed_text_that_went_on_to_another_
             assert not any(path.startswith("/page") for path in server.requests_for_pages()), goes_on
 
 
+def test_next_run_tells_a_page_all_but_what_its_service_worker_handed_over(binary):
+    hands_over = """
+        onmessage = event => event.waitUntil((async () => {
+            const page = (await clients.matchAll()).find(({ url }) => new URL(url).pathname === "/page");
+            page.postMessage("a port", [new MessageChannel().port2]);
+            await send({ why: "handed over" });
+        })());
+    """
+    more = f"""
+        {USES_SERVICE_WORKER}
+        {USER_TYPED["more"]}
+        addEventListener("storage", ({{ newValue }}) => tell(newValue));
+    """
+    stores = 'localStorage.setItem("key", "stored"); await cookieStore.getAll();'
+    for end in (Browser.stop, Browser.kill):
+        with browser_with_service_worker(binary, more, hands_over) as (browser, server, before, answer_may_come):
+            answer_may_come.set()
+            server.add_page("/asks", **ASKS_THE_SERVICE_WORKER_OF_ANOTHER_PAGE)
+            server.add_page("/stores", more=stores, types_text=False)
+            assert server.run("unload", "/page#pushed") is True
+            pin_unloaded_page(browser, server)
+            server.run("open", "/asks")
+            server.wait_for_report("/worker.js", "handed over")
+            server.run("open", "/stores")
+            server.wait_for_report("/stores", "loaded")
+            # The browser writes the record again a moment later.
+            time.sleep(4)
+            end(browser)
+            browser.start()
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "stored")
+            assert (after["life"], after["text"]) == (before["life"], before["text"]), (end, after)
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}
