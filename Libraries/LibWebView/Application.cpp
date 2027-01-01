@@ -3144,7 +3144,7 @@ ErrorOr<void> Application::launch_services()
         // NB: What outlives the run belongs to the tabs of the session, which only a browser that keeps one has.
         auto store = might_share_profile || m_browser_options.disable_sql_database == DisableSQLDatabase::Yes
             ? SavedPageStore::create_temporary(LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("ladybird-saved-pages-{:016x}", get_random<u64>())).string())
-            : SavedPageStore::open(LexicalPath::join(profile().paths().cache, "SavedPages"sv).string(), LexicalPath::join(profile().paths().data, "SavedPages.key"sv).string());
+            : SavedPageStore::open(LexicalPath::join(profile().paths().cache, "SavedPages"sv).string(), LexicalPath::join(profile().paths().data, "SavedPages.key"sv).string(), *m_default_session);
         if (store.is_error())
             warnln("Unable to save the pages of unloaded tabs, so they are loaded again: {}", store.error());
         else
@@ -4626,7 +4626,7 @@ static void clear_http_memory_caches()
 void Application::session_tabs_of_last_run(Vector<i64> session_tab_ids)
 {
     if (m_saved_page_store)
-        m_saved_page_store->keep_only_pages_of_tabs(session_tab_ids, *m_default_session);
+        m_saved_page_store->keep_only_pages_of_tabs(session_tab_ids);
 }
 
 void Application::session_tab_did_close(i64 session_tab_id)
@@ -4678,7 +4678,7 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
     leaving->on_done = [this, on_done = move(on_done)] mutable {
         for (auto& view : all_views())
             view.leave_file_of_page_to_next_run();
-        m_saved_page_store->leave_to_next_run(*m_default_session);
+        m_saved_page_store->leave_to_next_run();
         on_done();
     };
     m_stop_waiting_for_pages_to_leave = [weak_leaving = leaving->make_weak_ptr()] {
@@ -4761,14 +4761,14 @@ void Application::leave_pages_that_are_away_to_next_run(Function<void()> on_done
         stop_waiting();
     for (auto& view : all_views())
         view.leave_file_of_page_to_next_run();
-    m_saved_page_store->leave_to_next_run(*m_default_session);
+    m_saved_page_store->leave_to_next_run();
     m_saved_page_store->run_once_no_record_is_being_written(move(on_done));
 }
 
 void Application::write_records_of_pages_for_next_run()
 {
     if (m_saved_page_store && m_saved_page_store->is_left_to_next_run())
-        m_saved_page_store->write_records_for_next_run(*m_default_session);
+        m_saved_page_store->write_records_for_next_run();
 }
 
 NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsingDataOptions const& options)

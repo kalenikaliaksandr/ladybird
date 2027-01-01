@@ -167,6 +167,9 @@ public:
     // The tab stays unloaded until the user comes back to it.
     void could_not_wake_page(StringView why);
 
+    void too_much_waits_for_page(SavedPage const&);
+    void wake_page_in_background();
+
     // NB: The log is not told what the pages of private windows are.
     String page_for_log() const;
 
@@ -288,9 +291,9 @@ private:
     bool page_may_be_stored() const;
     // These return false if the page had to go since its ports are lost.
     bool park_ports_of_frozen_page(Vector<Web::OutsidePort>);
-    void hear_how_much_waits_at_ports();
-    void too_much_waits_for_page();
     bool tell_frozen_page_to_go_on();
+    OwnPtr<ParkedPorts> take_ports_of_frozen_page();
+    void keep_ports_if_page_is_frozen(SavedPage&);
     static PageKeeper* keeper_of(SavedPage const&);
     static SavedPageStore* store_if_any();
     static bool any_page_is_in_a_file();
@@ -305,8 +308,8 @@ private:
     // Tells the answers about a save that was given up from those about the current one.
     u64 m_generation { 0 };
     bool m_page_is_frozen { false };
-    // Those of the page that is frozen or away.
-    OwnPtr<ParkedPorts> m_ports;
+    // Those of a page that still stands there, but whose file is gone. It needs them to go on.
+    OwnPtr<ParkedPorts> m_ports_of_frozen_page_without_file;
     RefPtr<SavedPage> m_saved_page;
     // Whether the page is there to come back, and not in case the browser is cut off.
     bool m_is_to_return { false };

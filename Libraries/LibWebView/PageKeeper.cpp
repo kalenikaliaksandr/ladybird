@@ -313,6 +313,8 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     }
     auto page = move(new_page.value().page);
 
+    page->session = m_view.session();
+    page->keeper = *this;
     page->history_entry_id = traversable.session_history().current_entry().navigation_api_id;
     page->storage_key = storage_key->to_string();
     page->environment_id = environment_id_of(document);
@@ -576,7 +578,7 @@ void PageKeeper::keep_page_once_complete()
     }
     // NB: No later run has the workers that go on without the page.
     if (saving.after_saving == Web::AfterSavingPage::StayFrozen)
-        saving.page->waits_for_somebody_to_go_away = m_ports || WorkerAgentManager::the().owns_shared_worker(m_view.page());
+        saving.page->waits_for_somebody_to_go_away = saving.page->ports || WorkerAgentManager::the().owns_shared_worker(m_view.page());
     if (!saving.what_keeps_frames->is_empty())
         return finish_saving(SavingOutcome::IsRefused, *saving.what_keeps_frames);
     if (!saving.refusals_at_snapshot.is_empty()) {
@@ -709,6 +711,7 @@ void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
         m_page_is_frozen = false;
     if (outcome != SavingOutcome::IsSaved) {
         dbgln("The page {} is not saved: {}", page_for_log(), why_not_saved);
+        keep_ports_if_page_is_frozen(saving.page);
         store().remove_page(saving.page);
         forget_older_page();
     }
@@ -754,31 +757,46 @@ bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_port
         fail_to_return("its ports are lost"sv);
         return false;
     }
-    m_ports = ports.release_value();
-    hear_how_much_waits_at_ports();
+    m_saving->page->ports = ports.release_value();
+    store().have_ports_tell_of_their_page(m_saving->page);
     return true;
 }
 
-void PageKeeper::hear_how_much_waits_at_ports()
+void PageKeeper::too_much_waits_for_page(SavedPage const& page)
 {
-    m_ports->set_on_too_much([this] {
-        too_much_waits_for_page();
-    });
-    m_ports->set_on_half_full([this] {
-        PageWaker::the().wake(m_view);
-    });
+    if (m_saving.has_value() && m_saving->page == &page)
+        m_saving->is_outdated = true;
+    else if (!page.had_user_edits)
+        forget_page("too much waits for it"sv);
 }
 
-void PageKeeper::too_much_waits_for_page()
+void PageKeeper::wake_page_in_background()
 {
-    if (!m_saved_page || !m_is_to_return || !m_saved_page->had_user_edits)
-        forget_page("too much waits for it"sv);
+    PageWaker::the().wake(m_view);
+}
+
+void PageKeeper::keep_ports_if_page_is_frozen(SavedPage& page)
+{
+    if (!m_page_is_frozen || !page.ports)
+        return;
+    page.ports->set_on_too_much({});
+    page.ports->set_on_half_full({});
+    m_ports_of_frozen_page_without_file = move(page.ports);
+}
+
+OwnPtr<ParkedPorts> PageKeeper::take_ports_of_frozen_page()
+{
+    if (m_saving.has_value() && m_saving->page->ports)
+        return move(m_saving->page->ports);
+    if (m_saved_page && m_saved_page->ports)
+        return move(m_saved_page->ports);
+    return move(m_ports_of_frozen_page_without_file);
 }
 
 bool PageKeeper::tell_frozen_page_to_go_on()
 {
     Vector<Web::OutsidePort> outside_ports;
-    if (auto parked_ports = move(m_ports)) {
+    if (auto parked_ports = take_ports_of_frozen_page()) {
         auto taken_ports = parked_ports->take();
         if (taken_ports.is_error()) {
             warnln("Unable to give the ports of a page back: {}", taken_ports.error());
@@ -796,8 +814,7 @@ void PageKeeper::page_goes_away()
     m_page_is_frozen = false;
     if (m_saved_page && m_is_to_return)
         WorkerAgentManager::the().keep_as_owner_while_away(m_view.page(), *m_saved_page);
-    else
-        m_ports = nullptr;
+    m_ports_of_frozen_page_without_file = nullptr;
 }
 
 PageKeeper* PageKeeper::keeper_of(SavedPage const& page)
@@ -852,16 +869,13 @@ void PageKeeper::shared_workers_are_away(SavedPage const& page, Vector<ByteStrin
     auto saved_page = keeper ? keeper->m_saved_page : Application::the().saved_page_store()->page_of_earlier_run(page);
     if (!saved_page)
         return;
-    auto const& ports = keeper ? keeper->m_ports : saved_page->ports_of_earlier_run;
-    auto stored_ports = ports ? ports->to_store() : Vector<StoredPort> {};
+    auto stored_ports = saved_page->ports ? saved_page->ports->to_store() : Vector<StoredPort> {};
     if (!stored_ports.has_value())
         return;
     saved_page->waits_for_somebody_to_go_away = false;
     saved_page->shared_workers = move(names_of_files);
     saved_page->ports_for_later_run = stored_ports.release_value();
-    // NB: A tab without a view is one of the usual session.
-    auto& session = keeper ? keeper->m_view.session() : Application::the().default_session();
-    Application::the().saved_page_store()->complete_record(*saved_page, session, [] {
+    Application::the().saved_page_store()->complete_record(*saved_page, [] {
         Application::the().did_keep_page_of_session_tab();
     });
 }
@@ -881,9 +895,8 @@ void PageKeeper::forget_page(StringView why)
 {
     if (m_saving.has_value())
         m_saving->is_outdated = true;
-    // NB: A page that is still there can go on, and needs them for that.
     if (!m_page_is_frozen)
-        m_ports = nullptr;
+        m_ports_of_frozen_page_without_file = nullptr;
     m_is_to_return = false;
     // NB: The page is still on its way, and its process may still fail to load it. It is loaded again once it is there.
     if (m_is_returning)
@@ -893,6 +906,7 @@ void PageKeeper::forget_page(StringView why)
     auto page = move(m_saved_page);
     if (!page)
         return;
+    keep_ports_if_page_is_frozen(*page);
     dbgln("The saved page {} is gone: {}", page_for_log(), why);
     m_view.session().service_worker_registry->page_will_not_come_back(page->environment_id);
     WorkerAgentManager::the().forget_owner_that_is_away(*page);
@@ -989,8 +1003,8 @@ Optional<PageKeeper::PageToReturnTo> PageKeeper::take_page_of(Web::HTML::Pending
         if (entry.navigation_api_id != m_saved_page->history_entry_id)
             return Error::from_string_literal("the tab goes on to another page");
         auto file = TRY(store().open_page(*m_saved_page));
-        auto ports = m_ports ? TRY(m_ports->take()) : Vector<Web::OutsidePort> {};
-        m_ports = nullptr;
+        auto ports = m_saved_page->ports ? TRY(m_saved_page->ports->take()) : Vector<Web::OutsidePort> {};
+        m_saved_page->ports = nullptr;
         return PageToReturnTo {
             .page = *m_saved_page,
             .to_load = {
@@ -1882,17 +1896,11 @@ void PageKeeper::find_page_of_earlier_run()
     auto page = store->take_page_of_tab(*m_view.session_tab_id());
     if (!page)
         return;
+    page->keeper = *this;
     m_saved_page = move(page);
     m_is_to_return = true;
     if (PageWaker::the().is_waking_tab_of_earlier_run(*m_view.session_tab_id()))
         PageWaker::the().tab_of_earlier_run_has_view(m_view);
-    m_ports = move(m_saved_page->ports_of_earlier_run);
-    if (!m_ports)
-        return;
-    if (m_ports->have_too_much())
-        too_much_waits_for_page();
-    if (m_ports)
-        hear_how_much_waits_at_ports();
 }
 
 bool PageKeeper::needs_processes_of_tab() const
@@ -1954,14 +1962,14 @@ void PageKeeper::leave_to_next_run()
     if (m_saving.has_value())
         finish_saving(SavingOutcome::IsRefused, "the browser quits"sv);
     if (m_saved_page && store().may_outlive_the_run(*m_saved_page))
-        store().take_over_page_of_tab(m_saved_page.release_nonnull(), move(m_ports));
+        store().take_over_page_of_tab(m_saved_page.release_nonnull());
 }
 
 void PageKeeper::complete_record()
 {
     if (!m_saved_page)
         return;
-    store().complete_record(*m_saved_page, m_view.session(), [] {
+    store().complete_record(*m_saved_page, [] {
         Application::the().did_keep_page_of_session_tab();
     });
 }
@@ -1986,8 +1994,8 @@ bool PageKeeper::did_lose_process()
         finish_saving(SavingOutcome::IsRefused, "the renderer is gone"sv);
     if (m_rests_for_testing)
         m_rests_for_testing->finish();
-    if (exchange(m_page_is_frozen, false) && !m_is_to_return)
-        m_ports = nullptr;
+    m_page_is_frozen = false;
+    m_ports_of_frozen_page_without_file = nullptr;
     // NB: The page may be what the process ended of. Any other one stays, since a system that shuts down ends the
     //     renderers first.
     if (m_is_returning) {

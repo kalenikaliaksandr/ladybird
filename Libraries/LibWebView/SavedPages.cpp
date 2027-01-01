@@ -360,8 +360,9 @@ static Optional<Web::HTML::RequestCredentials> credentials_from(StringView name)
 }
 
 struct LeftByEarlierRuns {
-    HashMap<i64, NonnullRefPtr<SavedPage>> pages;
-    Vector<SavedPageStore::SharedWorkerOfEarlierRun> shared_workers;
+    BrowsingSession& session;
+    HashMap<i64, NonnullRefPtr<SavedPage>> pages {};
+    Vector<SavedPageStore::SharedWorkerOfEarlierRun> shared_workers {};
 };
 
 static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 saved_at, FFI::FfiPageRecord const* record)
@@ -434,8 +435,10 @@ static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 save
     page->asks_before_it_closes = record->asks_before_it_closes;
     for (auto shared_worker : ReadonlySpan<FFI::FfiBytes> { record->shared_workers, record->shared_worker_count })
         page->shared_workers.append(string_view(shared_worker));
-    page->ports_of_earlier_run = ports_from_ffi(record->ports, record->port_count);
-    static_cast<LeftByEarlierRuns*>(context)->pages.set(record->tab, move(page));
+    page->ports = ports_from_ffi(record->ports, record->port_count);
+    auto& left = *static_cast<LeftByEarlierRuns*>(context);
+    page->session = left.session;
+    left.pages.set(record->tab, move(page));
 }
 
 static void take_shared_worker_of_earlier_run(void* context, FFI::FfiBytes name, FFI::FfiWorkerRecord const* record)
@@ -485,9 +488,9 @@ static void take_shared_worker_of_earlier_run(void* context, FFI::FfiBytes name,
     });
 }
 
-ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory, ByteString const& path_of_secret)
+ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory, ByteString const& path_of_secret, BrowsingSession& session)
 {
-    LeftByEarlierRuns left;
+    LeftByEarlierRuns left { .session = session };
     auto const& build = SavedPageStore::build();
     auto* store = FFI::saved_pages_open(ffi_bytes(directory), ffi_bytes(path_of_secret), ffi_bytes(build.release), ffi_bytes(build.commit), build.committed_at, &left, take_page_of_earlier_run, take_shared_worker_of_earlier_run);
     if (!store)
@@ -501,18 +504,24 @@ ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::open(ByteString directory
     return pages_store;
 }
 
-void SavedPageStore::have_ports_tell_of_their_page(SavedPage const& page)
+void SavedPageStore::have_ports_tell_of_their_page(SavedPage& page)
 {
-    if (!page.ports_of_earlier_run)
+    if (!page.ports)
         return;
-    page.ports_of_earlier_run->set_on_too_much([this, tab = *page.session_tab_id, had_user_edits = page.had_user_edits] {
-        if (had_user_edits)
+    // NB: The page has them, so neither of these runs without it.
+    page.ports->set_on_too_much([this, &page] {
+        if (page.keeper)
+            return page.keeper->too_much_waits_for_page(page);
+        if (page.had_user_edits)
             return;
         dbgln("The saved page of a tab of an earlier run is gone: too much waits for it");
-        remove_page_of_tab(tab);
+        remove_page_of_tab(*page.session_tab_id);
     });
-    page.ports_of_earlier_run->set_on_half_full([tab = *page.session_tab_id] {
-        PageWaker::the().wake_tab_of_earlier_run(tab);
+    page.ports->set_on_half_full([&page] {
+        if (page.keeper)
+            page.keeper->wake_page_in_background();
+        else
+            PageWaker::the().wake_tab_of_earlier_run(*page.session_tab_id);
     });
 }
 
@@ -595,6 +604,7 @@ ErrorOr<IPC::File> SavedPageStore::open_page(SavedPage const& page) const
 
 void SavedPageStore::remove_page(SavedPage& page)
 {
+    page.ports = nullptr;
     if (m_is_left_to_the_next_run && page.has_record && !record_being_written(page.name))
         return;
     remove_file(page.name);
@@ -782,10 +792,9 @@ void SavedPageStore::did_write_record(u64 number, bool is_written)
         exchange(m_on_last_record_written, {})();
 }
 
-void SavedPageStore::take_over_page_of_tab(NonnullRefPtr<SavedPage> page, OwnPtr<ParkedPorts> ports)
+void SavedPageStore::take_over_page_of_tab(NonnullRefPtr<SavedPage> page)
 {
-    page->ports_of_earlier_run = move(ports);
-    have_ports_tell_of_their_page(page);
+    page->keeper = nullptr;
     m_pages_of_earlier_runs.set(*page->session_tab_id, move(page));
 }
 
@@ -796,25 +805,25 @@ void SavedPageStore::run_once_no_record_is_being_written(Function<void()> steps)
     m_on_last_record_written = move(steps);
 }
 
-void SavedPageStore::leave_to_next_run(BrowsingSession& session)
+void SavedPageStore::leave_to_next_run()
 {
     for (auto& page : m_pages_of_earlier_runs)
-        complete_record(page.value, session);
+        complete_record(page.value);
     m_is_left_to_the_next_run = true;
 }
 
-void SavedPageStore::write_records_for_next_run(BrowsingSession& session)
+void SavedPageStore::write_records_for_next_run()
 {
     m_event_loop_has_ended = true;
     for (auto& [tab, page] : m_pages_of_earlier_runs) {
         // NB: The page finds its shared workers closed, if these can't go on in the next run.
         if (page->had_user_edits && exchange(page->waits_for_somebody_to_go_away, false)) {
-            if (auto const& ports = page->ports_of_earlier_run)
+            if (auto const& ports = page->ports)
                 page->ports_for_later_run = ports->to_store_without_what_no_later_run_has();
             page->shared_workers.clear();
             page->record_lacks_something = true;
         }
-        complete_record(page, session);
+        complete_record(page);
         if (!page->has_record)
             remove_page(page);
     }
@@ -872,7 +881,7 @@ void SavedPageStore::write_records_that_are_due()
     for (auto& page : pages) {
         // NB: Others may have had it written meanwhile.
         if (page->record_lacks_something && outlives_the_run(page) && (page_of_earlier_run(page) || PageKeeper::is_in_the_file_of_a_tab(page)))
-            complete_record(page, Application::the().default_session());
+            complete_record(page);
     }
 }
 
@@ -950,18 +959,18 @@ RefPtr<SavedPage> SavedPageStore::take_page_of_tab(i64 session_tab_id)
 // NB: No other page goes with it, so that this may be called for each of them.
 void SavedPageStore::let_go_of_page_of_earlier_run(SavedPage& page)
 {
-    Application::the().default_session().service_worker_registry->page_will_not_come_back(page.environment_id);
+    page.session->service_worker_registry->page_will_not_come_back(page.environment_id);
     // NB: The next run may not have it either, also if the browser quits already.
     outdate_record(page);
     WorkerAgentManager::the().forget_owner_that_is_away(page);
     remove_page(page);
 }
 
-void SavedPageStore::keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids, BrowsingSession& session)
+void SavedPageStore::keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids)
 {
     m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto const& page) {
         if (session_tab_ids.contains_slow(session_tab_id)) {
-            if (page->had_user_edits || SharedDataState::of(session, page->storage_key) == page->shared_data)
+            if (page->had_user_edits || SharedDataState::of(*page->session, page->storage_key) == page->shared_data)
                 return false;
             dbgln("The saved page {} is gone: its storage was changed after the last run", page->url);
         }
@@ -1025,19 +1034,22 @@ void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& s
     });
 }
 
-void SavedPageStore::complete_record(SavedPage& page, BrowsingSession& session, Function<void()> on_kept)
+void SavedPageStore::complete_record(SavedPage& page, Function<void()> on_kept)
 {
     // NB: Others may go on for a while, and each of their steps would have it written again.
     if (m_is_left_to_the_next_run && !m_event_loop_has_ended)
         return;
+    auto session = page.session.strong_ref();
+    if (!session)
+        return;
     // NB: A page that asked nothing before it was saved waits for nothing, whoever its service worker works for by now.
     if (page.may_get_answer_of_service_worker) {
-        page.may_get_answer_of_service_worker = session.service_worker_registry->clients_may_get_answer(page.storage_key);
+        page.may_get_answer_of_service_worker = session->service_worker_registry->clients_may_get_answer(page.storage_key);
         if (page.may_get_answer_of_service_worker && !page.had_user_edits)
             return outdate_record(page);
     }
     // NB: What others wrote while the page was nowhere else is news to it, but not what it wrote itself.
-    auto shared_data = page.went_on_beside_its_file ? page.shared_data : SharedDataState::of(session, page.storage_key);
+    auto shared_data = page.went_on_beside_its_file ? page.shared_data : SharedDataState::of(*session, page.storage_key);
     if (page.has_record && !page.record_lacks_something && page.events.is_empty() && shared_data == page.shared_data)
         return;
     page.shared_data = move(shared_data);

@@ -66,6 +66,11 @@ struct SavedFile {
 // What the Hub knows of a page that was saved to a file. The file is the work of a renderer, so everything that gives
 // the page rights is here and not in there.
 struct SavedPage final : public RefCounted<SavedPage> {
+    // Whose data the page uses. A private one ends with its last window.
+    WeakPtr<BrowsingSession> session;
+    // Null while the tab has no view: the user has not come to it in this run, or the browser quits.
+    WeakPtr<PageKeeper> keeper;
+
     // Of its files in the store.
     ByteString name;
     Web::SavedPageKey key;
@@ -183,8 +188,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // The names of the shared workers that are away with the page, which can't come back without them.
     Vector<ByteString> shared_workers;
     Vector<StoredPort> ports_for_later_run;
-    // Those that an earlier run left, until the tab has them.
-    OwnPtr<ParkedPorts> ports_of_earlier_run;
+    // Those that lead out of the page, from its snapshot until it goes on or comes back.
+    OwnPtr<ParkedPorts> ports;
 
     // Leaves out the headers that did their work when the page was loaded, or that say how the response came.
     static Vector<HTTP::Header> headers_to_keep(HTTP::HeaderList const&);
@@ -231,7 +236,7 @@ public:
     // For the browser that has the profile for itself. The secret of the profile, which seals what a later run needs, is
     // in a file that only the user can read.
     // FIXME: Have the system keep the secret where it has a keyring.
-    static ErrorOr<NonnullOwnPtr<SavedPageStore>> open(ByteString directory, ByteString const& path_of_secret);
+    static ErrorOr<NonnullOwnPtr<SavedPageStore>> open(ByteString directory, ByteString const& path_of_secret, BrowsingSession&);
     // For a browser that may share its profile. The directory goes with the store.
     static ErrorOr<NonnullOwnPtr<SavedPageStore>> create_temporary(ByteString directory);
     ~SavedPageStore();
@@ -274,13 +279,13 @@ public:
     void stop_waiting_for_disk() { m_waits_for_disk = false; }
     bool waits_for_disk() const { return m_waits_for_disk; }
     // The tabs that close from now on have their pages in the next run, which knows what these have heard of so far.
-    void leave_to_next_run(BrowsingSession&);
+    void leave_to_next_run();
     bool is_left_to_next_run() const { return m_is_left_to_the_next_run; }
     // Takes the page of a tab that may close from now on. It hears of things as those of tabs without a view do.
-    void take_over_page_of_tab(NonnullRefPtr<SavedPage>, OwnPtr<ParkedPorts>);
+    void take_over_page_of_tab(NonnullRefPtr<SavedPage>);
     void run_once_no_record_is_being_written(Function<void()>);
     // Writes those again that are outdated since, once nothing can happen any more that a page would have to hear of.
-    void write_records_for_next_run(BrowsingSession&);
+    void write_records_for_next_run();
     // This run knows something of the page that its record does not have, so that no later run may bring it back.
     void outdate_record(SavedPage&);
     // The same, but a later run rather has a page with what the user typed as it was than not at all. Its record is written
@@ -293,7 +298,7 @@ public:
     // The page that an earlier run left of the tab.
     RefPtr<SavedPage> take_page_of_tab(i64 session_tab_id);
     // Removes what earlier runs left of any other tab, and the pages whose shared data is another one by now.
-    void keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids, BrowsingSession&);
+    void keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids);
     void remove_page_of_tab(i64 session_tab_id);
     void remove_all_pages_of_earlier_runs();
     // The cookies of the last session are gone, and so are the logins that they stood for.
@@ -305,7 +310,8 @@ public:
     void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
     // Writes the record again if the page has something to hear, or if its shared data changed.
-    void complete_record(SavedPage&, BrowsingSession&, Function<void()> on_kept = {});
+    void complete_record(SavedPage&, Function<void()> on_kept = {});
+    void have_ports_tell_of_their_page(SavedPage&);
 
     // Has a later run find the worker, if it finds one of its pages. Returns false if it finds none, or an older record.
     bool keep_shared_worker(SavedSharedWorker const&, ReadonlySpan<ByteString> names_of_pages, ReadonlySpan<StoredPort>);
@@ -322,7 +328,6 @@ public:
     void remove_page_of_earlier_run(SavedPage const&);
 
 private:
-    void have_ports_tell_of_their_page(SavedPage const&);
     // Until that is done, a power failure can bring a record back that is outdated or gone.
     void invalidate_outdated_records();
     // Returns false if the page can't be told of it any more, and is gone.
