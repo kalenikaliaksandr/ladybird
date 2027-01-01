@@ -664,6 +664,16 @@ void SavedPageStore::extension_cleared_site_data(BrowsingSession const& session,
     });
 }
 
+void SavedPageStore::extension_cleared_session_storage(BrowsingSession const& session, Function<bool(String const& storage_key)> const& is_cleared)
+{
+    for_each_page([&](SavedPage& page) {
+        if (page.session.ptr() != &session || page.session_storage.is_empty() || !is_cleared(page.storage_key))
+            return;
+        page.session_storage.clear();
+        did_change_what_record_has(page);
+    });
+}
+
 void SavedPageStore::extension_cleared_cache()
 {
     let_go_of_pages_without_user_edits("an extension cleared the cache"sv, [](SavedPage const&) { return true; });

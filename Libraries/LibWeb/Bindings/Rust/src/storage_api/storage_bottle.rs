@@ -86,9 +86,9 @@ impl StorageBottle {
         self.mirror.connect(&self.requester())
     }
 
-    /// The entries as the page sees them. None if it has not looked yet.
-    pub(crate) fn entries_that_were_seen(&self) -> Option<Vec<(Utf16String, Utf16String)>> {
-        self.mirror.entries_that_were_seen()
+    /// Whether a page has looked at the entries yet.
+    pub(crate) fn was_seen(&self) -> bool {
+        self.mirror.was_seen()
     }
 
     pub(crate) fn size(&self) -> usize {

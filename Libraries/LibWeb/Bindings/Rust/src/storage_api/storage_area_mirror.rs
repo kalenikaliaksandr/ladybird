@@ -605,17 +605,9 @@ impl StorageAreaMirror {
             .collect()
     }
 
-    /// The entries as the pages of this process see them. None if none of them has looked yet.
-    pub(crate) fn entries_that_were_seen(&self) -> Option<Vec<(Utf16String, Utf16String)>> {
-        let state = self.state.borrow();
-        let entries = || {
-            state
-                .map
-                .entries
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.value.clone()))
-        };
-        state.primed.then(|| entries().collect())
+    /// Whether a page of this process has looked at the entries yet.
+    pub(crate) fn was_seen(&self) -> bool {
+        self.state.borrow().primed
     }
 
     pub(crate) fn contains_key(self: &Rc<Self>, requester: &Requester<'_>, key: &Utf16String) -> bool {

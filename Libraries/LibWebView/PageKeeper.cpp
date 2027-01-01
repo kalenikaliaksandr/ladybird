@@ -1007,9 +1007,6 @@ void PageKeeper::will_give_page_to_renderer(ReturningPage const& navigation, Web
     if (!page)
         return;
     store().did_start_to_return(*page);
-    // NB: The tab has what the page kept in it already, unless it is one of an earlier run.
-    for (auto const& item : page->session_storage)
-        (void)m_view.traversable().session_storage().set_item(Web::StorageAPI::StorageEndpointType::SessionStorage, page->storage_key, item.key, item.value);
     if (auto parked_ports = move(page->ports)) {
         auto ports = parked_ports->take();
         if (ports.is_error()) {
@@ -1710,6 +1707,8 @@ void PageKeeper::find_page_of_earlier_run()
     if (!page)
         return;
     page->keeper = *this;
+    for (auto const& item : page->session_storage)
+        (void)m_view.traversable().session_storage().set_item(Web::StorageAPI::StorageEndpointType::SessionStorage, page->storage_key, item.key, item.value);
     go_to(InItsFile { page.release_nonnull() });
     if (PageWaker::the().is_waking_tab_of_earlier_run(*m_view.session_tab_id()))
         PageWaker::the().tab_of_earlier_run_has_view(m_view);

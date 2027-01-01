@@ -61,12 +61,13 @@ static ErrorOr<void> clear_site_data(BrowsingSession& session, JsonObject const&
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browsingData/removeLocalStorage
     if (options.get_bool("localStorage"sv).value()) {
         TRY(session.storage_jar->clear_matching(StorageEndpointType::LocalStorage, matches_origin));
+        Function<bool(String const&)> matches_key_of_session_storage = [&](String const& key) { return matches(key, IncludePort::No); };
         ViewImplementation::for_each_session_storage(session, [&](StorageJar& jar) {
             // Session storage is always transient.
-            MUST(jar.clear_matching(StorageEndpointType::SessionStorage, [&](auto const& key) {
-                return matches(key, IncludePort::No);
-            }));
+            MUST(jar.clear_matching(StorageEndpointType::SessionStorage, matches_key_of_session_storage));
         });
+        if (auto* store = SavedPageStore::if_any())
+            store->extension_cleared_session_storage(session, matches_key_of_session_storage);
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/browsingData#method-removeServiceWorkers

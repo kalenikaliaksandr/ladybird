@@ -283,6 +283,7 @@ public:
     // The files of pages have data of their sites in many forms, and resources that came from the cache.
     // NB: An extension can do this by itself at any time, so what the user typed stays, as it does in a page that goes on.
     void extension_cleared_site_data(BrowsingSession const&, Function<bool(URL::URL const&)> const& is_of_cleared_site);
+    void extension_cleared_session_storage(BrowsingSession const&, Function<bool(String const& storage_key)> const& is_cleared);
     void extension_cleared_cache();
     // Null as well if the browser has no saved pages.
     static SavedPageStore* if_any();

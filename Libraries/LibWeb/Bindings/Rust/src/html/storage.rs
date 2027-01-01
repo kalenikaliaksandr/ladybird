@@ -411,45 +411,32 @@ named_values!(StorageType {
     StorageType::Session => "session",
 });
 
-/// A storage area that the page looked at. https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
+/// A storage area that the page looked at. What is in it is in the browser process, also if it is that of the tab.
+/// https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
 #[derive(Snapshot)]
 pub(crate) struct SavedStorage {
     #[snapshot("type")]
     storage_type: StorageType,
-    /// As the page saw it, if it is that of the tab. The one that it shares with others is in the browser process.
-    #[snapshot("map")]
-    map: Vec<(Utf16String, Utf16String)>,
 }
 
 pub(crate) fn saved_storages(window: &CppWindow) -> Vec<SavedStorage> {
     let document = window.associated_document();
-    let areas = [StorageType::Local, StorageType::Session]
+    let was_seen = |storage_type: &StorageType| {
+        let storage = document.storage_holder(*storage_type);
+        storage.is_some_and(|storage| storage.map().was_seen())
+    };
+    [StorageType::Local, StorageType::Session]
         .into_iter()
-        .filter_map(|storage_type| {
-            let mut map = document.storage_holder(storage_type)?.map().entries_that_were_seen()?;
-            if storage_type != StorageType::Session {
-                map.clear();
-            }
-            Some(SavedStorage { storage_type, map })
-        });
-    areas.collect()
+        .filter(was_seen)
+        .map(|storage_type| SavedStorage { storage_type })
+        .collect()
 }
 
 /// Gives the page of a snapshot the storage area as it is by now. What became of it while the page was away, the page
 /// hears from the browser process, as it does of any other change.
 pub(crate) fn restore_storage(loader: &mut Loader<'_>, window: &CppWindow, saved: SavedStorage) -> Result<(), Refusal> {
-    let SavedStorage { storage_type, map } = saved;
-    let no_access = || Refusal::new("the page has no access to its storage area any more");
-    let storage = window_storage(loader.vm(), window, storage_type).ok_or_else(no_access)?;
-
-    // NB: The area of a tab goes with the tab. A tab that starts anew with the page gets it from the page.
-    if storage_type == StorageType::Session && storage.map().size() == 0 {
-        let url = storage.document_url();
-        return map
-            .iter()
-            .try_for_each(|(key, value)| storage.map().set(key, value, &url).map(|_| ()))
-            .map_err(|_| Refusal::new("the browser does not take the session storage of the page"));
-    }
-
-    storage.map().connect().then_some(()).ok_or_else(no_access)
+    window_storage(loader.vm(), window, saved.storage_type)
+        .is_some_and(|storage| storage.map().connect())
+        .then_some(())
+        .ok_or_else(|| Refusal::new("the page has no access to its storage area any more"))
 }

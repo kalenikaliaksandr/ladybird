@@ -6227,6 +6227,23 @@ def test_page_with_typed_text_keeps_its_file_while_it_is_awake_in_the_background
             assert (after["life"], after["text"]) == (before["life"], before["text"]), (kill.__name__, after)
 
 
+def test_page_with_typed_text_does_not_get_back_what_an_extension_cleared(binary):
+    for another_run in (False, True):
+        with running_browser(binary, "/page", pages={"/page": USER_TYPED}) as (browser, server):
+            before = unload_for_next_run(browser, server)
+            assert before["session"] == "value", before
+            server.run("clear", "", options={"hostnames": ["127.0.0.1"]}, types={"localStorage": True})
+            if another_run:
+                # The browser writes the record again a moment later.
+                time.sleep(4)
+                browser.kill()
+                browser.start()
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "shown")
+            assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+            assert after["session"] is None, (another_run, after)
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}
