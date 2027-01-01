@@ -21,7 +21,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
-#include <LibWebView/PageKeeper.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace WebView {
@@ -998,13 +998,14 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
         return IterationDecision::Continue;
     });
 
-    if (!Application::is_initialized())
+    auto* store = SavedPageStore::if_any();
+    if (!store)
         return;
     // NB: The pages of earlier runs are all of the ordinary session.
     auto const& ordinary_jar = Application::default_session().cookie_jar;
     if (!ordinary_jar || &ordinary_jar->m_transient_storage != this)
         return;
-    PageKeeper::note_cookies_for_pages_of_earlier_runs([&](URL::URL const& url) {
+    store->cookies_were_changed_for_pages_of_earlier_runs([&](URL::URL const& url) {
         Vector<HTTP::Cookie::Cookie> page_cookies;
         for (auto const& cookie : cookies) {
             if (is_seen_by_document_at(url, cookie.value))

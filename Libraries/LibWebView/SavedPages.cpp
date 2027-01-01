@@ -1126,6 +1126,18 @@ void SavedPageStore::storage_was_changed(StorageJar const& jar, EventsWhileAway:
     });
 }
 
+void SavedPageStore::cookies_were_changed_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
+{
+    for_each_page([&](SavedPage& page) {
+        if (!page.session || page.session->is_private() == IsPrivate::Yes || !page.observes_cookies)
+            return;
+        if (page.keeper && page.keeper->shows_document_of(page))
+            return;
+        if (auto cookies = cookies_for(page.url); !cookies.is_empty())
+            tell(page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }), 0);
+    });
+}
+
 void SavedPageStore::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const& message, IPC::ConnectionBase const& source)
 {
     if (m_pages.is_empty())
@@ -1267,16 +1279,6 @@ bool SavedPageStore::wake_page(BrowsingSession const& session, Web::HTML::Enviro
         return false;
     have_page_wake(page);
     return true;
-}
-
-void SavedPageStore::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
-{
-    for (auto const& page : pages_of_tabs_without_view()) {
-        if (!page->observes_cookies)
-            continue;
-        if (auto cookies = cookies_for(page->url); !cookies.is_empty())
-            tell(page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }), 0);
-    }
 }
 
 void SavedPageStore::complete_record(SavedPage& page, Function<void()> on_kept)

@@ -337,6 +337,9 @@ public:
     void tell(SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
     // NB: These are called right after the pages that are awake were sent the event.
     void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
+    // For the pages whose tabs do not have the URLs that say which cookies are theirs. PageKeeper::cookies_were_changed() has the
+    // others hear of it.
+    void cookies_were_changed_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
     // To a page that hears of it by itself, or to one that is away or on its way back.
     // NB: This one is called right before.
@@ -350,7 +353,6 @@ public:
     // name, it is about every database of the storage key.
     void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
 
-    void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     // Writes the record again if the page has something to hear, or if its shared data changed.
     void complete_record(SavedPage&, Function<void()> on_kept = {});
     void have_ports_tell_of_their_page(SavedPage&);

@@ -1297,6 +1297,22 @@ void PageKeeper::copy_lacks_what_page_did()
         let_go_of_saved_page("the page went on"sv);
 }
 
+bool PageKeeper::shows_document_of(SavedPage const& page) const
+{
+    return environment_id_of(m_view.traversable().active_document()) == page.environment_id;
+}
+
+void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)
+{
+    if (!m_saved_page && !m_saving.has_value())
+        return;
+    auto event = EventsWhileAway::share(EventsWhileAway::CookiesChanged { Vector<HTTP::Cookie::Cookie> { cookies } });
+    if (m_saving.has_value())
+        store().tell(m_saving->page, event, number_of_last_event_sent());
+    if (m_saved_page && shows_document_of(*m_saved_page))
+        store().tell(*m_saved_page, event, number_of_last_event_sent());
+}
+
 void PageKeeper::page_wrote_to_storage()
 {
     if (m_view.had_user_edits())
@@ -1387,28 +1403,6 @@ CanonicalEnvironmentSettingsObject const* PageKeeper::environment_of_sleeping_pa
     return settings.id() == m_saved_page->environment_id ? &settings : nullptr;
 }
 
-void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)
-{
-    if (m_saved_page || m_saving.has_value())
-        tell_pages(EventsWhileAway::share(EventsWhileAway::CookiesChanged { Vector<HTTP::Cookie::Cookie> { cookies } }), number_of_last_event_sent());
-}
-
-void PageKeeper::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
-{
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        if (view.is_private() == IsPrivate::Yes || !keeper.has_page_to_return_to())
-            return IterationDecision::Continue;
-        if (view.traversable().active_document().relevant_global_object().relevant_settings_object().id() == keeper.m_saved_page->environment_id)
-            return IterationDecision::Continue;
-        if (auto cookies = cookies_for(keeper.m_saved_page->url); !cookies.is_empty())
-            keeper.cookies_were_changed(cookies);
-        return IterationDecision::Continue;
-    });
-    if (auto* store = store_if_any())
-        store->note_cookies_for_pages_of_earlier_runs(cookies_for);
-}
-
 WebContentClient const* PageKeeper::renderer_of_page() const
 {
     return m_view.page().is_open() ? &m_view.page().client() : nullptr;
@@ -1434,14 +1428,6 @@ void PageKeeper::note_event_before_snapshot(NonnullRefPtr<EventsWhileAway::Share
 void PageKeeper::note_what_cannot_be_told_again(u64 number_of_event)
 {
     m_saving->number_of_last_event_that_cannot_be_told_again = max(m_saving->number_of_last_event_that_cannot_be_told_again, number_of_event);
-}
-
-void PageKeeper::tell_pages(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
-{
-    if (m_saving.has_value())
-        store().tell(m_saving->page, event, number);
-    if (m_saved_page)
-        store().tell(*m_saved_page, event, number);
 }
 
 // NB: The process sent the page off to be shown and waits for the answer to that, which comes after all this. From now on

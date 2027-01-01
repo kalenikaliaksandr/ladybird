@@ -124,6 +124,8 @@ public:
     static void worker_acted(WebWorkerClient const&, StringView why);
     static bool writes_to_caches(Web::ServiceWorker::CacheStorageRequest const&);
     static bool writes_to_private_files(Web::FileSystem::Request const&);
+    // NB: That of a tab of the last run is another one until the page is on its way back.
+    bool shows_document_of(SavedPage const&) const;
     // Null if the page has none any more.
     WebContentClient const* renderer_of_page() const;
     // Whether it is the renderer of the page, or a dedicated worker of the page.
@@ -135,9 +137,8 @@ public:
     void note_what_cannot_be_told_again(u64 number_of_event);
     void page_wrote_to_storage();
     // NB: These are called right after the pages that are awake were sent the event.
+    // Those that the document of the tab may see.
     void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
-    // The tabs of these pages do not have the URLs yet that say which cookies are theirs.
-    static void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     // Saves the page of a tab that the user hasn't seen for a while, in case the browser is cut off.
     static AK::Duration time_hidden_before_saving();
     void save_if_hidden_for_a_while(MonotonicTime now);
@@ -282,7 +283,6 @@ private:
     OwnPtr<ParkedPorts> take_ports_of_frozen_page();
     void keep_ports_if_page_is_frozen(SavedPage&);
     static SavedPageStore* store_if_any();
-    void tell_pages(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
     void tell_page_what_it_missed(Web::HTML::CrossProcessId document_id);
     SavedPageStore& store() const;
 
