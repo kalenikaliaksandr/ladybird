@@ -92,23 +92,23 @@ public:
     // The page that is on its way back, if there is one.
     RefPtr<SavedPage const> returning_page() const { return m_is_returning ? m_saved_page : nullptr; }
     bool has_page_to_return_to() const { return m_saved_page && m_is_to_return; }
+    bool has_page_to_return_to(SavedPage const& page) const { return m_saved_page == &page && m_is_to_return; }
     // Whether the page goes on beside a file, which shows an earlier moment.
     bool has_older_file() const { return m_saved_page && !m_is_to_return; }
 
     // The document of the tab goes away, and the page with it unless it is to return.
     void page_goes_away();
-    // Forgets a page that is away, as something happened that it would have heard of. One that is on its way back finds out
-    // by itself.
-    static void forget_page_that_is_away(SavedPage const&, StringView why);
+    // Both the page and the one that is being saved.
+    void let_go_of_pages(StringView why);
+    // The store lets go of the page of the tab.
+    void saved_page_goes();
+    // Something happened that the page which is being saved can't be told of.
+    void saved_page_would_be_outdated();
+    bool is_saving(SavedPage const& page) const { return m_saving.has_value() && m_saving->page == &page; }
 
     // Has the files of other pages go if the store has no room for a new one otherwise. Returns false, and has none go, if
     // that is not enough.
     static bool make_room_for_file(u64 size_of_file, Web::AfterSavingPage, u64 size_of_all_files, ReadonlySpan<NonnullRefPtr<SavedPage const>> pages_that_need_it);
-
-    // All shared workers of a page that is away are now away as well, in these files, so that a later run can have all of
-    // them. Or one of them goes on again.
-    static void shared_workers_are_away(SavedPage const&, Vector<ByteString> names_of_files);
-    static void shared_worker_goes_on(SavedPage const&);
 
     // The page may stand still already, and never hear of it.
     void did_lose_shared_worker(StringView why);
@@ -167,7 +167,6 @@ public:
     // The tab stays unloaded until the user comes back to it.
     void could_not_wake_page(StringView why);
 
-    void too_much_waits_for_page(SavedPage const&);
     void wake_page_in_background();
 
     // NB: The log is not told what the pages of private windows are.
@@ -205,8 +204,6 @@ public:
     bool has_to_ask_page_that_is_away() const;
     // Also for a page that has nothing to ask, but would miss what the user did before they closed its tab.
     bool has_to_have_page_back_before_it_closes() const { return has_to_ask_page_that_is_away() || keeps_input_that_acts(); }
-    // Whether a later run would have the page from this file, and the page is not on its way back.
-    static bool is_in_the_file_of_a_tab(SavedPage const&);
     static bool page_is_in_its_file_alone(WebContentPage const&);
     static bool page_of_earlier_run_has_to_be_asked(i64 session_tab_id);
     // Only the page can tell whether something of the user's is lost with it.
@@ -229,7 +226,6 @@ public:
     Optional<SavedPage::EntryOfFrame const&> entry_of_returning_frame(Utf16String const& navigation_api_id) const;
     // NB: A page that a test loads from a file of its own comes without what the Hub knew of it.
     bool may_have_returning_frame(Utf16String const& navigation_api_id) const { return !m_saved_page || entry_of_returning_frame(navigation_api_id).has_value(); }
-    void forget_page(StringView why);
     // NB: Nobody hears any more whether a page that is being saved was. What waits for it has to go on once it lets go of
     //     the callback.
     void tab_will_close();
@@ -285,8 +281,9 @@ private:
         Yes,
     };
     void run_what_waited(PageHadTimeForInput);
-    void forget_older_page();
-    void forget_copy_of_living_page(StringView why);
+    void page_will_not_return();
+    void let_go_of_older_page();
+    void let_go_of_saved_page(StringView why, SavedPageStore::NextRun = SavedPageStore::NextRun::MayHaveIt);
     void copy_lacks_what_page_did();
     bool page_may_be_stored() const;
     // These return false if the page had to go since its ports are lost.
@@ -294,7 +291,6 @@ private:
     bool tell_frozen_page_to_go_on();
     OwnPtr<ParkedPorts> take_ports_of_frozen_page();
     void keep_ports_if_page_is_frozen(SavedPage&);
-    static PageKeeper* keeper_of(SavedPage const&);
     static SavedPageStore* store_if_any();
     static bool any_page_is_in_a_file();
     // Where the event is among those that the renderer of the page was sent.

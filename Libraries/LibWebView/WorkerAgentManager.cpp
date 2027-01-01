@@ -914,10 +914,11 @@ bool WorkerAgentManager::is_page_the_only_owner_of_shared_worker(WebContentClien
     return all_of(agent->value.owners, [&](Owner const& owner) { return owner.is_page(client, page_id); });
 }
 
-void WorkerAgentManager::remove_file_of(WorkerThatIsAway const& worker)
+void WorkerAgentManager::remove_file_of(WorkerThatIsAway const& worker, SavedPageStore::NextRun next_run)
 {
     auto* store = Application::the().saved_page_store();
-    if (store && !(worker.may_outlive_the_run && store->is_left_to_next_run()))
+    auto next_run_has_it = next_run == SavedPageStore::NextRun::MayHaveIt && worker.may_outlive_the_run && store && store->is_left_to_next_run();
+    if (store && !next_run_has_it)
         store->remove_file(worker.saved.file.name);
 }
 
@@ -937,7 +938,7 @@ void WorkerAgentManager::keep_as_owner_while_away(WebContentPage const& page, Sa
     }
 }
 
-void WorkerAgentManager::forget_owner_that_is_away(SavedPage const& saved_page)
+void WorkerAgentManager::forget_owner_that_is_away(SavedPage const& saved_page, SavedPageStore::NextRun next_run)
 {
     Vector<Web::HTML::WorkerAgentId> agents_to_close;
     for (auto& entry : m_agents) {
@@ -951,7 +952,7 @@ void WorkerAgentManager::forget_owner_that_is_away(SavedPage const& saved_page)
     m_shared_workers_that_are_away.remove_all_matching([&](auto& worker) {
         if (!worker->owners.remove_all_matching([&](auto const& away) { return away.ptr() == &saved_page; }) || !worker->owners.is_empty())
             return false;
-        remove_file_of(*worker);
+        remove_file_of(*worker, next_run);
         return true;
     });
 }
@@ -1271,7 +1272,7 @@ void WorkerAgentManager::keep_for_later_runs(WorkerThatIsAway& worker)
     Vector<ByteString> names_of_pages;
     for (auto const& page : worker.owners) {
         if (auto names_of_files = files_of_all_shared_workers_of(page); names_of_files.has_value())
-            PageKeeper::shared_workers_are_away(page, names_of_files.release_value());
+            store.shared_workers_are_away(page, names_of_files.release_value());
         if (store.may_outlive_the_run(page))
             names_of_pages.append(page->name);
     }
@@ -1355,6 +1356,16 @@ RefPtr<WorkerAgentManager::WorkerThatIsAway> WorkerAgentManager::find_worker_tha
     return worker.has_value() ? RefPtr<WorkerThatIsAway> { *worker } : nullptr;
 }
 
+// NB: This can lead to the end of other workers, so whoever has the pages may be gone or at another place by then.
+static void let_go_of_pages_without_their_shared_worker(Vector<NonnullRefPtr<SavedPage const>> pages, StringView why)
+{
+    auto* store = Application::the().saved_page_store();
+    if (!store)
+        return;
+    for (auto const& page : pages)
+        store->shared_worker_is_gone(page, why);
+}
+
 // NB: Its pages would not hear of what the worker had for them.
 void WorkerAgentManager::forget_worker_that_is_away(WorkerThatIsAway const& worker, StringView why)
 {
@@ -1364,9 +1375,7 @@ void WorkerAgentManager::forget_worker_that_is_away(WorkerThatIsAway const& work
     dbgln("The saved shared worker {} is gone: {}", worker.key.url, why);
     if (auto* store = Application::the().saved_page_store())
         store->remove_file(worker.saved.file.name);
-    auto pages = worker.owners;
-    for (auto const& page : pages)
-        PageKeeper::forget_page_that_is_away(page, "its shared worker is gone"sv);
+    let_go_of_pages_without_their_shared_worker(worker.owners, "its shared worker is gone"sv);
 }
 
 ErrorOr<Web::SavedWorkerToLoad> WorkerAgentManager::bring_back(WorkerThatIsAway& worker)
@@ -1374,7 +1383,7 @@ ErrorOr<Web::SavedWorkerToLoad> WorkerAgentManager::bring_back(WorkerThatIsAway&
     auto& store = *Application::the().saved_page_store();
     auto file = TRY(store.open_file(worker.saved.file.name));
     for (auto const& page : worker.owners)
-        PageKeeper::shared_worker_goes_on(page);
+        store.shared_worker_goes_on(page);
     return Web::SavedWorkerToLoad {
         .file = move(file),
         .key = worker.saved.file.key,
@@ -1398,10 +1407,8 @@ PageKeeper* WorkerAgentManager::page_keeper_of(Owner const& owner)
 
 void WorkerAgentManager::forget_pages_that_are_away(WorkerAgent const& agent, StringView why)
 {
-    auto pages = agent.owners_that_are_away;
     auto owners = agent.owners;
-    for (auto const& page : pages)
-        PageKeeper::forget_page_that_is_away(page, why);
+    let_go_of_pages_without_their_shared_worker(agent.owners_that_are_away, why);
     for (auto const& owner : owners) {
         if (auto* keeper = page_keeper_of(owner))
             keeper->did_lose_shared_worker(why);
@@ -1481,9 +1488,7 @@ void WorkerAgentManager::state_of_worker_was_not_loaded(WorkerAgent& agent)
         start_worker_again_for_owners_that_wait(agent_id);
     });
 
-    // NB: These can lead to the end of other workers, after which the agent is at another place.
-    for (auto const& page : pages_that_are_away)
-        PageKeeper::forget_page_that_is_away(page, "its shared worker is not loaded"sv);
+    let_go_of_pages_without_their_shared_worker(move(pages_that_are_away), "its shared worker is not loaded"sv);
     // NB: A page only waits for a worker that is loaded in its own process, so it can have gone on already.
     for (auto const& owner : pages_that_came_back) {
         if (page_keeper_of(owner))

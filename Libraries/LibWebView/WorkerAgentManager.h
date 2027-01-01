@@ -99,7 +99,7 @@ public:
     // forgotten, as it would have heard of that.
     bool owns_shared_worker(WebContentPage const&) const;
     void keep_as_owner_while_away(WebContentPage const&, SavedPage const&);
-    void forget_owner_that_is_away(SavedPage const&);
+    void forget_owner_that_is_away(SavedPage const&, SavedPageStore::NextRun);
     u64 size_of_files_of_shared_workers() const;
 
     // Whether a shared worker that was asked to save itself, as all of its owners are away, goes on nevertheless. It stands
@@ -308,7 +308,7 @@ private:
     void forget_worker_that_is_away(WorkerThatIsAway const&, StringView why);
     ErrorOr<Web::SavedWorkerToLoad> bring_back(WorkerThatIsAway&);
     void keep_for_later_runs(WorkerThatIsAway&);
-    void remove_file_of(WorkerThatIsAway const&);
+    void remove_file_of(WorkerThatIsAway const&, SavedPageStore::NextRun = SavedPageStore::NextRun::MayHaveIt);
     Optional<Vector<ByteString>> files_of_all_shared_workers_of(SavedPage const&) const;
     void have_workers_at_rest_go_away();
     bool is_still_to_come_to_rest(WorkerAgent const&) const;

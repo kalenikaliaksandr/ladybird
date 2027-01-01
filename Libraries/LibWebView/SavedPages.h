@@ -71,6 +71,13 @@ struct SavedPage final : public RefCounted<SavedPage> {
     // Null while the tab has no view: the user has not come to it in this run, or the browser quits.
     WeakPtr<PageKeeper> keeper;
 
+    // Its file is not kept yet, and is not if anything happens that the page can't be told of.
+    bool is_being_saved() const;
+    // The page is nowhere but in its file, or on its way back from there. A page that goes on in its tab is not.
+    bool is_to_come_back() const;
+    bool is_on_its_way_back() const;
+    bool is_in_its_file_alone() const { return is_to_come_back() && !is_on_its_way_back(); }
+
     // Of its files in the store.
     ByteString name;
     Web::SavedPageKey key;
@@ -252,14 +259,32 @@ public:
     ErrorOr<IPC::File> open_file(ByteString const& name) const;
     void remove_file(ByteString const& name);
 
-    // Makes a page with a new file and a new key.
+    // Makes a page with a new file and a new key, which is about to be saved.
     struct NewPage {
         NonnullRefPtr<SavedPage> page;
         NonnullOwnPtr<Core::File> file;
     };
-    ErrorOr<NewPage> create_page();
+    ErrorOr<NewPage> create_page(PageKeeper&, BrowsingSession&);
     ErrorOr<IPC::File> open_page(SavedPage const&) const;
+    // For one that was never kept, so that nobody knows of it.
     void remove_page(SavedPage&);
+
+    enum class NextRun : bool {
+        // If the browser quits already, and the page is only of no use to its tab any more.
+        MayHaveIt,
+        // The page is no longer right.
+        MayNotHaveIt,
+    };
+    // The one way to give a page up. A tab can have another one, which stays: while a page that goes on is saved, its older
+    // file is there as well. A save that is under way ends by itself, and says so to whoever waits for it.
+    void let_go_of(SavedPage const&, StringView why, NextRun);
+    void let_go_of_all_pages(StringView why);
+    bool has_any_page() const { return !m_pages.is_empty(); }
+    // NB: Pages may come and go while somebody goes through these.
+    Vector<NonnullRefPtr<SavedPage>> pages_where(Function<bool(SavedPage const&)> const&) const;
+    // Of a tab that the user has not come to in this run, or that was left to the next one.
+    Vector<NonnullRefPtr<SavedPage>> pages_of_tabs_without_view() const;
+    RefPtr<SavedPage> page_of_tab_without_view(i64 session_tab_id) const;
 
     // What all files may take together, and one of them.
     struct Limits {
@@ -281,8 +306,6 @@ public:
     // The tabs that close from now on have their pages in the next run, which knows what these have heard of so far.
     void leave_to_next_run();
     bool is_left_to_next_run() const { return m_is_left_to_the_next_run; }
-    // Takes the page of a tab that may close from now on. It hears of things as those of tabs without a view do.
-    void take_over_page_of_tab(NonnullRefPtr<SavedPage>);
     void run_once_no_record_is_being_written(Function<void()>);
     // Writes those again that are outdated since, once nothing can happen any more that a page would have to hear of.
     void write_records_for_next_run();
@@ -295,15 +318,11 @@ public:
     void did_start_to_return(SavedPage const&);
     void did_return(SavedPage const&);
 
-    // The page that an earlier run left of the tab.
-    RefPtr<SavedPage> take_page_of_tab(i64 session_tab_id);
-    // Removes what earlier runs left of any other tab, and the pages whose shared data is another one by now.
+    // Lets go of what earlier runs left of any other tab, and of the pages whose shared data is another one by now.
     void keep_only_pages_of_tabs(ReadonlySpan<i64> session_tab_ids);
-    void remove_page_of_tab(i64 session_tab_id);
-    void remove_all_pages_of_earlier_runs();
+    void tab_without_view_did_close(i64 session_tab_id);
     // The cookies of the last session are gone, and so are the logins that they stood for.
     void remove_pages_with_session_cookies();
-    HashMap<i64, NonnullRefPtr<SavedPage>> const& pages_of_earlier_runs() const { return m_pages_of_earlier_runs; }
     // NB: A tab that the user has not selected yet may have no view, which would hear of things for its page.
     void note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
     void note_claim_for_pages_of_earlier_runs(Function<NonnullRefPtr<EventsWhileAway::SharedEvent const>(SavedPage&)> const& claim_for);
@@ -322,29 +341,32 @@ public:
         NonnullOwnPtr<ParkedPorts> ports;
     };
     Vector<SharedWorkerOfEarlierRun> take_shared_workers_of_earlier_runs() { return move(m_shared_workers_of_earlier_runs); }
-    // Null if a tab has it by now.
-    RefPtr<SavedPage> page_of_earlier_run(SavedPage const&);
-    // Does the same as remove_page_of_tab() for one that is given.
-    void remove_page_of_earlier_run(SavedPage const&);
+
+    // All shared workers of a page that is away are now away as well, in these files, so that a later run can have all of
+    // them. Or one of them goes on again, or is gone.
+    void shared_workers_are_away(SavedPage const&, Vector<ByteString> names_of_files);
+    void shared_worker_goes_on(SavedPage const&);
+    void shared_worker_is_gone(SavedPage const&, StringView why);
 
 private:
     // Until that is done, a power failure can bring a record back that is outdated or gone.
     void invalidate_outdated_records();
-    // Returns false if the page can't be told of it any more, and is gone.
-    bool tell_page_of_earlier_run(SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
+    void tell_page_of_earlier_run(SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
+    // Null if it was given up.
+    RefPtr<SavedPage> find_page(SavedPage const&) const;
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(ByteString const& name) const;
     struct RecordBeingWritten;
     void write_record(RecordBeingWritten, FFI::UnwrittenRecord*);
     void did_write_record(u64 number, bool is_written);
-    void let_go_of_page_of_earlier_run(SavedPage&);
     void write_records_that_are_due();
     void wait_for_next_record_that_is_due();
 
     ByteString m_directory;
     // Null for a temporary store, from which nothing outlives the run.
     FFI::Store* m_store { nullptr };
-    HashMap<i64, NonnullRefPtr<SavedPage>> m_pages_of_earlier_runs;
+    // Every page with a file, from the start of its save until it is given up.
+    Vector<NonnullRefPtr<SavedPage>> m_pages;
     struct RecordBeingWritten {
         // Null for that of a shared worker.
         RefPtr<SavedPage> page;

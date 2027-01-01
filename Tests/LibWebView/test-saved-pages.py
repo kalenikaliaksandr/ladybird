@@ -5749,6 +5749,68 @@ def end_renderers(browser):
             os.kill(process, signal.SIGKILL)
 
 
+# The hidden page is saved right away the first time.
+# The browser gives a page two seconds to come to rest.
+TAKES_LONG_TO_FREEZE_LATER = """
+    document.addEventListener("resume", () => {
+        document.addEventListener("freeze", () => {
+            const end = performance.now() + 1500;
+            while (performance.now() < end);
+        }, { once: true });
+    }, { once: true });
+"""
+
+
+def test_older_copy_goes_without_the_newer_one_that_is_being_saved(binary):
+    has_much = "window.much = crypto.getRandomValues(new Uint8Array(65536)); window.more = Array.from({ length: LENGTH }, () => much.slice());"
+    pages = {
+        "/page": {"more": TAKES_LONG_TO_FREEZE_LATER + has_much.replace("LENGTH", "400"), "types_text": False},
+        "/needs-room": {"more": has_much.replace("LENGTH", "200"), "types_text": False},
+    }
+    with running_browser(binary, pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+        # There is room for the older copy, or for the newer one, but not for the page of the other tab beside it.
+        browser.start("/page", environment={"LADYBIRD_SAVED_PAGES_SIZE_FOR_TESTING": str(35 << 20)})
+        before = server.report("/page", "loaded")
+        server.run("open", "/needs-room")
+        server.wait_for_report("/needs-room", "loaded")
+        wait_until(lambda: browser.files("record"), "the hidden page is saved")
+        (copy,) = browser.files()
+        server.run("start_to_unload", "/page#pushed")
+        assert server.run("unload", "/needs-room#pushed") is True
+        assert copy not in browser.files()
+        wait_until(lambda: is_unloaded(server, "/page#pushed"), "the page is unloaded")
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+
+
+def test_page_is_saved_again_if_its_worker_hears_of_something_meanwhile(binary):
+    # Only the worker in the older copy still listens.
+    listens_until_told = 'const news = new BroadcastChannel("news"); self.onmessage = () => news.close();'
+    stops_listening = 'document.addEventListener("resume", () => port.postMessage("stop"), { once: true });'
+    pages = {
+        "/page": {
+            "more": TAKES_LONG_TO_FREEZE_LATER + uses_worker('new Worker("/worker.js")') + stops_listening,
+            "types_text": False,
+        },
+        "/worker.js": worker_that_answers_after(listens_until_told),
+        "/other": {"types_text": False},
+        "/tells": {"more": 'new BroadcastChannel("news").postMessage(1);', "types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.wait_for_report("/other", "loaded")
+        wait_until(lambda: browser.files("record"), "the hidden page is saved")
+        (copy,) = browser.files()
+        server.run("start_to_unload", "/page#pushed")
+        server.run("open", "/tells")
+        server.wait_for_report("/tells", "loaded")
+        wait_until(lambda: copy not in browser.files(), "the older copy is gone")
+        wait_until(lambda: is_unloaded(server, "/page#pushed"), "the page is unloaded")
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}

@@ -1548,7 +1548,7 @@ void ViewImplementation::run_once_page_may_be_left(IfPageDoesNotComeBack if_page
             if (page_is_back == PageKeeper::PageIsBack::No) {
                 if (if_page_does_not_come_back == IfPageDoesNotComeBack::DoNothing)
                     return;
-                m_page_keeper->forget_page("the tab goes on to another page"sv);
+                m_page_keeper->let_go_of_pages("the tab goes on to another page"sv);
             }
             steps();
         });
@@ -1761,7 +1761,7 @@ void ViewImplementation::reload(BypassCache bypass_cache)
         load_if_deferred();
         return;
     }
-    m_page_keeper->forget_page("it is to be loaded again"sv);
+    m_page_keeper->let_go_of_pages("it is to be loaded again"sv);
     m_history_visit_transition_for_next_load = HistoryVisitTransition::Reload;
 
     // A load stopped before its document was activated is loaded again, rather than the document it was to replace.
@@ -6647,7 +6647,7 @@ void ViewImplementation::set_session_tab_id(Optional<i64> session_tab_id)
 {
     // NB: The file of a page names its tab.
     if (m_session_tab_id.has_value() && m_session_tab_id != session_tab_id)
-        m_page_keeper->forget_page("the tab leaves the session"sv);
+        m_page_keeper->let_go_of_pages("the tab leaves the session"sv);
     m_session_tab_id = session_tab_id;
     set_reports_session_history(session_tab_id.has_value());
 }

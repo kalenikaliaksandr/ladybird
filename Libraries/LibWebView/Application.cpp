@@ -4632,7 +4632,7 @@ void Application::session_tabs_of_last_run(Vector<i64> session_tab_ids)
 void Application::session_tab_did_close(i64 session_tab_id)
 {
     if (m_saved_page_store)
-        m_saved_page_store->remove_page_of_tab(session_tab_id);
+        m_saved_page_store->tab_without_view_did_close(session_tab_id);
 }
 
 // NB: A process that takes longer than this holds up the user, who wants to quit.
@@ -4735,7 +4735,7 @@ void Application::leave_pages_to_next_run(Vector<i64> const& session_tab_ids, Fu
     for (auto& view : all_views()) {
         auto id = view.session_tab_id();
         if (view.is_private() == IsPrivate::Yes || !id.has_value() || !session_tab_ids.contains_slow(*id))
-            view.page_keeper().forget_page("the next run does not have the tab"sv);
+            view.page_keeper().let_go_of_pages("the next run does not have the tab"sv);
         else if (view.keep_as_seen_until_page_is_saved_for_next_run())
             views_with_page_to_save.append(&view);
         else
@@ -4793,13 +4793,8 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
     }
 
     // NB: A page has the data of its site in many forms, and says nothing about how old each is.
-    if (m_saved_page_store && (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes || options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes)) {
-        ViewImplementation::for_each_view([](ViewImplementation& view) {
-            view.page_keeper().forget_page("the browsing data is cleared"sv);
-            return IterationDecision::Continue;
-        });
-        m_saved_page_store->remove_all_pages_of_earlier_runs();
-    }
+    if (m_saved_page_store && (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes || options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes))
+        m_saved_page_store->let_go_of_all_pages("the browsing data is cleared"sv);
 
     if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
         // A failure in one store shouldn't prevent clearing the others.

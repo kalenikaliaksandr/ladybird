@@ -210,15 +210,15 @@ void FrameReport::ask_about_next_root(NonnullRefPtr<WebContentPage> const& page)
     }
     auto index = roots.take_first();
     auto& store = *Application::the().saved_page_store();
-    auto scratch_page = store.create_page();
-    if (scratch_page.is_error() || !page->is_open()) {
+    auto scratch_file = store.create_file();
+    if (scratch_file.is_error() || !page->is_open()) {
         note_answer(index, "it can't be asked"sv);
         return ask_about_next_root(page);
     }
-    page->async_try_to_save_frame(m_frames[index].navigable, IPC::File::adopt_file(move(scratch_page.value().file)), scratch_page.value().page->key, SavedPageStore::build(), time_to_come_to_rest,
-        [self = NonnullRefPtr { *this }, page, index, scratch_page = scratch_page.value().page](IPC::ReplyOr<Web::PageSavingResult> reply) {
+    page->async_try_to_save_frame(m_frames[index].navigable, IPC::File::adopt_file(move(scratch_file.value().file)), scratch_file.value().saved.key, SavedPageStore::build(), time_to_come_to_rest,
+        [self = NonnullRefPtr { *this }, page, index, name = scratch_file.value().saved.name](IPC::ReplyOr<Web::PageSavingResult> reply) {
             if (auto* store = Application::the().saved_page_store())
-                store->remove_page(scratch_page);
+                store->remove_file(name);
             if (!reports_under_way().contains(self->m_traversable))
                 return;
             self->note_answer(index, reply.is_error() ? "its process is gone"sv : reply.value().report.bytes_as_string_view());

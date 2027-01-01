@@ -83,10 +83,10 @@ bool PageWaker::start_to_wake(Tab const& tab)
     auto* store = Application::the().saved_page_store();
     if (!store || store->is_left_to_next_run())
         return false;
-    auto page = store->pages_of_earlier_runs().get(*tab.session_tab_id);
-    if (!page.has_value() || store->open_page(**page).is_error())
+    auto page = store->page_of_tab_without_view(*tab.session_tab_id);
+    if (!page || store->open_page(*page).is_error())
         return false;
-    dbgln("Waking the page {} of a tab of the last run", (*page)->url);
+    dbgln("Waking the page {} of a tab of the last run", page->url);
     Application::the().load_tab_of_last_run_in_background(*tab.session_tab_id);
     return true;
 }
