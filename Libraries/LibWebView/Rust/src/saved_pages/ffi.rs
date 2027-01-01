@@ -772,13 +772,17 @@ pub unsafe extern "C" fn saved_pages_invalidate_and_remove(records: *mut Outdate
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn saved_pages_did_write_record(store: &mut Store, name: FfiBytes) {
     // SAFETY: Guaranteed by the caller.
-    abort_on_panic(|| store.did_write_record(&unsafe { name.to_string_lossy() }));
+    abort_on_panic(|| {
+        if let Err(error) = store.did_write_record(&unsafe { name.to_string_lossy() }) {
+            ak::dbgln!("Unable to keep the record of a saved page: {error}");
+        }
+    });
 }
 
 /// # Safety
 /// The bytes must be lent for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn saved_pages_did_start_to_return(store: &Store, name: FfiBytes) -> bool {
+pub unsafe extern "C" fn saved_pages_did_start_to_return(store: &mut Store, name: FfiBytes) -> bool {
     // SAFETY: Guaranteed by the caller.
     abort_on_panic(|| store.did_start_to_return(&unsafe { name.to_string_lossy() }).is_ok())
 }
@@ -786,7 +790,7 @@ pub unsafe extern "C" fn saved_pages_did_start_to_return(store: &Store, name: Ff
 /// # Safety
 /// The bytes must be lent for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn saved_pages_did_return(store: &Store, name: FfiBytes) -> bool {
+pub unsafe extern "C" fn saved_pages_did_return(store: &mut Store, name: FfiBytes) -> bool {
     // SAFETY: Guaranteed by the caller.
     abort_on_panic(|| store.did_return(&unsafe { name.to_string_lossy() }).is_ok())
 }

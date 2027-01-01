@@ -174,7 +174,7 @@ const PAGE: &[u8] = b"a sealed page";
 
 fn write_record<T: RecordOfFile>(store: &mut Store, number: u8, record: &T) {
     store.record_of(&name(number), record).unwrap().write(false).unwrap();
-    store.did_write_record(&name(number));
+    store.did_write_record(&name(number)).unwrap();
 }
 
 fn keep(directory: &Directory, store: &mut Store, number: u8, tab: i64) -> PageRecord {
@@ -318,6 +318,39 @@ fn a_page_that_did_not_get_back_is_not_tried_again() {
         directory.files(),
         [format!("{}.page", name(2)), format!("{}.record", name(2))]
     );
+}
+
+fn files_of(number: u8, extension_of_record: &str) -> [String; 2] {
+    ["page", extension_of_record].map(|extension| format!("{}.{extension}", name(number)))
+}
+
+#[test]
+fn a_record_that_is_written_while_its_page_returns_does_not_make_it_a_page_at_rest() {
+    let directory = Directory::new();
+    let (mut store, _) = directory.open();
+    let mut record = keep(&directory, &mut store, 1, 10);
+    store.did_start_to_return(&name(1)).unwrap();
+    record.was_visible = true;
+    write_record(&mut store, 1, &record);
+    assert_eq!(directory.files(), files_of(1, "returning"));
+    store.did_return(&name(1)).unwrap();
+    assert_eq!(directory.open().1[0].record, record);
+
+    // NB: The page is back, or the run ends, before the store hears that the record is written.
+    for is_back in [true, false] {
+        let (mut store, _) = directory.open();
+        store.did_start_to_return(&name(1)).unwrap();
+        record.was_visible = !record.was_visible;
+        store.record_of(&name(1), &record).unwrap().write(false).unwrap();
+        if is_back {
+            store.did_return(&name(1)).unwrap();
+            store.did_write_record(&name(1)).unwrap();
+            assert_eq!(directory.files(), files_of(1, "record"));
+            assert_eq!(directory.open().1[0].record, record);
+        } else {
+            assert_eq!(directory.open().1.len(), 0);
+        }
+    }
 }
 
 #[test]

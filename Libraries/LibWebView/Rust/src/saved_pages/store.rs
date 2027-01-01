@@ -77,13 +77,32 @@ impl RecordOfFile for WorkerRecord {
     }
 }
 
+/// Whether a page is on its way back from its file. The name of its record says so to the next run.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Return {
+    #[default]
+    None,
+    HasStarted,
+}
+
+impl Return {
+    const EXTENSIONS: [&'static str; 2] = ["record", "returning"];
+
+    fn extension_of_record(self) -> &'static str {
+        match self {
+            Self::None => "record",
+            Self::HasStarted => "returning",
+        }
+    }
+}
+
 pub struct Store {
     directory: PathBuf,
     build: Build,
     /// What the keys of records are derived from. It is of the profile, and in a file that only its owner may read.
     secret: [u8; SECRET_SIZE],
     /// The pages and the workers that have a record.
-    kept: HashSet<String>,
+    kept: HashMap<String, Return>,
     outdated: OutdatedRecords,
 }
 
@@ -233,29 +252,34 @@ impl Store {
             directory: directory.to_owned(),
             build,
             secret: secret_of_profile(secret)?,
-            kept: HashSet::new(),
+            kept: HashMap::new(),
             outdated: OutdatedRecords::default(),
         };
         let names = store.names_by_extension()?;
         let names_with = |extension: &str| names.get(extension).map(Vec::as_slice).unwrap_or_default();
-        let mut pages = store.read_records::<PageRecord>(names_with(PageRecord::EXTENSION));
+        // NB: A page that was on its way back has two records if the run ended before the newer one got its last name.
+        let (cut_off, at_rest): (Vec<_>, Vec<_>) = names_with("record")
+            .iter()
+            .cloned()
+            .partition(|name| names_with("returning").contains(name));
+        for name in &cut_off {
+            std::fs::rename(store.path(name, "record"), store.path(name, "returning"))?;
+        }
+        let mut pages = store.read_records::<PageRecord>(&at_rest);
         let mut workers = store.read_records::<WorkerRecord>(names_with(WorkerRecord::EXTENSION));
         for name in names_with("outdated") {
             store.outdated.add(store.path(name, "outdated"));
         }
-        for name in names_with("returning") {
-            store.outdate_file(name, "returning")?;
-        }
-        for extension in [PageRecord::EXTENSION, WorkerRecord::EXTENSION] {
+        for extension in Return::EXTENSIONS.into_iter().chain([WorkerRecord::EXTENSION]) {
             for name in names_with(extension) {
-                if !store.kept.contains(name) {
+                if !store.kept.contains_key(name) {
                     store.outdate_file(name, extension)?;
                 }
             }
         }
         for extension in ["page", "partial"] {
             for name in names_with(extension) {
-                if !store.kept.contains(name) || extension == "partial" {
+                if !store.kept.contains_key(name) || extension == "partial" {
                     remove_file(&store.path(name, extension))?;
                 }
             }
@@ -293,7 +317,7 @@ impl Store {
         for name in names {
             match self.read_record::<T>(name) {
                 Ok(one) => {
-                    self.kept.insert(name.clone());
+                    self.kept.insert(name.clone(), Return::None);
                     all.push(one);
                 }
                 Err(why) => ak::dbgln!("A saved page of an earlier run is not used: {why}"),
@@ -378,30 +402,44 @@ impl Store {
         })
     }
 
-    pub fn did_write_record(&mut self, name: &str) {
-        self.kept.insert(name.to_string());
+    /// Gives the record the name that it should have by now, since its page may have started to return meanwhile.
+    pub fn did_write_record(&mut self, name: &str) -> io::Result<()> {
+        let extension = self.kept.entry(name.to_string()).or_default().extension_of_record();
+        if extension == PageRecord::EXTENSION {
+            return Ok(());
+        }
+        std::fs::rename(self.path(name, PageRecord::EXTENSION), self.path(name, extension))
+    }
+
+    fn change_return(&mut self, name: &str, now: Return) -> io::Result<()> {
+        let Some(&before) = self.kept.get(name).filter(|&&before| before != now) else {
+            return Ok(());
+        };
+        let [old_path, new_path] = [before, now].map(|one| self.path(name, one.extension_of_record()));
+        // NB: What is there already is a newer record.
+        if new_path.exists() {
+            remove_file(&old_path)?;
+        } else {
+            std::fs::rename(old_path, new_path)?;
+        }
+        self.kept.insert(name.to_string(), now);
+        Ok(())
     }
 
     /// Notes that the page is on its way back, so that no later start tries it again if this one ends of it.
-    pub fn did_start_to_return(&self, name: &str) -> io::Result<()> {
-        if !self.kept.contains(name) {
-            return Ok(());
-        }
-        std::fs::rename(self.path(name, "record"), self.path(name, "returning"))
+    pub fn did_start_to_return(&mut self, name: &str) -> io::Result<()> {
+        self.change_return(name, Return::HasStarted)
     }
 
     /// Notes that the page is back, and may be tried again.
-    pub fn did_return(&self, name: &str) -> io::Result<()> {
-        if !self.kept.contains(name) {
-            return Ok(());
-        }
-        std::fs::rename(self.path(name, "returning"), self.path(name, "record"))
+    pub fn did_return(&mut self, name: &str) -> io::Result<()> {
+        self.change_return(name, Return::None)
     }
 
     /// Has no later run believe the record of the page or the worker. The file stays, for a record that is right again.
     pub fn outdate(&mut self, name: &str) {
         self.kept.remove(name);
-        for extension in ["record", "returning", "worker"] {
+        for extension in Return::EXTENSIONS.into_iter().chain([WorkerRecord::EXTENSION]) {
             if let Err(error) = self.outdate_file(name, extension) {
                 ak::dbgln!("Unable to outdate the record of a saved page: {error}");
             }
