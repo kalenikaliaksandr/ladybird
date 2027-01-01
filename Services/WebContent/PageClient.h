@@ -62,6 +62,8 @@ public:
 
     virtual bool is_headless() const override;
     static void set_is_headless(bool);
+    static void set_browser_saves_pages(bool);
+    static bool browser_saves_pages();
 
     virtual Web::Page& page() override { return *m_page; }
     virtual Web::Page const& page() const override { return *m_page; }

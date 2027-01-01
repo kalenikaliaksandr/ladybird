@@ -87,6 +87,7 @@ GC_UNTRACED_CAPTURE(IPC::Reply<Web::WebDriver::Response>);
 namespace WebContent {
 
 static bool s_is_headless { false };
+static bool s_browser_saves_pages { false };
 
 GC_DEFINE_ALLOCATOR(PageClient);
 
@@ -180,6 +181,16 @@ static String serialize_dom_mutation_target(Web::DOM::Node const& target)
 bool PageClient::is_headless() const
 {
     return s_is_headless;
+}
+
+void PageClient::set_browser_saves_pages(bool browser_saves_pages)
+{
+    s_browser_saves_pages = browser_saves_pages;
+}
+
+bool PageClient::browser_saves_pages()
+{
+    return s_browser_saves_pages;
 }
 
 void PageClient::set_is_headless(bool is_headless)
@@ -2183,7 +2194,8 @@ void PageClient::page_did_fetch_subresource_with_service_worker(Web::HTML::Envir
 
 void PageClient::page_did_send_to_server()
 {
-    client().async_did_send_to_server(m_id);
+    if (s_browser_saves_pages)
+        client().async_did_send_to_server(m_id);
 }
 
 void PageClient::page_did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, Web::ServiceWorker::ServiceWorkerId service_worker_id, Web::HTML::SerializedTransferRecord message)

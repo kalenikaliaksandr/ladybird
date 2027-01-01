@@ -7,6 +7,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibGC/Heap.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
+#include <WebContent/PageClient.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
 #include <WebContent/Worker/DedicatedWorkerThreadLink.h>
 #include <WebContent/Worker/PageHost.h>
@@ -306,7 +307,8 @@ void PageHost::page_did_call_service_worker_skip_waiting(Function<void()> on_fin
 
 void PageHost::page_did_send_to_server()
 {
-    m_client.async_did_send_to_server();
+    if (WebContent::PageClient::browser_saves_pages())
+        m_client.async_did_send_to_server();
 }
 
 void PageHost::page_did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, Web::ServiceWorker::ServiceWorkerId service_worker_id, Web::HTML::SerializedTransferRecord message)

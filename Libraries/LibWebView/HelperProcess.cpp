@@ -422,6 +422,8 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(Bro
 
     if (browser_options.headless_mode.has_value())
         arguments.append("--headless"sv);
+    if (browser_options.enable_page_snapshots == EnablePageSnapshots::Yes)
+        arguments.append("--enable-page-snapshots"sv);
 
     if (web_content_options.is_test_mode == WebView::IsTestMode::Yes)
         arguments.append("--test-mode"sv);

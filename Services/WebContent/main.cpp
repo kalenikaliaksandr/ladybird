@@ -211,6 +211,7 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
     bool enable_http_memory_cache = false;
     bool collect_garbage_on_every_allocation = false;
     bool is_headless = false;
+    bool enable_page_snapshots = false;
     bool disable_scrollbar_painting = false;
     bool disable_sandbox = false;
     StringView echo_server_port_string_view {};
@@ -236,6 +237,7 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
     args_parser.add_option(echo_server_port_string_view, "Echo server port used in test internals", "echo-server-port", 0, "echo_server_port");
     args_parser.add_option(https_echo_server_port_string_view, "HTTPS echo server port used in test internals", "https-echo-server-port", 0, "https_echo_server_port");
     args_parser.add_option(is_headless, "Report that the browser is running in headless mode", "headless");
+    args_parser.add_option(enable_page_snapshots, "Tell the browser what may make a saved page outdated", "enable-page-snapshots");
     args_parser.add_option(default_time_zone, "Default time zone", "default-time-zone", 0, "time-zone-id");
     args_parser.add_option(file_origins_are_tuple_origins, "Treat file:// URLs as having tuple origins", "tuple-file-origins");
     args_parser.add_option(Core::ArgsParser::Option {
@@ -285,6 +287,7 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
         URL::set_file_scheme_urls_have_tuple_origins();
 
     WebContent::PageClient::set_is_headless(is_headless);
+    WebContent::PageClient::set_browser_saves_pages(enable_page_snapshots);
 
     if (enable_http_memory_cache)
         Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
