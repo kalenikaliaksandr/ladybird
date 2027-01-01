@@ -125,6 +125,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         profile_option = ByteString::formatted("--profile-path={}", ak_byte_string_from_qstring(qEnvironmentVariable("LADYBIRD_TEST_PROFILE")));
     // NB: The test mode gives each page a position, which no file of a page has.
     auto tests_saved_pages = qEnvironmentVariableIsSet("LADYBIRD_TEST_SAVED_PAGES");
+    qputenv("LADYBIRD_STOP_AT_WRONG_STEP_FOR_TESTING", "1");
     // The first "--" is the value of an option. Only the second separates the URLs from the options.
     Array argument_strings {
         arguments.strings[0],

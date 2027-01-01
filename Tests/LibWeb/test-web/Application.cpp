@@ -106,6 +106,7 @@ void Application::create_platform_options(WebView::BrowserOptions& browser_optio
     browser_options.headless_mode = WebView::HeadlessMode::Test;
     browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
     browser_options.enable_page_snapshots = WebView::EnablePageSnapshots::Yes;
+    MUST(Core::Environment::set("LADYBIRD_STOP_AT_WRONG_STEP_FOR_TESTING"sv, "1"sv, Core::Environment::Overwrite::Yes));
 
     // Never send a cookie without a SameSite attribute on a cross-site POST. Otherwise, it's sent while it's recent, so a
     // test's result depends on how long the test runs.

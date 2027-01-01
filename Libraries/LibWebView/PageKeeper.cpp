@@ -258,7 +258,7 @@ String PageKeeper::page_for_log() const
 void PageKeeper::let_go_of_older_page()
 {
     // NB: That there was no time to save it before the browser quits says nothing about the page.
-    if (!m_is_left_to_next_run && !m_is_to_return && !(m_saved_page && m_saved_page->had_user_edits))
+    if (auto const* older_file = m_state.get_pointer<BesideLivingPage>(); older_file && !m_is_left_to_next_run && !older_file->page->had_user_edits)
         let_go_of_saved_page("the page went on, and could not be saved since"sv);
 }
 
@@ -353,7 +353,8 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
         .timer = move(timer),
         .receiver = move(started.value().receiver),
     };
-    m_page_is_frozen = true;
+    if (!m_frozen_page.has_value())
+        m_frozen_page.emplace();
     // NB: The user may wait for the end of this. A process in the background can take seconds for it on a busy machine.
     m_view.page().client().did_change_activity();
     m_view.page().async_save_page(move(started.value().end_for_renderer), key, SavedPageStore::build(), after_saving, time_to_come_to_rest,
@@ -569,7 +570,7 @@ void PageKeeper::keep_page_once_complete()
     auto const& result = *saving.result;
     // NB: Whoever turns down a page that the renderer did save has to let it go on.
     if (!result.is_saved || saving.after_saving == Web::AfterSavingPage::GoOn)
-        m_page_is_frozen = false;
+        m_frozen_page.clear();
     if (!result.is_saved) {
         auto report = result.report;
         return finish_saving(result.may_be_saved_later ? SavingOutcome::IsRefusedForNow : SavingOutcome::IsRefused, report);
@@ -590,7 +591,7 @@ void PageKeeper::keep_page_once_complete()
         if (saving.round == maximum_rounds)
             return finish_saving(SavingOutcome::IsRefusedForNow, "its history or what it hears of keeps changing"sv);
         // NB: The end of its process ends the save otherwise.
-        if (saving.after_saving == Web::AfterSavingPage::StayFrozen && !tell_frozen_page_to_go_on())
+        if (saving.after_saving == Web::AfterSavingPage::StayFrozen && !tell_frozen_page_to_go_on(take_ports_of_frozen_page()))
             return;
         auto last_round = m_saving.release_value();
         store().remove_page(last_round.page);
@@ -628,15 +629,16 @@ void PageKeeper::did_keep_page(bool is_kept)
     else if (saving.after_saving == Web::AfterSavingPage::GoOn)
         return finish_saving(SavingOutcome::IsRefused, "no later run can have it"sv);
     let_go_of_saved_page("a newer one takes its place"sv);
-    m_saved_page = saving.page;
+    if (saving.after_saving == Web::AfterSavingPage::StayFrozen)
+        go_to(InItsFile { saving.page });
+    else
+        go_to(BesideLivingPage { saving.page });
     // NB: The record was made before the page missed anything.
-    if (!m_saved_page->events.is_empty())
-        store().did_change_what_record_has(*m_saved_page);
+    if (!saving.page->events.is_empty())
+        store().did_change_what_record_has(*saving.page);
     m_time_of_last_save = MonotonicTime::now();
-    m_return_time.clear();
-    m_is_to_return = saving.after_saving == Web::AfterSavingPage::StayFrozen;
     // NB: The service worker may have ended its work since the snapshot.
-    if (m_is_to_return && m_saved_page->may_get_answer_of_service_worker)
+    if (m_state.has<InItsFile>() && saving.page->may_get_answer_of_service_worker)
         complete_record();
     dbgln("Saved the page {}, which stood still for {} ms", page_for_log(), saving.result->pause_in_milliseconds);
     finish_saving(SavingOutcome::IsSaved, {});
@@ -650,7 +652,7 @@ void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
     auto saving = m_saving.release_value();
     saving.timer->stop();
     if (saving.after_saving == Web::AfterSavingPage::GoOn)
-        m_page_is_frozen = false;
+        m_frozen_page.clear();
     if (outcome != SavingOutcome::IsSaved) {
         dbgln("The page {} is not saved: {}", page_for_log(), why_not_saved);
         keep_ports_if_page_is_frozen(saving.page);
@@ -664,7 +666,7 @@ void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
 
 void PageKeeper::bring_parts_to_rest_for_testing(RestsForTesting::Options options, Function<void(String)> on_done)
 {
-    if (m_saving.has_value() || m_page_is_frozen || m_rests_for_testing)
+    if (m_saving.has_value() || m_frozen_page.has_value() || m_rests_for_testing)
         return on_done("The page is being saved already"_string);
     m_rests_for_testing = make<RestsForTesting>(m_view.traversable(), options, [this, on_done = move(on_done)](String report) {
         auto rests = move(m_rests_for_testing);
@@ -677,13 +679,15 @@ void PageKeeper::let_page_go_on()
 {
     if (m_rests_for_testing)
         m_rests_for_testing->finish();
-    if (!exchange(m_page_is_frozen, false))
+    if (!m_frozen_page.has_value())
         return;
+    auto ports = take_ports_of_frozen_page();
+    m_frozen_page.clear();
     if (m_view.page().is_open())
-        tell_frozen_page_to_go_on();
+        tell_frozen_page_to_go_on(move(ports));
     if (m_saving.has_value())
         finish_saving(SavingOutcome::IsRefusedForNow, "the page is to go on"sv);
-    else if (m_is_to_return)
+    else if (m_state.has<InItsFile>())
         let_go_of_saved_page("the page goes on"sv);
 }
 
@@ -706,26 +710,26 @@ bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_port
 
 void PageKeeper::keep_ports_if_page_is_frozen(SavedPage& page)
 {
-    if (!m_page_is_frozen || !page.ports)
+    if (!m_frozen_page.has_value() || !page.ports)
         return;
     page.ports->set_on_too_much({});
     page.ports->set_on_half_full({});
-    m_ports_of_frozen_page_without_file = move(page.ports);
+    m_frozen_page->ports_without_file = move(page.ports);
 }
 
 OwnPtr<ParkedPorts> PageKeeper::take_ports_of_frozen_page()
 {
     if (m_saving.has_value() && m_saving->page->ports)
         return move(m_saving->page->ports);
-    if (m_saved_page && m_saved_page->ports)
-        return move(m_saved_page->ports);
-    return move(m_ports_of_frozen_page_without_file);
+    if (auto* page = saved_page(); page && page->ports)
+        return move(page->ports);
+    return move(m_frozen_page->ports_without_file);
 }
 
-bool PageKeeper::tell_frozen_page_to_go_on()
+bool PageKeeper::tell_frozen_page_to_go_on(OwnPtr<ParkedPorts> parked_ports)
 {
     Vector<Web::OutsidePort> outside_ports;
-    if (auto parked_ports = take_ports_of_frozen_page()) {
+    if (parked_ports) {
         auto taken_ports = parked_ports->take();
         if (taken_ports.is_error()) {
             warnln("Unable to give the ports of a page back: {}", taken_ports.error());
@@ -740,10 +744,9 @@ bool PageKeeper::tell_frozen_page_to_go_on()
 
 void PageKeeper::page_goes_away()
 {
-    m_page_is_frozen = false;
-    if (m_saved_page && m_is_to_return)
-        WorkerAgentManager::the().keep_as_owner_while_away(m_view.page(), *m_saved_page);
-    m_ports_of_frozen_page_without_file = nullptr;
+    m_frozen_page.clear();
+    if (has_page_to_return_to())
+        WorkerAgentManager::the().keep_as_owner_while_away(m_view.page(), *saved_page());
 }
 
 bool PageKeeper::page_is_in_its_file_alone(WebContentPage const& page)
@@ -751,24 +754,23 @@ bool PageKeeper::page_is_in_its_file_alone(WebContentPage const& page)
     auto const* view = page.view_if_exists();
     if (!view || &view->page() != &page)
         return false;
-    auto const& keeper = view->page_keeper();
-    return keeper.m_saved_page && keeper.m_is_to_return && !keeper.is_returning();
+    return view->page_keeper().m_state.has<InItsFile>();
 }
 
 void PageKeeper::let_go_of_pages(StringView why)
 {
     if (m_saving.has_value())
         saved_page_would_be_outdated();
-    if (m_saved_page)
+    if (saved_page())
         let_go_of_saved_page(why);
     else
-        page_will_not_return();
+        saved_page_goes();
 }
 
 void PageKeeper::let_go_of_saved_page(StringView why, SavedPageStore::NextRun next_run)
 {
-    if (m_saved_page)
-        store().let_go_of(*m_saved_page, why, next_run);
+    if (auto const* page = saved_page())
+        store().let_go_of(*page, why, next_run);
 }
 
 void PageKeeper::saved_page_would_be_outdated()
@@ -776,24 +778,70 @@ void PageKeeper::saved_page_would_be_outdated()
     m_saving->is_outdated = true;
 }
 
-void PageKeeper::page_will_not_return()
+SavedPage* PageKeeper::saved_page() const
 {
-    m_is_to_return = false;
-    // NB: The process of the page may still fail to load it. It is loaded again once it is there.
-    if (auto* on_its_way = m_return.get_pointer<OnItsWay>())
-        m_return = HasToBeLoadedAgain { OnItsWay { *on_its_way } };
-    else if (auto* loads = m_return.get_pointer<Loads>())
-        m_return = HasToBeLoadedAgain { Loads { move(*loads) } };
-    else if (!is_returning())
-        let_go_of_what_waits(PageIsBack::No);
+    return m_state.visit(
+        [](NoPage const&) -> SavedPage* { return nullptr; },
+        [](HasToBeLoadedAgain const&) -> SavedPage* { return nullptr; },
+        [](auto const& state) -> SavedPage* { return const_cast<SavedPage*>(state.page.ptr()); });
+}
+
+// All steps that the saved page of a tab can take.
+bool PageKeeper::may_follow(State const& state, State const& next)
+{
+    return state.visit(
+        // NB: A tab of the last run finds its page in the store, and a test has one loaded that no store knows.
+        //     An earlier navigation to the page can give its file away after the tab let go of it.
+        [&](NoPage const&) { return next.has<BesideLivingPage>() || next.has<InItsFile>() || next.has<OnItsWay>() || next.has<HasToBeLoadedAgain>(); },
+        [&](BesideLivingPage const&) { return next.has<NoPage>(); },
+        [&](InItsFile const&) { return next.has<NoPage>() || next.has<OnItsWay>(); },
+        // NB: The user can ask for the page once more before the first navigation to it has ended.
+        [&](OnItsWay const& on_its_way) { return next.has<OnItsWay>() || next.has<Loads>() || next.has<HasToBeLoadedAgain>() || (on_its_way.page ? next.has<InItsFile>() : next.has<NoPage>()); },
+        [&](Loads const& loads) { return next.has<HasToBeLoadedAgain>() || (loads.page ? next.has<BesideLivingPage>() || next.has<InItsFile>() : next.has<NoPage>()); },
+        [&](HasToBeLoadedAgain const&) { return next.has<HasToBeLoadedAgain>() || next.has<NoPage>(); });
+}
+
+void PageKeeper::go_to(State next)
+{
+    static constexpr Array names { "NoPage"sv, "BesideLivingPage"sv, "InItsFile"sv, "OnItsWay"sv, "Loads"sv, "HasToBeLoadedAgain"sv };
+    if (may_follow(m_state, next)) {
+        m_state = move(next);
+        return;
+    }
+    // NB: The tests look for this. Those that run in this process stop here instead.
+    dbgln("The page {} took a wrong step, from {} to {}", page_for_log(), names[m_state.index()], names[next.index()]);
+    if (Core::Environment::has("LADYBIRD_STOP_AT_WRONG_STEP_FOR_TESTING"sv))
+        VERIFY_NOT_REACHED();
+    RefPtr page_before = saved_page();
+    m_state = move(next);
+    // NB: Nobody can say any more where the page is, so the tab loads it again. Those who led here are still at work with it.
+    Core::deferred_invoke([weak_this = make_weak_ptr(), page_before = move(page_before)] {
+        auto constexpr why = "the browser lost track of it"sv;
+        RefPtr page = weak_this ? weak_this->saved_page() : nullptr;
+        // NB: What the user typed is nowhere else if the tab is still to come back to the page.
+        if (page && !(page->had_user_edits && weak_this->has_page_to_return_to()))
+            weak_this->let_go_of_saved_page(why);
+        if (auto* store = Application::the().saved_page_store(); store && page_before && page_before != page)
+            store->let_go_of(*page_before, why, SavedPageStore::NextRun::MayNotHaveIt);
+    });
 }
 
 void PageKeeper::saved_page_goes()
 {
-    if (m_is_to_return)
-        page_will_not_return();
-    keep_ports_if_page_is_frozen(*m_saved_page);
-    m_saved_page = nullptr;
+    if (auto* page = saved_page())
+        keep_ports_if_page_is_frozen(*page);
+    // NB: The process of the page may still fail to load it. It is loaded again once it is there.
+    if (auto const* on_its_way = m_state.get_pointer<OnItsWay>())
+        return go_to(HasToBeLoadedAgain { OnItsWay { .page = {}, .navigation = on_its_way->navigation } });
+    if (auto* loads = m_state.get_pointer<Loads>())
+        return go_to(HasToBeLoadedAgain { Loads { .page = {}, .document_id = loads->document_id, .restricted_frames = move(loads->restricted_frames), .timer = move(loads->timer) } });
+    if (m_state.has<HasToBeLoadedAgain>())
+        return;
+    auto was_to_return = !has_older_file();
+    if (saved_page())
+        go_to(NoPage {});
+    if (was_to_return)
+        let_go_of_what_waits(PageIsBack::No);
 }
 
 // The path in LADYBIRD_LOAD_PAGE of a file that internals.savePage() wrote, with its key and the response of its document
@@ -890,48 +938,57 @@ RefPtr<ReturningPage> PageKeeper::take_page_of(Web::HTML::PendingSessionHistoryE
         auto page = open_page_for_testing(*path, entry.url);
         if (!page.is_error()) {
             auto navigation = adopt_ref(*new ReturningPage(*this, move(page.value().page), move(page.value().to_load)));
-            m_return = OnItsWay { navigation.ptr() };
+            go_to(OnItsWay { .page = {}, .navigation = navigation.ptr() });
             return navigation;
         }
         warnln("Unable to load the page {}: {}", *path, page.error());
     }
 
-    if (!m_saved_page || !m_is_to_return)
+    if (!has_page_to_return_to())
         return {};
+    NonnullRefPtr page = *saved_page();
     // NB: The tab goes on to another page, but only once that has a document. Until then this one can still be come back to.
-    if (entry.navigation_api_id != m_saved_page->history_entry_id)
+    if (entry.navigation_api_id != page->history_entry_id)
         return {};
-    auto file = m_return.has<Loads>() ? Error::from_string_literal("it was on its way back already") : store().open_page(*m_saved_page);
+    auto file = m_state.has<Loads>() ? Error::from_string_literal("it was on its way back already") : store().open_page(page);
     if (file.is_error()) {
         let_go_of_saved_page(file.error().string_literal());
         return {};
     }
-    auto navigation = adopt_ref(*new ReturningPage(*this, *m_saved_page,
+    auto navigation = adopt_ref(*new ReturningPage(*this, page,
         {
             .file = file.release_value(),
-            .key = m_saved_page->key,
+            .key = page->key,
             .url = entry.url,
-            .was_visible = m_saved_page->was_visible,
-            .had_system_focus = m_saved_page->had_system_focus,
-            .goes_on_without_what_is_gone = m_saved_page->had_user_edits,
-            .restricted_frames = m_saved_page->restricted_frames,
+            .was_visible = page->was_visible,
+            .had_system_focus = page->had_system_focus,
+            .goes_on_without_what_is_gone = page->had_user_edits,
+            .restricted_frames = page->restricted_frames,
         }));
     // NB: An earlier navigation to the page has nothing to say about it from now on.
-    m_return = OnItsWay { navigation.ptr() };
+    go_to(OnItsWay { .page = move(page), .navigation = navigation.ptr() });
     return navigation;
 }
 
 bool PageKeeper::is_on_its_way_with(ReturningPage const& navigation) const
 {
-    auto const* given_up = m_return.get_pointer<HasToBeLoadedAgain>();
-    auto const* on_its_way = given_up ? given_up->given_up_while.get_pointer<OnItsWay>() : m_return.get_pointer<OnItsWay>();
+    auto const* given_up = m_state.get_pointer<HasToBeLoadedAgain>();
+    auto const* on_its_way = given_up ? given_up->given_up_while.get_pointer<OnItsWay>() : m_state.get_pointer<OnItsWay>();
     return on_its_way && on_its_way->navigation == &navigation;
 }
 
 void PageKeeper::navigation_let_go_of(ReturningPage const& navigation)
 {
     if (is_on_its_way_with(navigation))
-        m_return = NotReturning {};
+        leave_in_file();
+}
+
+void PageKeeper::leave_in_file()
+{
+    if (auto* page = saved_page())
+        go_to(InItsFile { *page });
+    else
+        go_to(NoPage {});
 }
 
 void PageKeeper::will_give_page_to_renderer(ReturningPage const& navigation, Web::HTML::CrossProcessId document_id, Web::SavedPageToLoad& to_load)
@@ -939,21 +996,20 @@ void PageKeeper::will_give_page_to_renderer(ReturningPage const& navigation, Web
     // NB: The renderer is told not to go on with a page that is left in its file as the browser quits.
     if (m_is_left_to_next_run)
         return;
-    if (!is_on_its_way_with(navigation) && m_saved_page == &navigation.page())
+    if (!is_on_its_way_with(navigation) && has_page_to_return_to(navigation.page()))
         let_go_of_saved_page("it comes back with another navigation as well"sv);
-    Loads loads { .document_id = document_id, .restricted_frames = to_load.restricted_frames, .took_ports = m_saved_page && m_saved_page->ports };
-    if (!is_on_its_way_with(navigation) || m_return.has<HasToBeLoadedAgain>()) {
-        m_return = HasToBeLoadedAgain { move(loads) };
+    RefPtr page = saved_page();
+    Loads loads { .page = page, .document_id = document_id, .restricted_frames = to_load.restricted_frames, .took_ports = page && page->ports };
+    if (!is_on_its_way_with(navigation) || m_state.has<HasToBeLoadedAgain>())
+        return go_to(HasToBeLoadedAgain { move(loads) });
+    go_to(move(loads));
+    if (!page)
         return;
-    }
-    m_return = move(loads);
-    if (!m_saved_page)
-        return;
-    store().did_start_to_return(*m_saved_page);
+    store().did_start_to_return(*page);
     // NB: The tab has what the page kept in it already, unless it is one of an earlier run.
-    for (auto const& item : m_saved_page->session_storage)
-        (void)m_view.traversable().session_storage().set_item(Web::StorageAPI::StorageEndpointType::SessionStorage, m_saved_page->storage_key, item.key, item.value);
-    if (auto parked_ports = move(m_saved_page->ports)) {
+    for (auto const& item : page->session_storage)
+        (void)m_view.traversable().session_storage().set_item(Web::StorageAPI::StorageEndpointType::SessionStorage, page->storage_key, item.key, item.value);
+    if (auto parked_ports = move(page->ports)) {
         auto ports = parked_ports->take();
         if (ports.is_error()) {
             warnln("Unable to give the ports of a page back: {}", ports.error());
@@ -969,12 +1025,13 @@ void PageKeeper::document_will_not_be_shown(Web::HTML::CrossProcessId document_i
     if (!loads || loads->document_id != document_id)
         return;
     auto ports_are_lost = loads->took_ports;
-    m_return = NotReturning {};
-    if (!m_saved_page)
+    RefPtr page = saved_page();
+    leave_in_file();
+    if (!page)
         return;
     // NB: Nothing of the page has run, so what is in its file is still right.
-    store().did_return(*m_saved_page);
-    if (ports_are_lost && !m_saved_page->had_user_edits)
+    store().did_return(*page);
+    if (ports_are_lost && !page->had_user_edits)
         let_go_of_saved_page("its ports are lost"sv);
 }
 
@@ -991,8 +1048,8 @@ Optional<Web::HTML::DocumentRestrictions> PageKeeper::take_restrictions_of_frame
 
 PageKeeper::Loads* PageKeeper::load_of_renderer()
 {
-    auto* given_up = m_return.get_pointer<HasToBeLoadedAgain>();
-    return given_up ? given_up->given_up_while.get_pointer<Loads>() : m_return.get_pointer<Loads>();
+    auto* given_up = m_state.get_pointer<HasToBeLoadedAgain>();
+    return given_up ? given_up->given_up_while.get_pointer<Loads>() : m_state.get_pointer<Loads>();
 }
 
 PageKeeper::Loads* PageKeeper::load_of_shown_page()
@@ -1003,9 +1060,10 @@ PageKeeper::Loads* PageKeeper::load_of_shown_page()
 
 Optional<SavedPage::EntryOfFrame const&> PageKeeper::entry_of_returning_frame(Utf16String const& navigation_api_id) const
 {
-    if (!m_saved_page || !shows_returning_page())
+    auto const* page = saved_page();
+    if (!page || !shows_returning_page())
         return {};
-    return m_saved_page->entries_of_frames.first_matching([&](auto const& entry) { return entry.id == navigation_api_id; });
+    return page->entries_of_frames.first_matching([&](auto const& entry) { return entry.id == navigation_api_id; });
 }
 
 void PageKeeper::did_change_active_document()
@@ -1016,9 +1074,10 @@ void PageKeeper::did_change_active_document()
     m_could_not_be_woken = false;
     if (m_rests_for_testing)
         m_rests_for_testing->finish();
-    m_page_is_frozen = false;
+    m_frozen_page.clear();
     auto& client = m_view.page().client();
-    if (shows_returning_page() && m_saved_page) {
+    auto const* page = shows_returning_page() ? saved_page() : nullptr;
+    if (page) {
         client.start_waiting_for_saved_page();
     } else {
         for (auto area : client.stop_waiting_for_saved_page())
@@ -1032,11 +1091,11 @@ void PageKeeper::did_change_active_document()
         return let_go_of_saved_page("the tab went on to another page"sv);
     }
 
-    m_page_came_from_file_that_may_outlive_the_run = m_saved_page && m_saved_page->may_outlive_the_run;
-    if (m_saved_page) {
-        m_view.page().set_had_user_edits(m_saved_page->had_user_edits);
+    m_page_came_from_file_that_may_outlive_the_run = page && page->may_outlive_the_run;
+    if (page) {
+        m_view.page().set_had_user_edits(page->had_user_edits);
         // NB: Only the tab of an earlier run does not know this of itself.
-        if (m_saved_page->script_may_close_tab)
+        if (page->script_may_close_tab)
             m_view.allow_scripts_to_close();
     }
     loads->timer = Core::Timer::create_single_shot(time_to_load_page, [this] {
@@ -1049,38 +1108,41 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
 {
     if (m_is_left_to_next_run || !shows_returning_page() || m_view.traversable().active_document().id() != document_id)
         return false;
-    if (auto path = path_of_page_to_load_for_testing(); path.has_value() && !m_saved_page) {
+    if (auto path = path_of_page_to_load_for_testing(); path.has_value() && !saved_page()) {
         warnln("PAGE SNAPSHOT: {}", report);
         auto file = Core::File::open(ByteString::formatted("{}.load-result", *path), Core::File::OpenMode::Write);
         if (file.is_error() || file.value()->write_until_depleted(report.bytes()).is_error())
             warnln("Unable to say what became of the page {}", *path);
     }
-    if (!is_loaded || m_return.has<HasToBeLoadedAgain>()) {
+    if (!is_loaded || m_state.has<HasToBeLoadedAgain>()) {
         fail_to_return(is_loaded ? "something changed while it was on its way back"sv : report);
         return false;
     }
     dbgln("The page {} is back: {}", page_for_log(), report.trim_whitespace());
+    RefPtr page = saved_page();
     stop_returning(PageIsBack::Yes);
-    if (m_saved_page)
-        tell_page_what_it_missed(document_id);
+    if (page)
+        tell_page_what_it_missed(*page, document_id);
     if (m_view.is_awake_in_background())
         PageWaker::the().page_is_back(m_view);
-    if (m_saved_page)
-        m_view.session().service_worker_registry->page_is_back(m_saved_page->environment_id, m_view);
-    if (!m_saved_page || !m_saved_page->events.is_empty() || !store().outlives_the_run(*m_saved_page)) {
+    if (!page)
+        return true;
+    m_view.session().service_worker_registry->page_is_back(page->environment_id, m_view);
+    if (!page->events.is_empty() || !store().outlives_the_run(*page)) {
         let_go_of_saved_page("the tab shows it"sv);
         return true;
     }
-    store().did_return(*m_saved_page);
-    m_saved_page->went_on_beside_its_file = true;
-    m_is_to_return = false;
-    m_return_time = MonotonicTime::now();
+    store().did_return(*page);
+    page->went_on_beside_its_file = true;
     return true;
 }
 
 void PageKeeper::stop_returning(PageIsBack page_is_back)
 {
-    m_return = NotReturning {};
+    if (auto* page = saved_page(); page && page_is_back == PageIsBack::Yes)
+        go_to(BesideLivingPage { *page, MonotonicTime::now() });
+    else if (is_returning())
+        leave_in_file();
     let_go_of_what_waits(page_is_back);
 }
 
@@ -1090,7 +1152,7 @@ bool PageKeeper::page_is_awaited() const
         return false;
     // NB: The load of a page that is on its way back can be stopped until the tab has its document.
     return !m_waited_for_page.is_empty() || shows_returning_page()
-        || ((is_returning() || m_is_to_return) && m_view.is_restoring_discarded_document());
+        || ((is_returning() || has_page_to_return_to()) && m_view.is_restoring_discarded_document());
 }
 
 // Whether the event is one of a stream that goes on for as long as the user holds or moves something.
@@ -1197,7 +1259,7 @@ static bool next_run_has_page(SavedPage const& page)
 bool PageKeeper::has_to_ask_page_that_is_away() const
 {
     // NB: The record of a page that is on its way back is not valid.
-    return m_saved_page && m_is_to_return && !m_is_left_to_next_run && m_saved_page->asks_before_it_closes && (is_returning() || !next_run_has_page(*m_saved_page));
+    return has_page_to_return_to() && !m_is_left_to_next_run && saved_page()->asks_before_it_closes && (is_returning() || !next_run_has_page(*saved_page()));
 }
 
 bool PageKeeper::page_of_earlier_run_has_to_be_asked(i64 session_tab_id)
@@ -1321,7 +1383,7 @@ bool PageKeeper::page_goes_on_without_its_shared_workers() const
 
 void PageKeeper::did_lose_shared_worker(StringView why)
 {
-    if (!m_page_is_frozen || page_goes_on_without_its_shared_workers())
+    if (!m_frozen_page.has_value() || page_goes_on_without_its_shared_workers())
         return;
     if (m_saving.has_value())
         m_saving->has_lost_shared_worker = true;
@@ -1333,7 +1395,7 @@ void PageKeeper::page_went_on(StringView why)
 {
     if (m_saving.has_value() && m_saving->snapshot_is_taken)
         m_saving->is_outdated = true;
-    if (m_saved_page && !m_is_to_return)
+    if (has_older_file())
         let_go_of_saved_page(why);
 }
 
@@ -1355,10 +1417,10 @@ void PageKeeper::copy_lacks_what_page_did()
         m_saving->page->living_page_acted_at = MonotonicTime::now();
         m_saving->is_outdated |= !gets_newer_copy && m_saving->after_saving == Web::AfterSavingPage::GoOn;
     }
-    if (!m_saved_page || m_is_to_return)
+    if (!has_older_file())
         return;
     if (gets_newer_copy)
-        m_saved_page->living_page_acted_at = MonotonicTime::now();
+        saved_page()->living_page_acted_at = MonotonicTime::now();
     else
         let_go_of_saved_page("the page went on"sv);
 }
@@ -1370,13 +1432,14 @@ bool PageKeeper::shows_document_of(SavedPage const& page) const
 
 void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)
 {
-    if (!m_saved_page && !m_saving.has_value())
+    auto* page = saved_page();
+    if (!page && !m_saving.has_value())
         return;
     auto event = EventsWhileAway::share(EventsWhileAway::CookiesChanged { Vector<HTTP::Cookie::Cookie> { cookies } });
     if (m_saving.has_value())
         store().tell(m_saving->page, event, number_of_last_event_sent());
-    if (m_saved_page && shows_document_of(*m_saved_page))
-        store().tell(*m_saved_page, event, number_of_last_event_sent());
+    if (page && shows_document_of(*page))
+        store().tell(*page, event, number_of_last_event_sent());
 }
 
 void PageKeeper::page_wrote_to_storage()
@@ -1440,28 +1503,29 @@ bool PageKeeper::writes_to_private_files(Web::FileSystem::Request const& request
 
 bool PageKeeper::returning_page_has_lost_blob_url(Utf16String const& url) const
 {
-    return is_returning() && m_saved_page && !m_saved_page->usable_blob_urls.contains_slow(url);
+    auto page = returning_page();
+    return page && !page->usable_blob_urls.contains_slow(url);
 }
 
 void PageKeeper::take_over_blob_urls()
 {
-    if (m_saved_page && m_is_to_return)
-        m_saved_page->blob_urls = make<BlobURLsOfSavedPage>(*m_view.session().blob_url_store, m_view.page().client().make_weak_ptr<WebContentClient>());
+    if (has_page_to_return_to())
+        saved_page()->blob_urls = make<BlobURLsOfSavedPage>(*m_view.session().blob_url_store, m_view.page().client().make_weak_ptr<WebContentClient>());
 }
 
 BlobURLsOfSavedPage* PageKeeper::blob_urls_of_returning_page()
 {
-    return is_returning() && m_saved_page ? m_saved_page->blob_urls.ptr() : nullptr;
+    return returning_page() ? saved_page()->blob_urls.ptr() : nullptr;
 }
 
 CanonicalEnvironmentSettingsObject const* PageKeeper::environment_of_sleeping_page() const
 {
     auto const& document = m_view.traversable().active_document();
-    if (!m_saved_page || !m_is_to_return || document.host())
+    if (!has_page_to_return_to() || document.host())
         return nullptr;
     // NB: The document of a tab of the last run, which the user has not come back to yet, is another one.
     auto const& settings = document.relevant_global_object().relevant_settings_object();
-    return settings.id() == m_saved_page->environment_id ? &settings : nullptr;
+    return settings.id() == saved_page()->environment_id ? &settings : nullptr;
 }
 
 WebContentClient const* PageKeeper::renderer_of_page() const
@@ -1493,12 +1557,12 @@ void PageKeeper::note_what_cannot_be_told_again(u64 number_of_event)
 
 // NB: The process sent the page off to be shown and waits for the answer to that, which comes after all this. From now on
 //     it hears of everything by itself.
-void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
+void PageKeeper::tell_page_what_it_missed(SavedPage const& saved_page, Web::HTML::CrossProcessId document_id)
 {
     auto& page = m_view.page();
     auto& client = page.client();
     auto changed_storage_areas = client.stop_waiting_for_saved_page();
-    for (auto const& shared_event : m_saved_page->events.events()) {
+    for (auto const& shared_event : saved_page.events.events()) {
         shared_event->event.visit(
             [&](EventsWhileAway::StorageChanged const& changed) {
                 if (auto area = StorageAreaRegistry::the().tell_of_earlier_change(client, *m_view.session().storage_jar, changed.change, changed.url); area.has_value())
@@ -1518,7 +1582,7 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
                     .shared_store_lifeline = {},
                 };
                 client.tell_of_broadcast_message(message);
-                if (m_saved_page->has_worker_that_hears_of(shared_event->event))
+                if (saved_page.has_worker_that_hears_of(shared_event->event))
                     WorkerAgentManager::the().send_missed_message_to_dedicated_workers_of(page, message);
             },
             [&](EventsWhileAway::ServiceWorkerMessagePosted const& posted) {
@@ -1553,16 +1617,17 @@ void PageKeeper::save_if_hidden_for_a_while(MonotonicTime now)
     if (!hidden_since.has_value() || now - *hidden_since < time_hidden_before_saving())
         return;
     auto was_tried_since_hidden = m_time_of_last_save.has_value() && *m_time_of_last_save > *hidden_since;
-    auto acted_at = m_saved_page ? m_saved_page->living_page_acted_at : Optional<MonotonicTime> {};
+    auto const* older_file = saved_page();
+    auto acted_at = older_file ? older_file->living_page_acted_at : Optional<MonotonicTime> {};
     // NB: The copy of a page without anything typed goes as soon as anything happens.
-    if (was_tried_since_hidden && m_saved_page && !m_saved_page->had_user_edits)
+    if (was_tried_since_hidden && older_file && !older_file->had_user_edits)
         return;
     if (!was_tried_since_hidden)
         m_pause_before_next_try.clear();
-    auto waits_for_its_turn = was_tried_since_hidden || (m_saved_page && m_time_of_last_save.has_value());
+    auto waits_for_its_turn = was_tried_since_hidden || (older_file && m_time_of_last_save.has_value());
     auto pause = m_pause_before_next_try.value_or(time_between_saves_while_hidden());
     // NB: A copy that always goes soon after is not worth much writing, but what the user typed is.
-    if (waits_for_its_turn && !m_pause_before_next_try.has_value() && (m_saved_page || !m_view.had_user_edits())) {
+    if (waits_for_its_turn && !m_pause_before_next_try.has_value() && (older_file || !m_view.had_user_edits())) {
         // NB: The page would do once more what it did since, and write older data over newer. Without that, only its clocks lag.
         auto longest_pause = acted_at.has_value() ? time_between_saves_while_hidden() : longest_time_between_saves_while_hidden;
         auto shortest_pause = acted_at.has_value() ? min(shortest_pause_before_next_try, longest_pause) : time_between_saves_while_hidden();
@@ -1597,8 +1662,7 @@ void PageKeeper::find_page_of_earlier_run()
     if (!page)
         return;
     page->keeper = *this;
-    m_saved_page = move(page);
-    m_is_to_return = true;
+    go_to(InItsFile { page.release_nonnull() });
     if (PageWaker::the().is_waking_tab_of_earlier_run(*m_view.session_tab_id()))
         PageWaker::the().tab_of_earlier_run_has_view(m_view);
 }
@@ -1611,12 +1675,12 @@ bool PageKeeper::needs_processes_of_tab() const
 
 bool PageKeeper::page_can_wake_in_background() const
 {
-    return m_saved_page && m_is_to_return && !is_returning() && !m_is_left_to_next_run && !store().is_left_to_next_run();
+    return m_state.has<InItsFile>() && !m_is_left_to_next_run && !store().is_left_to_next_run();
 }
 
 ErrorOr<void> PageKeeper::check_file_of_page_that_wakes()
 {
-    (void)TRY(store().open_page(*m_saved_page));
+    (void)TRY(store().open_page(*saved_page()));
     return {};
 }
 
@@ -1624,7 +1688,7 @@ ErrorOr<void> PageKeeper::check_file_of_page_that_wakes()
 void PageKeeper::could_not_wake_page(StringView why)
 {
     m_could_not_be_woken = true;
-    if (m_saved_page && m_saved_page->had_user_edits)
+    if (auto const* page = saved_page(); page && page->had_user_edits)
         dbgln("The page {} stays in its file: {}", page_for_log(), why);
     else
         let_go_of_saved_page(why);
@@ -1638,15 +1702,20 @@ void PageKeeper::leave_to_next_run()
     if (m_saving.has_value())
         finish_saving(SavingOutcome::IsRefused, "the browser quits"sv);
     // NB: The tab may close from now on, without the page.
-    if (m_saved_page && store().may_outlive_the_run(*m_saved_page))
-        exchange(m_saved_page, nullptr)->keeper = nullptr;
+    if (RefPtr page = saved_page(); page && store().may_outlive_the_run(*page)) {
+        if (is_returning())
+            leave_in_file();
+        page->keeper = nullptr;
+        go_to(NoPage {});
+    }
 }
 
 void PageKeeper::complete_record()
 {
-    if (!m_saved_page)
+    auto* page = saved_page();
+    if (!page)
         return;
-    store().complete_record(*m_saved_page, [] {
+    store().complete_record(*page, [] {
         Application::the().did_keep_page_of_session_tab();
     });
 }
@@ -1654,15 +1723,16 @@ void PageKeeper::complete_record()
 // NB: Nothing of the page has run yet, so what is in its file is still right.
 bool PageKeeper::take_back_returning_page()
 {
-    auto renderer_has_file = m_return.has<Loads>();
-    if ((!renderer_has_file && !m_return.has<OnItsWay>()) || !m_saved_page || !store().outlives_the_run(*m_saved_page))
+    auto page = returning_page();
+    auto renderer_has_file = m_state.has<Loads>();
+    if (!page || !store().outlives_the_run(*page))
         return false;
     if (keeps_input_that_acts())
         dbgln("The next run has the page {} without what the user did while it was on its way back", page_for_log());
     stop_returning(PageIsBack::No);
     m_is_left_to_next_run = true;
-    if (renderer_has_file && m_saved_page->has_record)
-        store().did_return(*m_saved_page);
+    if (renderer_has_file && page->has_record)
+        store().did_return(*page);
     return true;
 }
 
@@ -1672,8 +1742,7 @@ bool PageKeeper::did_lose_process()
         finish_saving(SavingOutcome::IsRefused, "the renderer is gone"sv);
     if (m_rests_for_testing)
         m_rests_for_testing->finish();
-    m_page_is_frozen = false;
-    m_ports_of_frozen_page_without_file = nullptr;
+    m_frozen_page.clear();
     // NB: The page may be what the process ended of. Any other one stays, since a system that shuts down ends the
     //     renderers first.
     if (is_returning()) {
@@ -1681,7 +1750,7 @@ bool PageKeeper::did_lose_process()
         let_go_of_saved_page("its renderer is gone"sv);
         return true;
     }
-    if (m_return_time.has_value() && MonotonicTime::now() - *m_return_time < time_after_return_to_blame_the_page)
+    if (auto const* older_file = m_state.get_pointer<BesideLivingPage>(); older_file && older_file->came_back_at.has_value() && MonotonicTime::now() - *older_file->came_back_at < time_after_return_to_blame_the_page)
         let_go_of_saved_page("its renderer is gone"sv);
     return exchange(m_loads_page_once_process_is_gone, false);
 }

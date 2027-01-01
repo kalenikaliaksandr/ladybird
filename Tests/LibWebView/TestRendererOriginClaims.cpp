@@ -9,6 +9,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/Random.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/SystemTheme.h>
@@ -724,6 +725,7 @@ TEST_CASE(renderer_broadcast_channel_claims)
     Test::HeadlessTestEnvironment environment { "TestRendererBroadcastChannelClaims"sv };
 
     Array arguments { "--enable-page-snapshots"sv };
+    TRY_OR_FAIL(Core::Environment::set("LADYBIRD_STOP_AT_WRONG_STEP_FOR_TESTING"sv, "1"sv, Core::Environment::Overwrite::Yes));
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>(arguments));
 
     Test::PageServer server { [](StringView path) -> Test::PageResponse {

@@ -91,17 +91,17 @@ public:
     bool did_lose_process();
 
     // The page that is on its way back, if there is one.
-    RefPtr<SavedPage const> returning_page() const { return is_returning() ? m_saved_page : nullptr; }
-    bool has_page_to_return_to() const { return m_saved_page && m_is_to_return; }
-    bool has_page_to_return_to(SavedPage const& page) const { return m_saved_page == &page && m_is_to_return; }
+    RefPtr<SavedPage const> returning_page() const { return is_returning() ? saved_page() : nullptr; }
+    bool has_page_to_return_to() const { return saved_page() && !has_older_file(); }
+    bool has_page_to_return_to(SavedPage const& page) const { return saved_page() == &page && !has_older_file(); }
     // Whether the page goes on beside a file, which shows an earlier moment.
-    bool has_older_file() const { return m_saved_page && !m_is_to_return; }
+    bool has_older_file() const { return m_state.has<BesideLivingPage>(); }
 
     // The document of the tab goes away, and the page with it unless it is to return.
     void page_goes_away();
     // Both the page and the one that is being saved.
     void let_go_of_pages(StringView why);
-    // The store lets go of the page of the tab.
+    // The store lets go of the page of the tab, or there is none that it knows.
     void saved_page_goes();
     // Something happened that the page which is being saved can't be told of.
     void saved_page_would_be_outdated();
@@ -217,7 +217,7 @@ public:
     // What the entry of a frame of that page had. None if no frame had the entry.
     Optional<SavedPage::EntryOfFrame const&> entry_of_returning_frame(Utf16String const& navigation_api_id) const;
     // NB: A page that a test loads from a file of its own comes without what the Hub knew of it.
-    bool may_have_returning_frame(Utf16String const& navigation_api_id) const { return !m_saved_page || entry_of_returning_frame(navigation_api_id).has_value(); }
+    bool may_have_returning_frame(Utf16String const& navigation_api_id) const { return !saved_page() || entry_of_returning_frame(navigation_api_id).has_value(); }
     // NB: Nobody hears any more whether a page that is being saved was. What waits for it has to go on once it lets go of
     //     the callback.
     void tab_will_close();
@@ -261,13 +261,27 @@ private:
     void did_keep_page(bool is_kept);
     void finish_saving(SavingOutcome, StringView report);
 
-    struct NotReturning { };
+    // Where the saved page of the tab is. One that is being saved comes to be it once it is saved.
+    struct NoPage { };
+    // The page goes on, and is in the file as it was before, in case the browser is cut off.
+    struct BesideLivingPage {
+        NonnullRefPtr<SavedPage> page;
+        // If the page itself came back from that file.
+        Optional<MonotonicTime> came_back_at {};
+    };
+    // The renderer is gone, or has the page standing still until it is.
+    struct InItsFile {
+        NonnullRefPtr<SavedPage> page;
+    };
     // The page is still in its file, and stays there if the navigation ends.
+    // NB: One that a test loads from a file of its own is not the tab's saved page.
     struct OnItsWay {
+        RefPtr<SavedPage> page;
         ReturningPage const* navigation;
     };
     // The renderer has the file, but nothing of the page runs yet.
     struct Loads {
+        RefPtr<SavedPage> page;
         Web::HTML::CrossProcessId document_id;
         Vector<Web::RestrictedFrameToLoad> restricted_frames;
         bool took_ports { false };
@@ -279,12 +293,17 @@ private:
     struct HasToBeLoadedAgain {
         Variant<OnItsWay, Loads> given_up_while;
     };
-    bool is_returning() const { return !m_return.has<NotReturning>(); }
+    using State = Variant<NoPage, BesideLivingPage, InItsFile, OnItsWay, Loads, HasToBeLoadedAgain>;
+    static bool may_follow(State const&, State const& next);
+    void go_to(State);
+    SavedPage* saved_page() const;
+    bool is_returning() const { return m_state.has<OnItsWay>() || m_state.has<Loads>() || m_state.has<HasToBeLoadedAgain>(); }
     bool is_on_its_way_with(ReturningPage const&) const;
     Loads* load_of_renderer();
     Loads* load_of_shown_page();
     Loads const* load_of_shown_page() const { return const_cast<PageKeeper&>(*this).load_of_shown_page(); }
     void stop_returning(PageIsBack);
+    void leave_in_file();
     struct InputBesideEvents {
         Function<void()> hand_to_page;
     };
@@ -296,31 +315,29 @@ private:
         Yes,
     };
     void run_what_waited(PageHadTimeForInput);
-    void page_will_not_return();
     void let_go_of_older_page();
     void let_go_of_saved_page(StringView why, SavedPageStore::NextRun = SavedPageStore::NextRun::MayHaveIt);
     void copy_lacks_what_page_did();
     bool page_may_be_stored() const;
     // These return false if the page had to go since its ports are lost.
     bool park_ports_of_frozen_page(Vector<Web::OutsidePort>);
-    bool tell_frozen_page_to_go_on();
+    bool tell_frozen_page_to_go_on(OwnPtr<ParkedPorts>);
     OwnPtr<ParkedPorts> take_ports_of_frozen_page();
     void keep_ports_if_page_is_frozen(SavedPage&);
-    void tell_page_what_it_missed(Web::HTML::CrossProcessId document_id);
+    void tell_page_what_it_missed(SavedPage const&, Web::HTML::CrossProcessId document_id);
     SavedPageStore& store() const;
 
     ViewImplementation& m_view;
     Optional<Saving> m_saving;
     // Tells the answers about a save that was given up from those about the current one.
     u64 m_generation { 0 };
-    bool m_page_is_frozen { false };
-    // Those of a page that still stands there, but whose file is gone. It needs them to go on.
-    OwnPtr<ParkedPorts> m_ports_of_frozen_page_without_file;
-    RefPtr<SavedPage> m_saved_page;
-    // Whether the page is there to come back, and not in case the browser is cut off.
-    bool m_is_to_return { false };
-    // NB: A page that a test loads from a file of its own returns without being the tab's saved page.
-    Variant<NotReturning, OnItsWay, Loads, HasToBeLoadedAgain> m_return { NotReturning {} };
+    State m_state { NoPage {} };
+    // The page in the renderer stands still, whether its file is being written, there, or gone.
+    struct FrozenPage {
+        // If its file is gone. The page needs them to go on.
+        OwnPtr<ParkedPorts> ports_without_file {};
+    };
+    Optional<FrozenPage> m_frozen_page;
     bool m_page_came_from_file_that_may_outlive_the_run { false };
     bool m_is_left_to_next_run { false };
     bool m_loads_page_once_process_is_gone { false };
@@ -337,7 +354,6 @@ private:
     // How long the next try to save the hidden page waits, if the last one was only refused for then.
     Optional<AK::Duration> m_pause_before_next_try;
     OwnPtr<RestsForTesting> m_rests_for_testing;
-    Optional<MonotonicTime> m_return_time;
 };
 
 }

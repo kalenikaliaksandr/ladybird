@@ -45,7 +45,14 @@ PR_SET_CHILD_SUBREAPER = 36
 # A helper gets one of these when the browser is done with it, or from the kernel when the browser is gone.
 SIGNALS_THAT_END_HELPERS = (signal.SIGTERM, signal.SIGKILL)
 
-MESSAGES_OF_A_CRASH = ("VERIFICATION FAILED", "ASSERTION FAILED", "UNEXPECTED ERROR", "panicked at")
+# The last one is no crash, but no less a fault.
+MESSAGES_OF_A_CRASH = (
+    "VERIFICATION FAILED",
+    "ASSERTION FAILED",
+    "UNEXPECTED ERROR",
+    "panicked at",
+    "took a wrong step",
+)
 
 MANIFEST = {
     "manifest_version": 2,
