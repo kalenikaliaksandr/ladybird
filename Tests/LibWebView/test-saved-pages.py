@@ -6490,6 +6490,29 @@ def test_next_run_tells_a_page_all_but_what_its_service_worker_handed_over(binar
             assert (after["life"], after["text"]) == (before["life"], before["text"]), (end, after)
 
 
+def test_record_that_could_not_be_written_is_written_later(binary):
+    hears = 'addEventListener("storage", ({ newValue }) => tell(newValue));'
+    stores = 'localStorage.setItem("key", "stored"); await cookieStore.getAll();'
+    pages = {"/page": {"more": USER_TYPED["more"] + hears}, "/stores": {"more": stores, "types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        (record,) = browser.files("record")
+        record_before = record.read_bytes()
+        is_in_the_way = record.with_suffix(".partial")
+        is_in_the_way.mkdir()
+        server.run("open", "/stores")
+        server.wait_for_report("/stores", "loaded")
+        failed = "Unable to keep a saved page beyond this run"
+        wait_until(lambda: failed in browser.log.read_text(errors="replace"), "the record can't be written")
+        is_in_the_way.rmdir()
+        wait_until(lambda: record.read_bytes() != record_before, "the record is written", timeout=20)
+        browser.kill()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "stored")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}

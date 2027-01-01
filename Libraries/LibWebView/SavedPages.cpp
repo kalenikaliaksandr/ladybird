@@ -947,8 +947,9 @@ void SavedPageStore::did_write_record(u64 number, bool is_written)
     if (record.page) {
         auto& page = *record.page;
         page.has_record = page.has_record || is_written;
+        // NB: The disk may have room again in a while.
         if (!is_written)
-            page.record_lacks_something = true;
+            did_change_what_record_has(page);
         if (record.once_written == RecordBeingWritten::OnceWritten::RecordIsOutdated)
             outdate_record(page);
         if (file_goes)
