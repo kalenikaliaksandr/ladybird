@@ -34,6 +34,7 @@
 #include <LibWebView/ParkedPorts.h>
 #include <LibWebView/PartsAtRest.h>
 #include <LibWebView/ReasonNotToSave.h>
+#include <LibWebView/ReturningPage.h>
 #include <LibWebView/SavedPageReceiver.h>
 #include <LibWebView/SavedPages.h>
 
@@ -75,11 +76,11 @@ public:
     void bring_parts_to_rest_for_testing(RestsForTesting::Options, Function<void(String report)> on_done);
 
     // The page to load in place of the entry's document, if the tab has one. The page is on its way back from then on.
-    struct PageToReturnTo {
-        NonnullRefPtr<SavedPage const> page;
-        Web::SavedPageToLoad to_load;
-    };
-    Optional<PageToReturnTo> take_page_of(Web::HTML::PendingSessionHistoryEntryDescriptor const&);
+    RefPtr<ReturningPage> take_page_of(Web::HTML::PendingSessionHistoryEntryDescriptor const&);
+    void will_give_page_to_renderer(ReturningPage const&, Web::HTML::CrossProcessId document_id, Web::SavedPageToLoad&);
+    void navigation_let_go_of(ReturningPage const&);
+    // The navigation to the document ended after the renderer got it.
+    void document_will_not_be_shown(Web::HTML::CrossProcessId document_id);
     // What a frame of the page that is on its way back was allowed to do. Each frame gets that once.
     Optional<Web::HTML::DocumentRestrictions> take_restrictions_of_frame(u32 window_number);
     void did_change_active_document();
@@ -90,7 +91,7 @@ public:
     bool did_lose_process();
 
     // The page that is on its way back, if there is one.
-    RefPtr<SavedPage const> returning_page() const { return m_is_returning ? m_saved_page : nullptr; }
+    RefPtr<SavedPage const> returning_page() const { return is_returning() ? m_saved_page : nullptr; }
     bool has_page_to_return_to() const { return m_saved_page && m_is_to_return; }
     bool has_page_to_return_to(SavedPage const& page) const { return m_saved_page == &page && m_is_to_return; }
     // Whether the page goes on beside a file, which shows an earlier moment.
@@ -212,7 +213,7 @@ public:
     bool has_steps_that_wait_for_page() const;
 
     // Whether the tab shows the document of a page that is on its way back.
-    bool shows_returning_page() const;
+    bool shows_returning_page() const { return load_of_shown_page(); }
     // What the entry of a frame of that page had. None if no frame had the entry.
     Optional<SavedPage::EntryOfFrame const&> entry_of_returning_frame(Utf16String const& navigation_api_id) const;
     // NB: A page that a test loads from a file of its own comes without what the Hub knew of it.
@@ -259,6 +260,30 @@ private:
     void keep_page_once_complete();
     void did_keep_page(bool is_kept);
     void finish_saving(SavingOutcome, StringView report);
+
+    struct NotReturning { };
+    // The page is still in its file, and stays there if the navigation ends.
+    struct OnItsWay {
+        ReturningPage const* navigation;
+    };
+    // The renderer has the file, but nothing of the page runs yet.
+    struct Loads {
+        Web::HTML::CrossProcessId document_id;
+        Vector<Web::RestrictedFrameToLoad> restricted_frames;
+        bool took_ports { false };
+        // Once the tab shows the document.
+        RefPtr<Core::Timer> timer {};
+    };
+    // Something happened meanwhile that the page can't be told of, or its file is to be forgotten. The navigation goes on, as
+    // it is the document of the page that is loaded again.
+    struct HasToBeLoadedAgain {
+        Variant<OnItsWay, Loads> given_up_while;
+    };
+    bool is_returning() const { return !m_return.has<NotReturning>(); }
+    bool is_on_its_way_with(ReturningPage const&) const;
+    Loads* load_of_renderer();
+    Loads* load_of_shown_page();
+    Loads const* load_of_shown_page() const { return const_cast<PageKeeper&>(*this).load_of_shown_page(); }
     void stop_returning(PageIsBack);
     struct InputBesideEvents {
         Function<void()> hand_to_page;
@@ -294,12 +319,10 @@ private:
     RefPtr<SavedPage> m_saved_page;
     // Whether the page is there to come back, and not in case the browser is cut off.
     bool m_is_to_return { false };
-    bool m_is_returning { false };
-    // Whether something happened meanwhile that the page can't be told of, or its file is to be forgotten.
-    bool m_return_is_outdated { false };
+    // NB: A page that a test loads from a file of its own returns without being the tab's saved page.
+    Variant<NotReturning, OnItsWay, Loads, HasToBeLoadedAgain> m_return { NotReturning {} };
     bool m_page_came_from_file_that_may_outlive_the_run { false };
     bool m_is_left_to_next_run { false };
-    Vector<Web::RestrictedFrameToLoad> m_restricted_frames_to_return;
     bool m_loads_page_once_process_is_gone { false };
     bool m_could_not_be_woken { false };
     Vector<ThingThatWaits> m_waits_for_page;
@@ -313,7 +336,6 @@ private:
     Optional<MonotonicTime> m_time_of_last_save;
     // How long the next try to save the hidden page waits, if the last one was only refused for then.
     Optional<AK::Duration> m_pause_before_next_try;
-    RefPtr<Core::Timer> m_return_timer;
     OwnPtr<RestsForTesting> m_rests_for_testing;
     Optional<MonotonicTime> m_return_time;
 };

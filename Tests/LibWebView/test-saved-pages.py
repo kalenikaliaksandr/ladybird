@@ -85,6 +85,14 @@ const commands = {
         const tab = await browser.tabs.update((await tab_at(path)).id, { active: true });
         return { title: tab.title, discarded: tab.discarded };
     },
+    async show_and_go({ path, to }) {
+        const { id } = await tab_at(path);
+        await Promise.all([browser.tabs.update(id, { active: true }), browser.tabs.update(id, { url: server + to })]);
+    },
+    async show_and_reload({ path }) {
+        const { id } = await tab_at(path);
+        await Promise.all([browser.tabs.update(id, { active: true }), browser.tabs.reload(id)]);
+    },
     async open({ path }) {
         await browser.tabs.create({ active: true, url: address_of(path) });
     },
@@ -5850,6 +5858,113 @@ def test_page_whose_service_worker_ended_while_the_browser_quit_is_loaded_again(
         browser.start()
         server.run("show", "/page#pushed")
         assert server.wait_for_report("/page", "loaded")["life"] != before["life"]
+
+
+# The user can come back to a tab and send it elsewhere at once.
+def test_page_whose_return_was_cut_off_still_has_its_shared_worker(binary):
+    with pages_that_share_a_worker(binary) as (browser, server, before):
+        times_cut_off = 0
+        for _ in range(5):
+            assert server.run("unload", "/page#pushed") is True
+            server.run("show_and_go", "/page#pushed", to="/nothing")
+            server.run("show", "/other#pushed")
+            times_cut_off += server.run("describe", "/page#pushed")["discarded"]
+            server.lives_that_reported()
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "shown")
+            check_that_page_and_worker_went_on(before["/page"], after)
+            before["/page"] = after
+        assert times_cut_off > 0
+        assert server.requests_for_pages() == []
+
+        # A page that is to be loaded again leaves the worker to the other page.
+        assert server.run("unload", "/page#pushed") is True
+        server.run("show_and_reload", "/page#pushed")
+        after = server.wait_for_report("/page", "counted")
+        assert after["life"] != before["/page"]["life"]
+        assert after["worker_life"] == before["/page"]["worker_life"]
+
+
+# The tab can be sent elsewhere once a renderer has the file of its page, and before it shows the page.
+def test_page_whose_return_ends_while_it_loads_is_in_its_file_again(binary):
+    pages = {"/page": {"more": MANY_OBJECTS + USER_TYPED["more"]}, "/other": {"types_text": False}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.wait_for_report("/other", "loaded")
+        server.requests_for_pages()
+
+        def unload():
+            assert server.run("unload", "/page#pushed") is True
+            (file,) = browser.files()
+            return file
+
+        times_cut_off = 0
+        for _ in range(4):
+            renderer = unload_and_stop_on_the_way_back(browser, server, unload)
+            server.run("go", "/page#pushed", to="/nothing")
+            os.kill(renderer, signal.SIGCONT)
+            server.run("show", "/other#pushed")
+            if is_unloaded(server, "/page#pushed"):
+                times_cut_off += 1
+                assert len(browser.files()) == len(browser.files("record")) == 1
+                if times_cut_off == 1:
+                    pin_unloaded_page(browser, server)
+                    browser.kill_and_start_again()
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "shown")
+            assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+            # A pinned tab is not unloaded.
+            server.run("pin", "/page#pushed", pinned=False)
+        assert times_cut_off > 0
+        assert "/page" not in server.requests_for_pages()
+
+
+# The record would have been written again at a moment in which a renderer has the page.
+def test_page_that_did_not_come_back_hears_in_the_next_run_of_what_others_did(binary):
+    hears = """
+        const numbers = [];
+        addEventListener("storage", ({ newValue }) => numbers.push(Number(newValue)));
+        window.describe_worker = () => ({ numbers, stored_number: Number(localStorage.getItem("number")) });
+        document.addEventListener("resume", () => setTimeout(() => tell("later"), 500));
+    """
+    count = 'localStorage.setItem("number", Number(localStorage.getItem("number")) + 1); await cookieStore.getAll();'
+    pages = {
+        "/page": {"more": MANY_OBJECTS + USER_TYPED["more"] + hears},
+        "/counts": {"more": count, "types_text": False},
+        "/other": {"types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_for_next_run(browser, server)
+
+        def count_once():
+            server.run("open", "/counts")
+            server.wait_for_report("/counts", "loaded")
+            server.run("close", "/counts#pushed")
+
+        def unload_and_count():
+            assert server.run("unload", "/page#pushed") is True
+            (file,) = browser.files()
+            count_once()
+            return file
+
+        server.run("open", "/other")
+        while True:
+            renderer = unload_and_stop_on_the_way_back(browser, server, unload_and_count)
+            time.sleep(2)
+            server.run("go", "/page#pushed", to="/nothing")
+            os.kill(renderer, signal.SIGCONT)
+            server.run("show", "/other#pushed")
+            if is_unloaded(server, "/page#pushed"):
+                break
+        count_once()
+        time.sleep(4)
+        browser.kill()
+        browser.start()
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "later")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+        assert after["numbers"][-1] == after["stored_number"], after
 
 
 def main():

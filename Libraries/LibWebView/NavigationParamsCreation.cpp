@@ -71,8 +71,8 @@ ErrorOr<void> NavigationParamsCreation::create_the_navigation_params(RefPtr<Web:
     // A tab that comes back to its page asks nobody for it.
     if (m_navigable.is_top_level_traversable()) {
         if (auto view = m_navigable.top_level_traversable().view(); view.has_value()) {
-            if (auto page = view->page_keeper().take_page_of(entry); page.has_value()) {
-                create_navigation_params_of_a_saved_page(page.release_value());
+            if (auto page = view->page_keeper().take_page_of(entry)) {
+                create_navigation_params_of_a_saved_page(page.release_nonnull());
                 return {};
             }
         }
@@ -343,24 +343,25 @@ void NavigationParamsCreation::create_navigation_params_from_a_srcdoc_resource()
 
 // The navigation params that fetching gave the document when its page was saved. The page has the rights that follow from
 // them, whatever is in its file.
-void NavigationParamsCreation::create_navigation_params_of_a_saved_page(PageKeeper::PageToReturnTo page)
+void NavigationParamsCreation::create_navigation_params_of_a_saved_page(NonnullRefPtr<ReturningPage> returning_page)
 {
+    auto const& page = returning_page->page();
     auto const& entry = m_population_request.history_entry;
     auto const& target_snapshot_params = m_population_request.target_snapshot_params;
-    auto const& creation_url = page.page->creation_url;
+    auto const& creation_url = page.creation_url;
 
     auto response = Web::Fetch::Infrastructure::Response::create();
     response->set_url_list({ creation_url });
-    response->set_status(page.page->response_status);
-    for (auto const& header : page.page->response_headers)
+    response->set_status(page.response_status);
+    for (auto const& header : page.response_headers)
         response->header_list()->append(header);
 
     // NB: The document that the tab had when its page was saved still stands for the page here, until this navigation
     //     replaces it.
-    auto const& id_when_saved = page.page->environment_id;
+    auto const& id_when_saved = page.environment_id;
     auto is_id_free = !CanonicalEnvironmentSettingsObject::id_is_in_use(id_when_saved) || m_navigable.active_document().relevant_global_object().relevant_settings_object().id() == id_when_saved;
     auto reserved_client = create_a_navigation_reserved_client(m_navigable, creation_url, !id_when_saved.is_empty() && is_id_free ? id_when_saved : Web::HTML::EnvironmentId::generate());
-    m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, *page.page);
+    m_session->service_worker_registry->control_client_of_saved_page(*reserved_client.context, page);
     auto is_a_non_secure_context = reserved_client.context->is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::No;
     auto response_policy_container = Web::HTML::create_a_policy_container_from_a_fetch_response(*response, {}, is_a_non_secure_context);
     auto sandboxing_flags = target_snapshot_params.sandboxing_flags | response_policy_container->csp_list.csp_derived_sandboxing_flags();
@@ -396,7 +397,7 @@ void NavigationParamsCreation::create_navigation_params_of_a_saved_page(PageKeep
         .iframe_element_referrer_policy = target_snapshot_params.iframe_element_referrer_policy,
         .opener_policy = move(opener_policy),
         .about_base_url = entry.document_state.about_base_url,
-        .saved_page = adopt_ref(*new ReturningPage(move(page.to_load))),
+        .saved_page = move(returning_page),
     };
 }
 

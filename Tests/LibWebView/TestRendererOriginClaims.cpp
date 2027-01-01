@@ -760,7 +760,7 @@ TEST_CASE(renderer_broadcast_channel_claims)
         auto poster_of_the_other_site = load_page("localhost"sv, "/post"sv, "posted"sv);
 
         auto saved_page = view->page_keeper().take_page_of(history_entry);
-        return saved_page.has_value() ? saved_page->page->events.events().size() : 0;
+        return saved_page ? saved_page->page().events.events().size() : 0;
     };
 
     VERIFY(count_messages_kept_for_saved_page({}) == 1);

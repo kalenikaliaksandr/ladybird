@@ -202,6 +202,7 @@ private:
     String m_creator_content_script_precursor;
     RefPtr<CanonicalDocumentState> m_document_state;
     RefPtr<CanonicalDocument> m_populated_document;
+    Optional<Web::HTML::CrossProcessId> m_id_of_populated_document;
     RefPtr<WebContentPage> m_page_to_populate;
     RefPtr<PageCoverHold> m_page_cover_hold;
 };

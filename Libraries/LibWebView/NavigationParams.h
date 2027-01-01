@@ -12,22 +12,13 @@
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebView/NavigationRequest.h>
+#include <LibWebView/ReturningPage.h>
 #include <LibWebView/ServiceWorkerNavigationBody.h>
 
 namespace WebView {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-params
 // The Hub's result of creating navigation params, before selecting the destination document.
-// NB: Shared, since navigation params can be copied, and a file can't.
-struct ReturningPage final : public RefCounted<ReturningPage> {
-    explicit ReturningPage(Web::SavedPageToLoad to_load)
-        : to_load(move(to_load))
-    {
-    }
-
-    Web::SavedPageToLoad to_load;
-};
-
 struct NavigationParams {
     RefPtr<Web::Fetch::Infrastructure::Request const> request;
     NonnullRefPtr<Web::Fetch::Infrastructure::Response const> response;

@@ -1620,8 +1620,11 @@ void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocum
     auto document = document_state->populated_document.release_nonnull();
     document->set_page_cover_hold(nullptr);
     // NB: The scripts of a document that was about to be committed may have opened ports already.
-    if (!m_active_session_history_entry || m_active_session_history_entry->document_state->document != document.ptr())
+    if (!m_active_session_history_entry || m_active_session_history_entry->document_state->document != document.ptr()) {
         document_did_go_away(*document);
+        if (auto view = top_level_traversable().view(); is_top_level_traversable() && view.has_value())
+            view->page_keeper().document_will_not_be_shown(document->id());
+    }
     RefPtr<WebContentPage> host = document->host();
     if (!host || top_level_traversable().hosts(*this, *host) || pending_host_matches(*host))
         return;

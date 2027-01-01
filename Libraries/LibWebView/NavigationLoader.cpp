@@ -385,8 +385,8 @@ void NavigationLoader::process_navigation_response()
         return;
     }
 
-    if (auto& saved_page = m_result->navigation_params.get<NavigationParams>().saved_page) {
-        populate_document(Web::HTML::NavigationSavedPage { move(saved_page->to_load) }, IsNavigationFailure::No);
+    if (m_result->navigation_params.get<NavigationParams>().saved_page) {
+        populate_document(Web::HTML::NavigationSavedPage {}, IsNavigationFailure::No);
         return;
     }
 
@@ -619,6 +619,7 @@ void NavigationLoader::populate_document(Web::HTML::NavigationDocumentContent co
     auto placed_or_error = navigable.place_document(*m_document_state, choose_the_document(move(content), is_navigation_failure), population_page);
     if (!placed_or_error.is_error()) {
         m_populated_document = placed_or_error.value().document;
+        m_id_of_populated_document = m_populated_document->id();
         if (!m_document_content->has<Web::HTML::NavigationResponseLoadsADocument>() && !m_document_content->has<Web::HTML::NavigationSavedPage>())
             m_populated_document->set_is_the_browsers_own();
         m_populated_document->set_page_cover_hold(move(m_page_cover_hold));
@@ -1010,6 +1011,8 @@ Web::HTML::NavigationPopulation NavigationLoader::take_population()
             auto& pdf = result.navigation_params.get<NavigationParams>();
             *viewer = { take_response_for_document(pdf), timing_info_for_document(pdf) };
         }
+        if (auto* saved_page = content->get_pointer<Web::HTML::NavigationSavedPage>())
+            saved_page->page = params.saved_page->give_to_renderer(*m_id_of_populated_document);
         // NB: The error page for an HTTP error response stands in for the navigation's own document.
         document = Web::HTML::NavigationDocument {
             .navigation_id = m_has_reported_navigation_failed ? Optional<Utf16String> {} : m_request.navigation_id,

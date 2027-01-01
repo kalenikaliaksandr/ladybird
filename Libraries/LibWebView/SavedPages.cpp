@@ -978,13 +978,18 @@ void SavedPageStore::write_records_that_are_due()
     m_pages_whose_records_lack_something.remove_all_matching([&](auto const& page) {
         if (*page->record_is_due_at > now)
             return false;
+        // NB: The page can be left in its file once more.
+        if (page->is_being_saved() || page->is_on_its_way_back()) {
+            page->record_is_due_at = now + page->time_until_record_is_due;
+            return false;
+        }
         pages.append(page);
         return true;
     });
     wait_for_next_record_that_is_due();
     for (auto& page : pages) {
         // NB: Others may have had it written meanwhile.
-        if (page->record_lacks_something && outlives_the_run(page) && find_page(page) && !page->is_being_saved() && !page->is_on_its_way_back())
+        if (page->record_lacks_something && outlives_the_run(page) && find_page(page))
             complete_record(page);
     }
 }
