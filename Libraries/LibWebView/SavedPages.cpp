@@ -32,6 +32,7 @@
 #include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StringFFI.h>
+#include <LibWebView/WebContentClient.h>
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
@@ -105,20 +106,25 @@ bool SavedPage::is_on_its_way_back() const
     return keeper && keeper->returning_page() == this;
 }
 
-Variant<SavedPage::NotForIt, SavedPage::HasToHearOfIt, SavedPage::CannotBeToldOfIt> SavedPage::hear_of(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, GoesOnInItsTab goes_on_in_its_tab)
+bool SavedPage::goes_on_in_its_tab() const
+{
+    return is_being_saved() ? keeper->is_saving_copy() : !is_to_come_back();
+}
+
+Variant<SavedPage::NotForIt, SavedPage::HasToHearOfIt, SavedPage::CannotBeToldOfIt> SavedPage::hear_of(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
     auto worker_hears_of_it = has_worker_that_hears_of(event->event);
     if (!worker_hears_of_it && !hears_of(event->event))
         return NotForIt {};
     // NB: A page that is nowhere else is worth more than what a worker of it misses, if it has what the user typed.
-    if (worker_hears_of_it && (goes_on_in_its_tab == GoesOnInItsTab::Yes || !had_user_edits))
+    if (worker_hears_of_it && !(is_to_come_back() && had_user_edits))
         return CannotBeToldOfIt { "a worker of it would have heard of something"sv };
-    if (goes_on_in_its_tab == GoesOnInItsTab::Yes && !had_user_edits)
+    if (goes_on_in_its_tab() && !had_user_edits)
         return CannotBeToldOfIt { "it heard of something since"sv };
     events.add(event);
     if (!events.are_complete())
         return CannotBeToldOfIt { "too much happened while it was away"sv };
-    return HasToHearOfIt { .half_of_the_room_is_taken = goes_on_in_its_tab == GoesOnInItsTab::No && events.take_half_of_the_room() };
+    return HasToHearOfIt { .half_of_the_room_is_taken = is_to_come_back() && events.take_half_of_the_room() };
 }
 
 bool SavedPage::has_open(String const& storage_key, Optional<Utf16String> const& database) const
@@ -528,12 +534,7 @@ void SavedPageStore::have_ports_tell_of_their_page(SavedPage& page)
         if (page.is_being_saved() || !page.had_user_edits)
             let_go_of(page, "too much waits for it"sv, NextRun::MayNotHaveIt);
     });
-    page.ports->set_on_half_full([&page] {
-        if (page.keeper)
-            page.keeper->wake_page_in_background();
-        else
-            PageWaker::the().wake_tab_of_earlier_run(*page.session_tab_id);
-    });
+    page.ports->set_on_half_full([this, &page] { have_page_wake(page); });
 }
 
 ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::create_temporary(ByteString directory)
@@ -1032,16 +1033,71 @@ void SavedPageStore::remove_pages_with_session_cookies()
     }
 }
 
+SavedPageStore* SavedPageStore::if_any()
+{
+    return Application::is_initialized() ? Application::the().saved_page_store() : nullptr;
+}
+
+void SavedPageStore::for_each_page(Function<void(SavedPage&)> const& steps)
+{
+    auto pages = m_pages;
+    for (auto const& page : pages) {
+        if (find_page(page))
+            steps(page);
+    }
+}
+
+void SavedPageStore::have_page_wake(SavedPage const& page)
+{
+    if (page.keeper)
+        page.keeper->wake_page_in_background();
+    else
+        PageWaker::the().wake_tab_of_earlier_run(*page.session_tab_id);
+}
+
+void SavedPageStore::tell(SavedPage& page, NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
+{
+    if (page.keeper && page.keeper->has_yet_to_take_snapshot_of(page))
+        return page.keeper->note_event_before_snapshot(event, number);
+    auto told = page.hear_of(event);
+    if (auto const* cannot_be_told_of_it = told.get_pointer<SavedPage::CannotBeToldOfIt>())
+        return let_go_of(page, cannot_be_told_of_it->why, NextRun::MayNotHaveIt);
+    // NB: Once a page is saved, its record is written again if the page missed anything meanwhile.
+    auto const* has_to_hear_of_it = told.get_pointer<SavedPage::HasToHearOfIt>();
+    if (!has_to_hear_of_it || page.is_being_saved())
+        return;
+    did_change_what_record_has(page);
+    if (has_to_hear_of_it->half_of_the_room_is_taken)
+        have_page_wake(page);
+}
+
+void SavedPageStore::storage_was_changed(StorageJar const& jar, EventsWhileAway::StorageChanged const& changed, StorageAreaListener const* writer)
+{
+    // NB: Everybody writes to storage, and mostly no page is in a file.
+    if (changed.change.storage_endpoint != StorageEndpointType::LocalStorage || m_pages.is_empty())
+        return;
+    auto event = EventsWhileAway::share(changed);
+    for_each_page([&](SavedPage& page) {
+        if (!page.session || page.session->storage_jar.ptr() != &jar)
+            return;
+        auto is_from_the_page = writer && page.keeper && static_cast<StorageAreaListener const*>(page.keeper->renderer_of_page()) == writer;
+        // NB: What the page wrote before its snapshot is in the file.
+        tell(page, event, page.keeper && !is_from_the_page ? page.keeper->number_of_last_event_sent() : 0);
+        if (is_from_the_page)
+            page.keeper->page_wrote_to_storage();
+    });
+}
+
 void SavedPageStore::note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
     for (auto const& page : pages_of_tabs_without_view())
-        tell_page_of_earlier_run(page, event);
+        tell(page, event, 0);
 }
 
 void SavedPageStore::note_claim_for_pages_of_earlier_runs(Function<NonnullRefPtr<EventsWhileAway::SharedEvent const>(SavedPage&)> const& claim_for)
 {
     for (auto const& page : pages_of_tabs_without_view())
-        tell_page_of_earlier_run(page, claim_for(page));
+        tell(page, claim_for(page), 0);
 }
 
 void SavedPageStore::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
@@ -1050,16 +1106,8 @@ void SavedPageStore::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP
         if (!page->observes_cookies)
             continue;
         if (auto cookies = cookies_for(page->url); !cookies.is_empty())
-            tell_page_of_earlier_run(page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }));
+            tell(page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }), 0);
     }
-}
-
-void SavedPageStore::tell_page_of_earlier_run(SavedPage& page, NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
-{
-    page.hear_of(event, SavedPage::GoesOnInItsTab::No).visit([](SavedPage::NotForIt) { }, [&](SavedPage::HasToHearOfIt has_to_hear_of_it) {
-            did_change_what_record_has(page);
-            if (has_to_hear_of_it.half_of_the_room_is_taken)
-                PageWaker::the().wake_tab_of_earlier_run(*page.session_tab_id); }, [&](SavedPage::CannotBeToldOfIt cannot_be_told_of_it) { let_go_of(page, cannot_be_told_of_it.why, NextRun::MayNotHaveIt); });
 }
 
 void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database)

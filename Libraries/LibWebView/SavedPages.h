@@ -77,6 +77,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool is_to_come_back() const;
     bool is_on_its_way_back() const;
     bool is_in_its_file_alone() const { return is_to_come_back() && !is_on_its_way_back(); }
+    // The file is for a later run, in case this one is cut off.
+    bool goes_on_in_its_tab() const;
 
     // Of its files in the store.
     ByteString name;
@@ -163,12 +165,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     struct CannotBeToldOfIt {
         StringView why;
     };
-    enum class GoesOnInItsTab : bool {
-        No,
-        Yes,
-    };
     // Keeps the event for when the page is back, if it can.
-    Variant<NotForIt, HasToHearOfIt, CannotBeToldOfIt> hear_of(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, GoesOnInItsTab);
+    Variant<NotForIt, HasToHearOfIt, CannotBeToldOfIt> hear_of(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
 
     bool has_open(String const& storage_key, Optional<Utf16String> const& database) const;
 
@@ -279,6 +277,8 @@ public:
     // file is there as well. A save that is under way ends by itself, and says so to whoever waits for it.
     void let_go_of(SavedPage const&, StringView why, NextRun);
     void let_go_of_all_pages(StringView why);
+    // Null as well if the browser has no saved pages.
+    static SavedPageStore* if_any();
     bool has_any_page() const { return !m_pages.is_empty(); }
     // NB: Pages may come and go while somebody goes through these.
     Vector<NonnullRefPtr<SavedPage>> pages_where(Function<bool(SavedPage const&)> const&) const;
@@ -323,6 +323,12 @@ public:
     void tab_without_view_did_close(i64 session_tab_id);
     // The cookies of the last session are gone, and so are the logins that they stood for.
     void remove_pages_with_session_cookies();
+    // What others of its site do waits for a page that is in a file alone. A living page hears of it by itself, and is no
+    // longer the one in its file then. The number is the event's among those that the renderer of the page was sent.
+    void tell(SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
+    // NB: These are called right after the pages that are awake were sent the event.
+    void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
+
     // NB: A tab that the user has not selected yet may have no view, which would hear of things for its page.
     void note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
     void note_claim_for_pages_of_earlier_runs(Function<NonnullRefPtr<EventsWhileAway::SharedEvent const>(SavedPage&)> const& claim_for);
@@ -351,7 +357,9 @@ public:
 private:
     // Until that is done, a power failure can bring a record back that is outdated or gone.
     void invalidate_outdated_records();
-    void tell_page_of_earlier_run(SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
+    // NB: Each step can have the store let go of any page.
+    void for_each_page(Function<void(SavedPage&)> const&);
+    void have_page_wake(SavedPage const&);
     // Null if it was given up.
     RefPtr<SavedPage> find_page(SavedPage const&) const;
     SavedPageStore(ByteString directory, FFI::Store*);

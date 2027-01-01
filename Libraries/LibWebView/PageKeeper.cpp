@@ -1349,6 +1349,12 @@ void PageKeeper::copy_lacks_what_page_did()
         let_go_of_saved_page("the page went on"sv);
 }
 
+void PageKeeper::page_wrote_to_storage()
+{
+    if (m_view.had_user_edits())
+        copy_lacks_what_page_did();
+}
+
 void PageKeeper::did_change_document_of_frame()
 {
     if (m_saving.has_value())
@@ -1414,25 +1420,6 @@ bool PageKeeper::any_page_is_in_a_file()
     return store && store->has_any_page();
 }
 
-void PageKeeper::storage_was_changed(StorageJar const& jar, EventsWhileAway::StorageChanged const& changed, StorageAreaListener const* writer)
-{
-    if (changed.change.storage_endpoint != StorageEndpointType::LocalStorage || !any_page_is_in_a_file())
-        return;
-    auto event = EventsWhileAway::share(changed);
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        if (view.session().storage_jar.ptr() != &jar)
-            return IterationDecision::Continue;
-        // NB: What the page wrote before its snapshot is in the file.
-        auto is_from_the_page = view.page().is_open() && static_cast<StorageAreaListener const*>(&view.page().client()) == writer;
-        view.page_keeper().note_event(event, is_from_the_page ? 0 : view.page_keeper().number_of_last_event_sent());
-        if (is_from_the_page && view.had_user_edits())
-            view.page_keeper().copy_lacks_what_page_did();
-        return IterationDecision::Continue;
-    });
-    if (auto* store = store_if_any(); store && Application::the().default_session().storage_jar.ptr() == &jar)
-        store->note_event_for_pages_of_earlier_runs(event);
-}
-
 void PageKeeper::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const& message, IPC::ConnectionBase const& source)
 {
     if (!any_page_is_in_a_file())
@@ -1452,7 +1439,7 @@ void PageKeeper::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage
         auto is_from_the_page = view.page().is_open() && (&view.page().client() == &source || view.page().has_dedicated_worker(source));
         // NB: What the page did before its snapshot is in the file.
         if (!is_from_the_page)
-            keeper.note_event(event, keeper.number_of_last_event_sent());
+            keeper.tell_pages(event, keeper.number_of_last_event_sent());
         else
             keeper.page_acted("it sent a message"sv);
         return IterationDecision::Continue;
@@ -1479,7 +1466,7 @@ void PageKeeper::service_worker_message_was_posted(Web::HTML::EnvironmentId cons
                 keeper.m_saving->number_of_last_event_that_cannot_be_told_again = number;
             keeper.let_go_of_saved_page("a service worker handed something over to it"sv, SavedPageStore::NextRun::MayNotHaveIt);
         } else {
-            keeper.note_event(EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())), nullptr }), number);
+            keeper.tell_pages(EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())), nullptr }), number);
         }
         return IterationDecision::Break;
     });
@@ -1491,7 +1478,7 @@ void PageKeeper::service_worker_message_waits_for_page(Web::HTML::EnvironmentId 
     auto event = EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, move(serialized_message), EventsWhileAway::HandedOver::take_from(message) });
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         // NB: No process gets it, so no page has heard of it.
-        view.page_keeper().note_event(event, NumericLimits<u64>::max());
+        view.page_keeper().tell_pages(event, NumericLimits<u64>::max());
         return IterationDecision::Continue;
     });
     if (auto* store = store_if_any())
@@ -1547,9 +1534,9 @@ void PageKeeper::service_worker_claimed_clients(BrowsingSession const& session, 
         if (keeper.m_saving.has_value() && !keeper.m_saving->snapshot_is_taken)
             keeper.m_saving->number_of_last_event_that_cannot_be_told_again = NumericLimits<u64>::max();
         if (keeper.m_saving.has_value())
-            keeper.note_event(note_claim_for(keeper.m_saving->page), 0);
+            keeper.tell_pages(note_claim_for(keeper.m_saving->page), 0);
         else if (keeper.m_saved_page)
-            keeper.note_event(note_claim_for(*keeper.m_saved_page), 0);
+            keeper.tell_pages(note_claim_for(*keeper.m_saved_page), 0);
         return IterationDecision::Continue;
     });
     if (auto* store = store_if_any(); store && &Application::the().default_session() == &session)
@@ -1635,7 +1622,7 @@ void PageKeeper::for_each_sleeping_page_of_earlier_run(BrowsingSession const& se
 void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)
 {
     if (m_saved_page || m_saving.has_value())
-        note_event(EventsWhileAway::share(EventsWhileAway::CookiesChanged { Vector<HTTP::Cookie::Cookie> { cookies } }), number_of_last_event_sent());
+        tell_pages(EventsWhileAway::share(EventsWhileAway::CookiesChanged { Vector<HTTP::Cookie::Cookie> { cookies } }), number_of_last_event_sent());
 }
 
 void PageKeeper::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
@@ -1677,37 +1664,29 @@ void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key
     WorkerAgentManager::the().database_was_replaced(session_id, storage_key, name);
 }
 
-u64 PageKeeper::number_of_last_event_sent() const
+WebContentClient const* PageKeeper::renderer_of_page() const
 {
-    return m_view.page().is_open() ? m_view.page().client().number_of_last_sent_event() : 0;
+    return m_view.page().is_open() ? &m_view.page().client() : nullptr;
 }
 
-void PageKeeper::note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
+u64 PageKeeper::number_of_last_event_sent() const
 {
-    if (m_saving.has_value()) {
-        if (!m_saving->snapshot_is_taken) {
-            m_saving->events_before_snapshot.add(event);
-            m_saving->numbers_of_events_before_snapshot.append(number);
-        } else if (m_saving->page->hears_of(event->event)) {
-            m_saving->page->events.add(event);
-            // NB: The copy of a page that went on hears of it as if the page had been unloaded at that moment.
-            m_saving->is_outdated |= !m_saving->page->events.are_complete()
-                || (m_saving->after_saving == Web::AfterSavingPage::GoOn && !m_saving->page->had_user_edits);
-        }
-        if (m_saving->snapshot_is_taken && m_saving->page->has_worker_that_hears_of(event->event))
-            m_saving->is_outdated = true;
-    }
-    if (!m_saved_page)
-        return;
-    m_saved_page->hear_of(event, m_is_to_return ? SavedPage::GoesOnInItsTab::No : SavedPage::GoesOnInItsTab::Yes)
-        .visit(
-            [](SavedPage::NotForIt) { },
-            [&](SavedPage::HasToHearOfIt has_to_hear_of_it) {
-                store().did_change_what_record_has(*m_saved_page);
-                if (has_to_hear_of_it.half_of_the_room_is_taken)
-                    PageWaker::the().wake(m_view);
-            },
-            [&](SavedPage::CannotBeToldOfIt cannot_be_told_of_it) { let_go_of_saved_page(cannot_be_told_of_it.why, SavedPageStore::NextRun::MayNotHaveIt); });
+    auto const* renderer = renderer_of_page();
+    return renderer ? renderer->number_of_last_sent_event() : 0;
+}
+
+void PageKeeper::note_event_before_snapshot(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
+{
+    m_saving->events_before_snapshot.add(event);
+    m_saving->numbers_of_events_before_snapshot.append(number);
+}
+
+void PageKeeper::tell_pages(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
+{
+    if (m_saving.has_value())
+        store().tell(m_saving->page, event, number);
+    if (m_saved_page)
+        store().tell(*m_saved_page, event, number);
 }
 
 // NB: The process sent the page off to be shown and waits for the answer to that, which comes after all this. From now on

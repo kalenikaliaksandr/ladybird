@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWebView/PageKeeper.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/StorageAreaRegistry.h>
 
 namespace WebView {
@@ -210,7 +211,8 @@ void StorageAreaRegistry::did_change(Badge<StorageJar>, StorageJar& jar, Storage
         }
     }
 
-    PageKeeper::storage_was_changed(jar, { change, writer_url.value_or(change.storage_key) }, writer);
+    if (auto* store = SavedPageStore::if_any())
+        store->storage_was_changed(jar, { change, writer_url.value_or(change.storage_key) }, writer);
 
     if (on_change_for_devtools)
         on_change_for_devtools(jar, change);

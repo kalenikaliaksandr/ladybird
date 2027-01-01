@@ -105,6 +105,7 @@ public:
     // Something happened that the page which is being saved can't be told of.
     void saved_page_would_be_outdated();
     bool is_saving(SavedPage const& page) const { return m_saving.has_value() && m_saving->page == &page; }
+    bool is_saving_copy() const { return m_saving.has_value() && m_saving->after_saving == Web::AfterSavingPage::GoOn; }
 
     // Has the files of other pages go if the store has no room for a new one otherwise. Returns false, and has none go, if
     // that is not enough.
@@ -126,10 +127,13 @@ public:
     static void worker_acted(WebWorkerClient const&, StringView why);
     static bool writes_to_caches(Web::ServiceWorker::CacheStorageRequest const&);
     static bool writes_to_private_files(Web::FileSystem::Request const&);
-    // What others of its site do waits for a page that is in a file alone. A living page hears of it by itself, and is no
-    // longer the one in its file then.
+    // Null if the page has none any more.
+    WebContentClient const* renderer_of_page() const;
+    u64 number_of_last_event_sent() const;
+    bool has_yet_to_take_snapshot_of(SavedPage const& page) const { return is_saving(page) && !m_saving->snapshot_is_taken; }
+    void note_event_before_snapshot(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
+    void page_wrote_to_storage();
     // NB: These are called right after the pages that are awake were sent the event.
-    static void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
     static void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
     // To a page that hears of it by itself, or to one that is away or on its way back.
     // NB: This one is called right before.
@@ -293,9 +297,7 @@ private:
     void keep_ports_if_page_is_frozen(SavedPage&);
     static SavedPageStore* store_if_any();
     static bool any_page_is_in_a_file();
-    // Where the event is among those that the renderer of the page was sent.
-    void note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
-    u64 number_of_last_event_sent() const;
+    void tell_pages(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
     void tell_page_what_it_missed(Web::HTML::CrossProcessId document_id);
     SavedPageStore& store() const;
 
