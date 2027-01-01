@@ -1088,6 +1088,27 @@ void SavedPageStore::storage_was_changed(StorageJar const& jar, EventsWhileAway:
     });
 }
 
+void SavedPageStore::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const& message, IPC::ConnectionBase const& source)
+{
+    if (m_pages.is_empty())
+        return;
+    auto event = EventsWhileAway::share(EventsWhileAway::BroadcastMessagePosted {
+        .storage_key = message.storage_key,
+        .channel_name = message.channel_name,
+        .source_origin = message.source_origin,
+        .serialized_message = MUST(ByteBuffer::copy(message.serialized_message.data.span())),
+    });
+    for_each_page([&](SavedPage& page) {
+        if (!page.session || page.session->is_private() == IsPrivate::Yes)
+            return;
+        // NB: What the page did before its snapshot is in the file.
+        if (page.keeper && page.keeper->is_of_page(source))
+            page.keeper->page_acted("it sent a message"sv);
+        else
+            tell(page, event, page.keeper ? page.keeper->number_of_last_event_sent() : 0);
+    });
+}
+
 void SavedPageStore::note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
     for (auto const& page : pages_of_tabs_without_view())

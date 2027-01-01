@@ -1420,34 +1420,6 @@ bool PageKeeper::any_page_is_in_a_file()
     return store && store->has_any_page();
 }
 
-void PageKeeper::broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const& message, IPC::ConnectionBase const& source)
-{
-    if (!any_page_is_in_a_file())
-        return;
-    auto event = EventsWhileAway::share(EventsWhileAway::BroadcastMessagePosted {
-        .storage_key = message.storage_key,
-        .channel_name = message.channel_name,
-        .source_origin = message.source_origin,
-        .serialized_message = MUST(ByteBuffer::copy(message.serialized_message.data.span())),
-    });
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        if (view.is_private() == IsPrivate::Yes)
-            return IterationDecision::Continue;
-        auto& keeper = view.page_keeper();
-        if (!keeper.m_saved_page && !keeper.m_saving.has_value())
-            return IterationDecision::Continue;
-        auto is_from_the_page = view.page().is_open() && (&view.page().client() == &source || view.page().has_dedicated_worker(source));
-        // NB: What the page did before its snapshot is in the file.
-        if (!is_from_the_page)
-            keeper.tell_pages(event, keeper.number_of_last_event_sent());
-        else
-            keeper.page_acted("it sent a message"sv);
-        return IterationDecision::Continue;
-    });
-    if (auto* store = store_if_any())
-        store->note_event_for_pages_of_earlier_runs(event);
-}
-
 void PageKeeper::service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord const& message)
 {
     if (!any_page_is_in_a_file())
@@ -1667,6 +1639,11 @@ void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key
 WebContentClient const* PageKeeper::renderer_of_page() const
 {
     return m_view.page().is_open() ? &m_view.page().client() : nullptr;
+}
+
+bool PageKeeper::is_of_page(IPC::ConnectionBase const& connection) const
+{
+    return m_view.page().is_open() && (&m_view.page().client() == &connection || m_view.page().has_dedicated_worker(connection));
 }
 
 u64 PageKeeper::number_of_last_event_sent() const

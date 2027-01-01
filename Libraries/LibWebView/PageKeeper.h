@@ -129,12 +129,13 @@ public:
     static bool writes_to_private_files(Web::FileSystem::Request const&);
     // Null if the page has none any more.
     WebContentClient const* renderer_of_page() const;
+    // Whether it is the renderer of the page, or a dedicated worker of the page.
+    bool is_of_page(IPC::ConnectionBase const&) const;
     u64 number_of_last_event_sent() const;
     bool has_yet_to_take_snapshot_of(SavedPage const& page) const { return is_saving(page) && !m_saving->snapshot_is_taken; }
     void note_event_before_snapshot(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
     void page_wrote_to_storage();
     // NB: These are called right after the pages that are awake were sent the event.
-    static void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
     // To a page that hears of it by itself, or to one that is away or on its way back.
     // NB: This one is called right before.
     static void service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord const&);

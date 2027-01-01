@@ -23,6 +23,7 @@
 #include <LibCore/Forward.h>
 #include <LibHTTP/Header.h>
 #include <LibHTTP/HeaderList.h>
+#include <LibIPC/Connection.h>
 #include <LibIPC/File.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
@@ -328,6 +329,7 @@ public:
     void tell(SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
     // NB: These are called right after the pages that are awake were sent the event.
     void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
+    void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
 
     // NB: A tab that the user has not selected yet may have no view, which would hear of things for its page.
     void note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);

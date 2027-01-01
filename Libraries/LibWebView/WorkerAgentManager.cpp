@@ -1676,7 +1676,8 @@ void WorkerAgentManager::post_broadcast_channel_message(Web::HTML::PostedBroadca
     });
 
     if (is_private == IsPrivate::No) {
-        PageKeeper::broadcast_message_was_posted(message, source_connection);
+        if (auto* store = SavedPageStore::if_any())
+            store->broadcast_message_was_posted(message, source_connection);
         note_broadcast_message_for_workers_that_are_away(message, source_connection);
     }
 
