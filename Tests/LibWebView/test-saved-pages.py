@@ -6513,6 +6513,36 @@ def test_record_that_could_not_be_written_is_written_later(binary):
         assert (after["life"], after["text"]) == (before["life"], before["text"]), after
 
 
+# The page may be why the browser ended, but what the user typed is worth one more try.
+def test_page_with_typed_text_is_tried_once_more_after_a_kill(binary):
+    pages = {"/page": {"more": MANY_OBJECTS + USER_TYPED["more"]}}
+    for times_to_cut_off in (1, 2):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = unload_for_next_run(browser, server)
+            times_cut_off = 0
+            while times_cut_off < times_to_cut_off:
+                (page,) = browser.files()
+                # The browser wakes a pinned tab by itself.
+                browser.kill_and_start_again()
+                if browser.stop_renderer_that_reads(page) is not None:
+                    times_cut_off += 1
+                    continue
+                times_cut_off = 0
+                server.run("show", "/page#pushed")
+                server.wait_for_report("/page", "shown")
+                server.run("pin", "/page#pushed", pinned=False)
+                assert server.run("unload", "/page#pushed") is True
+                server.run("pin", "/page#pushed")
+                browser.wait_for_session("/page#pushed", "pinned")
+            browser.kill_and_start_again()
+            if times_to_cut_off == 1:
+                server.run("show", "/page#pushed")
+                after = server.wait_for_report("/page", "shown")
+                assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+            else:
+                assert server.wait_for_report("/page", "loaded")["life"] != before["life"]
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}

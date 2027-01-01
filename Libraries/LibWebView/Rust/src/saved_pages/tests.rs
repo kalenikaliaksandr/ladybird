@@ -301,27 +301,53 @@ fn files_without_their_counterpart_go() {
     assert_eq!(directory.files(), [&ours[..], &["README".to_string()]].concat());
 }
 
+fn files_of(number: u8, extension_of_record: &str) -> [String; 2] {
+    ["page", extension_of_record].map(|extension| format!("{}.{extension}", name(number)))
+}
+
 #[test]
 fn a_page_that_did_not_get_back_is_not_tried_again() {
     let directory = Directory::new();
     let (mut store, _) = directory.open();
-    keep(&directory, &mut store, 1, 10);
-    keep(&directory, &mut store, 2, 20);
-    store.did_start_to_return(&name(1)).unwrap();
-    store.did_start_to_return(&name(2)).unwrap();
+    for number in [1, 2] {
+        let mut record = keep(&directory, &mut store, number, 10 * i64::from(number));
+        record.had_user_edits = false;
+        write_record(&mut store, number, &record);
+        store.did_start_to_return(&name(number)).unwrap();
+    }
     store.did_return(&name(2)).unwrap();
     drop(store);
 
     let (_, pages) = directory.open();
     assert_eq!(pages.iter().map(|page| page.record.tab).collect::<Vec<_>>(), [20]);
-    assert_eq!(
-        directory.files(),
-        [format!("{}.page", name(2)), format!("{}.record", name(2))]
-    );
+    assert_eq!(directory.files(), files_of(2, "record"));
 }
 
-fn files_of(number: u8, extension_of_record: &str) -> [String; 2] {
-    ["page", extension_of_record].map(|extension| format!("{}.{extension}", name(number)))
+#[test]
+fn a_page_with_what_the_user_typed_is_tried_once_more() {
+    let directory = Directory::new();
+    let (mut store, _) = directory.open();
+    let mut record = keep(&directory, &mut store, 1, 10);
+    store.did_start_to_return(&name(1)).unwrap();
+    drop(store);
+
+    // NB: A run that does not show the page does not count.
+    assert_eq!(directory.open().1.len(), 1);
+    let (mut store, _) = directory.open();
+    record.was_visible = true;
+    write_record(&mut store, 1, &record);
+    assert_eq!(directory.files(), files_of(1, "returning"));
+
+    // NB: Nor does a renderer that did not get to the page.
+    store.did_start_to_return(&name(1)).unwrap();
+    store.did_return(&name(1)).unwrap();
+    drop(store);
+
+    let (mut store, pages) = directory.open();
+    assert_eq!(pages[0].record, record);
+    store.did_start_to_return(&name(1)).unwrap();
+    drop(store);
+    assert_eq!(directory.open().1.len(), 0);
 }
 
 #[test]
@@ -348,7 +374,8 @@ fn a_record_that_is_written_while_its_page_returns_does_not_make_it_a_page_at_re
             assert_eq!(directory.files(), files_of(1, "record"));
             assert_eq!(directory.open().1[0].record, record);
         } else {
-            assert_eq!(directory.open().1.len(), 0);
+            assert_eq!(directory.open().1[0].record, record);
+            assert_eq!(directory.files(), files_of(1, "returning"));
         }
     }
 }

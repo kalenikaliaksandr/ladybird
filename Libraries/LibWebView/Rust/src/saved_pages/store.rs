@@ -10,7 +10,8 @@
 //! |---|---|
 //! | `NAME.page` | a page, sealed with a key that is in its record |
 //! | `NAME.record` | the record of the page. It appears whole, by a rename, once the page is on the disk |
-//! | `NAME.returning` | the same record while the page is on its way back. If the browser ends meanwhile, the page may be why, so it is not tried again |
+//! | `NAME.returning` | the same record while the page is on its way back. If the browser ends meanwhile, the page may be why, so only one with what the user typed is tried again |
+//! | `NAME.last-try` | the same record while such a page is on its way back again. After that it is not tried again either |
 //! | `NAME.worker` | the record of a shared worker, whose own file is a `NAME.page` as well |
 //! | `NAME.outdated` | a record of any page that is about to go, under a name of its own |
 //!
@@ -77,21 +78,41 @@ impl RecordOfFile for WorkerRecord {
     }
 }
 
-/// Whether a page is on its way back from its file. The name of its record says so to the next run.
+/// How far a page got on its way back from its file. The name of its record says so to the next run.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Return {
     #[default]
     None,
     HasStarted,
+    /// An earlier run ended in the middle of it.
+    WasCutOff,
+    HasStartedAgain,
 }
 
 impl Return {
-    const EXTENSIONS: [&'static str; 2] = ["record", "returning"];
+    const EXTENSIONS: [&'static str; 3] = ["record", "returning", "last-try"];
 
     fn extension_of_record(self) -> &'static str {
         match self {
             Self::None => "record",
-            Self::HasStarted => "returning",
+            Self::HasStarted | Self::WasCutOff => "returning",
+            Self::HasStartedAgain => "last-try",
+        }
+    }
+
+    fn once_started(self) -> Self {
+        if self == Self::WasCutOff {
+            Self::HasStartedAgain
+        } else {
+            Self::HasStarted
+        }
+    }
+
+    fn once_ended(self) -> Self {
+        if self == Self::HasStartedAgain {
+            Self::WasCutOff
+        } else {
+            Self::None
         }
     }
 }
@@ -265,8 +286,15 @@ impl Store {
         for name in &cut_off {
             std::fs::rename(store.path(name, "record"), store.path(name, "returning"))?;
         }
-        let mut pages = store.read_records::<PageRecord>(&at_rest);
-        let mut workers = store.read_records::<WorkerRecord>(names_with(WorkerRecord::EXTENSION));
+        let mut pages = store.read_records::<PageRecord>(names_with("returning"), "returning", Return::WasCutOff);
+        // NB: What the user typed is worth one more try.
+        store.retain(&mut pages, |page| page.record.had_user_edits);
+        pages.extend(store.read_records::<PageRecord>(&at_rest, PageRecord::EXTENSION, Return::None));
+        let mut workers = store.read_records::<WorkerRecord>(
+            names_with(WorkerRecord::EXTENSION),
+            WorkerRecord::EXTENSION,
+            Return::None,
+        );
         for name in names_with("outdated") {
             store.outdated.add(store.path(name, "outdated"));
         }
@@ -312,12 +340,12 @@ impl Store {
         });
     }
 
-    fn read_records<T: RecordOfFile>(&mut self, names: &[String]) -> Vec<Stored<T>> {
+    fn read_records<T: RecordOfFile>(&mut self, names: &[String], extension: &str, state: Return) -> Vec<Stored<T>> {
         let mut all = Vec::new();
         for name in names {
-            match self.read_record::<T>(name) {
+            match self.read_record::<T>(name, extension) {
                 Ok(one) => {
-                    self.kept.insert(name.clone(), Return::None);
+                    self.kept.insert(name.clone(), state);
                     all.push(one);
                 }
                 Err(why) => ak::dbgln!("A saved page of an earlier run is not used: {why}"),
@@ -352,8 +380,8 @@ impl Store {
             .ok_or_else(|| io::Error::other("no key for the record"))
     }
 
-    fn read_record<T: RecordOfFile>(&self, name: &str) -> Result<Stored<T>, String> {
-        let mut file = File::open(self.path(name, T::EXTENSION)).map_err(|error| error.to_string())?;
+    fn read_record<T: RecordOfFile>(&self, name: &str, extension: &str) -> Result<Stored<T>, String> {
+        let mut file = File::open(self.path(name, extension)).map_err(|error| error.to_string())?;
         let mut start = [0; START_OF_RECORD.len() + SALT_SIZE];
         file.read_exact(&mut start).map_err(|error| error.to_string())?;
         let salt = start
@@ -411,10 +439,11 @@ impl Store {
         std::fs::rename(self.path(name, PageRecord::EXTENSION), self.path(name, extension))
     }
 
-    fn change_return(&mut self, name: &str, now: Return) -> io::Result<()> {
-        let Some(&before) = self.kept.get(name).filter(|&&before| before != now) else {
+    fn change_return(&mut self, name: &str, change: impl Fn(Return) -> Return) -> io::Result<()> {
+        let Some(&before) = self.kept.get(name).filter(|&&before| change(before) != before) else {
             return Ok(());
         };
+        let now = change(before);
         let [old_path, new_path] = [before, now].map(|one| self.path(name, one.extension_of_record()));
         // NB: What is there already is a newer record.
         if new_path.exists() {
@@ -426,14 +455,14 @@ impl Store {
         Ok(())
     }
 
-    /// Notes that the page is on its way back, so that no later start tries it again if this one ends of it.
+    /// Notes that the page is on its way back, in case this run ends of it.
     pub fn did_start_to_return(&mut self, name: &str) -> io::Result<()> {
-        self.change_return(name, Return::HasStarted)
+        self.change_return(name, Return::once_started)
     }
 
-    /// Notes that the page is back, and may be tried again.
+    /// Notes that the page is back, or in its file again.
     pub fn did_return(&mut self, name: &str) -> io::Result<()> {
-        self.change_return(name, Return::None)
+        self.change_return(name, Return::once_ended)
     }
 
     /// Has no later run believe the record of the page or the worker. The file stays, for a record that is right again.

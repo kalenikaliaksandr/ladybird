@@ -344,7 +344,8 @@ public:
     // The same, but a later run rather has a page with what the user typed as it was than not at all. Its record is written
     // again soon.
     void did_change_what_record_has(SavedPage&);
-    // If the browser ends while a page is on its way back, the page may be why, and no later run tries it again.
+    // If the browser ends while a page is on its way back, the page may be why. A later run tries it again only if the user typed
+    // something in it, and only once.
     void did_start_to_return(SavedPage const&);
     void did_return(SavedPage const&);
 
