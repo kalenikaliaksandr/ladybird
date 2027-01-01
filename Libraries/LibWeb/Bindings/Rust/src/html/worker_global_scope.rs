@@ -227,7 +227,7 @@ impl WorkerGlobalScope {
         let mut response = self.response_of_policy_container.borrow().clone()?;
         response
             .1
-            .retain(|header| !crate::snapshot::is_done_header(&header.name));
+            .retain(|header| !libsnapshot_rust::response_header::is_done(&header.name));
         Some(response)
     }
 

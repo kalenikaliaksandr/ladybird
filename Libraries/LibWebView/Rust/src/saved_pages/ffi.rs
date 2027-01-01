@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 
 use ak::{Utf16String, Utf16View};
+use libsnapshot_rust::response_header;
 
 use super::record::Bytes;
 use super::store::RecordOfFile;
@@ -59,6 +60,14 @@ pub struct FfiEntryOfFrame {
 pub struct FfiOfSite {
     storage_key: FfiBytes,
     name: *const Utf16String,
+}
+
+/// # Safety
+/// The bytes must be lent for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saved_pages_response_header_is_done(name: FfiBytes) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    abort_on_panic(|| response_header::is_done(unsafe { name.as_slice() }))
 }
 
 /// # Safety

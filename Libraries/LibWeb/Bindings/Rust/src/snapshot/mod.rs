@@ -70,7 +70,7 @@ pub(crate) use libjs_rust::api::snapshot::{
     WeakToWhatOthersReferTo, Wire, Writer,
 };
 use libjs_rust::api::{CellHeader, DeferGc, Deferred, Gc, GcWeak, Object, Realm, Vm, wrappable_of};
-use libsnapshot_rust::container;
+use libsnapshot_rust::{container, response_header};
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
 use libweb_rust::dom::page_snapshot::{self as dom_snapshot, FrameOfSavedPage, SavedHistoryEntry};
@@ -1288,30 +1288,8 @@ unsafe extern "C" {
     pub(crate) safe fn web_page_snapshot_has_tasks() -> bool;
 }
 
-/// The headers that say something about how the response came, or that did their work when the page was loaded. A header
-/// that is not here goes into the file, such as the policies.
-const HEADERS_THAT_ARE_DONE: &[&str] = &[
-    "clear-site-data",
-    "connection",
-    "content-disposition",
-    "content-encoding",
-    "content-length",
-    "keep-alive",
-    "link",
-    "location",
-    "refresh",
-    "set-cookie",
-    "strict-transport-security",
-    "transfer-encoding",
-    "www-authenticate",
-];
-
 /// The line that has the browser process give the loaded page a service worker that controls it. No header has no name.
 const CONTROLLED_BY_SERVICE_WORKER: &str = ":controlled by a service worker\n";
-
-pub(crate) fn is_done_header(name: &[u8]) -> bool {
-    HEADERS_THAT_ARE_DONE.contains(&String::from_utf8_lossy(name).to_ascii_lowercase().as_str())
-}
 
 /// The response of a document as the browser process gives it to the page that is loaded.
 fn response_to_load_with(document: &CppDocument) -> String {
@@ -1329,7 +1307,7 @@ fn response_of(document: &CppDocument) -> Option<String> {
     let mut lines = format!("{}\n", response.status);
     for header in response.header_list.borrow().headers() {
         let name = String::from_utf8_lossy(&header.name);
-        if !is_done_header(&header.name) {
+        if !response_header::is_done(&header.name) {
             lines += &format!("{name}:{}\n", String::from_utf8_lossy(&header.value));
         }
     }

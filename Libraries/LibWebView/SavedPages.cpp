@@ -47,25 +47,9 @@ static constexpr auto longest_time_until_record_is_due = AK::Duration::from_seco
 
 Vector<HTTP::Header> SavedPage::headers_to_keep(HTTP::HeaderList const& headers)
 {
-    // NB: A header that is not here is kept, such as the policies.
-    static constexpr Array headers_that_are_done {
-        "clear-site-data"sv,
-        "connection"sv,
-        "content-disposition"sv,
-        "content-encoding"sv,
-        "content-length"sv,
-        "keep-alive"sv,
-        "link"sv,
-        "location"sv,
-        "refresh"sv,
-        "set-cookie"sv,
-        "strict-transport-security"sv,
-        "transfer-encoding"sv,
-        "www-authenticate"sv,
-    };
     Vector<HTTP::Header> kept;
     for (auto const& header : headers) {
-        if (!any_of(headers_that_are_done, [&](auto name) { return header.name.equals_ignoring_ascii_case(name); }))
+        if (!FFI::saved_pages_response_header_is_done(ffi_bytes(header.name)))
             kept.append(header);
     }
     return kept;

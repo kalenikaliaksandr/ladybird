@@ -13,6 +13,7 @@
 //! - `context` has what those crates keep in a writer or a loader.
 //! - `field` has what a field can hold, `bits` the words of flags.
 //! - `container` is the file that a body of such records is in, compressed and sealed.
+//! - `response_header` says what a page keeps of the response that it came from.
 //!
 //! What the cells of a language or of a document are is said in the crates that define them.
 
@@ -25,6 +26,7 @@ pub mod field;
 pub mod kind;
 pub mod loader;
 pub mod numbers;
+pub mod response_header;
 pub mod stream;
 pub mod wire;
 pub mod writer;
