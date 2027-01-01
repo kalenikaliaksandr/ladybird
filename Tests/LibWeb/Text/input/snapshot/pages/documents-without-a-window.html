@@ -17,6 +17,7 @@
                 Object.getPrototypeOf(other) === HTMLDocument.prototype,
                 Object.getPrototypeOf(other) === Document.prototype,
                 other.domain === document.domain,
+                other.createElement("DIV").localName,
             ];
             const descriptions = () => Object.entries(documents).map(([name, other]) => [name, ...describe(other)]);
             window.beforeSave = () => (window.descriptionsBefore = JSON.stringify(descriptions()));

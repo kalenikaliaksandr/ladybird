@@ -531,7 +531,9 @@ fn make_node(loader: &mut Loader<'_>) -> Result<Gc<CellHeader>, Refusal> {
             let other = if is_html_document_object {
                 cell_of(new_html_document_without_window(cx, &document).cell())
             } else {
-                cell_of(create_document_for_parse_html(cx, document.cell()).cell())
+                let parsed = create_document_for_parse_html(cx, document.cell());
+                dom_bindings::make_html_document(cx, parsed.cell());
+                cell_of(parsed.cell())
             };
             with_mode(as_node(other).expect("a document is a node"), &mode)?
         }

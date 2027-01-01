@@ -1,5 +1,5 @@
 afterLoad, asBefore: true
-afterLoad, createHTMLDocument: [true,false,true]
-afterLoad, parseFromString: [true,false,true]
-afterLoad, parseHTML: [false,true,true]
-afterLoad, parseHTMLUnsafe: [false,true,true]
+afterLoad, createHTMLDocument: [true,false,true,"div"]
+afterLoad, parseFromString: [true,false,true,"div"]
+afterLoad, parseHTML: [false,true,true,"div"]
+afterLoad, parseHTMLUnsafe: [false,true,true,"div"]
