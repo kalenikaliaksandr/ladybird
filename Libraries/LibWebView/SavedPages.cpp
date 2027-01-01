@@ -1196,7 +1196,7 @@ void SavedPageStore::service_worker_ended_at_work()
     // NB: It ended because the browser quits. The page would wait for the answer in the next run, which matters less than what
     //     the user typed.
     for_each_page([](SavedPage& page) {
-        if (page.keeper && page.may_get_answer_of_service_worker && !page.had_user_edits)
+        if (page.may_get_answer_of_service_worker && !page.had_user_edits)
             page.may_outlive_the_run = false;
     });
 }

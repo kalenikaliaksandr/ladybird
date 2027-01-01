@@ -5811,6 +5811,47 @@ def test_page_is_saved_again_if_its_worker_hears_of_something_meanwhile(binary):
         assert server.wait_for_report("/page", "shown")["life"] == before["life"]
 
 
+def test_page_whose_service_worker_ended_while_the_browser_quit_is_loaded_again(binary):
+    pages = {
+        "/page": {"more": ASKS_SERVICE_WORKER},
+        "/worker.js": service_worker(1),
+        "/held": {},
+        "/hangs": {"more": 'document.addEventListener("freeze", () => { for (;;); });', "types_text": False},
+    }
+    with running_browser(binary, pages=pages) as (browser, server):
+        answer_may_come = server.held_paths["/held"] = threading.Event()
+        browser.start("/page")
+        before = server.wait_for_report("/page", "loaded")
+        assert server.run("unload", "/page#pushed") is True
+        pin_unloaded_page(browser, server)
+        server.run("open", "/hangs")
+        server.wait_for_report("/hangs", "loaded")
+        browser.wait_for_session("/hangs#pushed", "1")
+
+        # The windows only close once the UI process goes on, long after the pages were left to the next run.
+        ui = browser.process
+        assert ui
+        ui.terminate()
+        time.sleep(1)
+        ui.send_signal(signal.SIGSTOP)
+        wait_until(
+            lambda: "is not saved: the browser quits" in browser.log.read_text(errors="replace"), "all pages are left"
+        )
+        for renderer in browser.renderers():
+            os.kill(renderer, signal.SIGKILL)
+        time.sleep(1)
+        ui.send_signal(signal.SIGCONT)
+        assert ui.wait(timeout=TIMEOUT) == 0
+        browser.check_that_no_process_crashed()
+        browser.process = None
+
+        assert browser.files("*") == []
+        answer_may_come.set()
+        browser.start()
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "loaded")["life"] != before["life"]
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}
