@@ -1132,7 +1132,7 @@ void WorkerAgentManager::answer_saved_worker_once_complete(Web::HTML::WorkerAgen
     auto pages = agent->owners_that_are_away;
     auto file_size = being_saved.size_of_file->value();
     auto limits = store->limits();
-    auto has_room = limits.has_value() && PageKeeper::make_room_for_file(file_size, Web::AfterSavingPage::StayFrozen, limits->size_of_all_files, pages);
+    auto has_room = limits.has_value() && store->make_room_for_file(file_size, Web::AfterSavingPage::StayFrozen, limits->size_of_all_files, pages);
     // NB: The workers of pages that went for it went as well, after which the agent is at another place.
     agent = &m_agents.find(agent_id)->value;
     if (!has_room)

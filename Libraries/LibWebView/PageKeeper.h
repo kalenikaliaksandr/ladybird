@@ -105,11 +105,8 @@ public:
     // Something happened that the page which is being saved can't be told of.
     void saved_page_would_be_outdated();
     bool is_saving(SavedPage const& page) const { return m_saving.has_value() && m_saving->page == &page; }
+    SavedPage const* page_being_saved() const { return m_saving.has_value() ? m_saving->page.ptr() : nullptr; }
     bool is_saving_copy() const { return m_saving.has_value() && m_saving->after_saving == Web::AfterSavingPage::GoOn; }
-
-    // Has the files of other pages go if the store has no room for a new one otherwise. Returns false, and has none go, if
-    // that is not enough.
-    static bool make_room_for_file(u64 size_of_file, Web::AfterSavingPage, u64 size_of_all_files, ReadonlySpan<NonnullRefPtr<SavedPage const>> pages_that_need_it);
 
     // The page may stand still already, and never hear of it.
     void did_lose_shared_worker(StringView why);
@@ -141,9 +138,6 @@ public:
     void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
     // The tabs of these pages do not have the URLs yet that say which cookies are theirs.
     static void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
-    // A page that has the database open would have been asked to let go of it before it was upgraded or deleted. Without a
-    // name, it is about every database of the storage key.
-    static void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
     // Saves the page of a tab that the user hasn't seen for a while, in case the browser is cut off.
     static AK::Duration time_hidden_before_saving();
     void save_if_hidden_for_a_while(MonotonicTime now);
@@ -151,7 +145,6 @@ public:
     // The environment of a page that is in its file alone, or null if the tab has none. Service workers still find it among
     // their clients.
     CanonicalEnvironmentSettingsObject const* environment_of_sleeping_page() const;
-    static void blob_url_was_revoked(BlobURLStore const&, Utf16String const& url, BlobURLEntryOwner const& revoked_by);
     // Once nothing that the page asked of others is still to be answered.
     void complete_record();
     bool returning_page_has_lost_blob_url(Utf16String const& url) const;
@@ -289,7 +282,6 @@ private:
     OwnPtr<ParkedPorts> take_ports_of_frozen_page();
     void keep_ports_if_page_is_frozen(SavedPage&);
     static SavedPageStore* store_if_any();
-    static bool any_page_is_in_a_file();
     void tell_pages(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
     void tell_page_what_it_missed(Web::HTML::CrossProcessId document_id);
     SavedPageStore& store() const;

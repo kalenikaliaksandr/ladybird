@@ -299,6 +299,9 @@ public:
     };
     // Nothing if the disk is nearly full.
     Optional<Limits> limits() const;
+    // Has the files of other pages go if there is no room for a new one otherwise. Returns false, and has none go, if that
+    // is not enough.
+    bool make_room_for_file(u64 size_of_file, Web::AfterSavingPage, u64 size_of_all_files, ReadonlySpan<NonnullRefPtr<SavedPage const>> pages_that_need_it);
 
     // Has a later run find the page, and tells whether it can. A page that is removed meanwhile goes in the end.
     void keep_page(NonnullRefPtr<SavedPage>, Function<void(bool is_kept)> on_done);
@@ -342,9 +345,12 @@ public:
     void service_worker_has_no_more_to_answer();
     void service_worker_ended_at_work();
     void service_worker_claimed_clients(BrowsingSession const&, Function<EventsWhileAway::ServiceWorkerClaimedClients(SavedPage const&)> const& claim_for);
+    void blob_url_was_revoked(BlobURLStore const&, Utf16String const& url, BlobURLEntryOwner const& revoked_by);
+    // A page that has the database open would have been asked to let go of it before it was upgraded or deleted. Without a
+    // name, it is about every database of the storage key.
+    void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
 
     void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
-    void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
     // Writes the record again if the page has something to hear, or if its shared data changed.
     void complete_record(SavedPage&, Function<void()> on_kept = {});
     void have_ports_tell_of_their_page(SavedPage&);

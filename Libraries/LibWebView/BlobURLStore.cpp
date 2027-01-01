@@ -8,7 +8,7 @@
 #include <AK/Random.h>
 #include <LibWebCommon/FileAPI/BlobURLStore.h>
 #include <LibWebView/BlobURLStore.h>
-#include <LibWebView/PageKeeper.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebWorkerClient.h>
 
@@ -135,6 +135,10 @@ void BlobURLStore::remove_entry(Utf16String const& url)
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
 void BlobURLStore::remove_entries(Vector<Utf16String> const& urls, URL::Origin const& environment_origin, BlobURLEntryOwner const& removed_by)
 {
+    auto tell_pages_of_revocation = [&](Utf16String const& url) {
+        if (auto* store = SavedPageStore::if_any())
+            store->blob_url_was_revoked(*this, url, removed_by);
+    };
     for (auto const& url : urls) {
         // 3. Let entry be urlRecord’s blob URL entry.
         auto entry = m_entries.get(url);
@@ -143,7 +147,7 @@ void BlobURLStore::remove_entries(Vector<Utf16String> const& urls, URL::Origin c
         if (!entry.has_value()) {
             // NB: The entries of a page that an earlier run left come back with the page.
             if (!environment_origin.is_opaque() && may_be_blob_url_of(environment_origin, url))
-                PageKeeper::blob_url_was_revoked(*this, url, removed_by);
+                tell_pages_of_revocation(url);
             continue;
         }
         if (entry->revoked)
@@ -160,7 +164,7 @@ void BlobURLStore::remove_entries(Vector<Utf16String> const& urls, URL::Origin c
         auto added_by = entry->added_by;
         auto handles = entry->handles;
         entry->revoked = true;
-        PageKeeper::blob_url_was_revoked(*this, url, removed_by);
+        tell_pages_of_revocation(url);
 
         // NB: The process that added the entry keeps it for its parser. Tell it, unless it is the one revoking.
         if (owner_pointer(added_by) != owner_pointer(removed_by)) {

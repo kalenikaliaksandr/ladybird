@@ -107,7 +107,7 @@ public:
     using AnswerToSavedWorker = IPC::Reply<bool, Vector<Web::OutsidePort>>;
     void shared_worker_was_saved(Web::HTML::WorkerAgentId, Web::WorkerSavingResult, AnswerToSavedWorker);
 
-    // As PageKeeper::database_was_replaced(), for the workers that are away.
+    // As SavedPageStore::database_was_replaced(), for the workers that are away.
     void service_worker_claimed_clients(BrowsingSession const&, EventsWhileAway::ServiceWorkerClaimedClients const&);
     void database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name);
 

@@ -8,6 +8,7 @@
 #include <AK/Hex.h>
 #include <AK/LexicalPath.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/QuickSort.h>
 #include <AK/Random.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/Directory.h>
@@ -700,6 +701,43 @@ Optional<SavedPageStore::Limits> SavedPageStore::limits() const
     return Limits { .size_of_all_files = size_of_all_files, .size_of_a_file = min(size_of_all_files / 8, maximum_size_of_a_file) };
 }
 
+// NB: The copies of pages that go on in their tabs are first, from the oldest to the newest. A page that is nowhere but in its
+//     file goes only for another such page, and never with what the user typed in it.
+bool SavedPageStore::make_room_for_file(u64 size_of_file, Web::AfterSavingPage after_saving, u64 size_of_all_files, ReadonlySpan<NonnullRefPtr<SavedPage const>> pages_that_need_it)
+{
+    auto needs_it = [&](SavedPage const* page) {
+        return any_of(pages_that_need_it, [&](auto const& other) { return other.ptr() == page; });
+    };
+    auto size = size_of_file + WorkerAgentManager::the().size_of_files_of_shared_workers();
+    auto files = pages_where([&](SavedPage const& page) {
+        auto const* page_that_replaces_it = page.keeper ? page.keeper->page_being_saved() : nullptr;
+        if (page_that_replaces_it && needs_it(page_that_replaces_it))
+            return false;
+        // NB: Another one that is about to be kept has its size already.
+        size += page.file_size;
+        return !page.is_being_saved();
+    });
+    quick_sort(files, [](auto const& a, auto const& b) {
+        return a->is_to_come_back() == b->is_to_come_back() ? a->saved_at < b->saved_at : b->is_to_come_back();
+    });
+
+    Vector<NonnullRefPtr<SavedPage>> files_to_remove;
+    for (auto const& page : files) {
+        if (size <= size_of_all_files)
+            break;
+        auto stays = page->is_to_come_back() && (after_saving == Web::AfterSavingPage::GoOn || page->had_user_edits);
+        if (stays || needs_it(page) || page->is_on_its_way_back())
+            continue;
+        size -= page->file_size;
+        files_to_remove.append(page);
+    }
+    if (size > size_of_all_files)
+        return false;
+    for (auto const& page : files_to_remove)
+        let_go_of(page, "a newer page needs its room"sv, NextRun::MayNotHaveIt);
+    return true;
+}
+
 bool SavedPageStore::outlives_the_run(SavedPage const& page) const
 {
     return may_outlive_the_run(page) && !page.waits_for_somebody_to_go_away;
@@ -1174,6 +1212,40 @@ void SavedPageStore::service_worker_claimed_clients(BrowsingSession const& sessi
     });
 }
 
+void SavedPageStore::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16String const& url, BlobURLEntryOwner const& revoked_by)
+{
+    auto const* renderer = revoked_by.get_pointer<WeakPtr<WebContentClient>>();
+    for_each_page([&](SavedPage& page) {
+        if (!page.session || page.session->blob_url_store.ptr() != &blob_url_store)
+            return;
+        // NB: The copy of a page that goes on is of the time before the page did this.
+        if (page.goes_on_in_its_tab() && renderer && *renderer && page.keeper->renderer_of_page() == renderer->ptr())
+            return;
+        if (!page.usable_blob_urls.remove_first_matching([&](auto const& other) { return other == url; }))
+            return;
+        did_change_what_record_has(page);
+        if (page.goes_on_in_its_tab() && !page.is_being_saved() && !page.had_user_edits)
+            let_go_of(page, "a blob URL of it was revoked since"sv, NextRun::MayHaveIt);
+    });
+}
+
+void SavedPageStore::database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name)
+{
+    for_each_page([&](SavedPage& page) {
+        if (!page.session || page.session->id() != session_id || !page.has_open(storage_key, name))
+            return;
+        // NB: If what the user typed is in the page, it goes on with the other database, or finds the connection closed if that has
+        //     another version or other object stores.
+        if (page.had_user_edits && !page.is_being_saved())
+            return;
+        // NB: Nobody knows yet what a page has open that is to take its snapshot.
+        if (page.keeper && page.keeper->page_being_saved())
+            page.keeper->saved_page_would_be_outdated();
+        let_go_of(page, "a database that it has open is another one now"sv, NextRun::MayNotHaveIt);
+    });
+    WorkerAgentManager::the().database_was_replaced(session_id, storage_key, name);
+}
+
 Vector<NonnullRefPtr<SavedPage>> SavedPageStore::sleeping_pages_without_environment(BrowsingSession const& session) const
 {
     return pages_where([&](SavedPage const& page) {
@@ -1204,14 +1276,6 @@ void SavedPageStore::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP
             continue;
         if (auto cookies = cookies_for(page->url); !cookies.is_empty())
             tell(page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }), 0);
-    }
-}
-
-void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database)
-{
-    for (auto const& page : pages_of_tabs_without_view()) {
-        if (page->has_open(storage_key, database) && !page->had_user_edits)
-            let_go_of(page, "a database that it has open is another one now"sv, NextRun::MayNotHaveIt);
     }
 }
 

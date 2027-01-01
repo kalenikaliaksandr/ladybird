@@ -603,7 +603,7 @@ void PageKeeper::keep_page_once_complete()
     saving.page->file_size = *saving.size_of_file;
     saving.page->saved_at = UnixDateTime::now();
     NonnullRefPtr<SavedPage const> new_page = saving.page;
-    if (!make_room_for_file(new_page->file_size, saving.after_saving, limits->size_of_all_files, { &new_page, 1 }))
+    if (!store().make_room_for_file(new_page->file_size, saving.after_saving, limits->size_of_all_files, { &new_page, 1 }))
         return finish_saving(SavingOutcome::IsRefused, "NoRoomForItsFile"sv);
     store().keep_page(saving.page, [weak_this = make_weak_ptr(), generation = m_generation](bool is_kept) {
         if (weak_this && generation == weak_this->m_generation)
@@ -640,58 +640,6 @@ void PageKeeper::did_keep_page(bool is_kept)
         complete_record();
     dbgln("Saved the page {}, which stood still for {} ms", page_for_log(), saving.result->pause_in_milliseconds);
     finish_saving(SavingOutcome::IsSaved, {});
-}
-
-// NB: The copies of pages that go on in their tabs are first, from the oldest to the newest. A page that is nowhere but in its
-//     file goes only for another such page, and never with what the user typed in it.
-bool PageKeeper::make_room_for_file(u64 size_of_file, Web::AfterSavingPage after_saving, u64 size_of_all_files, ReadonlySpan<NonnullRefPtr<SavedPage const>> pages_that_need_it)
-{
-    struct File {
-        NonnullRefPtr<SavedPage const> page;
-        PageKeeper* keeper { nullptr };
-        bool is_only_copy { true };
-    };
-    auto& store = *Application::the().saved_page_store();
-    auto needs_it = [&](SavedPage const& page) {
-        return any_of(pages_that_need_it, [&](auto const& other) { return other.ptr() == &page; });
-    };
-    Vector<File> files;
-    auto size = size_of_file + WorkerAgentManager::the().size_of_files_of_shared_workers();
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        auto is_replaced_by_it = keeper.m_saving.has_value() && needs_it(keeper.m_saving->page);
-        // NB: Another one that is about to be kept has its size already.
-        if (keeper.m_saving.has_value() && !is_replaced_by_it)
-            size += keeper.m_saving->page->file_size;
-        if (keeper.m_saved_page && !is_replaced_by_it) {
-            size += keeper.m_saved_page->file_size;
-            files.append({ *keeper.m_saved_page, &keeper, keeper.m_is_to_return });
-        }
-        return IterationDecision::Continue;
-    });
-    for (auto const& page : store.pages_of_tabs_without_view()) {
-        size += page->file_size;
-        files.append({ page });
-    }
-    quick_sort(files, [](auto const& a, auto const& b) {
-        return a.is_only_copy == b.is_only_copy ? a.page->saved_at < b.page->saved_at : b.is_only_copy;
-    });
-
-    Vector<File> files_to_remove;
-    for (auto& file : files) {
-        if (size <= size_of_all_files)
-            break;
-        auto stays = file.is_only_copy && (after_saving == Web::AfterSavingPage::GoOn || file.page->had_user_edits);
-        if (stays || needs_it(file.page) || (file.keeper && file.keeper->m_is_returning))
-            continue;
-        size -= file.page->file_size;
-        files_to_remove.append(file);
-    }
-    if (size > size_of_all_files)
-        return false;
-    for (auto& file : files_to_remove)
-        store.let_go_of(file.page, "a newer page needs its room"sv, SavedPageStore::NextRun::MayNotHaveIt);
-    return true;
 }
 
 void PageKeeper::finish_saving(SavingOutcome outcome, StringView report)
@@ -1413,45 +1361,6 @@ SavedPageStore* PageKeeper::store_if_any()
     return Application::is_initialized() ? Application::the().saved_page_store() : nullptr;
 }
 
-// NB: Everybody who writes to storage or sends a message asks this, and mostly there is none.
-bool PageKeeper::any_page_is_in_a_file()
-{
-    auto const* store = store_if_any();
-    return store && store->has_any_page();
-}
-
-void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16String const& url, BlobURLEntryOwner const& revoked_by)
-{
-    if (!any_page_is_in_a_file())
-        return;
-    auto had_url = [&](RefPtr<SavedPage> const& page) { return page && page->usable_blob_urls.remove_first_matching([&](auto const& other) { return other == url; }); };
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        if (view.session().blob_url_store.ptr() != &blob_url_store)
-            return IterationDecision::Continue;
-        // NB: The copy of a page that goes on is of the time before the page did this.
-        auto page_goes_on = keeper.m_saving.has_value() ? keeper.m_saving->after_saving == Web::AfterSavingPage::GoOn : !keeper.m_is_to_return;
-        auto const* renderer = revoked_by.get_pointer<WeakPtr<WebContentClient>>();
-        if (page_goes_on && renderer && view.page().is_open() && renderer->ptr() == &view.page().client())
-            return IterationDecision::Continue;
-        if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken && had_url(keeper.m_saving->page))
-            keeper.store().did_change_what_record_has(keeper.m_saving->page);
-        if (!had_url(keeper.m_saved_page))
-            return IterationDecision::Continue;
-        keeper.store().did_change_what_record_has(*keeper.m_saved_page);
-        if (!keeper.m_is_to_return && !keeper.m_saved_page->had_user_edits)
-            keeper.let_go_of_saved_page("a blob URL of it was revoked since"sv);
-        return IterationDecision::Continue;
-    });
-    auto* store = store_if_any();
-    if (!store || Application::the().default_session().blob_url_store.ptr() != &blob_url_store)
-        return;
-    for (auto const& page : store->pages_of_tabs_without_view()) {
-        if (had_url(page))
-            store->did_change_what_record_has(page);
-    }
-}
-
 bool PageKeeper::returning_page_has_lost_blob_url(Utf16String const& url) const
 {
     return m_is_returning && m_saved_page && !m_saved_page->usable_blob_urls.contains_slow(url);
@@ -1498,29 +1407,6 @@ void PageKeeper::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Co
     });
     if (auto* store = store_if_any())
         store->note_cookies_for_pages_of_earlier_runs(cookies_for);
-}
-
-void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key, Optional<Utf16String> const& name)
-{
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        if (view.session().id() != session_id)
-            return IterationDecision::Continue;
-        if (keeper.m_saving.has_value() && keeper.m_saving->page->has_open(storage_key, name))
-            keeper.m_saving->is_outdated = true;
-        // NB: If what the user typed is in the page, it goes on with the other database, or finds the connection closed if that has
-        //     another version or other object stores.
-        if (keeper.m_saved_page && keeper.m_saved_page->has_open(storage_key, name) && !keeper.m_saved_page->had_user_edits) {
-            // NB: Nobody knows yet what a page has open that is to take its snapshot.
-            if (keeper.m_saving.has_value())
-                keeper.saved_page_would_be_outdated();
-            keeper.let_go_of_saved_page("a database that it has open is another one now"sv, SavedPageStore::NextRun::MayNotHaveIt);
-        }
-        return IterationDecision::Continue;
-    });
-    if (auto* store = store_if_any(); store && Application::the().default_session().id() == session_id)
-        store->remove_pages_of_earlier_runs_that_have_open(storage_key, name);
-    WorkerAgentManager::the().database_was_replaced(session_id, storage_key, name);
 }
 
 WebContentClient const* PageKeeper::renderer_of_page() const

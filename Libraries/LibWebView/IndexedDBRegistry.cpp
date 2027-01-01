@@ -7,7 +7,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
-#include <LibWebView/PageKeeper.h>
+#include <LibWebView/SavedPages.h>
 
 namespace WebView {
 
@@ -165,17 +165,22 @@ bool IndexedDBRegistry::clear_storage_keys(BrowsingSession& session, ReadonlySpa
             success = false;
     }
     deliver_events(backend);
-    for (auto const& storage_key : storage_keys)
-        PageKeeper::database_was_replaced(session.id(), storage_key, {});
+    if (auto* store = SavedPageStore::if_any()) {
+        for (auto const& storage_key : storage_keys)
+            store->database_was_replaced(session.id(), storage_key, {});
+    }
     return success;
 }
 
 void IndexedDBRegistry::deliver_events(Web::IndexedDB::Backend& backend)
 {
     backend.take_replaced_databases([&](String const& storage_key, ReadonlySpan<u16> name) {
+        auto* store = SavedPageStore::if_any();
+        if (!store)
+            return;
         for (auto const& [session_id, other_backend] : m_backends) {
             if (other_backend.ptr() == &backend)
-                PageKeeper::database_was_replaced(session_id, storage_key, Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(name.data()), name.size() }));
+                store->database_was_replaced(session_id, storage_key, Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(name.data()), name.size() }));
         }
     });
 
