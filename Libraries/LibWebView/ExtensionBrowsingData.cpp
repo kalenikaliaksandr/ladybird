@@ -18,6 +18,7 @@
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/ViewImplementation.h>
@@ -43,6 +44,12 @@ static ErrorOr<void> clear_site_data(BrowsingSession& session, JsonObject const&
             return hosts->contains(MUST(String::formatted("{}:{}", url->serialized_host(), *url->port())));
         return hosts->contains(url->serialized_host());
     };
+    if (auto* store = SavedPageStore::if_any()) {
+        store->extension_cleared_site_data(session, [&](URL::URL const& url) {
+            auto origin = url.origin().serialize();
+            return matches(origin, IncludePort::No) || matches(origin, IncludePort::Yes);
+        });
+    }
     Function<bool(String const&)> matches_origin = [&](String const& key) { return matches(key, IncludePort::Yes); };
 
     // https://developer.chrome.com/docs/extensions/reference/api/browsingData#method-removeIndexedDB
@@ -128,6 +135,8 @@ void remove(Extension const& extension, StringView options_json, ExtensionAPIRep
         auto const& data = removal.as_object();
         auto since = data.get_i64("since"sv).value();
         auto start_time = since == 0 ? UnixDateTime::earliest() : UnixDateTime::from_milliseconds_since_epoch(since);
+        if (auto* store = SavedPageStore::if_any(); store && data.get_bool("cache"sv).value())
+            store->extension_cleared_cache();
         if (site_data) {
             if (auto result = clear_site_data(data, start_time, selected); result.is_error()) {
                 warnln("Unable to clear site data: {}", result.error());

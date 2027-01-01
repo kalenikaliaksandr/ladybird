@@ -656,6 +656,25 @@ void SavedPageStore::let_go_of_all_pages(StringView why)
         let_go_of(page, why, NextRun::MayNotHaveIt);
 }
 
+void SavedPageStore::extension_cleared_site_data(BrowsingSession const& session, Function<bool(URL::URL const&)> const& is_of_cleared_site)
+{
+    let_go_of_pages_without_user_edits("an extension cleared the data of its site"sv, [&](SavedPage const& page) {
+        return page.session.ptr() == &session
+            && (is_of_cleared_site(page.url) || any_of(page.entries_of_frames, [&](auto const& entry) { return is_of_cleared_site(entry.creation_url_of_document); }));
+    });
+}
+
+void SavedPageStore::extension_cleared_cache()
+{
+    let_go_of_pages_without_user_edits("an extension cleared the cache"sv, [](SavedPage const&) { return true; });
+}
+
+void SavedPageStore::let_go_of_pages_without_user_edits(StringView why, Function<bool(SavedPage const&)> const& is_wanted)
+{
+    for (auto const& page : pages_where([&](SavedPage const& page) { return !page.had_user_edits && is_wanted(page); }))
+        let_go_of(page, why, NextRun::MayNotHaveIt);
+}
+
 RefPtr<SavedPage> SavedPageStore::find_page(SavedPage const& page) const
 {
     auto found = m_pages.first_matching([&](auto const& other) { return other.ptr() == &page; });

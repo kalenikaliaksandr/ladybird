@@ -52,7 +52,7 @@ MANIFEST = {
     "name": "Saved pages",
     "version": "1",
     "browser_specific_settings": {"gecko": {"id": "saved-pages@extensions.tests.ladybird.org"}},
-    "permissions": ["tabs", "http://127.0.0.1/*"],
+    "permissions": ["tabs", "browsingData", "http://127.0.0.1/*"],
     "background": {"scripts": ["background.js"]},
 }
 
@@ -105,6 +105,9 @@ const commands = {
     },
     async reload({ path }) {
         await browser.tabs.reload((await tab_at(path)).id);
+    },
+    async clear({ options, types }) {
+        await browser.browsingData.remove(options, types);
     },
     async pin({ path, pinned = true }) {
         await browser.tabs.update((await tab_at(path)).id, { pinned });
@@ -6056,6 +6059,57 @@ def test_page_with_a_slow_frame_is_not_closed_as_if_it_hung(binary):
         server.run("show", "/page#pushed")
         assert server.wait_for_report("/page", "shown")["life"] == before["life"]
         answer_may_come.set()
+
+
+def test_extension_that_clears_data_takes_all_pages_but_those_with_typed_text(binary):
+    # The page reports on its first frame, which a frame of another origin does not allow.
+    has_two_frames = 'document.body.append(document.createElement("iframe"));' + HAS_FRAME_OF_ANOTHER_ORIGIN
+    pages = {
+        "/page": USER_TYPED,
+        "/untouched": {},
+        "/around": {"more": has_two_frames.replace("return;", "")},
+        "/frame": {"contents": "<!DOCTYPE html>a frame"},
+    }
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        files_of_page = browser.files("*")
+
+        def clear(*hosts, **types):
+            options = {"hostnames": hosts} if hosts else {}
+            server.run("clear", "", options=options, types=types or {"cookies": True})
+
+        around = f"http://app.site.localhost:{server.server_port}/around"
+        for address, why, clears in (
+            ("/untouched", "its site", lambda: clear("127.0.0.1")),
+            (
+                "/untouched",
+                "its site, with the port",
+                lambda: clear(f"127.0.0.1:{server.server_port}", localStorage=True),
+            ),
+            ("/untouched", "all sites", clear),
+            ("/untouched", "the cache", lambda: clear(cache=True)),
+            (around, "the site of its frame", lambda: clear("other.site.localhost")),
+        ):
+            path = "/around" if address == around else address
+            server.run("open", address)
+            life = server.wait_for_report(path, "loaded")["life"]
+            assert server.run("unload", f"{address}#pushed") is True, why
+            clear("example.com")
+            assert len(browser.files()) == 2, why
+            clears()
+            wait_until(lambda: browser.files("*") == files_of_page, f"only the page with typed text stays: {why}")
+            server.run("show", f"{address}#pushed")
+            assert server.wait_for_report(path, "loaded")["life"] != life, why
+            server.run("close", f"{address}#pushed")
+
+        # Nobody has come to the tab in this run yet.
+        browser.stop()
+        browser.start()
+        clear()
+        clear(cache=True)
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "shown")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
 
 
 def main():

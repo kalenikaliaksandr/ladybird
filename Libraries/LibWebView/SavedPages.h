@@ -278,11 +278,16 @@ public:
     // file is there as well. A save that is under way ends by itself, and says so to whoever waits for it.
     void let_go_of(SavedPage const&, StringView why, NextRun);
     void let_go_of_all_pages(StringView why);
+    // The files of pages have data of their sites in many forms, and resources that came from the cache.
+    // NB: An extension can do this by itself at any time, so what the user typed stays, as it does in a page that goes on.
+    void extension_cleared_site_data(BrowsingSession const&, Function<bool(URL::URL const&)> const& is_of_cleared_site);
+    void extension_cleared_cache();
     // Null as well if the browser has no saved pages.
     static SavedPageStore* if_any();
     bool has_any_page() const { return !m_pages.is_empty(); }
     // NB: Pages may come and go while somebody goes through these.
     Vector<NonnullRefPtr<SavedPage>> pages_where(Function<bool(SavedPage const&)> const&) const;
+    void let_go_of_pages_without_user_edits(StringView why, Function<bool(SavedPage const&)> const& is_wanted);
     // Those in their files alone that no environment stands for, as the user has not come back to their tabs in this run. A
     // service worker finds the others among its clients.
     Vector<NonnullRefPtr<SavedPage>> sleeping_pages_without_environment(BrowsingSession const&) const;
