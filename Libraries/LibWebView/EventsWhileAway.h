@@ -65,6 +65,7 @@ public:
         // Null if the message has none.
         static RefPtr<HandedOver> take_from(Web::HTML::SerializedTransferRecord&);
         void give_to(Web::HTML::SerializedTransferRecord&);
+        bool is_given_away() const { return transfer_data_holders.is_empty() && shared_buffers.is_empty() && shared_blob_bytes.is_empty(); }
         size_t size() const;
         size_t attachment_count() const;
 

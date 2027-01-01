@@ -6201,6 +6201,32 @@ def test_page_with_typed_text_that_could_not_wake_waits_for_the_user(binary):
         assert (after["life"], after["text"]) == (before["life"], before["text"]), after
 
 
+# It is by far the biggest one.
+def kill_renderer_of_page(browser):
+    def size(process):
+        return int(Path(f"/proc/{process}/statm").read_text().split()[1])
+
+    os.kill(max(browser.renderers(), key=size), signal.SIGKILL)
+
+
+def test_page_with_typed_text_keeps_its_file_while_it_is_awake_in_the_background(binary):
+    pages = {"/page": {"more": MANY_OBJECTS + HEARS_NUMBERS + USER_TYPED["more"]}, "/teller": tells_much(0)}
+
+    def kill_browser(browser):
+        browser.kill()
+        browser.start()
+
+    for kill in (kill_renderer_of_page, kill_browser):
+        with running_browser(binary, "/page", pages=pages) as (browser, server):
+            before = unload_for_next_run(browser, server)
+            server.run("open", "/teller")
+            check_that_hidden_page_heard_all(server, before, 0)
+            kill(browser)
+            server.run("show", "/page#pushed")
+            after = server.wait_for_report("/page", "shown")
+            assert (after["life"], after["text"]) == (before["life"], before["text"]), (kill.__name__, after)
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}

@@ -793,7 +793,8 @@ bool PageKeeper::may_follow(State const& state, State const& next)
         // NB: A tab of the last run finds its page in the store, and a test has one loaded that no store knows.
         //     An earlier navigation to the page can give its file away after the tab let go of it.
         [&](NoPage const&) { return next.has<BesideLivingPage>() || next.has<InItsFile>() || next.has<OnItsWay>() || next.has<HasToBeLoadedAgain>(); },
-        [&](BesideLivingPage const&) { return next.has<NoPage>(); },
+        // NB: The renderer of a page that woke by itself can end before the user comes to the tab.
+        [&](BesideLivingPage const&) { return next.has<NoPage>() || next.has<InItsFile>(); },
         [&](InItsFile const&) { return next.has<NoPage>() || next.has<OnItsWay>(); },
         // NB: The user can ask for the page once more before the first navigation to it has ended.
         [&](OnItsWay const& on_its_way) { return next.has<OnItsWay>() || next.has<Loads>() || next.has<HasToBeLoadedAgain>() || (on_its_way.page ? next.has<InItsFile>() : next.has<NoPage>()); },
@@ -1128,7 +1129,12 @@ bool PageKeeper::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool
     if (!page)
         return true;
     m_view.session().service_worker_registry->page_is_back(page->environment_id, m_view);
-    if (!page->events.is_empty() || !store().outlives_the_run(*page)) {
+    // NB: What the user typed is nowhere else on the disk until the page is saved again. From this file it would hear once more
+    //     what it hears now. If it woke by itself, it goes back to this file should its renderer end.
+    auto is_worth_its_room = page->had_user_edits
+        ? store().outlives_the_run(*page) || m_view.is_awake_in_background()
+        : store().outlives_the_run(*page) && page->events.is_empty();
+    if (!is_worth_its_room) {
         let_go_of_saved_page("the tab shows it"sv);
         return true;
     }
@@ -1625,6 +1631,9 @@ void PageKeeper::tell_page_what_it_missed(SavedPage const& saved_page, Web::HTML
                     WorkerAgentManager::the().send_missed_message_to_dedicated_workers_of(page, message);
             },
             [&](EventsWhileAway::ServiceWorkerMessagePosted const& posted) {
+                // NB: The page heard of it before it went back to its file.
+                if (posted.handed_over && posted.handed_over->is_given_away())
+                    return;
                 IPC::MessageDataType serialized_message;
                 serialized_message.append(posted.serialized_message.data(), posted.serialized_message.size());
                 Web::HTML::SerializedTransferRecord message { .serialized = Web::HTML::IPCSerializationRecord { move(serialized_message) }, .transfer_data_holders = {}, .shared_buffers = {}, .shared_blob_bytes = {}, .shared_store_lifeline = {} };
@@ -1790,8 +1799,12 @@ bool PageKeeper::did_lose_process()
             let_go_of_page_unless_another_renderer_gets_it("its renderer is gone"sv);
         return true;
     }
-    if (auto const* older_file = m_state.get_pointer<BesideLivingPage>(); older_file && older_file->came_back_at.has_value() && MonotonicTime::now() - *older_file->came_back_at < time_after_return_to_blame_the_page)
-        let_go_of_saved_page("its renderer is gone"sv);
+    if (auto const* older_file = m_state.get_pointer<BesideLivingPage>()) {
+        if (older_file->page->had_user_edits && m_view.is_awake_in_background())
+            go_to(InItsFile { older_file->page });
+        else if (older_file->came_back_at.has_value() && MonotonicTime::now() - *older_file->came_back_at < time_after_return_to_blame_the_page)
+            let_go_of_saved_page("its renderer is gone"sv);
+    }
     return exchange(m_loads_page_once_process_is_gone, false);
 }
 
