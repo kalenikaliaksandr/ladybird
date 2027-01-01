@@ -3157,10 +3157,8 @@ void ViewImplementation::notify_cookies_changed(HashTable<String> const& changed
     }
 
     if (!page_cookies.is_empty()) {
-        if (page().is_open() && !page().client().waits_for_saved_page()) {
-            page().client().will_send_event();
-            page().async_cookies_changed(traversable().active_document().id(), page_cookies);
-        }
+        if (page().is_open())
+            page().client().tell_of_changed_cookies(page().id(), traversable().active_document().id(), Vector<HTTP::Cookie::Cookie> { page_cookies });
         m_page_keeper->cookies_were_changed(page_cookies);
     }
     if (m_on_host_cookie_change)

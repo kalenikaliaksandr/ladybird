@@ -406,7 +406,7 @@ static Vector<SavedPage::EntryOfFrame> entries_of_frames_in(WebContentPage const
 }
 
 // NB: The page stands still at this moment, and all that it did before has arrived.
-void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web::RestrictedFrame> restricted_frames, Web::EventsThatPageListensTo listens_to, u64 number_of_received_events)
+void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web::RestrictedFrame> restricted_frames, Web::EventsThatPageListensTo listens_to, u64 number_of_last_event)
 {
     if (!m_saving.has_value() || &page != &m_view.page())
         return;
@@ -480,15 +480,15 @@ void PageKeeper::did_take_snapshot(WebContentPage const& page, ReadonlySpan<Web:
             add_open_databases_of(worker);
         return IterationDecision::Continue;
     });
-    if (!page.client().did_receive_events(number_of_received_events))
+    if (!page.client().did_receive_events_up_to(number_of_last_event))
         m_saving->what_the_renderer_got_wrong = "the renderer says that it received what nobody sent"sv;
     // NB: The page did not hear yet of what was still on its way to the renderer. It never will if it stays in its file, so
     //     it has to be told with all that happens from now on.
     auto const& earlier = m_saving->events_before_snapshot;
-    m_saving->has_to_start_over = !earlier.are_complete() || m_saving->number_of_last_event_that_cannot_be_told_again > number_of_received_events;
+    m_saving->has_to_start_over = !earlier.are_complete() || m_saving->number_of_last_event_that_cannot_be_told_again > number_of_last_event;
     for (size_t i = 0; i < earlier.events().size(); ++i) {
         auto const& event = earlier.events()[i];
-        auto page_missed_it = m_saving->numbers_of_events_before_snapshot[i] > number_of_received_events && saved_page.hears_of(event->event);
+        auto page_missed_it = m_saving->numbers_of_events_before_snapshot[i] > number_of_last_event && saved_page.hears_of(event->event);
         if (saved_page.has_worker_that_hears_of(event->event) || (page_missed_it && m_saving->after_saving == Web::AfterSavingPage::GoOn))
             m_saving->has_to_start_over = true;
         else if (page_missed_it)
@@ -1740,7 +1740,7 @@ void PageKeeper::database_was_replaced(u64 session_id, String const& storage_key
 
 u64 PageKeeper::number_of_last_event_sent() const
 {
-    return m_view.page().is_open() ? m_view.page().client().number_of_sent_events() : 0;
+    return m_view.page().is_open() ? m_view.page().client().number_of_last_sent_event() : 0;
 }
 
 void PageKeeper::note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
@@ -1791,8 +1791,7 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
                     changed_storage_areas.set(*area);
             },
             [&](EventsWhileAway::CookiesChanged const& changed) {
-                client.will_send_event();
-                page.async_cookies_changed(document_id, changed.cookies);
+                client.tell_of_changed_cookies(page.id(), document_id, changed.cookies);
             },
             [&](EventsWhileAway::BroadcastMessagePosted const& posted) {
                 IPC::MessageDataType serialized_message;
@@ -1804,8 +1803,7 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
                     .serialized_message = Web::HTML::IPCSerializationRecord { move(serialized_message) },
                     .shared_store_lifeline = {},
                 };
-                client.will_send_event();
-                client.async_broadcast_channel_message(message);
+                client.tell_of_broadcast_message(message);
                 if (m_saved_page->has_worker_that_hears_of(shared_event->event))
                     WorkerAgentManager::the().send_missed_message_to_dedicated_workers_of(page, message);
             },
@@ -1815,8 +1813,7 @@ void PageKeeper::tell_page_what_it_missed(Web::HTML::CrossProcessId document_id)
                 Web::HTML::SerializedTransferRecord message { .serialized = Web::HTML::IPCSerializationRecord { move(serialized_message) }, .transfer_data_holders = {}, .shared_buffers = {}, .shared_blob_bytes = {}, .shared_store_lifeline = {} };
                 if (posted.handed_over)
                     posted.handed_over->give_to(message);
-                client.will_send_event();
-                client.async_service_worker_message_to_client(environment_id_of(m_view.traversable().active_document()), posted.source, posted.origin, move(message));
+                client.tell_of_service_worker_message(environment_id_of(m_view.traversable().active_document()), posted.source, posted.origin, message);
             },
             [&](EventsWhileAway::ServiceWorkerClaimedClients const& claim) {
                 m_view.session().service_worker_registry->page_hears_of_claim(client, environment_id_of(m_view.traversable().active_document()), claim);

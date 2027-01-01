@@ -1698,22 +1698,51 @@ static void split_items(Vector<StorageItem> const& items, Vector<Utf16String>& k
     }
 }
 
-void WebContentClient::storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url)
+Optional<u64> WebContentClient::number_of_next_event()
 {
-    if (m_waits_for_saved_page) {
-        m_storage_areas_changed_while_waiting.set(area_id);
-        return;
-    }
-    will_send_event();
-    async_storage_area_changed(area_id, key, old_value, new_value, url);
+    if (m_waits_for_saved_page)
+        return {};
+    return ++m_number_of_last_sent_event;
 }
 
-bool WebContentClient::did_receive_events(u64 number_of_received_events)
+bool WebContentClient::did_receive_events_up_to(u64 event_number)
 {
-    if (number_of_received_events > m_number_of_sent_events || number_of_received_events < m_number_of_received_events)
+    if (event_number > m_number_of_last_sent_event || event_number < m_number_of_last_received_event)
         return false;
-    m_number_of_received_events = number_of_received_events;
+    m_number_of_last_received_event = event_number;
     return true;
+}
+
+bool WebContentClient::tell_of_broadcast_message(Web::HTML::BroadcastChannelMessage const& message)
+{
+    auto event_number = number_of_next_event();
+    if (event_number.has_value())
+        async_broadcast_channel_message(*event_number, message);
+    return event_number.has_value();
+}
+
+bool WebContentClient::tell_of_service_worker_message(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord& message)
+{
+    auto event_number = number_of_next_event();
+    if (event_number.has_value())
+        async_service_worker_message_to_client(*event_number, client_id, source, origin, move(message));
+    return event_number.has_value();
+}
+
+bool WebContentClient::tell_of_changed_cookies(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie> const& cookies)
+{
+    auto event_number = number_of_next_event();
+    if (event_number.has_value())
+        async_cookies_changed(page_id, *event_number, document_id, cookies);
+    return event_number.has_value();
+}
+
+void WebContentClient::storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url)
+{
+    if (auto event_number = number_of_next_event(); event_number.has_value())
+        async_storage_area_changed(area_id, *event_number, key, old_value, new_value, url);
+    else
+        m_storage_areas_changed_while_waiting.set(area_id);
 }
 
 HashTable<Web::StorageAPI::StorageAreaId> WebContentClient::stop_waiting_for_saved_page()
@@ -1742,15 +1771,15 @@ void WebContentClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId 
 
 void WebContentClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<StorageItem> items)
 {
-    if (m_waits_for_saved_page) {
+    auto event_number = number_of_next_event();
+    if (!event_number.has_value()) {
         m_storage_areas_changed_while_waiting.set(area_id);
         return;
     }
     Vector<Utf16String> keys;
     Vector<Utf16String> values;
     split_items(items, keys, values);
-    will_send_event();
-    async_storage_area_reset(area_id, move(keys), move(values));
+    async_storage_area_reset(area_id, *event_number, move(keys), move(values));
 }
 
 Messages::WebContentClient::DidRequestNewWebViewResponse WebContentClient::did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url)

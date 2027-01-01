@@ -203,11 +203,11 @@ endpoint WebContentServer routed by Web::PageId page_id
     get_source(Web::PageId page_id) =|
     inspect_dom_tree(Web::PageId page_id) => async (String dom_tree)
     inspect_storage(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint) => async (JsonValue storage_items)
-    storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) =|
+    storage_area_changed(Web::StorageAPI::StorageAreaId area_id, u64 event_number, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) =|
     storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId area_id) =|
     storage_area_write_refused(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) =|
     storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id) =|
-    storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) =|
+    storage_area_reset(Web::StorageAPI::StorageAreaId area_id, u64 event_number, Vector<Utf16String> keys, Vector<Utf16String> values) =|
     indexed_db_events(u64 client_id, ByteBuffer events) =|
     inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options) => async (JsonValue properties)
     inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id) => async (JsonValue grid_layouts)
@@ -380,14 +380,14 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer) =|
     set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) =|
-    cookies_changed(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie> cookies) =|
+    cookies_changed(Web::PageId page_id, u64 event_number, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie> cookies) =|
     web_lock_notice(Web::WebLocks::Notice notice) =|
-    broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) =|
+    broadcast_channel_message(u64 event_number, Web::HTML::BroadcastChannelMessage message) =|
     service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) =|
     service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) =|
     service_worker_update_found(u64 registration_id) =|
     service_worker_registration_update_via_cache_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerUpdateViaCache update_via_cache) =|
-    service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message) =|
+    service_worker_message_to_client(u64 event_number, Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message) =|
     request_service_worker_client_snapshots(Vector<Web::HTML::EnvironmentId> client_ids) => async (Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots)
     navigate_service_worker_client(Web::HTML::EnvironmentId client_id, URL::URL url) => async (Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Utf16String> started_navigation_id)
     service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller) =|

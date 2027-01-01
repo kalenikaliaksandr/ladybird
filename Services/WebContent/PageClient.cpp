@@ -2296,7 +2296,7 @@ void PageClient::page_did_set_navigable_target_name(Web::HTML::CrossProcessId na
 
 void PageClient::page_did_take_snapshot(Vector<Web::RestrictedFrame> restricted_frames, Web::EventsThatPageListensTo const& listens_to)
 {
-    client().async_did_take_page_snapshot(m_id, move(restricted_frames), listens_to, client().number_of_received_events());
+    client().async_did_take_page_snapshot(m_id, move(restricted_frames), listens_to, client().number_of_last_event());
 }
 
 void PageClient::page_did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, String report)

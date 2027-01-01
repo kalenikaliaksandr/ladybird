@@ -69,6 +69,8 @@ public:
     WebContentClient* host() const { return m_host.ptr(); }
     void set_host(WebContentClient&);
 
+    bool tell_of_service_worker_message(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord&);
+
     Optional<CanonicalWorkerEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
 
     void set_inside_settings(NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject>, bool may_read_local_files);

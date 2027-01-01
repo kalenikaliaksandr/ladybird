@@ -185,6 +185,13 @@ void WebWorkerClient::forget_inside_settings_of_closing_worker()
 }
 
 // The environment a worker names is its own.
+// NB: What a worker hears needs no number. Its page hears of it.
+bool WebWorkerClient::tell_of_service_worker_message(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord& message)
+{
+    async_service_worker_message_to_client(client_id, source, origin, move(message));
+    return true;
+}
+
 Optional<CanonicalWorkerEnvironmentSettingsObject const&> WebWorkerClient::hosted_environment(Web::HTML::EnvironmentId const& environment_id) const
 {
     if (!m_inside_settings || m_inside_settings->id() != environment_id)

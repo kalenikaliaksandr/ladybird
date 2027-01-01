@@ -169,12 +169,14 @@ public:
     // Returns the storage areas that others changed meanwhile, of which the process has copies.
     HashTable<Web::StorageAPI::StorageAreaId> stop_waiting_for_saved_page();
 
-    // What others of its site do is counted on both sides. So once the process says how many of these events it has received,
-    // it is known which of them its page heard of.
-    void will_send_event() { ++m_number_of_sent_events; }
-    u64 number_of_sent_events() const { return m_number_of_sent_events; }
+    // Each event that tells the process what others of its site did has a number. So once the process says which one came last,
+    // it is known which of them its page heard of. Nothing is sent while the process waits for its saved page.
+    bool tell_of_broadcast_message(Web::HTML::BroadcastChannelMessage const&);
+    bool tell_of_service_worker_message(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord&);
+    bool tell_of_changed_cookies(Web::PageId, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie> const&);
+    u64 number_of_last_sent_event() const { return m_number_of_last_sent_event; }
     // Returns false for a number that can't be right.
-    [[nodiscard]] bool did_receive_events(u64 number_of_received_events);
+    [[nodiscard]] bool did_receive_events_up_to(u64 event_number);
 
     // The process is about to be ended for using more memory than the limit.
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
@@ -423,8 +425,8 @@ private:
     RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
     bool m_exceeded_memory_limit { false };
     bool m_waits_for_saved_page { false };
-    u64 m_number_of_sent_events { 0 };
-    u64 m_number_of_received_events { 0 };
+    u64 m_number_of_last_sent_event { 0 };
+    u64 m_number_of_last_received_event { 0 };
     HashTable<Web::StorageAPI::StorageAreaId> m_storage_areas_changed_while_waiting;
     // The site of the documents this process hosts, if it has only hosted those of one.
     Optional<Utf16String> m_site_of_hosted_documents;
@@ -443,6 +445,8 @@ private:
     bool m_has_hosted_tabs_of_more_than_one_origin_of_a_site { false };
     Vector<u64> m_crashed_view_ids;
 
+    // None while the process waits for its saved page, which hears of what it missed once it is back.
+    Optional<u64> number_of_next_event();
     bool has_hosted_only_tabs_of_the_site_of(CanonicalDocument const&) const;
     WebContentPage& open_page(Web::PageId, CanonicalTraversable&);
     WebContentPage* find_page(Web::PageId) const;

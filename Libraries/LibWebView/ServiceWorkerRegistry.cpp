@@ -2491,9 +2491,7 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
     target_connection->visit_open_connection([&](auto& client) {
         is_away = false;
         PageKeeper::service_worker_message_was_posted(*target_client, source, origin, message);
-        if constexpr (IsSame<RemoveCVReference<decltype(client)>, WebContentClient>)
-            client.will_send_event();
-        client.async_service_worker_message_to_client(*target_client, source, origin, move(message));
+        client.tell_of_service_worker_message(*target_client, source, origin, message);
     });
     if (is_away)
         PageKeeper::service_worker_message_waits_for_page(*target_client, source, origin, move(message));

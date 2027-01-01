@@ -1462,10 +1462,10 @@ void WebContentPage::did_change_had_user_edits(bool had_user_edits)
     m_had_user_edits = had_user_edits;
 }
 
-void WebContentPage::did_take_page_snapshot(Vector<Web::RestrictedFrame> restricted_frames, Web::EventsThatPageListensTo listens_to, u64 number_of_received_events)
+void WebContentPage::did_take_page_snapshot(Vector<Web::RestrictedFrame> restricted_frames, Web::EventsThatPageListensTo listens_to, u64 number_of_last_event)
 {
     if (has_traversable() && displays_tab())
-        view().page_keeper().did_take_snapshot(*this, restricted_frames, move(listens_to), number_of_received_events);
+        view().page_keeper().did_take_snapshot(*this, restricted_frames, move(listens_to), number_of_last_event);
 }
 
 bool WebContentPage::did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report)

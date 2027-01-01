@@ -67,7 +67,7 @@ public:
     //     something in the page: from then on the older page could undo what they did.
     void save(Web::AfterSavingPage, Function<void(SavingOutcome, StringView why_not_saved)> on_done);
     void let_page_go_on();
-    void did_take_snapshot(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>, Web::EventsThatPageListensTo, u64 number_of_received_events);
+    void did_take_snapshot(WebContentPage const&, ReadonlySpan<Web::RestrictedFrame>, Web::EventsThatPageListensTo, u64 number_of_last_event);
     // NB: The processes of the tab stay out of the background for as long as this is so.
     bool needs_processes_of_tab() const;
 

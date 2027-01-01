@@ -91,8 +91,8 @@ public:
 
     Queue<Web::QueuedInputEvent>& input_event_queue() { return m_input_event_queue; }
     void finish_key_events_for_closed_page(Web::PageId);
-    // Of what others of its site did. Each of them has been handed to the page, or waits for it as a task.
-    u64 number_of_received_events() const { return m_number_of_received_events; }
+    // Of what others of its site did. All up to this one have been handed to the page, or wait for it as a task.
+    u64 number_of_last_event() const { return m_number_of_last_event; }
     void update_input_method_state(Web::PageId page_id);
 
     void pump_and_dispatch_gamepad_events();
@@ -212,11 +212,11 @@ private:
     virtual void remove_storage_item(Web::StorageAPI::StorageAreaId, Utf16String const& key, String const& document_url) override;
     virtual void clear_storage_area(Web::StorageAPI::StorageAreaId, String const& document_url) override;
 
-    virtual void storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) override;
+    virtual void storage_area_changed(Web::StorageAPI::StorageAreaId area_id, u64 event_number, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) override;
     virtual void storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId area_id) override;
     virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) override;
     virtual void storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id) override;
-    virtual void storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) override;
+    virtual void storage_area_reset(Web::StorageAPI::StorageAreaId area_id, u64 event_number, Vector<Utf16String> keys, Vector<Utf16String> values) override;
 
     virtual Optional<u64> connect_to_indexed_db(Web::PageId, Web::HTML::EnvironmentId const&) override;
     virtual void indexed_db_request(u64 client_id, ReadonlyBytes request) override;
@@ -390,16 +390,16 @@ private:
 
     virtual void set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer) override;
     virtual void set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) override;
-    virtual void cookies_changed(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie>) override;
+    virtual void cookies_changed(Web::PageId page_id, u64 event_number, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie>) override;
     virtual void web_lock_notice(Web::WebLocks::Notice) override;
-    virtual void broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) override;
+    virtual void broadcast_channel_message(u64 event_number, Web::HTML::BroadcastChannelMessage message) override;
     virtual void service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) override;
     virtual void service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) override;
     virtual void service_worker_update_found(u64 registration_id) override;
     virtual void service_worker_registration_update_via_cache_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerUpdateViaCache update_via_cache) override;
     virtual void request_service_worker_client_snapshots(Vector<Web::HTML::EnvironmentId> client_ids, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply) override;
     virtual void navigate_service_worker_client(Web::HTML::EnvironmentId client_id, URL::URL url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerJobError>, Optional<Utf16String>> reply) override;
-    virtual void service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message) override;
+    virtual void service_worker_message_to_client(u64 event_number, Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message) override;
     virtual void service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller) override;
     virtual void did_worker_agent_fail_loading_script(Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_worker_agent_report_content_security_policy_violation(Web::HTML::WorkerAgentOwnerToken owner_token, u64 policy_index, String effective_directive, URL::URL resource) override;
@@ -442,7 +442,7 @@ private:
     u64 m_last_key_before_compositor_connection { 0 };
     u64 m_last_keyboard_scroll_result_id { 0 };
     u64 m_next_extension_content_injection_id { 0 };
-    u64 m_number_of_received_events { 0 };
+    u64 m_number_of_last_event { 0 };
 
     void finish_keyboard_scroll(u64 dispatch_id, KeyboardScrollResult);
     void dispatch_ready_input();

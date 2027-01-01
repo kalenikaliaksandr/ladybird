@@ -1665,10 +1665,8 @@ void WorkerAgentManager::post_broadcast_channel_message(Web::HTML::PostedBroadca
     WebContentClient::for_each_client([&](auto& client) {
         if (&client == &source_connection || client.is_private() != is_private)
             return IterationDecision::Continue;
-        if (!client.waits_for_saved_page() && client.hosts_an_environment_with_storage_key(source_storage_key)) {
-            client.will_send_event();
-            client.async_broadcast_channel_message(message);
-        }
+        if (client.hosts_an_environment_with_storage_key(source_storage_key))
+            client.tell_of_broadcast_message(message);
         return IterationDecision::Continue;
     });
 
