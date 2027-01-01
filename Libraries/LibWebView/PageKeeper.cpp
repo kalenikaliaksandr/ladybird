@@ -1760,21 +1760,21 @@ void PageKeeper::note_event(NonnullRefPtr<EventsWhileAway::SharedEvent const> co
     }
     if (!m_saved_page)
         return;
-    auto worker_hears_of_it = m_saved_page->has_worker_that_hears_of(event->event);
-    if (worker_hears_of_it && !(m_is_to_return && m_saved_page->had_user_edits)) {
-        store().outdate_record(*m_saved_page);
-        return forget_page("a worker of it would have heard of something"sv);
-    }
-    if (!worker_hears_of_it && !m_saved_page->hears_of(event->event))
-        return;
-    if (!m_is_to_return && !m_saved_page->had_user_edits)
-        return forget_copy_of_living_page("it heard of something since"sv);
-    store().did_change_what_record_has(*m_saved_page);
-    m_saved_page->events.add(event);
-    if (!m_saved_page->events.are_complete())
-        return forget_page("too much happened while it was away"sv);
-    if (m_is_to_return && m_saved_page->events.take_half_of_the_room())
-        PageWaker::the().wake(m_view);
+    m_saved_page->hear_of(event, m_is_to_return ? SavedPage::GoesOnInItsTab::No : SavedPage::GoesOnInItsTab::Yes)
+        .visit(
+            [](SavedPage::NotForIt) { },
+            [&](SavedPage::HasToHearOfIt has_to_hear_of_it) {
+                store().did_change_what_record_has(*m_saved_page);
+                if (has_to_hear_of_it.half_of_the_room_is_taken)
+                    PageWaker::the().wake(m_view);
+            },
+            [&](SavedPage::CannotBeToldOfIt cannot_be_told_of_it) {
+                store().outdate_record(*m_saved_page);
+                if (m_is_to_return)
+                    forget_page(cannot_be_told_of_it.why);
+                else
+                    forget_copy_of_living_page(cannot_be_told_of_it.why);
+            });
 }
 
 // NB: The process sent the page off to be shown and waits for the answer to that, which comes after all this. From now on

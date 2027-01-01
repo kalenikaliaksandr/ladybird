@@ -143,6 +143,21 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool hears_of(EventsWhileAway::Event const&) const;
     // NB: Nothing waits for a worker, so the page can't come back after such an event.
     bool has_worker_that_hears_of(EventsWhileAway::Event const&) const;
+
+    struct NotForIt { };
+    struct HasToHearOfIt {
+        bool half_of_the_room_is_taken { false };
+    };
+    struct CannotBeToldOfIt {
+        StringView why;
+    };
+    enum class GoesOnInItsTab : bool {
+        No,
+        Yes,
+    };
+    // Keeps the event for when the page is back, if it can.
+    Variant<NotForIt, HasToHearOfIt, CannotBeToldOfIt> hear_of(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, GoesOnInItsTab);
+
     bool has_open(String const& storage_key, Optional<Utf16String> const& database) const;
 
     // Those that nobody has revoked since.
@@ -310,7 +325,8 @@ private:
     void have_ports_tell_of_their_page(SavedPage const&);
     // Until that is done, a power failure can bring a record back that is outdated or gone.
     void invalidate_outdated_records();
-    bool add_missed_event(i64 session_tab_id, SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
+    // Returns false if the page can't be told of it any more, and is gone.
+    bool tell_page_of_earlier_run(SavedPage&, NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
     SavedPageStore(ByteString directory, FFI::Store*);
     ByteString path_of(ByteString const& name) const;
     struct RecordBeingWritten;

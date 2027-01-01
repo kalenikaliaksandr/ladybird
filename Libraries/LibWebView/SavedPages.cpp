@@ -90,6 +90,22 @@ bool SavedPage::has_worker_that_hears_of(EventsWhileAway::Event const& event) co
     return message && contains_thing_of_site(open_broadcast_channels_of_workers, message->storage_key.to_string(), Utf16String::from_utf16(message->channel_name.view()));
 }
 
+Variant<SavedPage::NotForIt, SavedPage::HasToHearOfIt, SavedPage::CannotBeToldOfIt> SavedPage::hear_of(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, GoesOnInItsTab goes_on_in_its_tab)
+{
+    auto worker_hears_of_it = has_worker_that_hears_of(event->event);
+    if (!worker_hears_of_it && !hears_of(event->event))
+        return NotForIt {};
+    // NB: A page that is nowhere else is worth more than what a worker of it misses, if it has what the user typed.
+    if (worker_hears_of_it && (goes_on_in_its_tab == GoesOnInItsTab::Yes || !had_user_edits))
+        return CannotBeToldOfIt { "a worker of it would have heard of something"sv };
+    if (goes_on_in_its_tab == GoesOnInItsTab::Yes && !had_user_edits)
+        return CannotBeToldOfIt { "it heard of something since"sv };
+    events.add(event);
+    if (!events.are_complete())
+        return CannotBeToldOfIt { "too much happened while it was away"sv };
+    return HasToHearOfIt { .half_of_the_room_is_taken = goes_on_in_its_tab == GoesOnInItsTab::No && events.take_half_of_the_room() };
+}
+
 bool SavedPage::has_open(String const& storage_key, Optional<Utf16String> const& database) const
 {
     return contains_thing_of_site(open_databases, storage_key, database);
@@ -968,49 +984,34 @@ void SavedPageStore::remove_pages_with_session_cookies()
 
 void SavedPageStore::note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
-    m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
-        if (page->has_worker_that_hears_of(event->event) && page->had_user_edits)
-            return !add_missed_event(session_tab_id, page, event);
-        if (page->has_worker_that_hears_of(event->event)) {
-            dbgln("A saved page of an earlier run is gone: a worker of it would have heard of something");
-            let_go_of_page_of_earlier_run(page);
-            return true;
-        }
-        return page->hears_of(event->event) && !add_missed_event(session_tab_id, page, event);
-    });
+    m_pages_of_earlier_runs.remove_all_matching([&](auto, auto& page) { return !tell_page_of_earlier_run(page, event); });
 }
 
 void SavedPageStore::note_claim_for_pages_of_earlier_runs(Function<NonnullRefPtr<EventsWhileAway::SharedEvent const>(SavedPage&)> const& claim_for)
 {
-    m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
-        auto claim = claim_for(*page);
-        return page->hears_of(claim->event) && !add_missed_event(session_tab_id, page, claim);
-    });
+    m_pages_of_earlier_runs.remove_all_matching([&](auto, auto& page) { return !tell_page_of_earlier_run(page, claim_for(*page)); });
 }
 
 void SavedPageStore::note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for)
 {
-    m_pages_of_earlier_runs.remove_all_matching([&](auto session_tab_id, auto& page) {
+    m_pages_of_earlier_runs.remove_all_matching([&](auto, auto& page) {
         if (!page->observes_cookies)
             return false;
         auto cookies = cookies_for(page->url);
-        return !cookies.is_empty() && !add_missed_event(session_tab_id, page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }));
+        return !cookies.is_empty() && !tell_page_of_earlier_run(page, EventsWhileAway::share(EventsWhileAway::CookiesChanged { move(cookies) }));
     });
 }
 
-// Returns false if the page can't be told of it any more, and is gone.
-bool SavedPageStore::add_missed_event(i64 session_tab_id, SavedPage& page, NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
+bool SavedPageStore::tell_page_of_earlier_run(SavedPage& page, NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event)
 {
-    did_change_what_record_has(page);
-    page.events.add(event);
-    if (page.events.are_complete()) {
-        if (page.events.take_half_of_the_room())
-            PageWaker::the().wake_tab_of_earlier_run(session_tab_id);
-        return true;
-    }
-    dbgln("A saved page of an earlier run is gone: too much happened while it was away");
-    let_go_of_page_of_earlier_run(page);
-    return false;
+    return page.hear_of(event, SavedPage::GoesOnInItsTab::No).visit([](SavedPage::NotForIt) { return true; }, [&](SavedPage::HasToHearOfIt has_to_hear_of_it) {
+            did_change_what_record_has(page);
+            if (has_to_hear_of_it.half_of_the_room_is_taken)
+                PageWaker::the().wake_tab_of_earlier_run(*page.session_tab_id);
+            return true; }, [&](SavedPage::CannotBeToldOfIt cannot_be_told_of_it) {
+            dbgln("A saved page of an earlier run is gone: {}", cannot_be_told_of_it.why);
+            let_go_of_page_of_earlier_run(page);
+            return false; });
 }
 
 void SavedPageStore::remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database)
