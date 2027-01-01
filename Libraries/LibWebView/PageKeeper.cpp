@@ -1099,7 +1099,7 @@ void PageKeeper::did_change_active_document()
             m_view.allow_scripts_to_close();
     }
     loads->timer = Core::Timer::create_single_shot(time_to_load_page, [this] {
-        fail_to_return("the renderer did not answer in time"sv);
+        fail_to_return("the renderer did not answer in time"sv, AnotherRendererMayLoadIt::Yes);
     });
     loads->timer->start();
 }
@@ -1360,14 +1360,28 @@ void PageKeeper::run_what_waited(PageHadTimeForInput page_had_time_for_input)
         m_view.run_webdriver_commands_waiting_for_a_document({});
 }
 
-void PageKeeper::fail_to_return(StringView why)
+// NB: The page may be what its renderer ended of. What the user typed is worth a second one, but no third. A page
+//     that wakes by itself can stay in its file, as nobody waits for it.
+void PageKeeper::let_go_of_page_unless_another_renderer_gets_it(StringView why)
+{
+    auto* page = saved_page();
+    if (!page || !page->had_user_edits || (!m_view.is_awake_in_background() && exchange(page->has_failed_to_load, true)))
+        return let_go_of_saved_page(why);
+    dbgln("The page {} stays in its file for another renderer: {}", page_for_log(), why);
+    store().did_return(*page);
+}
+
+void PageKeeper::fail_to_return(StringView why, AnotherRendererMayLoadIt another_renderer_may_load_it)
 {
     // NB: The process of the tab is gone already then, and did_lose_process() has the page loaded again.
     if (!m_view.page().is_open())
         return;
     dbgln("The page {} is loaded again: {}", page_for_log(), why);
     stop_returning(PageIsBack::No);
-    let_go_of_pages(why);
+    if (another_renderer_may_load_it == AnotherRendererMayLoadIt::Yes)
+        let_go_of_page_unless_another_renderer_gets_it(why);
+    else
+        let_go_of_pages(why);
     // NB: Some objects of the page may have no state, so its process has to go. The page is loaded once it is gone.
     m_loads_page_once_process_is_gone = true;
     NonnullRefPtr client = m_view.page().client();
@@ -1768,11 +1782,12 @@ bool PageKeeper::did_lose_process()
     if (m_rests_for_testing)
         m_rests_for_testing->finish();
     m_frozen_page.clear();
-    // NB: The page may be what the process ended of. Any other one stays, since a system that shuts down ends the
-    //     renderers first.
+    // NB: Any other page stays, since a system that shuts down ends the renderers first.
     if (is_returning()) {
+        auto renderer_had_file = m_state.has<Loads>();
         stop_returning(PageIsBack::No);
-        let_go_of_saved_page("its renderer is gone"sv);
+        if (renderer_had_file)
+            let_go_of_page_unless_another_renderer_gets_it("its renderer is gone"sv);
         return true;
     }
     if (auto const* older_file = m_state.get_pointer<BesideLivingPage>(); older_file && older_file->came_back_at.has_value() && MonotonicTime::now() - *older_file->came_back_at < time_after_return_to_blame_the_page)

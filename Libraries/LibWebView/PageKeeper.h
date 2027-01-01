@@ -86,7 +86,11 @@ public:
     void did_change_active_document();
     // Nothing of the page has run until this returns, and nothing does if it returns false.
     bool did_load_saved_page(Web::HTML::CrossProcessId document_id, bool is_loaded, StringView report);
-    void fail_to_return(StringView why);
+    enum class AnotherRendererMayLoadIt : bool {
+        No,
+        Yes,
+    };
+    void fail_to_return(StringView why, AnotherRendererMayLoadIt = AnotherRendererMayLoadIt::No);
     // Returns whether the tab has to load the page now, since the lost process was to bring it back.
     bool did_lose_process();
 
@@ -316,6 +320,7 @@ private:
     Loads const* load_of_shown_page() const { return const_cast<PageKeeper&>(*this).load_of_shown_page(); }
     void stop_returning(PageIsBack);
     void leave_in_file();
+    void let_go_of_page_unless_another_renderer_gets_it(StringView why);
     struct InputBesideEvents {
         Function<void()> hand_to_page;
     };

@@ -188,6 +188,8 @@ struct SavedPage final : public RefCounted<SavedPage> {
     bool script_may_close_tab { false };
     // Whether the user would have been asked before the tab closes with what they typed.
     bool asks_before_it_closes { false };
+    // Whether a renderer ended or hung while it loaded the page.
+    bool has_failed_to_load { false };
 
     // Whether something goes on that has sent to the page, or still can, so that no later run could go on with it.
     bool waits_for_somebody_to_go_away { false };

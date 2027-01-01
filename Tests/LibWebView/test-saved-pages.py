@@ -6149,6 +6149,58 @@ def test_copy_of_a_hidden_page_goes_for_what_it_had_the_browser_do(binary):
             wait_until_copy_is_gone_since_page_went_on(browser, acts)
 
 
+def kill_once_it_has_the_page(renderer):
+    os.kill(renderer, signal.SIGCONT)
+    # The tab has the document by then, and the many objects of the page are not there yet.
+    time.sleep(0.1)
+    os.kill(renderer, signal.SIGKILL)
+
+
+def test_page_with_typed_text_gets_a_second_renderer_but_no_third_one(binary):
+    pages = {"/page": {"more": MANY_OBJECTS + USER_TYPED["more"]}}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        files = []
+
+        def unload():
+            assert server.run("unload", "/page#pushed") is True
+            files[:] = browser.files()
+            return files[0]
+
+        kill_once_it_has_the_page(unload_and_stop_on_the_way_back(browser, server, unload))
+        after = server.wait_for_report("/page", "shown")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+
+        while True:
+            kill_once_it_has_the_page(unload_and_stop_on_the_way_back(browser, server, unload))
+            if renderer := browser.stop_renderer_that_reads(files[0]):
+                break
+            server.wait_for_report("/page", "shown")
+        kill_once_it_has_the_page(renderer)
+        assert server.wait_for_report("/page", "loaded")["life"] != before["life"]
+        assert browser.files() == []
+
+
+def test_page_with_typed_text_that_could_not_wake_waits_for_the_user(binary):
+    pages = {"/page": {"more": MANY_OBJECTS + HEARS_NUMBERS + USER_TYPED["more"]}, "/teller": tells_much(0)}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = server.report("/page", "loaded")
+        while True:
+            assert server.run("unload", "/page#pushed") is True
+            (page,) = browser.files()
+            server.run("open", "/teller")
+            if renderer := browser.stop_renderer_that_reads(page):
+                break
+            server.run("show", "/page#pushed")
+            server.wait_for_report("/page", "shown")
+            server.run("close", "/teller#pushed")
+        kill_once_it_has_the_page(renderer)
+        wait_until(lambda: "CouldNotBeWoken" in browser.log.read_text(errors="replace"), "the renderer is gone")
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "shown")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}
