@@ -21,6 +21,7 @@
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/ProcessResponsiveness.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/ViewImplementation.h>
@@ -1091,6 +1092,42 @@ ErrorOr<URL::URL> CanonicalTraversable::restore_session_history_from_ui_snapshot
     session_history_changed();
 
     return m_session_history.current_entry().url;
+}
+
+void CanonicalTraversable::go_back_to_entry_of(SavedPage const& page)
+{
+    auto const& saved = page.history_entry;
+    NonnullRefPtr document_state = m_session_history.current_entry().document_state;
+    auto is_same_document = false;
+    Optional<i32> step;
+    for (auto used_step : m_session_history.used_steps()) {
+        auto const& entry = *m_session_history.top_level_entry_for_step(used_step);
+        if (entry.document_state != document_state)
+            continue;
+        is_same_document |= saved.keys_of_document.contains_slow(entry.navigation_api_key);
+        // NB: Several steps can display the entry, each with other entries of its frames.
+        if (entry.navigation_api_key == saved.key && (!step.has_value() || used_step <= m_session_history.current_step()))
+            step = used_step;
+    }
+    if (!is_same_document)
+        return;
+    // NB: A session on the disk can be from before the page went to its entry.
+    if (!step.has_value())
+        step = m_session_history.push_session_history_entry(*this, m_session_history.current_entry().copy_with_document_state(document_state));
+    m_session_history.set_current_session_history_step(*step);
+
+    NonnullRefPtr entry = m_session_history.current_entry();
+    entry->url = page.url;
+    entry->classic_history_api_state = saved.classic_history_api_state;
+    entry->navigation_api_state = saved.navigation_api_state;
+    entry->navigation_api_key = saved.key;
+    entry->navigation_api_id = saved.id;
+    entry->scroll_restoration_mode = saved.scroll_restoration_mode;
+    if (auto active_entry = active_session_history_entry(); active_entry && active_entry->document_state == document_state) {
+        set_current_session_history_entry(entry);
+        set_active_session_history_entry(entry);
+    }
+    session_history_changed();
 }
 
 void CanonicalTraversable::copy_session_history_from(CanonicalTraversable const& source)
@@ -2798,6 +2835,8 @@ void CanonicalTraversable::finalize_a_same_document_navigation(HistoryOperation&
         ExtensionWebNavigation::navigation_did_commit(*target_navigable, previous_url,
             request.kind == Web::SameDocumentNavigationKind::Fragment ? ExtensionWebNavigation::Commit::Fragment : ExtensionWebNavigation::Commit::URLAndHistoryUpdate);
     }
+    if (auto view = this->view(); view.has_value() && target_navigable->is_top_level_traversable())
+        view->page_keeper().did_change_history_entry();
 
     // AD-HOC: Not if the page has gone on to the entry of a traversal since this navigation. Applying the step would take
     //         it back. The navigation is only recorded then, and the traversal updates the page.

@@ -52,6 +52,25 @@ pub struct SessionStorageItem {
     pub value: Utf16String,
 }
 
+/// The entry of the session history that a page was at, by which the browser finds it and goes back to it.
+#[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
+pub struct EntryOfPage {
+    #[snapshot("navigation API ID")]
+    pub id: Utf16String,
+    #[snapshot("navigation API key")]
+    pub key: Utf16String,
+    /// Those of all entries that its document had. They tell which document it was.
+    #[snapshot("navigation API keys of the document")]
+    pub keys_of_document: Vec<Utf16String>,
+    /// What history.state is made from, and the state of the entry in the navigation API.
+    #[snapshot("classic history API state")]
+    pub classic_history_api_state: Bytes,
+    #[snapshot("navigation API state")]
+    pub navigation_api_state: Bytes,
+    #[snapshot("scroll restoration is manual")]
+    pub scroll_restoration_is_manual: bool,
+}
+
 /// What the history entry of a frame has from the navigation to its document.
 #[derive(Clone, Debug, PartialEq, Eq, Snapshot)]
 pub struct EntryOfFrame {
@@ -128,9 +147,8 @@ pub struct PageRecord {
     /// The tab, by its number in the session.
     #[snapshot("tab")]
     pub tab: i64,
-    /// The history entry that the page is of, by its navigation API ID.
     #[snapshot("history entry")]
-    pub history_entry: Utf16String,
+    pub history_entry: EntryOfPage,
     #[snapshot("size of the page file")]
     pub page_file_size: u64,
     #[snapshot("key of the page file")]

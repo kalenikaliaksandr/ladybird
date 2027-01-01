@@ -70,7 +70,8 @@ const address_of = path => path.startsWith("/") ? server + path : path;
 // A tab of the last run is there only once the browser has opened it.
 const tab_at = async path => {
     for (;;) {
-        const tab = (await browser.tabs.query({})).find(tab => tab.url === address_of(path));
+        const is_the_one = path === "the pinned tab" ? tab => tab.pinned : tab => tab.url === address_of(path);
+        const tab = (await browser.tabs.query({})).find(is_the_one);
         if (tab)
             return tab;
         await new Promise(resolve => setTimeout(resolve, 20));
@@ -6263,6 +6264,196 @@ def test_copy_of_a_hidden_page_goes_when_the_page_sends_a_form(binary):
             server.wait_for_report("/other", "loaded")
             wait_until(lambda: server.orders, "the form is sent")
             wait_until_copy_is_gone_since_page_went_on(browser, f"a form was sent to {target or 'its own tab'}")
+
+
+DESCRIBES_ITS_ADDRESS = """
+    window.describe_worker = () => ({ address: location.pathname + location.search + location.hash });
+    addEventListener("popstate", () => tell("popstate"));
+"""
+
+
+def address_in_session(browser):
+    with contextlib.closing(sqlite3.connect(browser.session_database)) as database:
+        ((address,),) = database.execute("SELECT active_url FROM SessionTabs WHERE pinned")
+        return address
+
+
+# A page that is back from its file does not know of the answers that it got after it was saved, and asks again.
+ASKS_WHAT_TO_DO_ONCE_IT_RESUMES = """
+    document.addEventListener("resume", async () => {
+        for (let number = 1, what; what = await (await fetch(`/what-to-do?${number}`)).text(); ++number)
+            eval(what);
+    });
+"""
+
+
+@contextlib.contextmanager
+def hidden_page_gets_to_do(server, *scripts):
+    paths = [f"/what-to-do?{number}" for number, script in enumerate(scripts, 1)]
+    for path, script in zip(paths, scripts, strict=True):
+        server.add_page(path, contents=script)
+    server.held_paths[paths[0]] = threading.Event()
+    yield server.held_paths[paths[0]].set
+    for path in paths:
+        del server.pages[path]
+
+
+def check_page_that_changed_its_url(binary, change, times):
+    changes_its_url = f"""
+        {USER_TYPED["more"]}
+        {DESCRIBES_ITS_ADDRESS}
+        {ASKS_WHAT_TO_DO_ONCE_IT_RESUMES}
+        new BroadcastChannel("news").onmessage = () => history.forward();
+    """
+    pages = {
+        **dict.fromkeys(("/page", "/page?1", "/page?2"), {"more": changes_its_url}),
+        "/other": {"types_text": False},
+        "/tells-to-go-forward": {"more": 'new BroadcastChannel("news").postMessage("");', "types_text": False},
+    }
+    # No newer copy takes the place of the one from before the first change.
+    changes = [
+        f'{{ const to = "{to}"; {change}; {HOLDS_WHAT_NO_FILE_HAS} tell("changed"); }}'
+        for to in ("/page?1#a", "/page?2#b")[:times]
+    ]
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("pin", "/page#pushed")
+        with hidden_page_gets_to_do(server, *changes) as let_it_change:
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            browser.wait_for_record()
+            let_it_change()
+            reports = [server.wait_for_report("/page", "changed") for _ in changes]
+            changed, last_change = reports[0], reports[-1]
+            assert changed["address"] != before["address"], changed
+        browser.wait_for_session(last_change["address"], "pinned")
+        browser.kill()
+        server.requests_for_pages()
+        # The second time it is the tab that the user had in front.
+        for address, why in ((last_change["address"], "shown"), (before["address"], "resumed")):
+            # The browser writes the session as it quits.
+            if browser.process:
+                browser.stop()
+            assert address_in_session(browser) == server.address_of(address)
+            browser.start()
+            # It can be back before it is shown, and has the URL that it was saved at then.
+            server.run("show", "the pinned tab")
+            after = server.wait_for_report("/page", why)
+            for name in ("life", "text", "address", "state"):
+                assert after[name] == before[name], (name, before, after)
+        if "replaceState" not in change:
+            server.run("open", "/tells-to-go-forward")
+            forward = server.wait_for_report("/page", "popstate")
+            for name in ("life", "address", "state"):
+                assert forward[name] == {**changed, "life": before["life"]}[name], (name, changed, forward)
+        assert not any(path.startswith("/page") for path in server.requests_for_pages())
+        if "replaceState" in change:
+            server.run("reload", before["address"])
+            server.wait_for_report("/page", "loaded")
+            assert server.requests_for_pages() == ["/page"]
+
+
+WAYS_TO_CHANGE_THE_URL = (
+    'history.replaceState({ to }, "", to)',
+    'history.pushState({ to }, "", to)',
+    'location.hash = new URL(to, "http://localhost").hash',
+)
+
+
+def test_tab_goes_back_to_the_url_that_its_page_with_typed_text_was_saved_at(binary):
+    for change in WAYS_TO_CHANGE_THE_URL:
+        check_page_that_changed_its_url(binary, change, times=1)
+
+
+def test_tab_goes_back_to_the_url_of_a_page_that_changed_it_twice(binary):
+    for change in WAYS_TO_CHANGE_THE_URL:
+        check_page_that_changed_its_url(binary, change, times=2)
+
+
+def test_page_with_typed_text_comes_back_with_an_older_session(binary):
+    goes_back = 'new BroadcastChannel("news").onmessage = () => history.back();'
+    pages = {
+        "/page": {"more": USER_TYPED["more"] + DESCRIBES_ITS_ADDRESS + goes_back},
+        "/other": {"types_text": False},
+        "/tells-to-go-back": {"more": 'new BroadcastChannel("news").postMessage("back");', "types_text": False},
+    }
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("pin", "/page#pushed")
+        browser.wait_for_session("/page#pushed", "pinned")
+        older_session = browser.session_database.with_suffix(".older")
+        with (
+            contextlib.closing(sqlite3.connect(browser.session_database)) as database,
+            contextlib.closing(sqlite3.connect(older_session)) as copy,
+        ):
+            database.backup(copy)
+        server.run("go", "/page#pushed", to="/page#later")
+        server.run("open", "/other")
+        server.wait_for_report("/other", "loaded")
+        browser.wait_for_record()
+        browser.kill()
+        for end in ("-wal", "-shm"):
+            Path(f"{browser.session_database}{end}").unlink(missing_ok=True)
+        older_session.rename(browser.session_database)
+        assert address_in_session(browser) == server.address_of("/page#pushed")
+        server.requests_for_pages()
+        browser.start()
+        after = server.wait_for_report("/page", "shown")
+        assert (after["life"], after["text"], after["address"]) == (before["life"], before["text"], "/page#later"), (
+            after
+        )
+        browser.wait_for_session("/page#later", "pinned")
+        server.run("open", "/tells-to-go-back")
+        back = server.wait_for_report("/page", "popstate")
+        for name in ("life", "address", "state"):
+            assert back[name] == before[name], (name, before, back)
+        assert "/page" not in server.requests_for_pages()
+
+
+def test_tab_goes_back_to_the_url_of_a_page_whose_renderer_ended_while_it_was_awake_in_the_background(binary):
+    asks = DESCRIBES_ITS_ADDRESS + ASKS_WHAT_TO_DO_ONCE_IT_RESUMES
+    page = {"more": MANY_OBJECTS + HEARS_NUMBERS + USER_TYPED["more"] + asks}
+    with running_browser(binary, "/page", pages={"/page": page, "/teller": tells_much(0)}) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        with hidden_page_gets_to_do(server, 'history.pushState({ number: 8 }, "", "#later");') as let_it_change:
+            let_it_change()
+            server.run("open", "/teller")
+            check_that_hidden_page_heard_all(server, before, 0)
+            server.run("describe", "/page#later")
+        kill_renderer_of_page(browser)
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "shown")
+        for name in ("life", "text", "address", "state"):
+            assert after[name] == before[name], (name, before, after)
+
+
+def test_tab_does_not_go_back_to_a_page_with_typed_text_that_went_on_to_another_one(binary):
+    for goes_on in (
+        'history.pushState({}, "", "/page?1#a"); location.href = "/elsewhere";',
+        # The other page gets the navigation API key of the one with the text.
+        'history.replaceState({}, "", "/page?1#a"); location.replace("/elsewhere");',
+    ):
+        pages = {
+            "/page": {"more": USER_TYPED["more"] + ASKS_WHAT_TO_DO_ONCE_IT_RESUMES},
+            "/elsewhere": {"types_text": False},
+            "/other": {"types_text": False},
+        }
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+            server.report("/page", "loaded")
+            server.run("pin", "/page#pushed")
+            with hidden_page_gets_to_do(server, goes_on) as let_it_go_on:
+                server.run("open", "/other")
+                server.wait_for_report("/other", "loaded")
+                browser.wait_for_record()
+                let_it_go_on()
+                server.wait_for_report("/elsewhere", "loaded")
+            browser.wait_for_session("/elsewhere#pushed", "pinned")
+            browser.kill()
+            server.requests_for_pages()
+            browser.start()
+            server.run("show", "the pinned tab")
+            assert server.wait_for_report_that_starts_with("/elsewhere", "")["text"] == "", goes_on
+            assert not any(path.startswith("/page") for path in server.requests_for_pages()), goes_on
 
 
 def main():

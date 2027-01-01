@@ -213,6 +213,9 @@ public:
     void traverse_the_history_to_step(i32 step, Function<void()> on_ready = nullptr);
     void reconstruct_the_history_to_step(i32 step);
     ErrorOr<URL::URL> restore_session_history_from_ui_snapshot(SessionHistorySnapshot);
+    // Makes the entry of the page the current one again with what it had then, whatever the document did to its history
+    // since. Later entries of the document stay. Does nothing if the current entry is of another document.
+    void go_back_to_entry_of(SavedPage const&);
     void copy_session_history_from(CanonicalTraversable const&);
     void recover_from_web_content_process_crash();
     void reset_session_history_for_testing(Web::HTML::SessionHistoryEntryDescriptor);

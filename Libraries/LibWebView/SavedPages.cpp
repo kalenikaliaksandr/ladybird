@@ -399,7 +399,20 @@ static void take_page_of_earlier_run(void* context, FFI::FfiBytes name, u64 save
     page->file_size = record->page_file_size;
     page->saved_at = UnixDateTime::from_seconds_since_epoch(static_cast<i64>(saved_at));
     page->session_tab_id = record->tab;
-    page->history_entry_id = *record->history_entry;
+    auto state_from_ffi = [](FFI::FfiBytes state) {
+        return Web::HTML::StorageSerializationRecord { MUST(ByteBuffer::copy(string_view(state).bytes())) };
+    };
+    auto const& history_entry = record->history_entry;
+    page->history_entry = {
+        .id = *history_entry.id,
+        .key = *history_entry.key,
+        .keys_of_document = {},
+        .classic_history_api_state = state_from_ffi(history_entry.classic_history_api_state),
+        .navigation_api_state = state_from_ffi(history_entry.navigation_api_state),
+        .scroll_restoration_mode = history_entry.scroll_restoration_is_manual ? Web::HTML::ScrollRestorationMode::Manual : Web::HTML::ScrollRestorationMode::Auto,
+    };
+    for (auto key : ReadonlySpan<FFI::FfiBytes> { history_entry.keys_of_document, history_entry.key_of_document_count })
+        page->history_entry.keys_of_document.append(Utf16String::from_utf8(string_view(key)));
     page->response_status = record->response_status;
     page->response_headers = headers_from_ffi(record->response_headers, record->response_header_count);
     page->environment_id = Web::HTML::EnvironmentId::from_string(MUST(String::from_utf8(string_view(record->environment_id))));
@@ -819,10 +832,17 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     Vector<FFI::FfiBytes> observed_local_storage;
     for (auto const& storage_key : page->observed_local_storage)
         observed_local_storage.append(ffi_bytes(storage_key));
-    Vector<ByteString> blob_urls;
-    for (auto const& url : page->usable_blob_urls)
-        blob_urls.append(url.to_utf8().to_byte_string());
+    auto to_byte_strings = [](Vector<Utf16String> const& texts) {
+        Vector<ByteString> strings;
+        for (auto const& text : texts)
+            strings.append(text.to_utf8().to_byte_string());
+        return strings;
+    };
+    auto blob_urls = to_byte_strings(page->usable_blob_urls);
     auto lent_blob_urls = all_ffi_bytes(blob_urls);
+    auto const& history_entry = page->history_entry;
+    auto keys_of_document = to_byte_strings(history_entry.keys_of_document);
+    auto lent_keys_of_document = all_ffi_bytes(keys_of_document);
     auto channels = lend_things_of_sites(page->open_broadcast_channels);
     auto channels_of_workers = lend_things_of_sites(page->open_broadcast_channels_of_workers);
     auto databases = lend_things_of_sites(page->open_databases);
@@ -837,7 +857,15 @@ void SavedPageStore::keep_page(NonnullRefPtr<SavedPage> page, Function<void(bool
     }
     FFI::FfiPageRecord record {
         .tab = *page->session_tab_id,
-        .history_entry = &page->history_entry_id,
+        .history_entry = {
+            .id = &history_entry.id,
+            .key = &history_entry.key,
+            .keys_of_document = lent_keys_of_document.data(),
+            .key_of_document_count = lent_keys_of_document.size(),
+            .classic_history_api_state = ffi_bytes(StringView { history_entry.classic_history_api_state.data.bytes() }),
+            .navigation_api_state = ffi_bytes(StringView { history_entry.navigation_api_state.data.bytes() }),
+            .scroll_restoration_is_manual = history_entry.scroll_restoration_mode == Web::HTML::ScrollRestorationMode::Manual,
+        },
         .page_file_size = page->file_size,
         .page_key = { page->key.data(), page->key.size() },
         .response_status = page->response_status,

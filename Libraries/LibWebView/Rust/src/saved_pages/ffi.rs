@@ -13,8 +13,8 @@ use ak::{Utf16String, Utf16View};
 use super::record::Bytes;
 use super::store::RecordOfFile;
 use super::{
-    Build, EntryOfFrame, MissedEvent, OfSite, OutdatedRecords, PageRecord, ResponseHeader, SessionStorageItem, Store,
-    StoredPage, StoredPort, UnwrittenRecord, WorkerRecord,
+    Build, EntryOfFrame, EntryOfPage, MissedEvent, OfSite, OutdatedRecords, PageRecord, ResponseHeader,
+    SessionStorageItem, Store, StoredPage, StoredPort, UnwrittenRecord, WorkerRecord,
 };
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
@@ -29,6 +29,17 @@ pub struct FfiResponseHeader {
 pub struct FfiSessionStorageItem {
     key: *const Utf16String,
     value: *const Utf16String,
+}
+
+#[repr(C)]
+pub struct FfiEntryOfPage {
+    id: *const Utf16String,
+    key: *const Utf16String,
+    keys_of_document: *const FfiBytes,
+    key_of_document_count: usize,
+    classic_history_api_state: FfiBytes,
+    navigation_api_state: FfiBytes,
+    scroll_restoration_is_manual: bool,
 }
 
 #[repr(C)]
@@ -362,7 +373,7 @@ impl FfiWorkerRecord {
 #[repr(C)]
 pub struct FfiPageRecord {
     tab: i64,
-    history_entry: *const Utf16String,
+    history_entry: FfiEntryOfPage,
     page_file_size: u64,
     page_key: FfiBytes,
     response_status: u16,
@@ -414,10 +425,19 @@ impl FfiPageRecord {
             let entries_of_frames = ak::slice_from_raw_parts(self.entries_of_frames, self.entry_of_frame_count);
             let observed = ak::slice_from_raw_parts(self.observed_local_storage, self.observed_local_storage_count);
             let blob_urls = ak::slice_from_raw_parts(self.usable_blob_urls, self.usable_blob_url_count);
+            let entry = &self.history_entry;
+            let keys_of_document = ak::slice_from_raw_parts(entry.keys_of_document, entry.key_of_document_count);
             let missed_events = ak::slice_from_raw_parts(self.missed_events, self.missed_event_count);
             PageRecord {
                 tab: self.tab,
-                history_entry: (*self.history_entry).clone(),
+                history_entry: EntryOfPage {
+                    id: (*entry.id).clone(),
+                    key: (*entry.key).clone(),
+                    keys_of_document: keys_of_document.iter().map(|&key| text_of(key)).collect(),
+                    classic_history_api_state: Bytes(entry.classic_history_api_state.as_slice().to_vec()),
+                    navigation_api_state: Bytes(entry.navigation_api_state.as_slice().to_vec()),
+                    scroll_restoration_is_manual: entry.scroll_restoration_is_manual,
+                },
                 page_file_size: self.page_file_size,
                 page_key: Bytes(self.page_key.as_slice().to_vec()),
                 response_status: self.response_status,
@@ -527,6 +547,9 @@ impl FfiPageRecord {
         let observed = lend_texts(&observed_texts);
         let blob_url_texts: Vec<_> = record.usable_blob_urls.iter().map(to_utf8).collect();
         let blob_urls = lend_texts(&blob_url_texts);
+        let entry = &record.history_entry;
+        let key_texts: Vec<_> = entry.keys_of_document.iter().map(to_utf8).collect();
+        let keys_of_document = lend_texts(&key_texts);
         let keys_of_channels = storage_keys_of(&record.open_broadcast_channels);
         let channels = lend_things(&record.open_broadcast_channels, &keys_of_channels);
         let keys_of_channels_of_workers = storage_keys_of(&record.open_broadcast_channels_of_workers);
@@ -540,7 +563,15 @@ impl FfiPageRecord {
             .collect();
         let lent = Self {
             tab: record.tab,
-            history_entry: &raw const record.history_entry,
+            history_entry: FfiEntryOfPage {
+                id: &raw const entry.id,
+                key: &raw const entry.key,
+                keys_of_document: keys_of_document.as_ptr(),
+                key_of_document_count: keys_of_document.len(),
+                classic_history_api_state: FfiBytes::from_slice(&entry.classic_history_api_state.0),
+                navigation_api_state: FfiBytes::from_slice(&entry.navigation_api_state.0),
+                scroll_restoration_is_manual: entry.scroll_restoration_is_manual,
+            },
             page_file_size: record.page_file_size,
             page_key: FfiBytes::from_slice(&record.page_key.0),
             response_status: record.response_status,

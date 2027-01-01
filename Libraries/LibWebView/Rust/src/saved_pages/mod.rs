@@ -17,7 +17,8 @@ mod record;
 mod store;
 
 pub use record::{
-    EntryOfFrame, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, StoredPort, WorkerRecord,
+    EntryOfFrame, EntryOfPage, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, StoredPort,
+    WorkerRecord,
 };
 pub use store::{Build, OutdatedRecords, Store, Stored, StoredPage, StoredWorker, UnwrittenRecord};
 

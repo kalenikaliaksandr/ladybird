@@ -291,6 +291,24 @@ bool PageKeeper::later_run_may_have_page() const
     return store && !store->is_temporary() && m_view.is_private() == IsPrivate::No && m_view.session_tab_id().has_value() && page_may_be_stored();
 }
 
+static SavedPage::HistoryEntry current_entry_of(TraversableSessionHistory const& history)
+{
+    auto const& current = history.current_entry();
+    SavedPage::HistoryEntry saved {
+        .id = current.navigation_api_id,
+        .key = current.navigation_api_key,
+        .keys_of_document = {},
+        .classic_history_api_state = current.classic_history_api_state,
+        .navigation_api_state = current.navigation_api_state,
+        .scroll_restoration_mode = current.scroll_restoration_mode,
+    };
+    for (auto const& [_, entry] : history.top_level_entries()) {
+        if (entry->document_state == current.document_state)
+            saved.keys_of_document.append(entry->navigation_api_key);
+    }
+    return saved;
+}
+
 void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, Function<void(SavingOutcome, StringView why_not_saved)> on_done)
 {
     auto const& traversable = m_view.traversable();
@@ -313,7 +331,7 @@ void PageKeeper::start_saving(Web::AfterSavingPage after_saving, size_t round, F
     }
     auto page = move(new_page.value().page);
 
-    page->history_entry_id = traversable.session_history().current_entry().navigation_api_id;
+    page->history_entry = current_entry_of(traversable.session_history());
     page->storage_key = storage_key->to_string();
     page->environment_id = environment_id_of(document);
     page->response_status = document.response_status();
@@ -558,7 +576,7 @@ Optional<PageKeeper::Obstacle> PageKeeper::what_happened_since_snapshot() const
 bool PageKeeper::has_moved_in_history_since_snapshot() const
 {
     auto const& traversable = m_view.traversable();
-    return traversable.has_pending_history_steps() || traversable.session_history().current_entry().navigation_api_id != m_saving->page->history_entry_id;
+    return traversable.has_pending_history_steps() || traversable.session_history().current_entry().navigation_api_id != m_saving->page->history_entry.id;
 }
 
 void PageKeeper::keep_page_once_complete()
@@ -949,7 +967,7 @@ RefPtr<ReturningPage> PageKeeper::take_page_of(Web::HTML::PendingSessionHistoryE
         return {};
     NonnullRefPtr page = *saved_page();
     // NB: The tab goes on to another page, but only once that has a document. Until then this one can still be come back to.
-    if (entry.navigation_api_id != page->history_entry_id)
+    if (entry.navigation_api_id != page->history_entry.id)
         return {};
     auto file = m_state.has<Loads>() ? Error::from_string_literal("it was on its way back already") : store().open_page(page);
     if (file.is_error()) {
@@ -1494,6 +1512,17 @@ void PageKeeper::page_wrote_to_storage()
         copy_lacks_what_page_did();
 }
 
+// NB: A save that is under way starts over by itself. What the user typed comes back with the entry that it was typed at.
+void PageKeeper::did_change_history_entry()
+{
+    auto const* page = has_older_file() ? saved_page() : nullptr;
+    if (!page)
+        return;
+    if (!page->had_user_edits)
+        return let_go_of_saved_page("its history entry is another one"sv);
+    copy_lacks_what_page_did();
+}
+
 void PageKeeper::did_change_document_of_frame()
 {
     if (m_saving.has_value())
@@ -1709,6 +1738,8 @@ void PageKeeper::find_page_of_earlier_run()
     page->keeper = *this;
     for (auto const& item : page->session_storage)
         (void)m_view.traversable().session_storage().set_item(Web::StorageAPI::StorageEndpointType::SessionStorage, page->storage_key, item.key, item.value);
+    if (page->had_user_edits)
+        m_view.traversable().go_back_to_entry_of(*page);
     go_to(InItsFile { page.release_nonnull() });
     if (PageWaker::the().is_waking_tab_of_earlier_run(*m_view.session_tab_id()))
         PageWaker::the().tab_of_earlier_run_has_view(m_view);
@@ -1735,10 +1766,12 @@ ErrorOr<void> PageKeeper::check_file_of_page_that_wakes()
 void PageKeeper::could_not_wake_page(StringView why)
 {
     m_could_not_be_woken = true;
-    if (auto const* page = saved_page(); page && page->had_user_edits)
+    if (auto const* page = saved_page(); page && page->had_user_edits) {
         dbgln("The page {} stays in its file: {}", page_for_log(), why);
-    else
+        m_view.traversable().go_back_to_entry_of(*page);
+    } else {
         let_go_of_saved_page(why);
+    }
     dbgln("The page {} is not saved: CouldNotBeWoken", page_for_log());
 }
 

@@ -11,8 +11,8 @@ use ak::Utf16String;
 use super::record::Bytes;
 use super::store::RecordOfFile;
 use super::{
-    Build, EntryOfFrame, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, Store, StoredPage,
-    StoredPort, StoredWorker, WorkerRecord,
+    Build, EntryOfFrame, EntryOfPage, MissedEvent, OfSite, PageRecord, ResponseHeader, SessionStorageItem, Store,
+    StoredPage, StoredPort, StoredWorker, WorkerRecord,
 };
 
 struct Directory(PathBuf);
@@ -88,7 +88,14 @@ fn record(tab: i64, page: &[u8]) -> PageRecord {
     let text = Utf16String::from_utf8;
     PageRecord {
         tab,
-        history_entry: text("an entry"),
+        history_entry: EntryOfPage {
+            id: text("an entry"),
+            key: text("its key"),
+            keys_of_document: vec![text("that of the one before it"), text("its key")],
+            classic_history_api_state: Bytes(b"a state".to_vec()),
+            navigation_api_state: Bytes(b"another state".to_vec()),
+            scroll_restoration_is_manual: true,
+        },
         page_file_size: page.len() as u64,
         page_key: Bytes(vec![7; 32]),
         response_status: 200,

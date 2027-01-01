@@ -137,6 +137,8 @@ public:
     void page_did(Act);
     // The living page is another one than in its file, by more than time.
     void page_went_on(StringView why);
+    // The document is still the same one.
+    void did_change_history_entry();
     void did_change_document_of_frame();
     void will_tell_page_of_its_navigations();
     static bool writes_to_caches(Web::ServiceWorker::CacheStorageRequest const&);

@@ -28,6 +28,8 @@
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
+#include <LibWebCommon/HTML/SerializationRecords.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebCommon/HTML/WorkerTypes.h>
 #include <LibWebCommon/Page/SavedPage.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
@@ -98,8 +100,19 @@ struct SavedPage final : public RefCounted<SavedPage> {
 
     // The tab in the UI's session, which has the same number in a later run.
     Optional<i64> session_tab_id;
-    // The history entry that the page is of, by its navigation API ID, which no other entry has had or gets.
-    Utf16String history_entry_id;
+    // The entry of the tab's session history that the page was at.
+    struct HistoryEntry {
+        // The navigation API ID, which no other entry has had or gets.
+        Utf16String id;
+        // The navigation API key, which an entry hands on to the one that takes its place.
+        Utf16String key;
+        // Those of all entries that its document had. They tell which document it was, as IDs of documents end with the run.
+        Vector<Utf16String> keys_of_document;
+        Web::HTML::StorageSerializationRecord classic_history_api_state;
+        Web::HTML::StorageSerializationRecord navigation_api_state;
+        Web::HTML::ScrollRestorationMode scroll_restoration_mode { Web::HTML::ScrollRestorationMode::Auto };
+    };
+    HistoryEntry history_entry;
     // The response that its document came with, from which the origin and the policies follow.
     u16 response_status { 200 };
     Vector<HTTP::Header> response_headers;
