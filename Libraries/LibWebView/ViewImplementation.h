@@ -1109,6 +1109,7 @@ protected:
     void did_save_history_for_discard();
     void run_after_queued_history_steps_of_discard(Function<void()>);
     void finish_discard_request();
+    void discard_page_that_does_not_answer();
     void end_discard_request();
     Optional<u64> commit_discard();
     void retire_request_servers_of_discarded_tab();
@@ -1790,6 +1791,7 @@ protected:
     Vector<Web::HTML::CrossProcessId> m_documents_to_discard;
     size_t m_pending_history_saves { 0 };
     bool m_history_save_failed { false };
+    bool m_waits_for_history_before_page_is_saved { false };
     RefPtr<Core::Timer> m_discard_timer;
 };
 

@@ -5967,6 +5967,97 @@ def test_page_that_did_not_come_back_hears_in_the_next_run_of_what_others_did(bi
         assert after["numbers"][-1] == after["stored_number"], after
 
 
+def test_tab_whose_page_hangs_goes_if_the_memory_runs_out(binary):
+    hangs = 'document.addEventListener("visibilitychange", () => { while (document.hidden); });'
+    pages = {"/page": {"more": hangs, "types_text": False}, "/other": {"types_text": False}}
+    environment = {"LADYBIRD_SECONDS_HIDDEN_UNDER_MEMORY_PRESSURE_FOR_TESTING": "1"}
+    with running_browser(binary, "/page", pages=pages, environment=environment) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.run("open", "/other")
+        server.wait_for_report("/other", "loaded")
+        wait_until(lambda: server.run("describe", "/page#pushed")["discarded"], "the tab is unloaded")
+        assert browser.files() == [], "a page that hangs can't be saved"
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "loaded")["life"] != before["life"]
+
+
+def test_page_of_a_private_window_leaves_no_file(binary):
+    # The user sees the other page, so the browser would save this one, and then unload it for its memory.
+    environment = {**SAVES_HIDDEN_PAGES_SOON, "LADYBIRD_SECONDS_HIDDEN_UNDER_MEMORY_PRESSURE_FOR_TESTING": "3"}
+    pages = {"/page": {"types_text": False}, "/other": {"types_text": False}}
+    with running_browser(binary, pages=pages, environment=environment) as (browser, server):
+        browser.start("/page", "/other", options=("--new-window", "--private"))
+        reports = [server.reports.get(timeout=TIMEOUT) for _ in pages]
+        assert {report["path"] for report in reports} == set(pages), reports
+        wait_until(lambda: "PrivateSession" in browser.log.read_text(errors="replace"), "a page is not saved")
+        time.sleep(6)
+        assert browser.files("*") == []
+        browser.stop()
+        assert browser.files("*") == []
+
+
+def test_tab_loads_its_page_again_if_that_hung_after_it_changed_its_history(binary):
+    environment = {"LADYBIRD_SECONDS_HIDDEN_UNDER_MEMORY_PRESSURE_FOR_TESTING": "1"}
+    for changes_history in ('history.replaceState(null, "");', 'history.pushState(null, "");'):
+        hangs = f"""
+            document.addEventListener("visibilitychange", () => {{
+                {changes_history}
+                while (document.hidden);
+            }});
+        """
+        pages = {"/page": {"more": hangs, "types_text": False}, "/other": {"types_text": False}}
+        with running_browser(binary, "/page", pages=pages, environment=environment) as (browser, server):
+            before = server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            wait_until(lambda: is_unloaded(server, "/page#pushed"), "the tab is unloaded")
+            server.run("show", "/page#pushed")
+            assert server.wait_for_report("/page", "loaded")["life"] != before["life"], changes_history
+
+
+# The tab waits for a server then, and not for a page that hangs.
+def test_page_with_a_slow_frame_is_not_closed_as_if_it_hung(binary):
+    goes_back_in_frame = """
+        const frame = document.createElement("iframe");
+        for (const path of ["/frame", "/another-frame"]) {
+            const is_loaded = new Promise(resolve => { frame.onload = resolve; });
+            if (frame.isConnected)
+                frame.contentWindow.location = path;
+            else {
+                frame.src = path;
+                document.body.append(frame);
+            }
+            await is_loaded;
+            await new Promise(resolve => setTimeout(resolve));
+        }
+        document.addEventListener("visibilitychange", () => {
+            if (document.hidden)
+                history.back();
+        });
+    """
+    frame = {"contents": "<!DOCTYPE html>a frame", "headers": [("Cache-Control", "no-store")]}
+    pages = {
+        "/page": {"more": goes_back_in_frame, "types_text": False},
+        "/frame": frame,
+        "/another-frame": frame,
+        "/other": {"types_text": False},
+    }
+    environment = {"LADYBIRD_SECONDS_HIDDEN_UNDER_MEMORY_PRESSURE_FOR_TESTING": "1"}
+    with running_browser(binary, "/page", pages=pages, environment=environment) as (browser, server):
+        before = server.report("/page", "loaded")
+        server.requests_for_pages()
+        answer_may_come = server.held_paths["/frame"] = threading.Event()
+        server.run("open", "/other")
+        server.wait_for_report("/other", "loaded")
+        wait_until(lambda: "Discarding tab" in browser.log.read_text(errors="replace"), "the tab is to be unloaded")
+        assert "/frame" in server.requests_for_pages()
+        # A page that hangs is closed after a second.
+        time.sleep(3)
+        server.run("show", "/page#pushed")
+        assert server.wait_for_report("/page", "shown")["life"] == before["life"]
+        answer_may_come.set()
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/Environment.h>
 #include <LibCore/Platform/MemoryPressure.h>
 #include <LibCore/Timer.h>
 #include <LibWebView/Application.h>
@@ -17,6 +18,16 @@ static constexpr auto check_interval = AK::Duration::from_seconds(5);
 
 // A tab that the user saw a short while ago is likely to be one they come back to soon.
 static constexpr auto minimum_time_hidden_under_memory_pressure = AK::Duration::from_seconds(10 * 60);
+
+// Nothing if the system has enough memory.
+static Optional<AK::Duration> minimum_time_hidden_to_be_discarded_for_memory()
+{
+    if (auto for_testing = Core::Environment::get("LADYBIRD_SECONDS_HIDDEN_UNDER_MEMORY_PRESSURE_FOR_TESTING"sv); for_testing.has_value())
+        return AK::Duration::from_seconds(for_testing->to_number<i64>().value_or(0));
+    if (Core::Platform::system_memory_pressure() != Core::Platform::MemoryPressure::Critical)
+        return {};
+    return minimum_time_hidden_under_memory_pressure;
+}
 
 static TabDiscarder* s_the;
 
@@ -74,7 +85,7 @@ void TabDiscarder::check_tabs()
     // NB: The memory of a discarded tab comes back as its processes exit, so one tab is discarded at a time, and the
     //     next check sees whether the system still needs more. The tab the user saw least recently goes first, but a
     //     tab whose processes all host other tabs too frees little, so one that lets a process exit goes before it.
-    if (Core::Platform::system_memory_pressure() == Core::Platform::MemoryPressure::Critical) {
+    if (auto minimum_time_hidden = minimum_time_hidden_to_be_discarded_for_memory(); minimum_time_hidden.has_value()) {
         ViewImplementation* least_recently_seen = nullptr;
         ViewImplementation* least_recently_seen_ending_a_process = nullptr;
         auto seen_less_recently = [](ViewImplementation& view, ViewImplementation* other) {
@@ -84,7 +95,7 @@ void TabDiscarder::check_tabs()
             return !other || *view.hidden_since() < *other->hidden_since();
         };
         ViewImplementation::for_each_view([&](ViewImplementation& view) {
-            if (!view.may_be_discarded(ViewImplementation::DiscardReason::MemoryPressure, minimum_time_hidden_under_memory_pressure, now))
+            if (!view.may_be_discarded(ViewImplementation::DiscardReason::MemoryPressure, *minimum_time_hidden, now))
                 return IterationDecision::Continue;
             if (seen_less_recently(view, least_recently_seen))
                 least_recently_seen = &view;

@@ -1070,7 +1070,6 @@ static constexpr auto time_to_save_session_history_entry_states = AK::Duration::
 
 // An extension needs the latest state. A busy history queue can take longer than a second to drain, and a page
 // can answer IPC without running history tasks while it waits for a synchronous request.
-// NB: So does a page that is to be saved, as its history has to be the one in its file.
 static constexpr auto extension_discard_timeout = AK::Duration::from_seconds(30);
 
 // NB: A process may host pages of several tabs, such as tabs of one origin, or the cross-site frames of one site in
@@ -1213,14 +1212,17 @@ void ViewImplementation::request_discard(DiscardReason reason, Function<void()> 
     m_discard_reason = reason;
     m_on_discard_complete = move(on_complete);
     ++m_discard_generation;
+    m_waits_for_history_before_page_is_saved = false;
 
     auto keeps_view = keeps_view_after_unloading(reason);
     auto timeout = keeps_view ? extension_discard_timeout : time_to_save_session_history_entry_states;
     if (!m_discard_timer) {
         m_discard_timer = Core::Timer::create_single_shot(timeout, [this] {
-            if (keeps_view_after_unloading(m_discard_reason))
-                return did_decline_discard(m_discard_generation);
-            finish_discard_request();
+            if (!keeps_view_after_unloading(m_discard_reason))
+                return finish_discard_request();
+            if (m_waits_for_history_before_page_is_saved)
+                return discard_page_that_does_not_answer();
+            did_decline_discard(m_discard_generation);
         });
     }
     m_discard_timer->restart(timeout);
@@ -1254,6 +1256,11 @@ void ViewImplementation::save_history_for_discard()
             weak_this->did_save_history_for_discard();
     };
     auto keeps_view = keeps_view_after_unloading(m_discard_reason);
+    // NB: That is to save the page. The time starts here, as the UI had to agree first.
+    if (keeps_view && m_discard_reason != DiscardReason::Extension) {
+        m_waits_for_history_before_page_is_saved = true;
+        m_discard_timer->restart(time_to_save_session_history_entry_states);
+    }
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         if (keeps_view && &page == &this->page())
             return;
@@ -1316,6 +1323,26 @@ void ViewImplementation::did_decline_discard(u64 generation)
         m_hidden_since = MonotonicTime::now();
         TabDiscarder::did_hide_a_tab();
     }
+}
+
+void ViewImplementation::discard_page_that_does_not_answer()
+{
+    // NB: A page that hangs can't be saved, so it is loaded again later.
+    if (m_discard_reason == DiscardReason::Inactivity || had_user_edits() || m_is_awake_in_background)
+        return did_decline_discard(m_discard_generation);
+    auto a_page_owes_an_answer = false;
+    traversable().for_each_hosting_page([&](WebContentPage& page) { a_page_owes_an_answer |= !page.history_requests().is_empty(); });
+    // NB: A frame waits for its server otherwise.
+    if (!a_page_owes_an_answer) {
+        m_waits_for_history_before_page_is_saved = false;
+        return m_discard_timer->restart(extension_discard_timeout);
+    }
+    // NB: The page may still answer.
+    ++m_discard_generation;
+    discard_page_unless_changed(DiscardBlockers::None);
+    // NB: The steps that wait for its answer would keep the tab from loading it again.
+    if (has_discarded_document())
+        traversable().abandon_history_operations();
 }
 
 void ViewImplementation::finish_discard_request()
