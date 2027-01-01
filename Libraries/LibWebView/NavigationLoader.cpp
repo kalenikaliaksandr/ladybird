@@ -32,6 +32,7 @@
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NavigationParamsCreation.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/ViewImplementation.h>
@@ -270,6 +271,12 @@ bool NavigationLoader::attempt_to_populate_the_history_entrys_document(Canonical
             precursor = CanonicalDocumentState::InitiatorContentScriptPrecursor { *m_creator_origin, source->content_script_precursor };
         if (precursor.has_value() && precursor->initiator_origin.is_same_origin(*m_creator_origin))
             m_creator_content_script_precursor = precursor->precursor;
+    }
+    // NB: Only this process knows of the request.
+    if (allow_POST == AllowPOST::Yes && m_request.history_entry.document_state.resource.has<Web::HTML::POSTResource>()) {
+        RefPtr page_that_sends = source ? WebContentPage::page_with_id(source->page_id) : m_population_page;
+        if (page_that_sends && page_that_sends->is_open())
+            PageKeeper::did_act(*page_that_sends, PageKeeper::Act::SentToServer);
     }
     m_population_completion_steps = move(completion_steps);
     m_navigation_params_creation = population_page.start_creating_navigation_params(navigable, m_request, m_expected_ongoing_navigation, initiator, allow_POST, may_read_local_file, entry.document_state->held_extension_uuid, [weak_this = make_weak_ptr()](NavigationPopulationResult result) {

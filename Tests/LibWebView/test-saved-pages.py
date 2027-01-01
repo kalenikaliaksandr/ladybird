@@ -6244,6 +6244,27 @@ def test_page_with_typed_text_does_not_get_back_what_an_extension_cleared(binary
             assert after["session"] is None, (another_run, after)
 
 
+def test_copy_of_a_hidden_page_goes_when_the_page_sends_a_form(binary):
+    for target in ("", "frame"):
+        # The server reads the body as JSON.
+        sends_form = f"""
+            document.body.insertAdjacentHTML("beforeend", `
+                <iframe name="frame"></iframe>
+                <form action="/orders" method="post" enctype="text/plain" target="{target}">
+                    <input type="hidden" name='"' value='"'>
+                </form>
+            `);
+            document.addEventListener("resume", () => document.forms[0].submit(), {{ once: true }});
+        """
+        pages = {"/page": {"more": sends_form, "types_text": False}, "/other": {"types_text": False}}
+        with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+            server.report("/page", "loaded")
+            server.run("open", "/other")
+            server.wait_for_report("/other", "loaded")
+            wait_until(lambda: server.orders, "the form is sent")
+            wait_until_copy_is_gone_since_page_went_on(browser, f"a form was sent to {target or 'its own tab'}")
+
+
 def main():
     assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
     tests = {name: test for name, test in globals().items() if name.startswith("test_")}
