@@ -155,11 +155,10 @@ public:
 
     // Whether the page can come back while its tab stays hidden, to hear of what waits for it.
     bool page_can_wake_in_background() const;
+    ViewImplementation& view() const { return m_view; }
     ErrorOr<void> check_file_of_page_that_wakes();
     // The tab stays unloaded until the user comes back to it.
     void could_not_wake_page(StringView why);
-
-    void wake_page_in_background();
 
     // NB: The log is not told what the pages of private windows are.
     String page_for_log() const;
@@ -282,7 +281,6 @@ private:
     bool tell_frozen_page_to_go_on();
     OwnPtr<ParkedPorts> take_ports_of_frozen_page();
     void keep_ports_if_page_is_frozen(SavedPage&);
-    static SavedPageStore* store_if_any();
     void tell_page_what_it_missed(Web::HTML::CrossProcessId document_id);
     SavedPageStore& store() const;
 

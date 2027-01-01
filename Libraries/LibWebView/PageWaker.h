@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/HashMap.h>
+#include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/Time.h>
 #include <AK/Types.h>
@@ -26,9 +27,9 @@ public:
 
     static PageWaker& the();
 
-    void wake(ViewImplementation&);
+    void wake(SavedPage&);
+    void page_is_gone(SavedPage const&);
     // A tab that nobody has opened since the browser started has no view yet.
-    void wake_tab_of_earlier_run(i64 session_tab_id);
     bool is_waking_tab_of_earlier_run(i64 session_tab_id) const;
     void tab_of_earlier_run_has_view(ViewImplementation&);
 
@@ -39,22 +40,21 @@ public:
 
 private:
     struct Tab {
+        // Null until the tab has a view.
         Optional<u64> view_id {};
         Optional<i64> session_tab_id {};
-
-        bool operator==(Tab const&) const = default;
     };
 
-    void enqueue(Tab);
+    bool is_waking(SavedPage const&) const;
     void wake_next();
-    bool start_to_wake(Tab const&);
+    static bool start_to_wake(SavedPage const&);
     void unload_again();
     void did_try_to_unload_again(u64 view_id, size_t discards_put_off_before);
     void give_up();
     void finish();
     void run_after(AK::Duration, Function<void()>);
 
-    Vector<Tab> m_waiting;
+    Vector<NonnullRefPtr<SavedPage>> m_waiting;
     Optional<Tab> m_awake;
     HashMap<u64, MonotonicTime> m_times_of_last_waking;
     RefPtr<Core::Timer> m_timer;

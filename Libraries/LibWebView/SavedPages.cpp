@@ -535,7 +535,7 @@ void SavedPageStore::have_ports_tell_of_their_page(SavedPage& page)
         if (page.is_being_saved() || !page.had_user_edits)
             let_go_of(page, "too much waits for it"sv, NextRun::MayNotHaveIt);
     });
-    page.ports->set_on_half_full([this, &page] { have_page_wake(page); });
+    page.ports->set_on_half_full([&page] { PageWaker::the().wake(page); });
 }
 
 ErrorOr<NonnullOwnPtr<SavedPageStore>> SavedPageStore::create_temporary(ByteString directory)
@@ -622,6 +622,7 @@ void SavedPageStore::remove_page(SavedPage& page)
 {
     NonnullRefPtr protector { page };
     page.ports = nullptr;
+    PageWaker::the().page_is_gone(page);
     m_pages.remove_first_matching([&](auto const& other) { return other.ptr() == &page; });
     if (m_is_left_to_the_next_run && page.has_record && !record_being_written(page.name))
         return;
@@ -1085,14 +1086,6 @@ void SavedPageStore::for_each_page(Function<void(SavedPage&)> const& steps)
     }
 }
 
-void SavedPageStore::have_page_wake(SavedPage const& page)
-{
-    if (page.keeper)
-        page.keeper->wake_page_in_background();
-    else
-        PageWaker::the().wake_tab_of_earlier_run(*page.session_tab_id);
-}
-
 void SavedPageStore::tell(SavedPage& page, NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
 {
     if (page.keeper && page.keeper->has_yet_to_take_snapshot_of(page))
@@ -1106,7 +1099,7 @@ void SavedPageStore::tell(SavedPage& page, NonnullRefPtr<EventsWhileAway::Shared
         return;
     did_change_what_record_has(page);
     if (has_to_hear_of_it->half_of_the_room_is_taken)
-        have_page_wake(page);
+        PageWaker::the().wake(page);
 }
 
 void SavedPageStore::storage_was_changed(StorageJar const& jar, EventsWhileAway::StorageChanged const& changed, StorageAreaListener const* writer)
@@ -1277,7 +1270,7 @@ bool SavedPageStore::wake_page(BrowsingSession const& session, Web::HTML::Enviro
         return true;
     if (page->keeper ? !page->keeper->page_can_wake_in_background() : m_is_left_to_the_next_run)
         return false;
-    have_page_wake(page);
+    PageWaker::the().wake(page);
     return true;
 }
 

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <LibCore/EventLoop.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/PageKeeper.h>
@@ -28,23 +29,25 @@ PageWaker& PageWaker::the()
     return *waker;
 }
 
-void PageWaker::wake(ViewImplementation& view)
-{
-    enqueue({ .view_id = view.view_id() });
-}
-
-void PageWaker::wake_tab_of_earlier_run(i64 session_tab_id)
-{
-    enqueue({ .session_tab_id = session_tab_id });
-}
-
 // NB: This is called for each event from then on, and in the middle of telling all pages of it.
-void PageWaker::enqueue(Tab tab)
+void PageWaker::wake(SavedPage& page)
 {
-    if (m_waiting.contains_slow(tab) || (m_awake.has_value() && (m_awake == tab || (tab.view_id.has_value() && m_awake->view_id == tab.view_id))))
+    if (is_waking(page) || any_of(m_waiting, [&](auto const& other) { return other.ptr() == &page; }))
         return;
-    m_waiting.append(tab);
+    m_waiting.append(page);
     Core::deferred_invoke([this] { wake_next(); });
+}
+
+void PageWaker::page_is_gone(SavedPage const& page)
+{
+    m_waiting.remove_first_matching([&](auto const& other) { return other.ptr() == &page; });
+}
+
+bool PageWaker::is_waking(SavedPage const& page) const
+{
+    if (!m_awake.has_value())
+        return false;
+    return page.keeper ? m_awake->view_id == page.keeper->view().view_id() : m_awake->session_tab_id == page.session_tab_id;
 }
 
 bool PageWaker::is_waking_tab_of_earlier_run(i64 session_tab_id) const
@@ -61,8 +64,10 @@ void PageWaker::tab_of_earlier_run_has_view(ViewImplementation& view)
 void PageWaker::wake_next()
 {
     while (!m_awake.has_value() && !m_waiting.is_empty()) {
-        m_awake = m_waiting.take_first();
-        if (start_to_wake(*m_awake)) {
+        auto page = m_waiting.take_first();
+        // NB: The tab may get its view before this returns.
+        m_awake = page->keeper ? Tab { .view_id = page->keeper->view().view_id() } : Tab { .session_tab_id = page->session_tab_id };
+        if (start_to_wake(page)) {
             run_after(time_to_wake, [this] { give_up(); });
             return;
         }
@@ -70,24 +75,21 @@ void PageWaker::wake_next()
     }
 }
 
-bool PageWaker::start_to_wake(Tab const& tab)
+bool PageWaker::start_to_wake(SavedPage const& page)
 {
-    if (tab.view_id.has_value()) {
-        auto view = ViewImplementation::find_view_by_id(*tab.view_id);
-        if (!view.has_value() || !view->start_to_wake_in_background())
+    if (page.keeper) {
+        auto& view = page.keeper->view();
+        if (!view.start_to_wake_in_background())
             return false;
-        dbgln("Waking the page {} of the hidden tab {}", view->page_keeper().page_for_log(), view->view_id());
+        dbgln("Waking the page {} of the hidden tab {}", page.keeper->page_for_log(), view.view_id());
         return true;
     }
 
-    auto* store = Application::the().saved_page_store();
-    if (!store || store->is_left_to_next_run())
+    auto* store = SavedPageStore::if_any();
+    if (!store || store->is_left_to_next_run() || store->open_page(page).is_error())
         return false;
-    auto page = store->page_of_tab_without_view(*tab.session_tab_id);
-    if (!page || store->open_page(*page).is_error())
-        return false;
-    dbgln("Waking the page {} of a tab of the last run", page->url);
-    Application::the().load_tab_of_last_run_in_background(*tab.session_tab_id);
+    dbgln("Waking the page {} of a tab of the last run", page.url);
+    Application::the().load_tab_of_last_run_in_background(*page.session_tab_id);
     return true;
 }
 

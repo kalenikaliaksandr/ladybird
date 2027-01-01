@@ -704,11 +704,6 @@ bool PageKeeper::park_ports_of_frozen_page(Vector<Web::OutsidePort> outside_port
     return true;
 }
 
-void PageKeeper::wake_page_in_background()
-{
-    PageWaker::the().wake(m_view);
-}
-
 void PageKeeper::keep_ports_if_page_is_frozen(SavedPage& page)
 {
     if (!m_page_is_frozen || !page.ports)
@@ -1136,7 +1131,7 @@ bool PageKeeper::has_to_ask_page_that_is_away() const
 
 bool PageKeeper::page_of_earlier_run_has_to_be_asked(i64 session_tab_id)
 {
-    auto const* store = store_if_any();
+    auto const* store = SavedPageStore::if_any();
     auto page = store ? store->page_of_tab_without_view(session_tab_id) : nullptr;
     return page && page->asks_before_it_closes;
 }
@@ -1370,11 +1365,6 @@ bool PageKeeper::writes_to_private_files(Web::FileSystem::Request const& request
     auto only_reads = first_is_one_of(request.operation, Web::FileSystem::Operation::NextChild, Web::FileSystem::Operation::OpenForReading, Web::FileSystem::Operation::ReleaseEnvironment)
         || (request.operation == Web::FileSystem::Operation::GetChild && !request.flag);
     return !only_reads;
-}
-
-SavedPageStore* PageKeeper::store_if_any()
-{
-    return Application::is_initialized() ? Application::the().saved_page_store() : nullptr;
 }
 
 bool PageKeeper::returning_page_has_lost_blob_url(Utf16String const& url) const

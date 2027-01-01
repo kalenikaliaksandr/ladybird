@@ -378,7 +378,6 @@ private:
     void invalidate_outdated_records();
     // NB: Each step can have the store let go of any page.
     void for_each_page(Function<void(SavedPage&)> const&);
-    void have_page_wake(SavedPage const&);
     // Null if it was given up.
     RefPtr<SavedPage> find_page(SavedPage const&) const;
     SavedPageStore(ByteString directory, FFI::Store*);
