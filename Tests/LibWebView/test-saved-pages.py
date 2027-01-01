@@ -33,6 +33,7 @@ import urllib.parse
 
 from pathlib import Path
 
+devtools = importlib.import_module("test-devtools-client-follows-the-tab")
 webdriver = importlib.import_module("test-webdriver-delete-session")
 BiDiConnection = importlib.import_module("test-webdriver-bidi").BiDiConnection
 install_extension = importlib.import_module("test-webdriver-user-scripts").install_extension
@@ -5619,6 +5620,133 @@ def test_next_run_has_nothing_of_a_page_that_lost_its_shared_worker_on_its_way_b
         wait_until(lambda: browser.files("worker") == [], "the shared worker is gone")
         quit_with_stopped_renderer(browser, renderer)
         assert browser.files("*") == []
+
+
+# Only the settings page can clear the browsing data, and only DevTools can run a script in it.
+SHOWS_SETTINGS = ("--devtools=0", "about:settings")
+
+
+class SettingsPage(devtools.DevToolsClient):
+    def __init__(self, browser):
+        def port_in_log():
+            ports = re.findall(r"DevTools server listening on port (\d+)", browser.log.read_text(errors="replace"))
+            return int(ports[-1]) if ports else None
+
+        wait_until(port_in_log, "DevTools can be used")
+        super().__init__(port_in_log())
+        self.watch_frame_targets()
+
+    def tab(self):
+        while True:
+            self.send({"to": "root", "type": "listTabs"})
+            answer = self.receive_matching(lambda packet: packet.get("from") == "root" and "tabs" in packet)
+            for tab in answer["tabs"]:
+                if tab["url"].startswith("about:settings"):
+                    return tab
+            time.sleep(0.05)
+
+    def clear_site_data(self):
+        what = {"cachedFiles": False, "history": False, "downloadHistory": False, "siteData": True}
+        self.evaluate(f'ladybird.sendMessage("clearBrowsingData", {json.dumps(what)}); 1')
+
+
+def test_cleared_site_data_takes_all_saved_pages_along(binary):
+    pages = {"/page": COUNTS_WITH_SHARED_WORKER, "/worker.js": COUNTING_WORKER, "/hidden": {}, "/away": USER_TYPED}
+    with running_browser(binary, "/page", pages=pages, environment=SAVES_HIDDEN_PAGES_SOON) as (browser, server):
+        lives = {"/page": server.report("/page", "counted")["life"]}
+        unload_pages_and_wait_for_worker(browser, server, "/page")
+        browser.wait_for_session("/page#pushed", "1")
+        browser.stop()
+
+        # Nobody comes to the tab of the first page in this run.
+        browser.start(options=SHOWS_SETTINGS)
+        for path in ("/hidden", "/away"):
+            server.run("open", path)
+            lives[path] = server.wait_for_report(path, "loaded")["life"]
+        assert server.run("unload", "/away#pushed") is True
+        wait_until(lambda: len(browser.files("record")) == 3, "a later run has all pages")
+        assert len(browser.files("worker")) == 1
+
+        with contextlib.closing(SettingsPage(browser)) as settings:
+            settings.clear_site_data()
+            wait_until(lambda: browser.files("*") == [], "all files are gone")
+        for path, why, goes_on in (("/away", "loaded", False), ("/hidden", "shown", True)):
+            server.run("show", f"{path}#pushed")
+            assert (server.wait_for_report(path, why)["life"] == lives[path]) is goes_on, path
+        close_tabs_beside_unopened_page(server, "/hidden#pushed", "/away#pushed", "about:settings", "about:blank")
+        assert server.wait_for_report("/page", "counted")["life"] != lives["/page"]
+
+
+def test_next_run_has_nothing_of_a_page_that_was_cleared_on_its_way_back(binary):
+    with running_browser(binary, pages={"/page": {"more": MANY_OBJECTS, "types_text": False}}) as (browser, server):
+        browser.start("/page", options=SHOWS_SETTINGS)
+        server.wait_for_report("/page", "loaded")
+        browser.wait_for_session("/page#pushed", "1")
+
+        def unload():
+            assert server.run("unload", "/page#pushed") is True
+            return browser.files()[0]
+
+        with contextlib.closing(SettingsPage(browser)) as settings:
+            renderer = unload_and_stop_on_the_way_back(browser, server, unload)
+            settings.clear_site_data()
+            wait_until(lambda: browser.files("*") == [], "all files are gone")
+        quit_with_stopped_renderer(browser, renderer)
+        assert browser.files("*") == []
+
+
+def test_page_stays_if_its_tab_closes_while_its_record_is_written(binary):
+    # The record has the session storage of the page, so it takes a while to write.
+    has_much = """
+        const random_text = () => Array.from(crypto.getRandomValues(new Uint8Array(65536)), byte => String.fromCharCode(byte + 32)).join("");
+        for (let i = 0; i < 32; ++i)
+            sessionStorage.setItem(`much ${i}`, random_text());
+    """
+    pages = {"/page": {"more": has_much + USER_TYPED["more"]}, "/acts": ACTS_UNTIL_THE_END}
+    with running_browser(binary, "/page", pages=pages) as (browser, server):
+        before = unload_for_next_run(browser, server)
+        server.run("open", "/acts")
+        server.wait_for_report("/acts", "loaded")
+        # The user does not come back to the page in these runs.
+        for _ in range(3):
+            browser.stop()
+            assert len(browser.files()) == len(browser.files("record")) == 1
+            browser.start()
+            server.wait_for_report("/acts", "loaded")
+        server.run("show", "/page#pushed")
+        after = server.wait_for_report("/page", "shown")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+
+
+# A system that shuts down can end the renderers before the browser.
+def test_page_whose_renderer_ended_first_goes_on_in_the_next_run(binary):
+    takes_long_to_be_saved = """
+        document.addEventListener("freeze", () => {
+            const end = performance.now() + 2000;
+            while (performance.now() < end);
+        });
+    """
+    pages = {"/page": {}, "/other": {"more": takes_long_to_be_saved, "types_text": False}}
+    saves_no_hidden_page = {"LADYBIRD_SECONDS_HIDDEN_BEFORE_PAGE_IS_SAVED_FOR_TESTING": "600"}
+    with running_browser(binary, "/other", pages=pages, environment=saves_no_hidden_page) as (browser, server):
+        server.report("/other", "loaded")
+        server.run("open", "/page")
+        before = server.wait_for_report("/page", "loaded")
+        # The page stands still by then, until the other one is saved as well.
+        ends_renderers = threading.Thread(target=lambda: (browser.wait_for_record(), end_renderers(browser)))
+        ends_renderers.start()
+        browser.stop()
+        ends_renderers.join()
+        assert len(browser.files()) == len(browser.files("record")) == 1
+        browser.start()
+        after = server.wait_for_report("/page", "resumed")
+        assert (after["life"], after["text"]) == (before["life"], before["text"]), after
+
+
+def end_renderers(browser):
+    for process in browser.renderers():
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process, signal.SIGKILL)
 
 
 def main():
