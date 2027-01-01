@@ -129,7 +129,12 @@
                     decoded: decoder.decode(new Uint8Array([65, 0])),
                     url: url.href,
                     marks: performance.getEntriesByName("begin").map(e => [e.name, e.detail.x]),
-                    time: [performance.now() > then, performance.timeOrigin - origin < 2, loadEnd() === loadedAfter],
+                    // The wall clock is asked anew, and each time in performance.timing is rounded to a millisecond.
+                    time: [
+                        performance.now() > then,
+                        Math.abs(performance.timeOrigin - origin) < 2,
+                        Math.abs(loadEnd() - loadedAfter) <= 1,
+                    ],
                     animations: [entry, paused].map(e => e.getAnimations().map(a => [a.playState, a.animationName])),
                 };
             };
