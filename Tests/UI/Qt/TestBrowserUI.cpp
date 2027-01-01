@@ -5368,25 +5368,38 @@ static void click_and_close_while_a_page_comes_back()
         };
     } };
     for (auto closes_window : { false, true }) {
-        auto clicks_before = clicks.load();
         QPointer window = &new_window_with_blank_tabs(2);
         QPointer tab = window->current_tab();
         tab->view().load(server.url("127.0.0.1"sv, "/"sv));
         VERIFY(QTest::qWaitFor([&] { return tab->title().startsWith("Loaded") && !tab->view().is_loading(); }));
-        auto process_of_unloaded_page = tab->view().web_content_pid();
-        window->activate_tab(window->tab_index(tab) == 0 ? 1 : 0);
-        window->unload_tab(*tab);
-        VERIFY(QTest::qWaitFor([&] { return tab->is_unloaded(); }));
-        window->activate_tab(window->tab_index(tab));
-        // The new process says so of the empty document that it has first.
-        VERIFY(QTest::qWaitFor([&] {
-            auto process = tab->view().web_content_pid();
-            return process > 0 && process != process_of_unloaded_page && !tab->view().needs_beforeunload_check();
-        }));
-        auto process = tab->view().web_content_pid();
-        VERIFY(kill(process, SIGSTOP) == 0);
-        send_mouse_event(tab->view(), QEvent::MouseButtonPress, Qt::LeftButton);
-        send_mouse_event(tab->view(), QEvent::MouseButtonRelease, Qt::NoButton);
+        pid_t process = 0;
+        u32 clicks_before = 0;
+        auto click_waits_for_page = false;
+        // A page that is back before its process stops is unloaded once more.
+        for (auto attempt = 0; attempt < 10 && !click_waits_for_page; ++attempt) {
+            auto process_of_unloaded_page = tab->view().web_content_pid();
+            window->activate_tab(window->tab_index(tab) == 0 ? 1 : 0);
+            window->unload_tab(*tab);
+            VERIFY(QTest::qWaitFor([&] { return tab->is_unloaded(); }));
+            window->activate_tab(window->tab_index(tab));
+            // The new process says so of the empty document that it has first.
+            VERIFY(QTest::qWaitFor([&] {
+                process = tab->view().web_content_pid();
+                return process > 0 && process != process_of_unloaded_page && !tab->view().needs_beforeunload_check();
+            }));
+            VERIFY(kill(process, SIGSTOP) == 0);
+            clicks_before = clicks.load();
+            send_mouse_event(tab->view(), QEvent::MouseButtonPress, Qt::LeftButton);
+            send_mouse_event(tab->view(), QEvent::MouseButtonRelease, Qt::NoButton);
+            // The process may have said that the page is back just before it stopped.
+            QTest::qWait(100);
+            click_waits_for_page = tab->view().close_preflight_state().has_to_have_page_back_before_it_closes();
+            if (!click_waits_for_page) {
+                VERIFY(kill(process, SIGCONT) == 0);
+                VERIFY(QTest::qWaitFor([&] { return clicks.load() == clicks_before + 1; }));
+            }
+        }
+        EXPECT(click_waits_for_page);
         if (closes_window)
             window->close();
         else
