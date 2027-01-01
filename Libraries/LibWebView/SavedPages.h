@@ -283,6 +283,11 @@ public:
     bool has_any_page() const { return !m_pages.is_empty(); }
     // NB: Pages may come and go while somebody goes through these.
     Vector<NonnullRefPtr<SavedPage>> pages_where(Function<bool(SavedPage const&)> const&) const;
+    // Those in their files alone that no environment stands for, as the user has not come back to their tabs in this run. A
+    // service worker finds the others among its clients.
+    Vector<NonnullRefPtr<SavedPage>> sleeping_pages_without_environment(BrowsingSession const&) const;
+    // Has the page of the environment come back, and returns false if none can. The service workers hear how that ends.
+    bool wake_page(BrowsingSession const&, Web::HTML::EnvironmentId const&);
     // Of a tab that the user has not come to in this run, or that was left to the next one.
     Vector<NonnullRefPtr<SavedPage>> pages_of_tabs_without_view() const;
     RefPtr<SavedPage> page_of_tab_without_view(i64 session_tab_id) const;
@@ -330,10 +335,14 @@ public:
     // NB: These are called right after the pages that are awake were sent the event.
     void storage_was_changed(StorageJar const&, EventsWhileAway::StorageChanged const&, StorageAreaListener const* writer);
     void broadcast_message_was_posted(Web::HTML::BroadcastChannelMessage const&, IPC::ConnectionBase const& source);
+    // To a page that hears of it by itself, or to one that is away or on its way back.
+    // NB: This one is called right before.
+    void service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord const&);
+    void service_worker_message_waits_for_page(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord);
+    void service_worker_has_no_more_to_answer();
+    void service_worker_ended_at_work();
+    void service_worker_claimed_clients(BrowsingSession const&, Function<EventsWhileAway::ServiceWorkerClaimedClients(SavedPage const&)> const& claim_for);
 
-    // NB: A tab that the user has not selected yet may have no view, which would hear of things for its page.
-    void note_event_for_pages_of_earlier_runs(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&);
-    void note_claim_for_pages_of_earlier_runs(Function<NonnullRefPtr<EventsWhileAway::SharedEvent const>(SavedPage&)> const& claim_for);
     void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
     void remove_pages_of_earlier_runs_that_have_open(String const& storage_key, Optional<Utf16String> const& database);
     // Writes the record again if the page has something to hear, or if its shared data changed.

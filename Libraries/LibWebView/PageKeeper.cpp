@@ -1420,101 +1420,6 @@ bool PageKeeper::any_page_is_in_a_file()
     return store && store->has_any_page();
 }
 
-void PageKeeper::service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord const& message)
-{
-    if (!any_page_is_in_a_file())
-        return;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        auto is_for = [&](RefPtr<SavedPage const> page) { return page && page->environment_id == client_id; };
-        if (!is_for(keeper.m_saved_page) && !(keeper.m_saving.has_value() && is_for(keeper.m_saving->page)))
-            return IterationDecision::Continue;
-        auto number = keeper.number_of_last_event_sent() + 1;
-        // NB: The process of the page gets what the message hands over, so the page can only go on there.
-        if (EventsWhileAway::hands_something_over(message)) {
-            if (keeper.m_saving.has_value() && keeper.m_saving->snapshot_is_taken)
-                keeper.m_saving->is_outdated = true;
-            else if (keeper.m_saving.has_value())
-                keeper.m_saving->number_of_last_event_that_cannot_be_told_again = number;
-            keeper.let_go_of_saved_page("a service worker handed something over to it"sv, SavedPageStore::NextRun::MayNotHaveIt);
-        } else {
-            keeper.tell_pages(EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, MUST(ByteBuffer::copy(message.serialized.data.span())), nullptr }), number);
-        }
-        return IterationDecision::Break;
-    });
-}
-
-void PageKeeper::service_worker_message_waits_for_page(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord message)
-{
-    auto serialized_message = MUST(ByteBuffer::copy(message.serialized.data.span()));
-    auto event = EventsWhileAway::share(EventsWhileAway::ServiceWorkerMessagePosted { client_id, source, origin, move(serialized_message), EventsWhileAway::HandedOver::take_from(message) });
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        // NB: No process gets it, so no page has heard of it.
-        view.page_keeper().tell_pages(event, NumericLimits<u64>::max());
-        return IterationDecision::Continue;
-    });
-    if (auto* store = store_if_any())
-        store->note_event_for_pages_of_earlier_runs(event);
-}
-
-void PageKeeper::service_worker_has_no_more_to_answer()
-{
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        // NB: What is in the file of a page that went on may be done already.
-        auto is_away = keeper.m_is_to_return && !keeper.m_is_returning;
-        if (is_away && keeper.m_saved_page && keeper.m_saved_page->may_get_answer_of_service_worker)
-            keeper.complete_record();
-        return IterationDecision::Continue;
-    });
-}
-
-void PageKeeper::service_worker_ended_at_work()
-{
-    if (auto const* store = store_if_any(); !store || !store->is_left_to_next_run())
-        return service_worker_has_no_more_to_answer();
-    // NB: It ended because the browser quits. The page would wait for the answer in the next run, which matters less than what
-    //     the user typed.
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        auto forget_in_next_run = [](SavedPage& page) {
-            if (page.may_get_answer_of_service_worker && !page.had_user_edits)
-                page.may_outlive_the_run = false;
-        };
-        if (keeper.m_saved_page)
-            forget_in_next_run(*keeper.m_saved_page);
-        if (keeper.m_saving.has_value())
-            forget_in_next_run(keeper.m_saving->page);
-        return IterationDecision::Continue;
-    });
-}
-
-void PageKeeper::service_worker_claimed_clients(BrowsingSession const& session, Function<EventsWhileAway::ServiceWorkerClaimedClients(SavedPage const&)> const& claim_for)
-{
-    if (!any_page_is_in_a_file())
-        return;
-    auto note_claim_for = [&](SavedPage& page) -> NonnullRefPtr<EventsWhileAway::SharedEvent const> {
-        auto claim = claim_for(page);
-        if (claim.takes_page)
-            page.scope_url_of_service_worker = claim.scope_url;
-        return EventsWhileAway::share(move(claim));
-    };
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto& keeper = view.page_keeper();
-        if (&view.session() != &session)
-            return IterationDecision::Continue;
-        if (keeper.m_saving.has_value() && !keeper.m_saving->snapshot_is_taken)
-            keeper.m_saving->number_of_last_event_that_cannot_be_told_again = NumericLimits<u64>::max();
-        if (keeper.m_saving.has_value())
-            keeper.tell_pages(note_claim_for(keeper.m_saving->page), 0);
-        else if (keeper.m_saved_page)
-            keeper.tell_pages(note_claim_for(*keeper.m_saved_page), 0);
-        return IterationDecision::Continue;
-    });
-    if (auto* store = store_if_any(); store && &Application::the().default_session() == &session)
-        store->note_claim_for_pages_of_earlier_runs(move(note_claim_for));
-}
-
 void PageKeeper::blob_url_was_revoked(BlobURLStore const& blob_url_store, Utf16String const& url, BlobURLEntryOwner const& revoked_by)
 {
     if (!any_page_is_in_a_file())
@@ -1571,24 +1476,6 @@ CanonicalEnvironmentSettingsObject const* PageKeeper::environment_of_sleeping_pa
     // NB: The document of a tab of the last run, which the user has not come back to yet, is another one.
     auto const& settings = document.relevant_global_object().relevant_settings_object();
     return settings.id() == m_saved_page->environment_id ? &settings : nullptr;
-}
-
-void PageKeeper::for_each_sleeping_page_of_earlier_run(BrowsingSession const& session, Function<IterationDecision(SavedPage const&)> const& callback)
-{
-    auto decision = IterationDecision::Continue;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto const& keeper = view.page_keeper();
-        if (&view.session() == &session && keeper.m_saved_page && keeper.m_is_to_return && !keeper.shows_returning_page() && !keeper.environment_of_sleeping_page())
-            decision = callback(*keeper.m_saved_page);
-        return decision;
-    });
-    auto const* store = store_if_any();
-    if (decision == IterationDecision::Break || !store || &Application::the().default_session() != &session)
-        return;
-    for (auto const& page : store->pages_of_tabs_without_view()) {
-        if (callback(page) == IterationDecision::Break)
-            return;
-    }
 }
 
 void PageKeeper::cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie> cookies)
@@ -1656,6 +1543,11 @@ void PageKeeper::note_event_before_snapshot(NonnullRefPtr<EventsWhileAway::Share
 {
     m_saving->events_before_snapshot.add(event);
     m_saving->numbers_of_events_before_snapshot.append(number);
+}
+
+void PageKeeper::note_what_cannot_be_told_again(u64 number_of_event)
+{
+    m_saving->number_of_last_event_that_cannot_be_told_again = max(m_saving->number_of_last_event_that_cannot_be_told_again, number_of_event);
 }
 
 void PageKeeper::tell_pages(NonnullRefPtr<EventsWhileAway::SharedEvent const> const& event, u64 number)
@@ -1787,30 +1679,6 @@ bool PageKeeper::needs_processes_of_tab() const
 bool PageKeeper::page_can_wake_in_background() const
 {
     return m_saved_page && m_is_to_return && !m_is_returning && !m_is_left_to_next_run && !store().is_left_to_next_run();
-}
-
-bool PageKeeper::wake_page(BrowsingSession const& session, Web::HTML::EnvironmentId const& id)
-{
-    auto is_waking = false;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        auto const& keeper = view.page_keeper();
-        if (&view.session() != &session || !keeper.m_saved_page || !keeper.m_is_to_return || keeper.m_saved_page->environment_id != id)
-            return IterationDecision::Continue;
-        is_waking = keeper.m_is_returning || keeper.page_can_wake_in_background();
-        if (is_waking && !keeper.m_is_returning)
-            PageWaker::the().wake(view);
-        return IterationDecision::Break;
-    });
-    auto const* store = store_if_any();
-    if (is_waking || !store || store->is_left_to_next_run() || &Application::the().default_session() != &session)
-        return is_waking;
-    for (auto const& page : store->pages_of_tabs_without_view()) {
-        if (page->environment_id != id)
-            continue;
-        PageWaker::the().wake_tab_of_earlier_run(*page->session_tab_id);
-        return true;
-    }
-    return false;
 }
 
 ErrorOr<void> PageKeeper::check_file_of_page_that_wakes()

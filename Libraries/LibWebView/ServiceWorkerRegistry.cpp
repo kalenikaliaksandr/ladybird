@@ -23,6 +23,7 @@
 #include <LibWebView/FrameReport.h>
 #include <LibWebView/PageKeeper.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/SavedPages.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ServiceWorkerStore.h>
@@ -2276,6 +2277,12 @@ void ServiceWorkerRegistry::service_worker_did_call_skip_waiting(Web::HTML::Work
     reply();
 }
 
+Vector<NonnullRefPtr<SavedPage>> ServiceWorkerRegistry::sleeping_pages_without_environment() const
+{
+    auto const* store = SavedPageStore::if_any();
+    return store ? store->sleeping_pages_without_environment(m_session) : Vector<NonnullRefPtr<SavedPage>> {};
+}
+
 void ServiceWorkerRegistry::send_message_to_running_worker(ServiceWorkerRecord& worker, MessageWaitingForRun message)
 {
     ++worker.message_events_being_dispatched;
@@ -2284,12 +2291,13 @@ void ServiceWorkerRegistry::send_message_to_running_worker(ServiceWorkerRecord& 
         if (!worker)
             return;
         --worker->message_events_being_dispatched;
-        if (!worker->is_idle())
+        auto* store = SavedPageStore::if_any();
+        if (!worker->is_idle() || !store)
             return;
         if (reply.is_error())
-            PageKeeper::service_worker_ended_at_work();
+            store->service_worker_ended_at_work();
         else
-            PageKeeper::service_worker_has_no_more_to_answer();
+            store->service_worker_has_no_more_to_answer();
     };
     worker.process->async_dispatch_service_worker_message_event(move(message.source), message.origin, move(message.message), lifecycle_event_deadline().to_milliseconds(), move(did_dispatch));
 }
@@ -2310,7 +2318,8 @@ void ServiceWorkerRegistry::service_worker_did_change_pending_events(Web::HTML::
     auto had_pending_events = exchange(worker->has_pending_events, has_pending_events);
     if (has_pending_events)
         return;
-    PageKeeper::service_worker_has_no_more_to_answer();
+    if (auto* store = SavedPageStore::if_any())
+        store->service_worker_has_no_more_to_answer();
     if (!had_pending_events)
         return;
     stop_workers_of_partitions_without_clients();
@@ -2469,13 +2478,13 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
     }
 
     if (!target_client.has_value()) {
-        PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
-            if (page.environment_id.to_string() != client_id || partition_of(page) != service_worker->partition)
-                return IterationDecision::Continue;
+        for (auto const& page : sleeping_pages_without_environment()) {
+            if (page->environment_id.to_string() != client_id || partition_of(*page) != service_worker->partition)
+                continue;
             target_connection = ServiceWorkerClientConnection {};
-            target_client = page.environment_id;
-            return IterationDecision::Break;
-        });
+            target_client = page->environment_id;
+            break;
+        }
     }
 
     // 4.3. If targetClient is null, return.
@@ -2490,11 +2499,12 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
     auto is_away = true;
     target_connection->visit_open_connection([&](auto& client) {
         is_away = false;
-        PageKeeper::service_worker_message_was_posted(*target_client, source, origin, message);
+        if (auto* store = SavedPageStore::if_any())
+            store->service_worker_message_was_posted(*target_client, source, origin, message);
         client.tell_of_service_worker_message(*target_client, source, origin, message);
     });
-    if (is_away)
-        PageKeeper::service_worker_message_waits_for_page(*target_client, source, origin, move(message));
+    if (auto* store = SavedPageStore::if_any(); store && is_away)
+        store->service_worker_message_waits_for_page(*target_client, source, origin, move(message));
 }
 
 void ServiceWorkerRegistry::start_heartbeat(ServiceWorkerRecord& worker)
@@ -2863,7 +2873,8 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
     // AD-HOC: Only the clients in the partition of the worker's registration are clients of the worker.
     // NB: A page that is in a file, or on its way back from there, is one from now on, but hears of it only once it is back.
     //     So do the frames and workers that come back with it.
-    PageKeeper::service_worker_claimed_clients(m_session, [&](auto const& page) { return claim_for_page_that_is_away(*registration, page); });
+    if (auto* store = SavedPageStore::if_any())
+        store->service_worker_claimed_clients(m_session, [&](auto const& page) { return claim_for_page_that_is_away(*registration, page); });
     WorkerAgentManager::the().service_worker_claimed_clients(m_session, claim_of(*registration));
     claim_clients(*registration, [](auto const& client) { return !client.is_away() || client.is_page; });
 
@@ -3162,12 +3173,11 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
             add_sleeping_page(settings->id(), url.release_value(), settings->creation_order(), view.traversable().last_focus_order());
         return IterationDecision::Continue;
     });
-    PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
+    for (auto const& page : sleeping_pages_without_environment()) {
         // NB: It is older than all clients of this run, and had the focus before all of them.
-        if (partition_of(page) == worker->partition && matches(page.environment_id, ClientType::Window, will_control(*worker, page)))
-            add_sleeping_page(page.environment_id, page.creation_url, 0, 0);
-        return IterationDecision::Continue;
-    });
+        if (partition_of(*page) == worker->partition && matches(page->environment_id, ClientType::Window, will_control(*worker, *page)))
+            add_sleeping_page(page->environment_id, page->creation_url, 0, 0);
+    }
     WorkerAgentManager::the().for_each_agent_environment([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& settings, BrowsingSession const* session, Web::HTML::AgentType agent_type) {
         if (agent_type == Web::HTML::AgentType::ServiceWorker || session != &m_session)
             return;
@@ -3293,14 +3303,11 @@ void ServiceWorkerRegistry::service_worker_did_request_client_navigation(Web::HT
         return;
 
     auto id = Web::HTML::EnvironmentId::from_string(client_id);
-    auto will_control_page_of_client = false;
-    PageKeeper::for_each_sleeping_page_of_earlier_run(m_session, [&](SavedPage const& page) {
-        if (page.environment_id != id)
-            return IterationDecision::Continue;
-        will_control_page_of_client = will_control(*worker, page);
-        return IterationDecision::Break;
+    auto will_control_page_of_client = any_of(sleeping_pages_without_environment(), [&](auto const& page) {
+        return page->environment_id == id && will_control(*worker, *page);
     });
-    if ((!is_controlled_by_worker && !will_control_page_of_client) || !PageKeeper::wake_page(m_session, id))
+    auto* store = SavedPageStore::if_any();
+    if ((!is_controlled_by_worker && !will_control_page_of_client) || !store || !store->wake_page(m_session, id))
         return reply(ServiceWorkerJobError::TypeError, {});
     auto timer = Core::Timer::create_single_shot(time_for_page_to_wake, [this, id] { page_will_not_come_back(id); });
     timer->start();
@@ -3468,7 +3475,8 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
     if (had_pending_events)
         pending_events_of_service_worker_ended(registration_id);
     if (!was_idle)
-        PageKeeper::service_worker_ended_at_work();
+        if (auto* store = SavedPageStore::if_any())
+            store->service_worker_ended_at_work();
 }
 
 void ServiceWorkerRegistry::forget_service_worker_if_unused(ServiceWorkerId worker_id)

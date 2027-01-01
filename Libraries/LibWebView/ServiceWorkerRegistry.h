@@ -374,6 +374,7 @@ private:
     void handle_service_worker_client_unload(Web::HTML::EnvironmentId const&);
     void finish_clients_gets_waiting_for(Web::HTML::EnvironmentId const&);
     void notify_controller_change(Web::HTML::EnvironmentId const&, Web::ServiceWorker::ServiceWorkerDescriptor const&);
+    Vector<NonnullRefPtr<SavedPage>> sleeping_pages_without_environment() const;
     void send_message_to_running_worker(ServiceWorkerRecord&, MessageWaitingForRun);
 
     struct HostedClient {

@@ -134,15 +134,10 @@ public:
     u64 number_of_last_event_sent() const;
     bool has_yet_to_take_snapshot_of(SavedPage const& page) const { return is_saving(page) && !m_saving->snapshot_is_taken; }
     void note_event_before_snapshot(NonnullRefPtr<EventsWhileAway::SharedEvent const> const&, u64 number);
+    // The save starts over if the page did not hear of the event before its snapshot.
+    void note_what_cannot_be_told_again(u64 number_of_event);
     void page_wrote_to_storage();
     // NB: These are called right after the pages that are awake were sent the event.
-    // To a page that hears of it by itself, or to one that is away or on its way back.
-    // NB: This one is called right before.
-    static void service_worker_message_was_posted(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord const&);
-    static void service_worker_message_waits_for_page(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerDescriptor const& source, URL::Origin const&, Web::HTML::SerializedTransferRecord);
-    static void service_worker_has_no_more_to_answer();
-    static void service_worker_ended_at_work();
-    static void service_worker_claimed_clients(BrowsingSession const&, Function<EventsWhileAway::ServiceWorkerClaimedClients(SavedPage const&)> const& claim_for);
     void cookies_were_changed(ReadonlySpan<HTTP::Cookie::Cookie>);
     // The tabs of these pages do not have the URLs yet that say which cookies are theirs.
     static void note_cookies_for_pages_of_earlier_runs(Function<Vector<HTTP::Cookie::Cookie>(URL::URL const&)> const& cookies_for);
@@ -156,9 +151,9 @@ public:
     // The environment of a page that is in its file alone, or null if the tab has none. Service workers still find it among
     // their clients.
     CanonicalEnvironmentSettingsObject const* environment_of_sleeping_page() const;
-    // Those in their files alone that no environment stands for: the user has not come back to their tabs in this run.
-    static void for_each_sleeping_page_of_earlier_run(BrowsingSession const&, Function<IterationDecision(SavedPage const&)> const&);
     static void blob_url_was_revoked(BlobURLStore const&, Utf16String const& url, BlobURLEntryOwner const& revoked_by);
+    // Once nothing that the page asked of others is still to be answered.
+    void complete_record();
     bool returning_page_has_lost_blob_url(Utf16String const& url) const;
     // Before the renderer of the saved page goes.
     void take_over_blob_urls();
@@ -166,8 +161,6 @@ public:
 
     // Whether the page can come back while its tab stays hidden, to hear of what waits for it.
     bool page_can_wake_in_background() const;
-    // Has the page of the environment come back, and returns false if none can. The service workers hear how that ends.
-    static bool wake_page(BrowsingSession const&, Web::HTML::EnvironmentId const&);
     ErrorOr<void> check_file_of_page_that_wakes();
     // The tab stays unloaded until the user comes back to it.
     void could_not_wake_page(StringView why);
@@ -273,7 +266,6 @@ private:
     void keep_page_once_complete();
     void did_keep_page(bool is_kept);
     void finish_saving(SavingOutcome, StringView report);
-    void complete_record();
     void stop_returning(PageIsBack);
     struct InputBesideEvents {
         Function<void()> hand_to_page;
