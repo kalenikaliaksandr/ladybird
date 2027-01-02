@@ -22,6 +22,7 @@ a pseudo-element that is scrolled: keeps the page from being saved
 a MessagePort whose other end is in another document or process: keeps the page from being saved
 a message that only its agent cluster can read: keeps the page from being saved
 a message that transfers or shares something: keeps the page from being saved
+a BroadcastChannel that listens for messages: keeps the page from being saved
 an Attr node that script has changed: keeps the page from being saved
 a listener for deviceorientation events: keeps the page from being saved
 a listener for deviceorientationabsolute events: keeps the page from being saved

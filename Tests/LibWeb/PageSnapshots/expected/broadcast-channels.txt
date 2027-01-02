@@ -1,0 +1,7 @@
+afterLoad, names: ["page-snapshots: a name","page-snapshots: another name","page-snapshots: a name","page-snapshots: a name"]
+afterLoad, expando: "a channel with an expando"
+afterLoad, kind: "[object BroadcastChannel]"
+afterLoad, handlers: ["object","function"]
+afterLoad, errorOfClosed: "InvalidStateError"
+later: [["has a listener again","hello",true],["made last before it was saved","hello",true],["made after it was loaded","hello",true]]
+evenLater: [["sender","back",true],["made after it was loaded","back",true]]

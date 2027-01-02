@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Broadcast channels</title>
+    </head>
+    <body>
+        <script>
+            const log = [];
+            const record = name =>
+                function (event) {
+                    log.push([name, event.data, event.target === this]);
+                };
+            let sender, other, closed, listenerRemoved, madeLast;
+
+            function beforeSave() {
+                sender = new BroadcastChannel("page-snapshots: a name");
+                sender.expando = "a channel with an expando";
+                other = new BroadcastChannel("page-snapshots: another name");
+                closed = new BroadcastChannel("page-snapshots: a name");
+                closed.onmessage = record("closed");
+                closed.close();
+                listenerRemoved = new BroadcastChannel("page-snapshots: a name");
+                const listener = record("removed");
+                listenerRemoved.addEventListener("message", listener);
+                listenerRemoved.removeEventListener("message", listener);
+                listenerRemoved.addEventListener("messageerror", listener);
+                listenerRemoved.removeEventListener("messageerror", listener);
+                madeLast = new BroadcastChannel("page-snapshots: a name");
+            }
+
+            function afterLoad() {
+                const result = {
+                    names: [sender, other, closed, listenerRemoved].map(channel => channel.name),
+                    expando: sender.expando,
+                    kind: Object.prototype.toString.call(sender),
+                    handlers: [sender, closed].map(channel => typeof channel.onmessage),
+                };
+                try {
+                    closed.postMessage("from a closed channel");
+                } catch (error) {
+                    result.errorOfClosed = error.name;
+                }
+                // They get a message in the order in which they were made.
+                new BroadcastChannel("page-snapshots: a name").onmessage = record("made after it was loaded");
+                madeLast.onmessage = record("made last before it was saved");
+                listenerRemoved.onmessage = record("has a listener again");
+                other.onmessage = record("has another name");
+                sender.postMessage("hello");
+                return result;
+            }
+
+            function isReadyFor(step) {
+                if (step === "later") return log.length >= 3;
+                if (step === "evenLater") return log.length >= 1;
+                return true;
+            }
+
+            function later() {
+                const messages = log.splice(0);
+                sender.onmessage = record("sender");
+                listenerRemoved.onmessage = null;
+                madeLast.onmessage = null;
+                other.onmessage = null;
+                new BroadcastChannel("page-snapshots: a name").postMessage("back");
+                return messages;
+            }
+
+            function evenLater() {
+                return log;
+            }
+        </script>
+    </body>
+</html>

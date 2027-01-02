@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The MessagePort objects of the window, and the messages that wait for a port to be started.
+//! The MessagePort and BroadcastChannel objects of the window, and the messages that wait for a port to be started.
 
 use std::collections::VecDeque;
 
@@ -14,27 +14,36 @@ use libsnapshot_rust::{Loader, Refusal, Snapshot, StandsFor, Writer};
 
 use super::{PageLoader, PageWriter, Stage};
 use crate::bindings::interface::Ref;
+use crate::html::broadcast_channel::BroadcastChannel;
 use crate::html::message_port::MessagePort;
 use crate::html::structured_serialize::cpp::realm_agent_cluster;
 use crate::html::structured_serialize::transfer_record::{TransferRecord, TransferRecordRef};
 
-/// What the agent keeps a list of, which is weak.
+/// What the agent keeps lists of, which are weak.
 #[derive(Snapshot)]
 pub(crate) struct SavedChannels {
     #[snapshot("message ports")]
     message_ports: Vec<Ref<MessagePort>>,
+    /// In creation order, in which they get messages.
+    #[snapshot("broadcast channels")]
+    broadcast_channels: Vec<Ref<BroadcastChannel>>,
 }
 
 impl SavedChannels {
     pub(super) fn of(page: &PageWriter<'_>) -> Self {
         Self {
             message_ports: MessagePort::live_ports_of_realm(page.vm, page.realm).to_vec(),
+            broadcast_channels: BroadcastChannel::live_channels_of_realm_in_creation_order(page.vm, page.realm)
+                .to_vec(),
         }
     }
 
     pub(super) fn restore(self, page: &PageLoader<'_>) {
-        // NB: The objects have no values yet when the window gets its record.
+        // NB: The objects have no values yet when the window gets its record, and a channel has to hear of its listeners.
         page.in_stage(Stage::BeforeInsertion, move |page| {
+            for channel in self.broadcast_channels {
+                BroadcastChannel::join_channels_of_agent(channel, page.vm);
+            }
             self.message_ports
                 .into_iter()
                 .try_for_each(|port| MessagePort::join_loaded_page(port, page.vm))

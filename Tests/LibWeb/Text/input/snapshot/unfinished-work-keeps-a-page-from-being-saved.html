@@ -185,6 +185,11 @@
             port1.postMessage("", [new MessageChannel().port1]);
             return () => port2.close();
         },
+        "a BroadcastChannel that listens for messages": () => {
+            const channel = new BroadcastChannel("a name");
+            channel.onmessage = () => {};
+            return () => channel.close();
+        },
         "an Attr node that script has changed": () => {
             document.body.title = "a title";
             document.body.getAttributeNode("title").expando = "of an Attr node";

@@ -19,7 +19,7 @@
 //! - `window` has the window, `objects_of_window` the objects that it has one of, and `timers` its timers.
 //! - `performance_timeline` has the performance entries of the window.
 //! - `waiting_callbacks` has the callbacks that wait for a frame or for an idle period.
-//! - `channels` has the message ports of the window.
+//! - `channels` has the message ports and the broadcast channels of the window.
 //! - `session_history` has what script sees of the session history.
 //! - `images` has the decoded images, and the requests that got them.
 //! - `scripts` has the scripts whose code runs on, and `job_callbacks` what LibWeb keeps with the callbacks of jobs.

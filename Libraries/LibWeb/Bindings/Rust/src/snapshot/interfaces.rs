@@ -47,6 +47,7 @@ use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
 use crate::html::before_unload_event::BeforeUnloadEvent;
+use crate::html::broadcast_channel::BroadcastChannel;
 use crate::html::close_event::CloseEvent;
 use crate::html::dom_parser::DOMParser;
 use crate::html::error_event::ErrorEvent;
@@ -115,6 +116,7 @@ static INTERFACES: &[SavedInterface] = &[
     event::<WheelEvent>(),
     interface::<AbortController>(),
     interface::<AbortSignal>(),
+    interface::<BroadcastChannel>(),
     interface::<DOMException>(),
     interface::<DOMParser>(),
     interface::<DOMRect>(),

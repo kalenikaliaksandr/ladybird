@@ -173,7 +173,7 @@ pub(crate) struct GlobalScopeObjects {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
     // The open BroadcastChannel objects with a message or messageerror listener, which this global keeps alive. They're
     // held here rather than rooted — so a channel that's never closed can't keep its global alive.
-    #[snapshot(refused = "a BroadcastChannel")]
+    #[snapshot(refused = "a BroadcastChannel that listens for messages")]
     pub(crate) strongly_referenced_broadcast_channels: GcRefCell<Vec<CppEventTarget>>,
     /// https://w3c.github.io/permissions/#garbage-collection
     #[snapshot(refused = "a PermissionStatus")]

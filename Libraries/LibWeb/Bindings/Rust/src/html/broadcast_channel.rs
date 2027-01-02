@@ -13,12 +13,16 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libjs_rust::api::snapshot::RealmLoader;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, MarkedVec, RawDescriptor, Realm, Trace, Vm,
 };
+use libsnapshot_rust::{Loader, Snapshot};
 use liburl_rust::origin::Origin;
 
-use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
+use crate::bindings::environment_settings_object::{
+    CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
+};
 use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::global_object::{
     relevant_global_object, window_from_global_object, worker_global_scope_from_global_object,
@@ -66,20 +70,34 @@ impl EmbedderValue for BroadcastChannelMessage {
 pub(crate) type BroadcastChannelMessageRef = Gc<EmbedderCell<BroadcastChannelMessage>>;
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcastchannel
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct BroadcastChannel {
+    #[snapshot("event target")]
     event_target: CppEventTarget,
+    #[snapshot(made_again = "the realm of the page", init = RealmLoader::of(loader).realm)]
     realm: Gc<Realm>,
 
     // A BroadcastChannel object has a channel name and a closed flag.
     #[gc(untraced)]
+    #[snapshot("channel name")]
     channel_name: Utf16String,
+    #[snapshot("closed flag")]
     closed_flag: Cell<bool>,
 
     #[gc(untraced)]
+    #[snapshot(made_again = "that of the page", init = settings_object_of_page(loader).origin())]
     origin: Origin,
     #[gc(untraced)]
+    #[snapshot(
+        made_again = "that of the page",
+        init = obtain_a_storage_key_for_non_storage_purposes(&settings_object_of_page(loader))
+    )]
     storage_key: StorageKey,
+}
+
+fn settings_object_of_page(loader: &Loader<'_>) -> CppEnvironmentSettingsObject {
+    let RealmLoader { vm, realm, .. } = *RealmLoader::of(loader);
+    settings_object_of_realm(vm, realm)
 }
 
 impl Wrappable for BroadcastChannel {
@@ -152,9 +170,26 @@ impl BroadcastChannel {
                 realm.global_object(),
             )),
         });
-        channel.event_target.set_event_listener_list_changed_steps::<Self>();
-        BROADCAST_CHANNELS.with_borrow_mut(|channels| channels.add(vm, channel));
+        Self::join_channels_of_agent(channel, vm);
         Ok(channel)
+    }
+
+    /// To be called in creation order, also for the channels from the file of a page, once they have their values.
+    pub(crate) fn join_channels_of_agent(this: Ref<Self>, vm: &Vm) {
+        this.event_target.set_event_listener_list_changed_steps::<Self>();
+        BROADCAST_CHANNELS.with_borrow_mut(|channels| channels.add(vm, this));
+    }
+
+    pub(crate) fn live_channels_of_realm_in_creation_order(vm: &Vm, realm: Gc<Realm>) -> MarkedVec<'_, Ref<Self>> {
+        let channels_of_realm = MarkedVec::new(vm);
+        BROADCAST_CHANNELS.with_borrow(|channels| {
+            for channel in channels.channels.iter().filter_map(GcWeak::get) {
+                if channel.realm == realm {
+                    channels_of_realm.push(channel);
+                }
+            }
+        });
+        channels_of_realm
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel-name
