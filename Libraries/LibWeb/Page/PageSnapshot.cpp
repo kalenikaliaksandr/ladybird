@@ -50,6 +50,9 @@ bool web_page_snapshot_load(DOM::Document&, FlatPtr file, u8 const* key, void* c
 // Defined in Bindings/Rust/src/snapshot/rendering_updates.rs.
 void web_page_snapshot_finish_without_rendering_update(DOM::Document&);
 
+// Defined in Bindings/Rust/src/html/window.rs.
+bool web_html_window_has_navigation_that_script_handles(GC::ForeignCell&);
+
 // Called by Bindings/Rust/src/html/navigable_scrolling/persisted_state.rs.
 bool web_page_snapshot_document_waits_for_saved_page(DOM::Document const&);
 
@@ -209,10 +212,21 @@ private:
         return false;
     }
 
+    bool waits_for_navigation_that_script_handles() const
+    {
+        // NB: What its handler waits for can be a timer, and those stand still once the page is frozen.
+        if (page().is_frozen() || MonotonicTime::now() >= m_deadline)
+            return false;
+        auto window = m_document->window();
+        return window && web_html_window_has_navigation_that_script_handles(window->state());
+    }
+
     void freeze_once_settled()
     {
         if (!may_go_on())
             return;
+        if (waits_for_navigation_that_script_handles())
+            return continue_after(shortest_pause);
         // NB: The page goes on in a process that does not know what the mouse was over.
         if (!page().is_frozen())
             page().tell_documents_that_mouse_left();
@@ -222,6 +236,9 @@ private:
         web_page_snapshot_finish_without_rendering_update(*m_document);
         // NB: A hidden page may have no other task that the promises of its scrolls would be resolved after.
         HTML::perform_a_microtask_checkpoint();
+        // NB: What heard that the mouse left can have started one.
+        if (waits_for_navigation_that_script_handles())
+            return continue_after(shortest_pause);
         page().begin_freezing();
         // NB: The documents may have started something when they heard of it, which events that are not dispatched yet belong to.
         Core::EventLoop::current().run_between_pumps([self = NonnullRefPtr { *this }] { self->write_once_settled(); });

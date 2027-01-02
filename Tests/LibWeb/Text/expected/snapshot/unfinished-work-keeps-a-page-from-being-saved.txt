@@ -1,5 +1,6 @@
 a request that is under way: keeps the page from being saved
 a navigation that is under way: keeps the page from being saved
+a navigation that a script handles: keeps the page from being saved
 script or a task that does not come to an end: keeps the page from being saved
 a worker: keeps the page from being saved
 a meter that has lost its range: keeps the page from being saved
@@ -8,7 +9,6 @@ the function "get isTrusted", which script has changed: keeps the page from bein
 a media element: keeps the page from being saved
 files that the user has chosen: keeps the page from being saved
 a PerformanceObserver: keeps the page from being saved
-a navigation that a script handles: keeps the page from being saved
 a view transition: keeps the page from being saved
 a popover that is open: keeps the page from being saved
 a modal dialog that is open: keeps the page from being saved

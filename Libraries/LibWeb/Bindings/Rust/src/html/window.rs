@@ -901,6 +901,14 @@ pub extern "C" fn web_html_window_navigation(window: WindowRef) -> *mut c_void {
     cell_into_abi(window.navigation(Vm::of_this_thread()))
 }
 
+/// Whether a navigation of the window that script handles is not finished.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_window_has_navigation_that_script_handles(window: WindowRef) -> bool {
+    window
+        .navigation_if_created()
+        .is_some_and(|navigation| navigation.has_transition())
+}
+
 fn window_of(target: &EventTargetCell) -> CppWindow {
     CppWindow::of_event_target(on_main_thread(Vm::of_this_thread()), target).expect("the event target is a Window")
 }

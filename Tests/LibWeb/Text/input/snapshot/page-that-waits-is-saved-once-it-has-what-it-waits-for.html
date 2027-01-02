@@ -30,6 +30,26 @@
 
         println(`After waiting: ${(await whyPageCannotBeSaved()).join(", ") || "can be saved"}`);
         await response;
+        println(`The page went on: ${log.splice(0).join(", ")}`);
+
+        const handler = () => new Promise(resolve => setTimeout(() => resolve(log.push("handler")), 100));
+        const navigateWithHandler = url => {
+            navigation.addEventListener("navigate", event => event.intercept({ handler }), { once: true });
+            navigation.navigate(url);
+        };
+        navigateWithHandler("#handled");
+        println(`With a navigation that script handles: ${(await whyPageCannotBeSaved()).join(", ") || "can be saved"}`);
+        println(`The page went on: ${log.splice(0).join(", ")}`);
+
+        const mouseIsOverPage = new Promise(resolve => addEventListener("mousemove", resolve, { once: true }));
+        internals.mouseMove(10, 10);
+        await mouseIsOverPage;
+        const startNavigation = () => {
+            log.push("mouseleave");
+            navigateWithHandler("#handled-once-the-mouse-left");
+        };
+        document.documentElement.addEventListener("mouseleave", startNavigation, { once: true });
+        println(`With one that starts as the mouse leaves: ${(await whyPageCannotBeSaved()).join(", ") || "can be saved"}`);
         println(`The page went on: ${log.join(", ")}`);
     });
 </script>

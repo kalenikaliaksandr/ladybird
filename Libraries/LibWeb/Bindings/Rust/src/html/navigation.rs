@@ -1111,6 +1111,11 @@ impl Navigation {
         self.ongoing_navigate_event.get().is_some()
     }
 
+    /// Whether script has intercepted a navigation that is not finished.
+    pub(crate) fn has_transition(&self) -> bool {
+        self.transition.get().is_some()
+    }
+
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#abort-the-ongoing-navigation
     pub(crate) fn abort_the_ongoing_navigation(&self, vm: &Vm, error: Option<Value>) {
         // To abort the ongoing navigation given a Navigation navigation and an optional DOMException error:

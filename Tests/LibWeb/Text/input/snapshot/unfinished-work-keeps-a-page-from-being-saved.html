@@ -18,6 +18,17 @@
             location = await server.createEcho("GET", "/slow-page", { status: 200, headers: {}, delay_ms: 60000 });
             return () => stop();
         },
+        "a navigation that a script handles": () => {
+            const { promise, resolve } = Promise.withResolvers();
+            navigation.addEventListener("navigate", event => event.intercept({ handler: () => promise }), {
+                once: true,
+            });
+            const { finished } = navigation.navigate("#handled");
+            return async () => {
+                resolve();
+                await finished;
+            };
+        },
         "script or a task that does not come to an end": () => {
             const channel = new MessageChannel();
             channel.port1.onmessage = () => channel.port2.postMessage("");
@@ -64,17 +75,6 @@
             const observer = new PerformanceObserver(() => {});
             observer.observe({ entryTypes: ["mark"] });
             return () => observer.disconnect();
-        },
-        "a navigation that a script handles": () => {
-            const { promise, resolve } = Promise.withResolvers();
-            navigation.addEventListener("navigate", event => event.intercept({ handler: () => promise }), {
-                once: true,
-            });
-            const { finished } = navigation.navigate("#handled");
-            return async () => {
-                resolve();
-                await finished;
-            };
         },
         "a view transition": async () => {
             const { promise, resolve } = Promise.withResolvers();

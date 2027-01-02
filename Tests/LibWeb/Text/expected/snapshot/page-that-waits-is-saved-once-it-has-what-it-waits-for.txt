@@ -2,3 +2,7 @@ Right away, the request is in the way: true
 The page went on: freeze, resume, timer
 After waiting: can be saved
 The page went on: freeze, response: slow, resume
+With a navigation that script handles: can be saved
+The page went on: handler, freeze, resume
+With one that starts as the mouse leaves: can be saved
+The page went on: mouseleave, handler, freeze, resume
