@@ -60,7 +60,7 @@ impl SavedTimers {
         match timers_of_window_if_any(page.vm, &window_of(page.realm)) {
             Some(timers) => Self {
                 next_timer_id: timers.next_timer_id(),
-                timers: timers.saved_timers(),
+                timers: timers.saved_timers(page.time_when_writing_began),
             },
             None => Self {
                 next_timer_id: 1,
@@ -76,7 +76,7 @@ impl SavedTimers {
             }
             let timers = timers_of(page.vm, page.realm.global_object());
             timers.set_next_timer_id(self.next_timer_id);
-            GlobalTimers::restore_timers(timers, page.vm, self.timers)
+            GlobalTimers::restore_timers(timers, page.vm, self.timers, page.time_when_loading_began)
         });
     }
 }

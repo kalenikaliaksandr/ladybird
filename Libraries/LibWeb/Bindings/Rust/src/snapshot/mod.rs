@@ -79,6 +79,7 @@ use crate::bindings::world_realms::{forget_realm_of_world, has_realms_of_other_w
 use crate::bindings::wrapper_world::world_to_compare_with_main_world;
 use crate::dom::document::CppDocument;
 use crate::html::microtask_queue::{number_of_microtasks, while_script_is_forbidden};
+use crate::html::timers::unsafe_shared_current_time;
 use interfaces::ObjectsOfInterfaces;
 use wrappers::{NumberedCells, ReferenceToWrapper};
 
@@ -99,6 +100,8 @@ pub(crate) struct PageWriter<'a> {
     kept_by_nodes_without_an_object: RefCell<HashSet<Gc<CellHeader>>>,
     /// Without what the writer itself makes, such as the realm above and objects of nodes.
     cells_when_writing_began: Vec<Gc<CellHeader>>,
+    /// What is left of each wait is relative to this, so that what was due in some order still is after loading.
+    pub(crate) time_when_writing_began: f64,
 }
 
 impl<'a> PageWriter<'a> {
@@ -130,6 +133,7 @@ pub(crate) struct PageLoader<'a> {
     stage: Cell<Option<Stage>>,
     viewport_size_of_styles: Cell<FfiCssPixelSize>,
     was_under_way: RefCell<UnderWay>,
+    pub(crate) time_when_loading_began: f64,
 }
 
 /// NB: Nothing is collected before the last stage is over, so the steps can hold cells.
@@ -465,6 +469,7 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
             objects_of_interfaces: ObjectsOfInterfaces::default(),
             kept_by_nodes_without_an_object: RefCell::default(),
             cells_when_writing_began,
+            time_when_writing_began: unsafe_shared_current_time(),
         };
         let embedder = EmbedderWithPage {
             embedder: &EMBEDDER,
@@ -506,6 +511,7 @@ fn load_page(vm: &Vm, document: &CppDocument, file: &[u8]) -> Result<(), Refusal
             stage: Cell::new(None),
             viewport_size_of_styles: Cell::default(),
             was_under_way: RefCell::new(UnderWay::now(vm)),
+            time_when_loading_began: unsafe_shared_current_time(),
         };
         let embedder = EmbedderWithPage {
             embedder: &EMBEDDER,

@@ -59,7 +59,7 @@ pub(crate) struct SavedIdleCallback {
 
 impl SavedIdleCallbacks {
     pub(super) fn of(page: &PageWriter<'_>) -> Self {
-        saved_idle_callbacks(page.vm, &window_of(page.realm))
+        saved_idle_callbacks(page.vm, &window_of(page.realm), page.time_when_writing_began)
     }
 
     pub(super) fn restore(self, page: &PageLoader<'_>) {
@@ -67,7 +67,7 @@ impl SavedIdleCallbacks {
             return;
         }
         page.in_stage(Stage::Timers, move |page| {
-            restore_idle_callbacks(page.vm, &window_of(page.realm), self)
+            restore_idle_callbacks(page.vm, &window_of(page.realm), self, page.time_when_loading_began)
         });
     }
 }

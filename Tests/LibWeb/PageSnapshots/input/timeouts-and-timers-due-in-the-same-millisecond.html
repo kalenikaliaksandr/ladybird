@@ -1,0 +1,39 @@
+<!doctype html>
+<script>
+    const delays = [5, 5, 10, 10, 300, 300, 350, 350];
+    const log = [];
+
+    document.addEventListener("freeze", () => {
+        for (const [index, delay] of delays.entries()) {
+            const waits = [
+                () => requestIdleCallback(() => log.push(`${index}: timeout`), { timeout: delay }),
+                () => setTimeout(() => log.push(`${index}: timer`), delay),
+            ];
+            if (index % 2 === 1) waits.reverse();
+            for (const wait of waits) wait();
+        }
+        // The first half is overdue, the second one most likely not.
+        const start = Date.now();
+        while (Date.now() - start < 30);
+    });
+
+    function afterLoad() {
+        // Keep a task ready so that no idle period starts before the timeouts.
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+            if (!isReadyFor("later")) return channel.port2.postMessage(null);
+            channel.port1.close();
+            channel.port2.close();
+        };
+        channel.port2.postMessage(null);
+        return {};
+    }
+
+    function isReadyFor(step) {
+        return step !== "later" || log.length === 2 * delays.length;
+    }
+
+    function later() {
+        return log;
+    }
+</script>

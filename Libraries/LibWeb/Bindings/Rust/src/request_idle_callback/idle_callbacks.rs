@@ -303,7 +303,7 @@ impl WaitingSteps for IdleCallbackTimeout {
         reason = "nothing is collected while a page is saved or loaded"
     )
 )]
-pub(crate) fn saved_idle_callbacks(vm: &Vm, window: &CppWindow) -> SavedIdleCallbacks {
+pub(crate) fn saved_idle_callbacks(vm: &Vm, window: &CppWindow, now: f64) -> SavedIdleCallbacks {
     let Some(idle_callbacks) = idle_callbacks_if_any(vm, window) else {
         return SavedIdleCallbacks::default();
     };
@@ -321,7 +321,7 @@ pub(crate) fn saved_idle_callbacks(vm: &Vm, window: &CppWindow) -> SavedIdleCall
             SavedIdleCallback {
                 handle,
                 callback: callback.clone(),
-                timeout: timeout_timer_id.and_then(|timer_key| timers?.saved_timeout_steps(timer_key)),
+                timeout: timeout_timer_id.and_then(|timer_key| timers?.saved_timeout_steps(timer_key, now)),
             }
         })
         .collect();
@@ -338,7 +338,12 @@ pub(crate) fn saved_idle_callbacks(vm: &Vm, window: &CppWindow) -> SavedIdleCall
         reason = "nothing is collected while a page is saved or loaded"
     )
 )]
-pub(crate) fn restore_idle_callbacks(vm: &Vm, window: &CppWindow, saved: SavedIdleCallbacks) -> Result<(), Refusal> {
+pub(crate) fn restore_idle_callbacks(
+    vm: &Vm,
+    window: &CppWindow,
+    saved: SavedIdleCallbacks,
+    now: f64,
+) -> Result<(), Refusal> {
     let idle_callbacks = idle_callbacks_of(vm, window);
     idle_callbacks.idle_callback_identifier.set(saved.identifier);
     for saved_callback in saved.callbacks {
@@ -365,7 +370,7 @@ pub(crate) fn restore_idle_callbacks(vm: &Vm, window: &CppWindow, saved: SavedId
             let window = window.clone();
             let timers = timers_of(vm, window.realm().global_object());
             let steps = OnceSteps::new(vm, IdleCallbackTimeout { window, handle });
-            GlobalTimers::restore_timeout_steps(timers, vm, timeout, steps)?;
+            GlobalTimers::restore_timeout_steps(timers, vm, timeout, now, steps)?;
         }
     }
     Ok(())

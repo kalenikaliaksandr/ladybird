@@ -1309,8 +1309,7 @@ impl Timer {
 )]
 impl GlobalTimers {
     /// The timers of setTimeout() and setInterval() for the file of a page.
-    pub(crate) fn saved_timers(&self) -> Vec<SavedTimer> {
-        let now = unsafe_shared_current_time();
+    pub(crate) fn saved_timers(&self, now: f64) -> Vec<SavedTimer> {
         let mut timers: Vec<_> = self
             .timers
             .borrow()
@@ -1322,12 +1321,12 @@ impl GlobalTimers {
     }
 
     /// The timeout of run_steps_after_a_timeout() for the file of a page. None if its steps have run.
-    pub(crate) fn saved_timeout_steps(&self, timer_key: i32) -> Option<SavedTimeoutSteps> {
+    pub(crate) fn saved_timeout_steps(&self, timer_key: i32, now: f64) -> Option<SavedTimeoutSteps> {
         let timer = *self.timers.borrow().get(&timer_key)?;
         match &*timer.completion_step.borrow() {
             CompletionStep::WaitPart { remaining, .. } => Some(SavedTimeoutSteps {
                 timer_key,
-                milliseconds_left: timer.deadline.get() - unsafe_shared_current_time() + *remaining as f64,
+                milliseconds_left: timer.deadline.get() - now + *remaining as f64,
             }),
             CompletionStep::QueueTimerTask { .. } => None,
         }
@@ -1338,6 +1337,7 @@ impl GlobalTimers {
         this: GlobalTimersRef,
         vm: &Vm,
         timeout: SavedTimeoutSteps,
+        now: f64,
         steps: OnceSteps,
     ) -> Result<(), Refusal> {
         let SavedTimeoutSteps {
@@ -1349,11 +1349,11 @@ impl GlobalTimers {
         }
         this.internal_timer_ids.borrow_mut().insert(timer_key);
         this.run_internal_timer(vm, timer_key, milliseconds_left.max(0.0).ceil() as u64, steps);
-        // NB: What came due while the page was frozen keeps its deadline, by whose order realign_timers() starts it.
-        if milliseconds_left < 0.0
-            && let Some(timer) = this.timers.borrow().get(&timer_key)
-        {
-            let deadline = timer.deadline.get() + milliseconds_left;
+        // NB: The platform timer waits for whole milliseconds, but realign_timers() starts it again, among those of
+        //     restore_timers(), in the order of the exact deadlines.
+        let timer = this.timers.borrow()[&timer_key];
+        if let CompletionStep::WaitPart { remaining, .. } = &*timer.completion_step.borrow() {
+            let deadline = now + milliseconds_left - *remaining as f64;
             timer.deadline.set(deadline);
             this.earliest_timer_deadline
                 .set(this.earliest_timer_deadline.get().min(deadline));
@@ -1362,8 +1362,12 @@ impl GlobalTimers {
     }
 
     /// Has the timers of a loaded page wait for as long as was left when the page was saved.
-    pub(crate) fn restore_timers(this: GlobalTimersRef, vm: &Vm, timers: Vec<SavedTimer>) -> Result<(), Refusal> {
-        let now = unsafe_shared_current_time();
+    pub(crate) fn restore_timers(
+        this: GlobalTimersRef,
+        vm: &Vm,
+        timers: Vec<SavedTimer>,
+        now: f64,
+    ) -> Result<(), Refusal> {
         for timer in timers {
             let can_be_there = timer.id > 0
                 && timer.timeout >= 0
