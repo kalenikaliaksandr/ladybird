@@ -1,0 +1,68 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Inert parts of shadow trees</title>
+    </head>
+    <body>
+        <div id="host">
+            <button id="inInertSlot" slot="inert">1</button>
+            <button id="inOtherSlot">2</button>
+            <p id="edited" slot="inert" contenteditable>text</p>
+            <div id="inner" slot="inert"></div>
+        </div>
+        <div id="inertHost" inert><button id="inSlotOfInertHost">3</button></div>
+        <template id="template">
+            <div inert><button id="inTemplate">4</button></div>
+        </template>
+        <script>
+            // What is inert follows from where the slots are, not from the parents of the nodes in them.
+            const root = host.attachShadow({ mode: "closed" });
+            const innerRoot = inner.attachShadow({ mode: "open" });
+            const rootOfInertHost = inertHost.attachShadow({ mode: "open" });
+            root.innerHTML = `
+                <div id="inertPart" inert>
+                    <slot name="inert"></slot>
+                    <slot name="empty"><button id="fallbackInInertPart">5</button></slot>
+                </div>
+                <slot></slot>
+                <slot name="empty"><button id="fallback">6</button></slot>`;
+            innerRoot.innerHTML = `<button id="inInnerTree">7</button>`;
+            rootOfInertHost.innerHTML = `<slot></slot><button id="inTreeOfInertHost">8</button>`;
+            const inertPart = root.getElementById("inertPart");
+            const buttons = [document, root, innerRoot, rootOfInertHost, template.content].flatMap(tree => [
+                ...tree.querySelectorAll("button"),
+            ]);
+
+            function whatCanBeUsed() {
+                const focusable = buttons.filter(button => {
+                    button.focus();
+                    const isFocused = button.matches(":focus");
+                    button.blur();
+                    return isFocused;
+                });
+                getSelection().setBaseAndExtent(edited.firstChild, 0, edited.firstChild, 1);
+                const canEdit = document.queryCommandEnabled("insertText");
+                return [...focusable.map(({ id }) => id), ...(canEdit ? ["edited"] : [])];
+            }
+            function afterLoad() {
+                const found = { "as it was": whatCanBeUsed() };
+                inInertSlot.slot = "";
+                inOtherSlot.slot = "inert";
+                found["in each other's slots"] = whatCanBeUsed();
+                inertPart.inert = false;
+                found["nothing inert in the tree"] = whatCanBeUsed();
+                inertHost.inert = false;
+                found["no inert host"] = whatCanBeUsed();
+                root.append(template.content);
+                found["once the template is used"] = whatCanBeUsed();
+                inertPart.inert = true;
+                found["inert again"] = whatCanBeUsed();
+                inertPart.inert = false;
+                host.inert = true;
+                found["an inert host"] = whatCanBeUsed();
+                return found;
+            }
+        </script>
+    </body>
+</html>

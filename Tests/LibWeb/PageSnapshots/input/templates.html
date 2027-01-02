@@ -1,0 +1,105 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Template contents</title>
+        <script>
+            window.templateRuns = 0;
+        </script>
+    </head>
+    <body>
+        <template id="markup">text<!--comment--><span id="kept">original</span><template><i>nested</i></template></template>
+        <template id="changed"><b>old</b><span id="moved">moved</span></template>
+        <template id="empty"></template>
+        <div id="host"><template shadowrootmode="open"><template id="inShadow"><p>in shadow</p></template></template></div>
+        <template id="withShadow"><div><template shadowrootmode="open"><b>in template</b></template>light</div></template>
+        <template id="usedUp"><p id="placed">placed</p></template>
+        <template id="inert"><style>p { color: red }</style><script>++window.templateRuns</script></template>
+        <script>
+            const log = [];
+            const content = markup.content;
+            const kept = content.getElementById("kept");
+            const detached = document.createElement("template");
+            const madeInContents = content.ownerDocument.createElement("strong");
+            const movedOut = changed.content.getElementById("moved");
+            const replacement = usedUp;
+
+            function beforeSave() {
+                kept.expando = "on an element";
+                content.expando = "on the fragment";
+                kept.addEventListener("check", event => log.push(event.target.id));
+                content.addEventListener("check", event => log.push(event.currentTarget === markup.content));
+                madeInContents.textContent = "made by the document of templates";
+                detached.innerHTML = "<i>detached</i>";
+                document.body.append(movedOut);
+                changed.content.firstChild.textContent = "new";
+                changed.content.firstChild.id = "changedText";
+                changed.content.append(" added");
+                // This adopts the contents into the document of the page, where they stay.
+                replacement.replaceWith(replacement.content);
+                replacement.content.append("again", document.createElement("template"));
+                replacement.content.lastChild.innerHTML = "<i>nested</i>";
+            }
+            function afterLoad() {
+                const result = { "events so far": log.splice(0) };
+                const nested = content.querySelector("template");
+                const inShadow = host.shadowRoot.getElementById("inShadow");
+                const templates = [markup, nested, changed, empty, inShadow, withShadow, inert, detached];
+                result.contents = templates.map(template => template.innerHTML);
+                const owner = content.ownerDocument;
+                result.documents = [
+                    owner !== document,
+                    owner.defaultView,
+                    templates.every(template => template.content.ownerDocument === owner),
+                    document.createElement("template").content.ownerDocument === owner,
+                    nested.ownerDocument === owner,
+                    kept.ownerDocument === owner,
+                    madeInContents.ownerDocument === owner,
+                ];
+                result["fragment and element"] = [
+                    markup.content === content,
+                    content.getElementById("kept") === kept,
+                    kept.getRootNode() === content,
+                    markup.content.expando,
+                    kept.expando,
+                ];
+                result["made in contents"] = madeInContents.outerHTML;
+                result.moved = [movedOut.ownerDocument === document, document.getElementById("moved") === movedOut];
+                const later = replacement.content.lastChild;
+                result["contents in the document of the page"] = [
+                    document.getElementById("placed").ownerDocument === document,
+                    replacement.content.ownerDocument === document,
+                    later.ownerDocument === document,
+                    later.content.ownerDocument === owner,
+                    later.content.firstChild.ownerDocument === owner,
+                    replacement.innerHTML,
+                ];
+                replacement.content.append(document.createElement("b"));
+                result["later contents"] = replacement.content.lastChild.ownerDocument === document;
+                const root = withShadow.content.firstChild.shadowRoot;
+                result["shadow in contents"] = [
+                    root.innerHTML,
+                    root.ownerDocument === owner,
+                    root.firstChild.ownerDocument === owner,
+                ];
+                kept.dispatchEvent(new Event("check", { bubbles: true }));
+                result.listeners = log.splice(0);
+                result.inert = [window.templateRuns, inert.content.querySelector("style").sheet];
+
+                document.body.append(document.importNode(content, true));
+                document.body.append(changed.content.cloneNode(true));
+                const imported = document.getElementById("kept");
+                const cloned = document.getElementById("changedText");
+                result.imported = [imported.textContent, imported !== kept, imported.ownerDocument === document];
+                result.cloned = [
+                    cloned.textContent,
+                    cloned !== changed.content.firstChild,
+                    cloned.ownerDocument === document,
+                ];
+                document.body.append(inert.content.cloneNode(true));
+                result["script runs after cloning"] = window.templateRuns;
+                return result;
+            }
+        </script>
+    </body>
+</html>

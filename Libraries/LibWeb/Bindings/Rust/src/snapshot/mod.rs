@@ -9,7 +9,8 @@
 //! and what else the two hold.
 //!
 //! - `page_file` is the way of a page to its file and back.
-//! - `nodes` has all nodes but the document, and the trees that they are in.
+//! - `nodes` has the nodes of the page and the trees that they are in.
+//! - `fragments` has the shadow roots and the contents of template elements.
 //! - `interfaces` has the objects of interfaces, and `wrappers` what scripts know those and the nodes by.
 //! - `event_targets` has those that are neither nodes nor the window, `listeners` the event listeners of all, and
 //!   `abort_signals` what removes them.
@@ -42,6 +43,7 @@ mod callbacks;
 mod document;
 mod event_targets;
 pub(crate) mod fields;
+mod fragments;
 pub(crate) mod images;
 mod interfaces;
 pub(crate) mod job_callbacks;
@@ -72,12 +74,15 @@ use libjs_rust::api::snapshot::{
 };
 use libjs_rust::api::{CellHeader, DeferGc, Gc, Object, Realm, Vm, block_class_pointer_at};
 use libsnapshot_rust::{AnyCell, Field, Kind, Loader, Refusal, Rule, SnapshotField, Writer};
+use libweb_rust::dom::node_ref::NodeRef;
+use libweb_rust::dom::page_snapshot::saved_fragment::document_of_templates;
 
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::intrinsics::let_properties_lead_to_interface_prototype_objects;
 use crate::bindings::world_realms::{forget_realm_of_world, has_realms_of_other_worlds, realm_of_world_for_window};
 use crate::bindings::wrapper_world::world_to_compare_with_main_world;
 use crate::dom::document::CppDocument;
+use crate::html::environments::agent_data;
 use crate::html::microtask_queue::{number_of_microtasks, while_script_is_forbidden};
 use interfaces::ObjectsOfInterfaces;
 use wrappers::{NumberedCells, ReferenceToWrapper};
@@ -89,7 +94,8 @@ pub(crate) struct PageWriter<'a> {
     /// The realm of the window in a world of its own, in which no script has run.
     new_realm: Gc<Realm>,
     document: CppDocument,
-    /// The document, and then those of the NODE kind.
+    document_of_templates: Option<NodeRef>,
+    /// The document, and then those of the NODE kind and of the FRAGMENT kind.
     nodes: NumberedCells,
     /// Those of the EVENT_TARGET kind.
     event_targets: NumberedCells,
@@ -119,7 +125,7 @@ pub(crate) struct PageLoader<'a> {
     pub(crate) realm: Gc<Realm>,
     /// The document that the navigation has made, which has no nodes yet.
     pub(crate) document: CppDocument,
-    /// As in PageWriter.
+    /// The document, and then those of the NODE kind and of the FRAGMENT kind.
     nodes: NumberedCells,
     event_targets: NumberedCells,
     objects_of_interfaces: ObjectsOfInterfaces,
@@ -223,6 +229,7 @@ static EMBEDDER: Embedder = Embedder {
         images::IMAGE_DATA_WITH_HEAD,
         images::IMAGE_REQUEST_WITH_HEAD,
         nodes::NODE_WITH_HEAD,
+        fragments::FRAGMENT_WITH_HEAD,
         event_targets::EVENT_TARGET_WITH_HEAD,
         wrappers::WRAPPER_WITH_HEAD,
         scripts::CLASSIC_SCRIPT_WITH_HEAD,
@@ -455,12 +462,15 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
         // SAFETY: The window is live.
         let new_realm = unsafe { realm_of_world_for_window(vm, world, window.non_null()) };
         let_properties_lead_to_interface_prototype_objects(vm, realm);
+        let mut roots = vec![nodes::cell_of(document.cell()), window::cell_of(realm)];
+        let document_node = nodes::as_node(roots[0]).expect("the document is a node");
         let page = PageWriter {
             vm,
             realm,
             new_realm,
             document: document.clone(),
-            nodes: NumberedCells::starting_with(nodes::cell_of(document.cell())),
+            document_of_templates: document_of_templates(document_node),
+            nodes: NumberedCells::starting_with(roots[0]),
             event_targets: NumberedCells::default(),
             objects_of_interfaces: ObjectsOfInterfaces::default(),
             kept_by_nodes_without_an_object: RefCell::default(),
@@ -470,9 +480,7 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
             embedder: &EMBEDDER,
             page: core::ptr::from_ref(&page).cast(),
         };
-        let mut roots = vec![nodes::cell_of(document.cell()), window::cell_of(realm)];
-        let document = nodes::as_node(roots[0]).expect("the document is a node");
-        let wrappers_of_attributes = ReferenceToWrapper::of_attributes_of_node(&page, document);
+        let wrappers_of_attributes = ReferenceToWrapper::of_attributes_of_node(&page, document_node);
         roots.extend(wrappers_of_attributes.into_iter().map(ReferenceToWrapper::cell));
         // NB: Getters of the new realm say what is found by which way.
         let result = with_temporary_execution_context(new_realm, || {
@@ -513,8 +521,13 @@ fn load_page(vm: &Vm, document: &CppDocument, file: &[u8]) -> Result<(), Refusal
         };
         with_temporary_execution_context(realm, || {
             while_script_is_forbidden(|| {
-                // SAFETY: The embedder is that of this page, which lives for the call, and no module of a page is saved.
-                unsafe { snapshot::load_realm_with(vm, realm, file, &|_| {}, Some(embedder)) }
+                agent_data(vm)
+                    .mutation_observers
+                    .while_slots_get_back_what_they_had(|| {
+                        // SAFETY: The embedder is that of this page, which lives for the call, and no module of a page is
+                        //         saved.
+                        unsafe { snapshot::load_realm_with(vm, realm, file, &|_| {}, Some(embedder)) }
+                    })
             })
         })
     })

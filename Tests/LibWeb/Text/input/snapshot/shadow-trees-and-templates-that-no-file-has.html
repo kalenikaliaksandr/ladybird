@@ -1,0 +1,190 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Shadow trees and templates that no file has</title>
+        <script src="../include.js"></script>
+        <script src="why-page-cannot-be-saved.js"></script>
+    </head>
+    <body>
+        <template id="source"><p>in a template</p></template>
+        <script>
+            let held;
+            const changedDocument = "the document of the contents of templates, which script has changed";
+
+            // On a busy computer, the page may not have come to rest by the end of a short limit.
+            async function printWhetherPageCannotBeSavedFor(name, limits = [undefined]) {
+                let reasons;
+                for (const limit of limits) {
+                    reasons = await whyPageCannotBeSaved(limit);
+                    if (reasons.includes(name)) break;
+                }
+                const result = reasons.includes(name)
+                    ? "keeps the page from being saved"
+                    : `FAIL, ${reasons.join(", ")}`;
+                println(`${name}: ${result}`);
+            }
+            function addHost() {
+                const host = document.createElement("div");
+                document.body.append(host);
+                return host;
+            }
+
+            // Each gets a new shadow root, and returns what script holds of it.
+            const { content } = source;
+            const reasons = {
+                "a style sheet whose rules script has looked at": root => {
+                    root.innerHTML = "<style>p { color: red }</style>";
+                    root.firstChild.sheet.cssRules[0].style.color = "green";
+                },
+                "an @import rule": root => {
+                    root.innerHTML = "<style>@import 'data:text/css,p {}';</style>";
+                },
+                "a NodeIterator": root => ({ iterator: document.createNodeIterator(root) }),
+                "an Attr node that script has changed": root => {
+                    root.innerHTML = "<p title='a title'></p>";
+                    root.firstChild.getAttributeNode("title").expando = "of an Attr node";
+                },
+                "a modal dialog that is open": root => {
+                    root.innerHTML = "<dialog></dialog>";
+                    root.firstChild.showModal();
+                },
+                "a popover that is open": root => {
+                    root.innerHTML = "<div popover></div>";
+                    root.firstChild.showPopover();
+                },
+                "a selectedcontent element inside an option or another one": root => {
+                    root.innerHTML = "<select><option><selectedcontent></selectedcontent></option></select>";
+                },
+                "a shadow tree of the browser": root => {
+                    const meter = root.appendChild(document.createElement("meter"));
+                    return { root: internals.getShadowRoot(meter) };
+                },
+                "the document of the contents of templates": () => {
+                    const range = new Range();
+                    range.selectNodeContents(content.ownerDocument);
+                    return { range };
+                },
+                "an observer or a media query list of another document": () => {
+                    return { observer: new IntersectionObserver(() => {}, { root: content.firstChild }) };
+                },
+            };
+
+            const markupOfReasons = {
+                "a picture element": "<picture><img></picture>",
+                "an image button": "<input type='image'>",
+            };
+
+            promiseTest(async () => {
+                if (document.readyState !== "complete")
+                    await new Promise(resolve => addEventListener("load", resolve, { once: true }));
+
+                let host = addHost();
+                host.attachShadow({ mode: "open" }).adoptedStyleSheets = [new CSSStyleSheet()];
+                await printWhetherPageCannotBeSavedFor("adopted style sheets");
+                host.remove();
+
+                host = addHost();
+                host.attachShadow({ mode: "open", customElementRegistry: new CustomElementRegistry() });
+                await printWhetherPageCannotBeSavedFor("a scoped custom element registry");
+                host.remove();
+                host = null;
+
+                held = content.ownerDocument;
+                await printWhetherPageCannotBeSavedFor("the document of the contents of templates");
+                held = null;
+
+                const listener = () => {};
+                content.ownerDocument.addEventListener("check", listener);
+                await printWhetherPageCannotBeSavedFor(changedDocument);
+                content.ownerDocument.removeEventListener("check", listener);
+
+                content.ownerDocument.append(document.createComment("child"));
+                await printWhetherPageCannotBeSavedFor(changedDocument);
+                content.ownerDocument.firstChild.remove();
+
+                const observer = new MutationObserver(() => {});
+                observer.observe(content.ownerDocument, { childList: true, subtree: true });
+                await printWhetherPageCannotBeSavedFor(changedDocument);
+                observer.disconnect();
+
+                content.ownerDocument.designMode = "on";
+                await printWhetherPageCannotBeSavedFor(changedDocument);
+                content.ownerDocument.designMode = "off";
+
+                for (const [command, value, initialValue] of [
+                    ["styleWithCSS", "true", "false"],
+                    ["defaultParagraphSeparator", "p", "div"],
+                ]) {
+                    content.ownerDocument.execCommand(command, false, value);
+                    await printWhetherPageCannotBeSavedFor(changedDocument);
+                    content.ownerDocument.execCommand(command, false, initialValue);
+                }
+
+                host = addHost();
+                const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+                const slot = root.appendChild(document.createElement("slot"));
+                const child = document.createElement("span");
+                slot.assign(child);
+                host.append(child);
+                await printWhetherPageCannotBeSavedFor(
+                    "a slot that is still to be given a node that script assigned to it"
+                );
+                slot.assign(child);
+
+                for (const markup of ["<details><p></p></details>", "<select size='2'><option></option></select>"]) {
+                    host = addHost();
+                    host.innerHTML = markup;
+                    host.offsetHeight; // A list box only assigns its options now.
+                    const slotOfScript = document.createElement("slot");
+                    slotOfScript.assign(host.firstChild.firstChild);
+                    slotOfScript.assign();
+                    await printWhetherPageCannotBeSavedFor("a child that script took from a slot of the browser");
+                    host.remove();
+                }
+
+                for (const [name, make] of Object.entries(reasons)) {
+                    host = addHost();
+                    held = make(host.attachShadow({ mode: "open" }));
+                    await printWhetherPageCannotBeSavedFor(name);
+                    held = null;
+                    host.remove();
+                    host = null;
+                }
+
+                const addShadowTree = () => addHost().attachShadow({ mode: "closed" });
+                const addTemplate = () => document.body.appendChild(document.createElement("template"));
+                for (const [name, markup] of Object.entries(markupOfReasons)) {
+                    for (const addTree of [addShadowTree, addTemplate]) {
+                        addTree().innerHTML = markup;
+                        await printWhetherPageCannotBeSavedFor(name);
+                        document.body.lastElementChild.remove();
+                    }
+                }
+
+                // What it observes keeps this one. The browser would wait for it to go away.
+                content.append(document.createElement("i"));
+                new IntersectionObserver(() => {}, { root: content.firstChild }).observe(content.lastChild);
+                await printWhetherPageCannotBeSavedFor("IntersectionObserver", [500, 2000, 8000]);
+                content.lastChild.remove();
+
+                println(`Afterwards: ${(await whyPageCannotBeSaved()).join(", ") || "can be saved"}`);
+
+                // The document of the contents of templates keeps something of these.
+                const language = document.createElement("meta");
+                language.httpEquiv = "content-language";
+                language.content = "de";
+                content.ownerDocument.append(document.createElement("html"));
+                content.ownerDocument.firstChild.append(language);
+                content.ownerDocument.firstChild.remove();
+                await printWhetherPageCannotBeSavedFor("a language for the contents of templates");
+                content.ownerDocument.fonts;
+                await printWhetherPageCannotBeSavedFor("document.fonts");
+                new CustomElementRegistry().initialize(content.ownerDocument);
+                await printWhetherPageCannotBeSavedFor("a scoped custom element registry");
+                content.ownerDocument.expando = 1;
+                await printWhetherPageCannotBeSavedFor(changedDocument);
+            });
+        </script>
+    </body>
+</html>

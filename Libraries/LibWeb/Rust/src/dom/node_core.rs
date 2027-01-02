@@ -578,7 +578,7 @@ impl StyleEngineHostField {
 ///               lives in the extras of the node, see rare_extras.rs, and every Text node is a smaller cell.
 #[derive(Default, Trace, SnapshotInParts)]
 pub(super) struct TextCore {
-    #[snapshot(made_again = "as the shadow tree of a control is, and the host of any other refuses the page")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     assigned_slot: ElementMember,
     /// The maximum length of the text of the form control whose value the node holds, if it has one.
     #[snapshot(made_again = "with the shadow tree of the control")]
@@ -640,7 +640,7 @@ impl ShadowRootMember {
 #[derive(Trace, SnapshotInParts)]
 #[repr(C)]
 pub struct DocumentFragmentCore {
-    #[snapshot(refused = "the contents of a template element, or a shadow tree")]
+    #[snapshot(made_again = "with the element, as saved_fragment says")]
     host: ElementMember,
     /// The style engine's number for the tree scope of a shadow root, or the document's where C++ has numbered none for
     /// it yet. Only a shadow root has a scope of its own.
@@ -1184,7 +1184,7 @@ pub struct DocumentCore {
     #[snapshot(in_part = SavedFocus::target_element)]
     target_element: NodeMember,
     /// https://html.spec.whatwg.org/multipage/scripting.html#associated-inert-template-document
-    #[snapshot(refused = "a template element")]
+    #[snapshot(made_again = "with the first template, and refuse_what_files_lack_of_document_of_templates() asks it")]
     pub(crate) associated_inert_template_document: NodeMember,
     /// The node that the mouse hovers, as the boundary events of the mouse moved to it.
     #[snapshot(refused = "an element that the mouse is over")]

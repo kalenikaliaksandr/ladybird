@@ -21,6 +21,10 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_core::NodeType;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::reference_to_node::{KIND_OF_OTHER_NODES, ReferenceToNode};
+use libweb_rust::dom::page_snapshot::saved_fragment::{
+    fragment_of_element, host_of_fragment, make_document_of_templates, manually_assigned_nodes,
+    restore_manually_assigned_nodes,
+};
 use libweb_rust::dom::page_snapshot::saved_node::{NodeToMake, SavedElement};
 use libweb_rust::dom::page_snapshot::{node_of_cell, refuse_what_files_lack_of_node};
 use libweb_rust::html::image::saved_image_element::{
@@ -28,6 +32,7 @@ use libweb_rust::html::image::saved_image_element::{
 };
 
 use super::document::DOCUMENT;
+use super::fragments::FRAGMENT;
 use super::listeners::SavedListeners;
 use super::observers::SavedRegisteredObservers;
 use super::policies::refuse_style_attribute_that_violates_a_policy;
@@ -52,15 +57,21 @@ pub(super) fn rule_of(page: &PageWriter<'_>, node: NodeRef) -> Rule {
     if core::ptr::eq(node.cell(), page.document.cell()) {
         return Rule::Written(&DOCUMENT);
     }
-    if node.is_document() || !core::ptr::eq(node.document().cell(), page.document.cell()) {
+    if Some(node) == page.document_of_templates {
+        return Rule::Refused("the document of the contents of templates");
+    }
+    let document = node.document();
+    if node.is_document()
+        || (!core::ptr::eq(document.cell(), page.document.cell()) && Some(document) != page.document_of_templates)
+    {
         return Rule::Refused("a node of another document, or that document");
     }
+    if host_of_fragment(node).is_some() {
+        return Rule::Written(&FRAGMENT);
+    }
     match NodeToMake::of(on_main_thread(page.vm), node.cell()) {
-        Some(_) => {
-            page.nodes.add(cell_of(node.cell()));
-            Rule::Written(&NODE)
-        }
-        None => Rule::Refused("a shadow root, or an Attr node"),
+        Some(_) => Rule::Written(&NODE),
+        None => Rule::Refused("an Attr node"),
     }
 }
 
@@ -69,14 +80,25 @@ static NODE: Kind = kind_of::<SavedNode>();
 pub(super) const NODE_WITH_HEAD: KindWithHead = KindWithHead {
     kind: &NODE,
     write_head: |cell, writer, output| {
+        let page = PageWriter::of_realm_writer(writer);
+        page.nodes.add(cell);
         let node = as_node(cell).expect("it is a node");
+        output.boolean(Some(node.document()) == page.document_of_templates);
         output.byte(node.node_type().value() as u8);
         let node = NodeToMake::of(on_main_thread(writer.vm), node.cell());
         write_head(&node.expect("rule_of() refuses any other"), output);
     },
     make: |loader, input| {
         let page = PageLoader::of_realm_loader(loader);
-        let node = read_head(input)?.make(on_main_thread(page.vm), page.document.cell());
+        let cx = on_main_thread(page.vm);
+        let document = page.document.cell();
+        let belongs_to_document_of_templates = input.boolean()?;
+        let head = read_head(input)?;
+        let node = if belongs_to_document_of_templates {
+            head.make(cx, make_document_of_templates(cx, document).cell())
+        } else {
+            head.make(cx, document)
+        };
         let node = cell_of(node.cell());
         page.nodes.add(node);
         Ok(node)
@@ -84,9 +106,13 @@ pub(super) const NODE_WITH_HEAD: KindWithHead = KindWithHead {
 };
 
 #[derive(Snapshot)]
-struct SavedNode {
+pub(super) struct SavedNode {
     #[snapshot("element")]
     element: Option<SavedElement>,
+    #[snapshot("fragment")]
+    fragment: Option<ReferenceToNode>,
+    #[snapshot("manually assigned nodes")]
+    manually_assigned_nodes: Vec<ReferenceToNode>,
     #[snapshot("icon")]
     icon: Option<SavedFavicon>,
     #[snapshot("tree")]
@@ -119,6 +145,8 @@ impl SavedCell for SavedNode {
     fn of(node: NodeRef, page: &PageWriter<'_>) -> Self {
         Self {
             element: SavedElement::of(on_main_thread(page.vm), node.cell()),
+            fragment: fragment_of_element(node).map(ReferenceToNode),
+            manually_assigned_nodes: manually_assigned_nodes(node).into_iter().map(ReferenceToNode).collect(),
             icon: SavedFavicon::of_node(node),
             tree: PlaceInTree::of(node),
             wrapper: ReferenceToWrapper::of_preserving_node(page, node),
@@ -192,6 +220,15 @@ impl SavedCell for SavedNode {
         if let Some(icon) = self.icon {
             page.in_stage(Stage::OnceLoaded, move |page| {
                 icon.restore_of_node(page.vm, &page.document, node)
+            });
+        }
+        if fragment_of_element(node) != self.fragment.map(|fragment| fragment.0) {
+            return Err(Refusal::damaged("an element has another fragment than its record says"));
+        }
+        if !self.manually_assigned_nodes.is_empty() {
+            page.in_stage(Stage::Elements, move |page| {
+                let nodes: Vec<_> = self.manually_assigned_nodes.into_iter().map(|node| node.0).collect();
+                restore_manually_assigned_nodes(on_main_thread(page.vm), node.cell(), &nodes)
             });
         }
         self.tree.restore(page, node);
@@ -276,35 +313,45 @@ impl SavedTree {
 }
 
 pub(super) fn put_trees_together(page: &PageLoader<'_>) -> Result<(), Refusal> {
-    let is_page_like_that = page.trees.take().into_iter().all(|tree| put_together(page, tree));
-    match is_page_like_that {
-        true => Ok(()),
-        false => Err(Refusal::damaged("no page has a tree like that")),
+    let damaged = || Refusal::damaged("no page has a tree like that");
+    // NB: As a shadow tree is put together, its slots look for their nodes among the children of the host.
+    let mut roots = Vec::new();
+    for TreeToPutTogether { root, tree } in page.trees.take() {
+        let children = append_descendants(page, root, tree).ok_or_else(damaged)?;
+        if !children.is_empty() {
+            roots.push((root, children));
+        }
     }
+    // NB: The document comes last so its elements connect with their shadow trees and contents all at once.
+    roots.sort_by_key(|(root, _)| root.is_document());
+    for (root, children) in roots {
+        if !insert_children(on_main_thread(page.vm), root.cell(), &children) {
+            return Err(damaged());
+        }
+    }
+    Ok(())
 }
 
-/// Appends the nodes to each other, and then has the children of the root join it with all that they have by then.
-#[must_use]
-fn put_together(page: &PageLoader<'_>, TreeToPutTogether { root, tree }: TreeToPutTogether) -> bool {
-    let cx = || on_main_thread(page.vm);
+/// Appends the descendants to each other and returns the children that have yet to join the root.
+fn append_descendants(page: &PageLoader<'_>, root: NodeRef, tree: SavedTree) -> Option<Vec<NodeRef>> {
     let mut children_of_root = Vec::new();
     let mut ancestors = vec![(root, tree.number_of_children)];
     for (ReferenceToNode(node), number_of_children) in tree.descendants {
         while ancestors.pop_if(|(_, missing)| *missing == 0).is_some() {}
-        let Some((parent, missing)) = ancestors.last_mut() else {
-            return false;
-        };
+        let (parent, missing) = ancestors.last_mut()?;
         *missing -= 1;
         let parent = *parent;
         if ancestors.len() == 1 {
             children_of_root.push(node);
-        } else if !append_child(cx(), parent.cell(), node.cell()) {
-            return false;
+        } else if !append_child(on_main_thread(page.vm), parent.cell(), node.cell()) {
+            return None;
         }
         ancestors.push((node, number_of_children));
     }
-    let is_complete = ancestors.iter().all(|(_, missing)| *missing == 0);
-    is_complete && (children_of_root.is_empty() || insert_children(cx(), root.cell(), &children_of_root))
+    ancestors
+        .iter()
+        .all(|(_, missing)| *missing == 0)
+        .then_some(children_of_root)
 }
 
 fn write_head(node: &NodeToMake, output: &mut ByteWriter) {

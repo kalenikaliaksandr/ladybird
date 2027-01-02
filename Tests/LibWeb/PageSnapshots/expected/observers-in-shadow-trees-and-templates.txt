@@ -1,0 +1,4 @@
+afterLoad, heard since the page was saved: [["mutations of the shadow tree","childList","the shadow root",0,1]]
+afterLoad, root of an observer: true
+later: [["in the scroller","target",false],["in the viewport","target",false],["mutations of a text in it","characterData","#text",0,0],["mutations of the contents","childList","the contents",1,0],["mutations of the contents","attributes","kept",0,0],["mutations of the shadow tree","childList","target",1,0],["mutations of the shadow tree","childList","the shadow root",1,0],["sizes","target",40]]
+evenLater: [["in the viewport","kept",true],["mutations of the contents","childList","the contents",0,1],["mutations of the document","childList","BODY",1,0],["sizes","kept",30]]

@@ -1,0 +1,13 @@
+afterLoad, isAsBefore: true
+afterLoad, roots: [{"images":[[true,24,16,"dot.png?raster"],[true,12,8,"dot.png?high"],[true,30,10,"data:"],[true,0,0,"nowhere.png"]],"generated":[24,17]},{"images":[[true,24,16,"dot.png?raster"],[true,12,8,"dot.png?high"],[true,30,10,"data:"],[true,0,0,"nowhere.png"]],"generated":[24,17]}]
+afterLoad, inTemplate: [[false,0,0,""],[false,0,0,""],[false,0,0,""],[false,0,0,""]]
+afterLoad, lazy: [false,0,0,"dot.png?lazy"]
+afterLoad, isLoading: false
+afterLoad, icon: null
+afterLoad, moved: [[true,24,16,"dot.png?moved"],[false,0,0,"dot.png?moved-while-lazy"]]
+later, events: ["lazy: load"]
+later, lazy: [true,24,16,"dot.png?lazy"]
+evenLater, events: ["failed: error","moved: load","movedWhileLazy: load","ofHighDensity: load","raster: load","vector: load"]
+evenLater, images: [[true,24,16,"dot.png?raster"],[true,12,8,"dot.png?high"],[true,30,10,"data:"],[true,0,0,"nowhere.png"]]
+evenLater, generated: [24,17]
+evenLater, moved: [[true,24,16,"dot.png?moved"],[true,24,16,"dot.png?moved-while-lazy"]]

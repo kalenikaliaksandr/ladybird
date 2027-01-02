@@ -1,0 +1,12 @@
+afterLoad, colors are as they were: true
+afterLoad, colors: ["linked 1,2,3","alternate 0,0,0","off 0,0,0","named 10,11,12","linked 0,0,0"]
+afterLoad, sheets of the shadow tree: [["linked-sheet.css","link",null,false],["css,.alternate { col","link",null,true],[null,"style",null,false]]
+afterLoad, width of a third: true
+afterLoad, what is left of a shorthand: ["9px","height,width,margin-top,margin-right,margin-bottom,margin-left","color,height,margin-top,margin-right,margin-bottom,margin-left"]
+afterLoad, styles of attributes: ["height: 10px; width: 33.3333%; margin-top: 1px; margin-right: ; margin-bottom: ; margin-left: ;","1.23457px","color: rgb(13, 14, 15); height: 1.23457px; margin-top: 1px; margin-right: ; margin-bottom: ; margin-left: ;","of a style in a template"]
+afterLoad, paused timeline: [true,12.5]
+afterLoad, fills: ["inline-size: 25%;",null]
+afterLoad, after a change: ["inline-size: 50%;","inline-size: 75%;",false]
+later, colors after a change: ["linked 1,2,3","alternate 0,0,0","off 7,8,9","named 0,0,0","linked 0,0,0"]
+later, styles that the policy saw first: ["","","","color: rgb(13, 14, 15); height: 1.23457px; margin-top: 1px; margin-right: ; margin-bottom: ; margin-left: ;"]
+later, a style that it did not: "10px"

@@ -207,6 +207,10 @@ pub struct EventHandlerMaps {
 }
 
 impl EventHandlerMaps {
+    pub(super) fn is_empty(&self) -> bool {
+        self.main.is_empty() && self.other_worlds().is_empty()
+    }
+
     fn other_worlds(&self) -> &[OtherWorldEventHandlerMap] {
         // SAFETY: Only the functions here change the list, and no borrow of it outlives a change.
         unsafe { &*self.other_worlds.get() }

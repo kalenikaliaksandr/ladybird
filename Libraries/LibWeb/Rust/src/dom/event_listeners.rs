@@ -308,6 +308,10 @@ impl EventListenerList {
         self.pointers().len()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.pointers().is_empty()
+    }
+
     /// The compressed pointers of the listeners. No call into C++ or script
     /// may occur while the slice is borrowed.
     #[inline(always)]
@@ -728,7 +732,7 @@ pub(super) fn remove_all_event_listeners(main_thread: &mut MainThread<'_>, targe
     // listener list, remove an event listener with eventTarget and listener.
     // NB: The steps that follow from each removal can not add listeners, so the list empties.
     while let Some(listener) = listener_list(&target)
-        .filter(|list| list.len() != 0)
+        .filter(|list| !list.is_empty())
         .map(|list| list.get(0))
     {
         remove_an_event_listener(main_thread, target, listener);

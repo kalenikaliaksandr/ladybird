@@ -1,0 +1,11 @@
+afterLoad, selected: "ick"
+afterLoad, direction: "backward"
+afterLoad, isCollapsed: false
+afterLoad, range: ["text",6,"text",9]
+afterLoad, composed: [["BODY",1,"BODY",2]]
+afterLoad, composedWithRoot: [["text",6,"text",9]]
+afterLoad, focused: [true,true]
+afterLoad, moved: [["text",8,"text",11]]
+afterLoad, text: "__The quNEW brown fox"
+later, heard: ["insertText NEW","selectionchange"]
+later, caret: [["text",11,"text",11]]

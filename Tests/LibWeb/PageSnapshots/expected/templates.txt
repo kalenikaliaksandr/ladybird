@@ -1,0 +1,14 @@
+afterLoad, events so far: []
+afterLoad, contents: ["text<!--comment--><span id=\"kept\">original</span><template><i>nested</i></template>","<i>nested</i>","<b id=\"changedText\">new</b> added","","<p>in shadow</p>","<div>light</div>","<style>p { color: red }</style><script>++window.templateRuns</script>","<i>detached</i>"]
+afterLoad, documents: [true,null,true,true,true,true,true]
+afterLoad, fragment and element: [true,true,true,"on the fragment","on an element"]
+afterLoad, made in contents: "<strong>made by the document of templates</strong>"
+afterLoad, moved: [true,true]
+afterLoad, contents in the document of the page: [true,true,true,true,true,"again<template><i>nested</i></template>"]
+afterLoad, later contents: true
+afterLoad, shadow in contents: ["<b>in template</b>",true,true]
+afterLoad, listeners: ["kept",true]
+afterLoad, inert: [0,null]
+afterLoad, imported: ["original",true,true]
+afterLoad, cloned: ["new",true,true]
+afterLoad, script runs after cloning: 1

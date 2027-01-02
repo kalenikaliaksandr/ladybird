@@ -1,0 +1,126 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Styles in shadow trees and templates</title>
+        <style>
+            :root {
+                --margin: 9px;
+            }
+            .linked, .alternate, .off, .named {
+                color: rgb(0, 0, 0);
+            }
+        </style>
+    </head>
+    <body>
+        <div id="host">
+            <template shadowrootmode="open">
+                <link rel="stylesheet" href="../data/linked-sheet.css" />
+                <link rel="alternate stylesheet" title="other" href="data:text/css,.alternate { color: rgb(4, 5, 6) }" />
+                <link id="off" rel="stylesheet" href="data:text/css,.off { color: rgb(7, 8, 9) }" disabled />
+                <style id="named" title="named">
+                    .named {
+                        color: rgb(10, 11, 12);
+                    }
+                </style>
+                <div id="third" style="height: 10px"></div>
+                <meter id="meter" value="0.25"></meter>
+                <svg id="svg"></svg>
+                <div hidden><i class="linked"></i><i class="alternate"></i><i class="off"></i><i class="named"></i></div>
+            </template>
+        </div>
+        <div hidden><i class="linked"></i></div>
+        <template id="source">
+            <p style="color: rgb(13, 14, 15)">text</p>
+            <div style="width: 5px"></div>
+            <meter value="0.75"></meter>
+            <link rel="stylesheet" href="../data/linked-sheet.css" />
+            <svg></svg>
+        </template>
+        <script>
+            const root = host.shadowRoot;
+            const { content } = source;
+            const inShadow = id => root.getElementById(id);
+            const inTemplate = selector => content.querySelector(selector);
+            const held = {};
+            const colors = () =>
+                [...root.querySelectorAll("i"), document.querySelector("i")].map(
+                    element => `${element.className} ${getComputedStyle(element).color.match(/\d+/g).join()}`
+                );
+            const fillOf = meter => internals.getShadowRoot(meter)?.firstChild.firstChild.getAttribute("style");
+
+            function beforeSave() {
+                // The text of the attribute has fewer digits than the style.
+                inShadow("third").style.width = `${100 / 3}%`;
+                inTemplate("p").style.height = "1.23456789px";
+                // The text has nothing for what is left of a shorthand with variables.
+                for (const element of [inShadow("third"), inTemplate("p")]) {
+                    element.style.margin = "var(--margin)";
+                    element.style.setProperty("margin-top", "1px");
+                }
+                inTemplate("p").style.expando = "of a style in a template";
+                inShadow("svg").pauseAnimations();
+                inShadow("svg").setCurrentTime(12.5);
+
+                // No policy has seen the style attribute of this one yet.
+                held.host = document.createElement("div");
+                held.host.attachShadow({ mode: "closed" }).innerHTML = '<p style="width: 5px"></p>';
+                held.paragraph = internals.getShadowRoot(held.host).firstChild;
+                held.width = inShadow("third").getBoundingClientRect().width;
+                held.colors = colors();
+            }
+            function afterLoad() {
+                const third = inShadow("third");
+                const result = {
+                    "colors are as they were": colors().join() === held.colors.join(),
+                    colors: colors(),
+                    "sheets of the shadow tree": Array.from(root.styleSheets, ({ href, ownerNode, title, disabled }) => [
+                        href && href.slice(href.lastIndexOf("/") + 1).slice(0, 20),
+                        ownerNode.localName,
+                        title,
+                        disabled,
+                    ]),
+                    "width of a third": third.getBoundingClientRect().width === held.width,
+                    "what is left of a shorthand": [
+                        getComputedStyle(third).marginLeft,
+                        Array.from(third.style).join(),
+                        Array.from(inTemplate("p").style).join(),
+                    ],
+                    "styles of attributes": [
+                        third.getAttribute("style"),
+                        inTemplate("p").style.height,
+                        inTemplate("p").getAttribute("style"),
+                        inTemplate("p").style.expando,
+                    ],
+                    "paused timeline": [inShadow("svg").animationsPaused(), inShadow("svg").getCurrentTime()],
+                    fills: [inShadow("meter"), inTemplate("meter")].map(fillOf),
+                };
+                inShadow("meter").value = 0.5;
+                inShadow("named").remove();
+                inShadow("off").disabled = false;
+                const fromTemplate = [inTemplate("meter"), inTemplate("svg")];
+                document.body.append(...fromTemplate);
+                result["after a change"] = [fillOf(inShadow("meter")), fillOf(fromTemplate[0]), fromTemplate[1].animationsPaused()];
+                return result;
+            }
+            function isReadyFor(step) {
+                return step !== "later" || inShadow("off").sheet !== null;
+            }
+            function later() {
+                const result = { "colors after a change": colors() };
+                const policy = document.createElement("meta");
+                policy.httpEquiv = "Content-Security-Policy";
+                policy.content = "style-src-attr 'none'";
+                document.head.append(policy);
+                const copy = document.importNode(inTemplate("div"));
+                const elements = [copy, inTemplate("div"), inTemplate("p")];
+                document.body.append(held.host, ...elements);
+                result["styles that the policy saw first"] = [held.paragraph, ...elements].map(
+                    ({ style }) => style.cssText
+                );
+                result["a style that it did not"] = inShadow("third").style.height;
+                return result;
+            }
+        </script>
+    </body>
+</html>

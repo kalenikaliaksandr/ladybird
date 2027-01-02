@@ -393,11 +393,11 @@ impl NumberedCells {
         self.cells.borrow().iter().copied().any(is)
     }
 
-    fn write(&self, cell: Gc<CellHeader>, output: &mut ByteWriter) {
+    pub(super) fn write(&self, cell: Gc<CellHeader>, output: &mut ByteWriter) {
         output.unsigned(self.numbers.borrow()[&cell]);
     }
 
-    fn read(&self, input: &mut ByteReader<'_>) -> Result<Gc<CellHeader>, Refusal> {
+    pub(super) fn read(&self, input: &mut ByteReader<'_>) -> Result<Gc<CellHeader>, Refusal> {
         let number = input.index()? as usize;
         let cell = self.cells.borrow().get(number).copied();
         cell.ok_or_else(|| Refusal::damaged("an object is of something that the file does not have"))

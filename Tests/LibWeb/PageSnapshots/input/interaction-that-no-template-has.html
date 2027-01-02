@@ -1,0 +1,68 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Interaction that the contents of a template never have</title>
+    </head>
+    <body>
+        <template id="template">
+            <input id="field" value="a text that is far too long for the field" />
+            <div id="box" style="height: 20px; overflow: auto"><p style="height: 3000px"></p></div>
+            <p id="text">in the template</p>
+            <dialog id="dialog">dialog</dialog>
+            <div id="popover" popover>popover</div>
+        </template>
+        <p id="selected">one two three</p>
+        <div id="host">
+            <template shadowrootmode="open">
+                <input id="withAutofocus" autofocus />
+                <p id="target">target</p>
+            </template>
+        </div>
+        <script>
+            // Nothing in a template has the focus, a selection or a scroll position, whatever script tries. Nor does the URL
+            // or an autofocus attribute lead into a shadow tree.
+            const [field, box, text, dialog, popover] = ["field", "box", "text", "dialog", "popover"].map(id =>
+                template.content.getElementById(id)
+            );
+            const { shadowRoot } = host;
+            const range = new Range();
+            const exceptions = [];
+            function beforeSave() {
+                field.focus();
+                box.scrollTop = 100;
+                getSelection().setBaseAndExtent(text.firstChild, 1, text.firstChild, 5);
+                exceptions.push(getSelection().rangeCount);
+                // The range of the selection leaves for the template, where nothing shows it.
+                range.selectNodeContents(selected);
+                getSelection().addRange(range);
+                range.selectNodeContents(text);
+                for (const open of [() => dialog.showModal(), () => popover.showPopover()]) {
+                    try {
+                        open();
+                    } catch ({ name }) {
+                        exceptions.push(name);
+                    }
+                }
+                dialog.show();
+                dialog.returnValue = "of the template";
+                location.hash = "target";
+            }
+            const describe = () => ({
+                active: [document.activeElement.localName, shadowRoot.activeElement],
+                scrollTop: box.scrollTop,
+                range: [range.startContainer === text, range.endOffset, getSelection().toString()],
+                dialog: [dialog.open, dialog.returnValue],
+                target: [document.querySelector(":target"), shadowRoot.querySelector(":target"), location.hash],
+            });
+            function afterLoad() {
+                const found = { exceptions, ...describe() };
+                document.body.append(template.content);
+                return found;
+            }
+            function later() {
+                return { ...describe(), isShown: dialog.offsetHeight > 0 };
+            }
+        </script>
+    </body>
+</html>

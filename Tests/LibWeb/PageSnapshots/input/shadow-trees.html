@@ -1,0 +1,104 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Shadow trees</title>
+        <style>
+            .sample { color: red !important; }
+        </style>
+    </head>
+    <body>
+        <div id="openHost"><template shadowrootmode="open"><span id="inside" class="sample" onclick="log.push('attribute')">inside</span><slot></slot><div id="nested"></div></template><span id="slotted">light</span></div>
+        <div id="closedHost"><template shadowrootmode="closed" shadowrootclonable shadowrootserializable shadowrootdelegatesfocus><b>hidden</b></template></div>
+        <div id="scriptHost"></div>
+        <script>
+            const log = [];
+            const detached = document.createElement("div");
+            const heldRoot = document.createElement("section").attachShadow({ mode: "open", delegatesFocus: true });
+            let closedRoot;
+            window.shadowRuns = 0;
+
+            function nameOf(node) {
+                if (node === window) return "window";
+                if (node instanceof ShadowRoot) return "shadow of " + node.host.id;
+                return node.id || node.nodeName;
+            }
+            function recordClick(event) {
+                log.push([nameOf(this), nameOf(event.target), event.composedPath().map(nameOf)]);
+            }
+            function beforeSave() {
+                const root = openHost.shadowRoot;
+                const style = document.createElement("style");
+                style.textContent = ":host { color: green } .sample { color: blue } ::slotted(span) { color: purple }";
+                root.append(style);
+                root.expando = "on the open root";
+                root.addEventListener("click", recordClick);
+                root.addEventListener("slotchange", () => log.push("slotchange"));
+                root.getElementById("inside").addEventListener("click", recordClick);
+                openHost.addEventListener("click", recordClick);
+                root.getElementById("nested").attachShadow({ mode: "open", clonable: true }).innerHTML = "<i>nested</i>";
+
+                closedRoot = scriptHost.attachShadow({ mode: "closed" });
+                closedRoot.expando = "on the closed root";
+                const script = document.createElement("script");
+                script.textContent = "++window.shadowRuns";
+                closedRoot.append(script);
+
+                detached.attachShadow({ mode: "open", serializable: true }).innerHTML = "<b>detached</b>";
+                heldRoot.innerHTML = "<p>held by the root</p>";
+            }
+            function describe(root) {
+                return [
+                    root.mode,
+                    root.delegatesFocus,
+                    root.slotAssignment,
+                    root.clonable,
+                    root.serializable,
+                    root.innerHTML,
+                ];
+            }
+            function afterLoad() {
+                const result = { "events so far": log.splice(0) };
+                const root = openHost.shadowRoot;
+                const inside = root.getElementById("inside");
+                const nested = root.getElementById("nested");
+                result["visible roots"] = [openHost, closedHost, scriptHost, nested, detached, heldRoot.host].map(
+                    host => host.shadowRoot?.mode ?? null
+                );
+                result.open = describe(root);
+                result.closed = describe(closedRoot);
+                result.nested = describe(nested.shadowRoot);
+                result.detached = describe(detached.shadowRoot);
+                result["held by the root"] = [
+                    heldRoot.host.localName,
+                    heldRoot.host.shadowRoot === heldRoot,
+                    ...describe(heldRoot),
+                ];
+                result.expandos = [root.expando, closedRoot.expando];
+                result["roots of nodes"] = [
+                    inside.getRootNode() === root,
+                    inside.getRootNode({ composed: true }) === document,
+                    slotted.getRootNode() === document,
+                    closedRoot.firstChild.getRootNode() === closedRoot,
+                    closedRoot.host === scriptHost,
+                    nested.shadowRoot.firstChild.getRootNode() === nested.shadowRoot,
+                    nested.getRootNode() === root,
+                    detached.shadowRoot.firstChild.getRootNode({ composed: true }) === detached,
+                    heldRoot.firstChild.getRootNode() === heldRoot,
+                ];
+                result.colors = [openHost, inside, slotted].map(element => getComputedStyle(element).color);
+                result["script runs"] = window.shadowRuns;
+                result.serialized = closedHost.getHTML({ serializableShadowRoots: true });
+                try {
+                    scriptHost.attachShadow({ mode: "closed" });
+                } catch (error) {
+                    result["second attachment"] = error.name;
+                }
+                result["declarative root after attachment"] = describe(closedHost.attachShadow({ mode: "closed" }));
+                inside.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true }));
+                result.click = log.splice(0);
+                return result;
+            }
+        </script>
+    </body>
+</html>

@@ -23,6 +23,7 @@ use libweb_rust::dom::page_snapshot::saved_document::{
 };
 use libweb_rust::dom::page_snapshot::saved_editing::SavedEditing;
 use libweb_rust::dom::page_snapshot::saved_focus::SavedFocus;
+use libweb_rust::dom::page_snapshot::saved_fragment::refuse_what_files_lack_of_document_of_templates;
 use libweb_rust::dom::page_snapshot::saved_images::SavedListOfAvailableImages;
 use libweb_rust::dom::page_snapshot::saved_scrolling::SavedScrolling;
 use libweb_rust::dom::page_snapshot::saved_selection::SavedSelection;
@@ -40,6 +41,7 @@ use crate::bindings::interface::Ref;
 use crate::bindings::world::on_main_thread;
 use crate::css::image_resources::refuse_images_without_request_of_document;
 use crate::dom::abstract_range::cell_of_range;
+use crate::dom::document::CppDocument;
 use crate::dom::range::Range;
 use crate::html::custom_element_registry::registry_of;
 use crate::html::favicon::{SavedFavicon, wait_for_icons_being_decoded};
@@ -121,6 +123,12 @@ impl SavedCell for SavedDocument {
         let cx = on_main_thread(page.vm);
         refuse_unfinished_work(page.vm, writer, &page.document);
         refuse_what_files_lack_of_node(document, writer);
+        refuse_what_files_lack_of_document_of_templates(cx, document.cell(), writer);
+        if let Some(document) = page.document_of_templates {
+            // SAFETY: It is a live document.
+            let document = unsafe { CppDocument::from_raw(nodes::cell_of(document.cell()).as_ptr().cast()) };
+            document.font_computer().refuse_what_files_lack(writer);
+        }
         // SAFETY: The document is live, and the answer is a literal.
         unsafe {
             let refused = web_dom_document_what_no_file_has(page.document.as_ptr());

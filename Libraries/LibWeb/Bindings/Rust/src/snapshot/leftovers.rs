@@ -157,6 +157,9 @@ pub(super) fn refuse_what_was_not_met(realm_writer: &RealmWriter<'_>, writer: &m
     let kept_by_nodes_without_an_object = page.kept_by_nodes_without_an_object.borrow();
     let are_for_lazy_loading_elements: HashSet<_> = observer_for_lazy_loading_elements(&page.document).collect();
     let objects_of_window: HashSet<_> = objects_of_window::implementations(page).collect();
+    let document_of_templates = page
+        .document_of_templates
+        .map(|document| nodes::cell_of(document.cell()));
     let mut lost = BTreeSet::new();
     let mut have_what_script_has_seen = Vec::new();
     for cell in cells_of_libweb {
@@ -172,6 +175,7 @@ pub(super) fn refuse_what_was_not_met(realm_writer: &RealmWriter<'_>, writer: &m
         let is_decided_about = is_in(AROUND_THE_PAGE)
             || is_in(OF_A_DOCUMENT_OR_A_WINDOW)
             || is_in(PARTS_OF_OTHERS)
+            || Some(cell) == document_of_templates
             || kept_by_nodes_without_an_object.contains(&cell)
             || are_in_shadow_trees_of_user_agent.contains(&cell)
             || are_in_svg_images.contains(&cell)

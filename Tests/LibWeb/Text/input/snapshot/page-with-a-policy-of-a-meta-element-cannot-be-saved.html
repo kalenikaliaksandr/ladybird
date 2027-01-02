@@ -26,5 +26,14 @@
         await print("Attribute of another namespace");
         paragraph.style.color = "red";
         await print("Style of script");
+        paragraph.remove();
+
+        const host = document.body.appendChild(document.createElement("div"));
+        host.attachShadow({ mode: "open" }).innerHTML = "<p style='color: red'></p>";
+        await print("Blocked style attribute in a shadow tree");
+        host.remove();
+        const template = document.body.appendChild(document.createElement("template"));
+        template.innerHTML = "<p style='color: red'></p>";
+        await print("Style attribute in a template that would be blocked");
     });
 </script>

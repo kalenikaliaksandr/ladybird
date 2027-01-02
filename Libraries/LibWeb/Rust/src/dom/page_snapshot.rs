@@ -12,6 +12,7 @@ pub mod saved_document;
 pub mod saved_editing;
 pub mod saved_focus;
 pub mod saved_form_controls;
+pub mod saved_fragment;
 pub mod saved_images;
 pub mod saved_inline_style;
 pub mod saved_link_element;
@@ -29,7 +30,7 @@ use core::ptr::NonNull;
 use libsnapshot_rust::field::AtRest;
 use libsnapshot_rust::{Loader, Refusal, SnapshotField, SnapshotInParts, Wire, Writer};
 
-use super::bindings::may_run_script_and_node;
+use super::bindings::{OnMainThreadByContract, may_run_script_and_node};
 use super::event_target::{EventTargetCell, EventTargetMember};
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
@@ -38,16 +39,17 @@ use super::node_objects::node_objects;
 use super::node_ref::NodeRef;
 use super::prefix::{
     CharacterDataPrefix, DocumentFragmentPrefix, DocumentPrefix, ElementPrefix, HTMLElementPrefix, NodePrefix,
-    TextPrefix, prefix_of,
+    ShadowRootPrefix, TextPrefix, prefix_of,
 };
-use super::slots::{NodeListField, manual_slot_assignment};
+use super::slots::NodeListField;
 use super::strings::{FlyStringField, OptionalStringField, StringField};
 use super::top_layer::process_top_layer_removals_without_rendering_update;
 use super::trace::{ForeignCellMember, InterfaceObjectMember, WrappableMember};
 use super::weak_cells::WeakCoreListField;
 use crate::css::scroll_state::refuse_snapped_pseudo_elements;
+use crate::html::custom_element_registry::{CustomElementRegistry, look_up_a_custom_element_registry};
 use crate::stage::OnMainThread;
-use reference_to_node::{KIND_OF_DOCUMENT, KIND_OF_OTHER_NODES};
+use reference_to_node::{KIND_OF_DOCUMENT, KIND_OF_FRAGMENTS_OF_ELEMENTS, KIND_OF_OTHER_NODES};
 
 /// The node that the cell is, if it is one. `foreign_type` is what its block says about the type of its cells.
 ///
@@ -88,9 +90,6 @@ pub fn refuse_what_files_lack_of_node(node: NodeRef, writer: &mut Writer<'_>) {
         writer.refuse("a part of an element that the browser has made for it");
     }
     refuse_what_files_lack_of_prefix(node, writer);
-    if manual_slot_assignment(node).is_some_and(|slot| !is_in_shadow_tree_of_user_agent(slot)) {
-        writer.refuse("a node that script has assigned to a slot");
-    }
     if node.is_document() {
         saved_selection::refuse_selection_across_trees(node, writer);
         refuse_snapped_pseudo_elements(node, writer);
@@ -103,10 +102,14 @@ pub fn refuse_what_files_lack_of_node(node: NodeRef, writer: &mut Writer<'_>) {
 
 fn refuse_what_files_lack_of_prefix(node: NodeRef, writer: &mut Writer<'_>) {
     let class = node.class_id();
-    // SAFETY: Each class of nodes starts with its prefix, and nothing changes the node meanwhile.
+    // SAFETY: The writer runs on the main thread. Each class starts with its prefix, and nothing changes the node.
     unsafe {
         if node.is_document() {
             prefix_of::<DocumentPrefix, _>(node.cell()).refuse_what_files_lack(writer);
+            // A scoped registry can have been initialized on the document of templates.
+            if CustomElementRegistry::of_document(node).is_some_and(CustomElementRegistry::is_scoped) {
+                writer.refuse("a scoped custom element registry");
+            }
         } else if class.is_a(NodeClassId::HTMLElement) {
             prefix_of::<HTMLElementPrefix, _>(node.cell()).refuse_what_files_lack(writer);
         } else if class.is_a(NodeClassId::Element) {
@@ -118,6 +121,16 @@ fn refuse_what_files_lack_of_prefix(node: NodeRef, writer: &mut Writer<'_>) {
             if let Some(processing_instruction) = node.processing_instruction_core() {
                 processing_instruction.refuse_what_files_lack(writer);
             }
+        } else if node.is_shadow_root() {
+            prefix_of::<ShadowRootPrefix, _>(node.cell()).refuse_what_files_lack(writer);
+            if look_up_a_custom_element_registry(node) != CustomElementRegistry::of_document(node.document()) {
+                writer.refuse("a scoped custom element registry");
+            }
+            saved_style_element::refuse_style_sheets_without_their_text(
+                OnMainThreadByContract::new(),
+                node.cell(),
+                writer,
+            );
         } else if class.is_a(NodeClassId::DocumentFragment) {
             prefix_of::<DocumentFragmentPrefix, _>(node.cell()).refuse_what_files_lack(writer);
         } else {
@@ -199,9 +212,10 @@ impl SnapshotField for FlyStringField {
 /// What the bindings call the kinds of cells that are event targets but not nodes.
 pub const KIND_OF_EVENT_TARGETS: &str = "EventTarget";
 pub const KIND_OF_WINDOW: &str = "Window";
-const KINDS_THAT_ARE_EVENT_TARGETS: [&str; 4] = [
+const KINDS_THAT_ARE_EVENT_TARGETS: [&str; 5] = [
     KIND_OF_DOCUMENT,
     KIND_OF_EVENT_TARGETS,
+    KIND_OF_FRAGMENTS_OF_ELEMENTS,
     KIND_OF_OTHER_NODES,
     KIND_OF_WINDOW,
 ];

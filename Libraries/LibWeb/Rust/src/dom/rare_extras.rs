@@ -296,7 +296,7 @@ pub(crate) struct RarerExtras {
     pub(super) segmenters: SegmentersField,
     /// The manual slot assignment of a slottable.
     /// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
-    #[snapshot(made_again = "by the user agent, and a slot of script refuses the page, see page_snapshot.rs")]
+    #[snapshot(made_again = "as restore_manually_assigned_nodes() assigns it")]
     pub(super) manual_slot_assignment: ElementMember,
     /// The CONTENT_VISIBILITY_AUTO_* flags of an element, see element_visibility.rs.
     #[snapshot(refused = "an element with content-visibility: auto")]

@@ -1,0 +1,121 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>References into shadow trees and templates</title>
+    </head>
+    <body>
+        <div id="host"><template shadowrootmode="open"><p class="a">one <b>bold</b></p><p>two</p><slot></slot></template></div>
+        <template id="source"><p class="a">three</p><div><p>four</p></div></template>
+        <script>
+            const root = host.shadowRoot;
+            const { content } = source;
+            const [first, second] = root.querySelectorAll("p");
+            const nameOf = node =>
+                node === root
+                    ? "the shadow root"
+                    : node === content
+                      ? "the contents"
+                      : node && (node.id || node.localName || node.data || node.nodeName);
+            const namesOf = nodes => Array.from(nodes, nameOf);
+            const log = [];
+            const say = text => () => log.push(text);
+            const ofListeners = new AbortController();
+            const held = {};
+
+            function beforeSave() {
+                held.events = [
+                    new FocusEvent("focus", { relatedTarget: root }),
+                    new MouseEvent("mouseout", { relatedTarget: content }),
+                    new PointerEvent("pointerout", { relatedTarget: first }),
+                ];
+                // An event forgets its target in a shadow tree, but not the one in a template.
+                for (const node of [root, first, content, content.firstChild]) {
+                    const event = new Event("dispatched");
+                    node.dispatchEvent(event);
+                    held.events.push(event);
+                }
+
+                const rangeFrom = (start, offset, end, endOffset) => {
+                    const range = new Range();
+                    range.setStart(start, offset);
+                    range.setEnd(end, endOffset);
+                    return range;
+                };
+                held.ranges = [
+                    rangeFrom(root, 1, second.firstChild, 2),
+                    rangeFrom(content, 0, content.lastChild.firstChild, 1),
+                ];
+                held.walkers = [root, content].map(node => document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT));
+                for (const walker of held.walkers) walker.nextNode();
+                held.lists = [
+                    root.querySelectorAll("p"),
+                    content.querySelectorAll("p"),
+                    first.getElementsByTagName("b"),
+                    content.lastChild.getElementsByClassName("late"),
+                    root.children,
+                    content.childNodes,
+                ];
+                root.childNodes.expando = "of childNodes";
+                content.children.expando = "of children";
+                content.firstElementChild.classList.expando = "of classList";
+
+                root.addEventListener("click", say("a listener of the shadow root"), { signal: ofListeners.signal });
+                content.addEventListener("click", say("a listener of the contents"), { signal: ofListeners.signal });
+                root.onslotchange = say("a handler of slotchange");
+            }
+            function click() {
+                for (const node of [first, content.firstElementChild])
+                    node.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+                return log.splice(0);
+            }
+            function afterLoad() {
+                const describeRange = range => [
+                    nameOf(range.startContainer),
+                    range.startOffset,
+                    nameOf(range.endContainer),
+                    range.endOffset,
+                ];
+                const describeWalker = ({ root, currentNode }) => [nameOf(root), nameOf(currentNode)];
+                const result = {
+                    "heard since the page was saved": log.splice(0),
+                    events: held.events.map(({ type, target, relatedTarget }) => [
+                        type,
+                        nameOf(target),
+                        nameOf(relatedTarget),
+                    ]),
+                    ranges: held.ranges.map(describeRange),
+                    "tree walkers": held.walkers.map(describeWalker),
+                    lists: held.lists.map(namesOf),
+                    "same objects": [
+                        first.getElementsByTagName("b") === held.lists[2],
+                        root.children === held.lists[4],
+                        content.childNodes === held.lists[5],
+                        root.childNodes.expando,
+                        content.children.expando,
+                        content.firstElementChild.classList.expando,
+                    ],
+                    click: click(),
+                };
+                const late = document.createElement("b");
+                late.className = "late";
+                first.prepend("new", late);
+                root.prepend("new");
+                content.prepend("new");
+                content.lastChild.prepend(late.cloneNode());
+                second.firstChild.deleteData(0, 1);
+                result["ranges after a change"] = held.ranges.map(describeRange);
+                result["lists after a change"] = held.lists.map(namesOf);
+                for (const walker of held.walkers) walker.nextNode();
+                result["tree walkers that went on"] = held.walkers.map(describeWalker);
+                ofListeners.abort();
+                result["click after the signal"] = click();
+                host.append("slotted");
+                return result;
+            }
+            function later() {
+                return log;
+            }
+        </script>
+    </body>
+</html>

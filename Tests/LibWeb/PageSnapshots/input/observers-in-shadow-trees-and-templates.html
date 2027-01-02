@@ -1,0 +1,110 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Observers in shadow trees and templates</title>
+    </head>
+    <body>
+        <div id="host">
+            <template shadowrootmode="closed">
+                <style>
+                    #scroller {
+                        position: relative;
+                        width: 100px;
+                        height: 50px;
+                        overflow: auto;
+                    }
+                    #target {
+                        position: absolute;
+                        width: 20px;
+                        height: 10px;
+                    }
+                </style>
+                <div id="scroller"><div id="target" title="target">text</div></div>
+                <i id="removed"></i>
+            </template>
+        </div>
+        <template id="source"><p id="kept" style="width: 30px; height: 10px">in a template</p></template>
+        <script>
+            const log = [];
+            const root = internals.getShadowRoot(host);
+            const { content } = source;
+            const target = root.getElementById("target");
+            const scroller = root.getElementById("scroller");
+            const removed = root.getElementById("removed");
+            const kept = content.getElementById("kept");
+            const nameOf = node =>
+                node === root ? "the shadow root" : node === content ? "the contents" : node.id || node.nodeName;
+
+            const recordMutations = name => records => {
+                for (const { type, target, addedNodes, removedNodes } of records)
+                    log.push([name, type, nameOf(target), addedNodes.length, removedNodes.length]);
+            };
+            const recordIntersections = name => entries => {
+                for (const { target, isIntersecting } of entries) log.push([name, nameOf(target), isIntersecting]);
+            };
+            const recordSizes = name => entries => {
+                for (const { target, contentRect } of entries) log.push([name, nameOf(target), contentRect.width]);
+            };
+            const childList = true,
+                subtree = true,
+                attributes = true,
+                characterData = true;
+            const ofMutations = {
+                "mutations of the shadow tree": [root, { childList, subtree }],
+                "mutations of a text in it": [target.firstChild, { characterData }],
+                "mutations of the contents": [content, { childList, subtree, attributes }],
+                "mutations of the document": [document, { childList, subtree, attributes, characterData }],
+            };
+            // Nothing but what they observe keeps these.
+            for (const [name, [node, options]] of Object.entries(ofMutations))
+                new MutationObserver(recordMutations(name)).observe(node, options);
+            const inScroller = new IntersectionObserver(recordIntersections("in the scroller"), { root: scroller });
+            const inViewport = new IntersectionObserver(recordIntersections("in the viewport"));
+            const ofSizes = new ResizeObserver(recordSizes("sizes"));
+            const numberOf = name => log.filter(entry => entry[0] === name).length;
+
+            function beforeSave() {
+                inScroller.observe(target);
+                for (const element of [target, kept]) {
+                    inViewport.observe(element);
+                    ofSizes.observe(element);
+                }
+                document.addEventListener("freeze", () => removed.remove());
+            }
+            function rightBeforeSave() {
+                log.length = 0;
+            }
+            function isReadyFor(step) {
+                if (step === "save")
+                    return numberOf("in the scroller") === 1 && numberOf("in the viewport") === 2 && numberOf("sizes") === 2;
+                if (step === "later") return numberOf("in the scroller") === 1 && numberOf("sizes") === 1;
+                if (step === "evenLater") return numberOf("in the viewport") === 1 && numberOf("sizes") === 1;
+                return true;
+            }
+            function afterLoad() {
+                const result = { "heard since the page was saved": log.splice(0), "root of an observer": inScroller.root === scroller };
+                target.style.top = "500px";
+                target.style.width = "40px";
+                target.firstChild.data = "another text";
+                target.append("more");
+                // The observer of the shadow tree no longer hears of this one.
+                removed.append("text");
+                root.append(document.createElement("i"));
+                content.append("text");
+                kept.title = "changed";
+                return result;
+            }
+            const sorted = () => log.splice(0).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+            function later() {
+                const reports = sorted();
+                // Nobody has seen it yet, so its first size and place are news.
+                document.body.append(kept);
+                return reports;
+            }
+            function evenLater() {
+                return sorted();
+            }
+        </script>
+    </body>
+</html>

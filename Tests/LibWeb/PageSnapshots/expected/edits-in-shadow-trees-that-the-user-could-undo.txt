@@ -1,0 +1,6 @@
+afterLoad, heard: ["deleteContentForward","insertText"]
+afterLoad, text: "oNwo"
+afterLoad, hasElements: false
+later, typed: "oNwEo"
+evenLater, heard: ["insertText","historyUndo"]
+evenLater, text: "oNwo"

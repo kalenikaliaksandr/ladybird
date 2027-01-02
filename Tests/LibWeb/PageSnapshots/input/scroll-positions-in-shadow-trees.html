@@ -1,0 +1,63 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Scroll positions in shadow trees</title>
+    </head>
+    <body>
+        <div id="host"><div style="height: 3000px">in the slot</div></div>
+        <script>
+            // The boxes of a closed tree come back where the user and script scrolled them to, without a scroll event.
+            const root = host.attachShadow({ mode: "closed" });
+            root.innerHTML = `
+                <style>
+                    div, textarea, input { display: block; box-sizing: border-box; width: 100px; height: 100px; margin: 0 }
+                    div { overflow: auto }
+                    textarea, input { font: 16px/20px monospace; height: 30px; width: 60px }
+                    #snapping { scroll-snap-type: y mandatory }
+                    #snapping > div { height: 100px; scroll-snap-align: start }
+                </style>
+                <div id="byUser"><div style="height: 3000px"></div></div>
+                <div id="withSlot"><slot></slot></div>
+                <div id="snapping"><div id="first"></div><div id="second"></div><div></div></div>
+                <textarea id="area">a text that is far too high for the area</textarea>
+                <input id="field" value="a text that is far too long for the field" />`;
+            const [byUser, withSlot, snapping, first, second, area, field] =
+                "byUser withSlot snapping first second area field".split(" ").map(id => root.getElementById(id));
+            const ended = new Set();
+            root.addEventListener("scrollend", ({ target }) => ended.add(target.id), true);
+            const positions = () => ({
+                byUser: byUser.scrollTop,
+                withSlot: withSlot.scrollTop,
+                snapping: snapping.scrollTop,
+                text: [area.scrollTop, field.scrollLeft],
+            });
+            function beforeSave() {
+                internals.wheel(20, 50, 0, 120);
+                withSlot.scrollTop = 250;
+                snapping.scrollTo(0, 90);
+                area.scrollTop = 40;
+                field.scrollLeft = 70;
+            }
+            function isReadyFor(step) {
+                if (step === "save") return ["byUser", "withSlot", "snapping", "area"].every(id => ended.has(id));
+                return step !== "evenLater" || (ended.has("byUser") && snapping.scrollTop !== 100);
+            }
+            function rightBeforeSave() {
+                ended.clear();
+            }
+            function afterLoad() {
+                return positions();
+            }
+            function later() {
+                const found = { ended: [...ended], ...positions() };
+                internals.wheel(20, 50, 0, 100);
+                first.style.height = "150px";
+                return found;
+            }
+            function evenLater() {
+                return { ...positions(), isAtArea: second.offsetTop - first.offsetTop === snapping.scrollTop };
+            }
+        </script>
+    </body>
+</html>

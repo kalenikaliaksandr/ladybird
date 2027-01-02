@@ -15,6 +15,7 @@ use crate::dom::node_ref::NodeRef;
 
 /// The names of the kinds of cells of files that are nodes.
 pub const KIND_OF_DOCUMENT: &str = "Document";
+pub const KIND_OF_FRAGMENTS_OF_ELEMENTS: &str = "FragmentOfElement";
 pub const KIND_OF_OTHER_NODES: &str = "Node";
 
 /// NB: The file refers to the nodes by their cells, so the one that is read may have no state yet.
@@ -33,7 +34,10 @@ impl SnapshotField for ReferenceToNode {
 
     fn read(loader: &mut Loader<'_>) -> Result<Self, Refusal> {
         let (cell, kind) = loader.read_reference()?;
-        if !matches!(kind.name, KIND_OF_DOCUMENT | KIND_OF_OTHER_NODES) {
+        if !matches!(
+            kind.name,
+            KIND_OF_DOCUMENT | KIND_OF_FRAGMENTS_OF_ELEMENTS | KIND_OF_OTHER_NODES
+        ) {
             return Err(Refusal::damaged("a reference to a node leads to something else"));
         }
         // SAFETY: The cells of these kinds are nodes, and nothing is collected before the page is loaded.

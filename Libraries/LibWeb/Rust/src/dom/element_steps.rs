@@ -915,7 +915,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_creation_steps(template::creation_steps)
             .with_cloning_steps(template::cloning_steps)
             .with_adopting_steps(template::adopting_steps)
-            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
+            .in_loaded_page(ClassStepsInLoadedPage::Nothing),
     ),
     (
         NodeClassId::HTMLTitleElement,

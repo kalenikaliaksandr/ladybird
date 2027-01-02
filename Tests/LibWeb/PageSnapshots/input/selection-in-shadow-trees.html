@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Selection in shadow trees</title>
+    </head>
+    <body>
+        <div id="host"></div>
+        <script>
+            // The selection in a closed tree, and its direction, go on following the document.
+            const root = host.attachShadow({ mode: "closed" });
+            root.innerHTML = `<p id="text" contenteditable>The quick brown fox</p>`;
+            const text = root.getElementById("text");
+            const { firstChild: node } = text;
+            const heard = [];
+            let pressedKeys = 0;
+            text.onkeydown = () => ++pressedKeys;
+            function beforeSave() {
+                text.focus();
+                for (let i = 0; i < 9; ++i) internals.sendKey(text, "Right");
+                for (let i = 0; i < 3; ++i) internals.sendKey(text, "Left", internals.MOD_SHIFT);
+            }
+            function isReadyFor(step) {
+                if (step === "save") return pressedKeys === 12;
+                return step !== "later" || heard.length >= 2;
+            }
+            const describe = () => {
+                const selection = getSelection();
+                const describeRange = ({ startContainer, startOffset, endContainer, endOffset }) => [
+                    startContainer === node ? "text" : startContainer.nodeName,
+                    startOffset,
+                    endContainer === node ? "text" : endContainer.nodeName,
+                    endOffset,
+                ];
+                return {
+                    selected: selection.toString(),
+                    direction: selection.direction,
+                    isCollapsed: selection.isCollapsed,
+                    range: selection.rangeCount && describeRange(selection.getRangeAt(0)),
+                    composed: selection.getComposedRanges().map(describeRange),
+                    composedWithRoot: selection.getComposedRanges({ shadowRoots: [root] }).map(describeRange),
+                };
+            };
+            function afterLoad() {
+                document.onselectionchange = () => heard.push("selectionchange");
+                text.oninput = ({ inputType, data }) => heard.push(`${inputType} ${data}`);
+                const before = {
+                    ...describe(),
+                    focused: [document.activeElement === host, root.activeElement === text],
+                };
+                node.insertData(0, "__");
+                const moved = describe().composedWithRoot;
+                document.execCommand("insertText", false, "NEW");
+                return { ...before, moved, text: text.textContent };
+            }
+            function later() {
+                return { heard: [...new Set(heard)], caret: describe().composedWithRoot };
+            }
+        </script>
+    </body>
+</html>

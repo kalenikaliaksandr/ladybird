@@ -64,9 +64,9 @@ impl SavedStyleSheet {
 }
 
 /// Refuses the page if the text that the file has for a style sheet doesn't say what the rules of the sheet are.
-pub fn refuse_style_sheets_without_their_text(cx: impl OnMainThread, document: &NodeCell, writer: &mut Writer<'_>) {
-    let (main_thread, document) = main_thread_and_node(cx, document);
-    for_each_sheet(document, FfiScopeSheets::List, &mut |sheet| {
+pub fn refuse_style_sheets_without_their_text(cx: impl OnMainThread, scope: &NodeCell, writer: &mut Writer<'_>) {
+    let (main_thread, scope) = main_thread_and_node(cx, scope);
+    for_each_sheet(scope, FfiScopeSheets::List, &mut |sheet| {
         let rules = sheet.native_rules();
         let text = rules.source_text();
         // NB: The rules are shared until script asks for one of them, which it can change from then on. A sheet without a

@@ -30,6 +30,9 @@ use crate::dom::node_objects;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::page_snapshot::saved_dialog::SavedDialog;
 use crate::dom::page_snapshot::saved_form_controls::{SavedFormControl, refuse_class_state_that_files_lack};
+use crate::dom::page_snapshot::saved_fragment::{
+    host_of_fragment, refuse_children_that_slot_of_browser_has_lost, refuse_slot_that_files_lack,
+};
 use crate::dom::page_snapshot::saved_inline_style::SavedInlineStyle;
 use crate::dom::page_snapshot::saved_link_element::SavedLinkElement;
 use crate::dom::page_snapshot::saved_script_element::SavedScriptElement;
@@ -37,6 +40,8 @@ use crate::dom::page_snapshot::saved_scrolling::SavedScrollPosition;
 use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
 use crate::dom::prefix::*;
 use crate::dom::rare_extras::rare_extras;
+use crate::dom::slots::SlotCore;
+use crate::html::custom_element_registry::{CustomElementRegistry, look_up_a_custom_element_registry};
 use crate::html::details::DetailsCore;
 use crate::html::dialog::DialogCore;
 use crate::html::form::{FormCore, token_list_of_form_or_output_if_any};
@@ -52,6 +57,7 @@ use crate::html::output::OutputCore;
 use crate::html::script::ScriptCore;
 use crate::html::select::SelectCore;
 use crate::html::style_element::StyleCore;
+use crate::html::template::{TemplateCore, template_contents};
 use crate::namespace;
 use crate::stage::{MainThread, OnMainThread};
 use crate::svg::animation::saved_timeline::SavedTimeline;
@@ -153,6 +159,7 @@ const CLASSES_OF_SAVED_ELEMENTS: &[NodeClassId] = &[
     NodeClassId::HTMLScriptElement,
     NodeClassId::HTMLSelectElement,
     NodeClassId::HTMLSelectedContentElement,
+    NodeClassId::HTMLSlotElement,
     NodeClassId::HTMLSpanElement,
     NodeClassId::HTMLStyleElement,
     NodeClassId::HTMLSummaryElement,
@@ -162,6 +169,7 @@ const CLASSES_OF_SAVED_ELEMENTS: &[NodeClassId] = &[
     NodeClassId::HTMLTableElement,
     NodeClassId::HTMLTableRowElement,
     NodeClassId::HTMLTableSectionElement,
+    NodeClassId::HTMLTemplateElement,
     NodeClassId::HTMLTextAreaElement,
     NodeClassId::HTMLTimeElement,
     NodeClassId::HTMLTitleElement,
@@ -188,12 +196,7 @@ pub(super) unsafe fn refuse_elements_that_files_lack(element: NodeRef, writer: &
     let main_thread = &mut MainThread::of(cx);
     let core = element.element_core().expect("the caller has an element");
     let class = element.class_id();
-    if element
-        .shadow_root()
-        .is_some_and(|root| !root.is_user_agent_internal_shadow_root())
-    {
-        writer.refuse("a shadow root");
-    } else if !is_class_of_saved_elements(class) || !can_have_element(cx, element.cell()) {
+    if !is_class_of_saved_elements(class) || !can_have_element(cx, element.cell()) {
         let name = core.qualified_name().parts().local_name().to_fly_string();
         writer.refuse(format!("the element {}", name.to_utf8()));
         return;
@@ -215,12 +218,23 @@ pub(super) unsafe fn refuse_elements_that_files_lack(element: NodeRef, writer: &
             NodeClassId::HTMLProgressElement => element.payload::<ProgressCore>().refuse_what_files_lack(writer),
             NodeClassId::HTMLScriptElement => element.payload::<ScriptCore>().refuse_what_files_lack(writer),
             NodeClassId::HTMLSelectElement => element.payload::<SelectCore>().refuse_what_files_lack(writer),
+            NodeClassId::HTMLSlotElement => {
+                element.payload::<SlotCore>().refuse_what_files_lack(writer);
+                refuse_slot_that_files_lack(element, writer);
+            }
             NodeClassId::HTMLStyleElement => element.payload::<StyleCore>().refuse_what_files_lack(writer),
+            NodeClassId::HTMLTemplateElement => {
+                element.payload::<TemplateCore>().refuse_what_files_lack(writer);
+                if template_contents(element).is_shadow_root() {
+                    writer.refuse("a template element whose contents are a shadow root");
+                }
+            }
             NodeClassId::HTMLTextAreaElement => element.payload::<TextAreaPayload>().refuse_what_files_lack(writer),
             _ if payload_class(class).is_some() => writer.refuse("an element whose state no file has"),
             _ => {}
         }
     }
+    refuse_children_that_slot_of_browser_has_lost(element, writer);
     if class == NodeClassId::HTMLMeterElement && has_fill_of_earlier_range(main_thread, element) {
         writer.refuse("a meter that has lost its range");
     }
@@ -236,7 +250,7 @@ pub(super) unsafe fn refuse_elements_that_files_lack(element: NodeRef, writer: &
     if core.custom_element_state() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED {
         writer.refuse("an element that awaits its definition as a custom element");
     }
-    if core.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY == 0 {
+    if look_up_a_custom_element_registry(element) != CustomElementRegistry::of_document(element.document()) {
         writer.refuse("an element with another custom element registry than its document");
     }
     if let Some(inline_style) = SavedInlineStyle::of(main_thread, element) {
@@ -295,8 +309,8 @@ fn data_of(node: NodeRef) -> Utf16String {
 }
 
 impl NodeToMake {
-    /// None for a node that no file can have yet: a document, which is never made for its record, a shadow root, or an
-    /// Attr node.
+    /// None for a document, an Attr node, a shadow root or the contents of a template element. FragmentToMake
+    /// handles the two kinds of fragments that belong to an element.
     pub fn of(cx: impl OnMainThread, node: &NodeCell) -> Option<Self> {
         let (_, node) = main_thread_and_node(cx, node);
         Some(match node.node_type() {
@@ -323,12 +337,15 @@ impl NodeToMake {
                     system_id: core.system_id().to_utf16_string(),
                 }
             }
-            NodeType::DOCUMENT_FRAGMENT_NODE if !node.is_shadow_root() => Self::DocumentFragment,
+            NodeType::DOCUMENT_FRAGMENT_NODE if host_of_fragment(node).is_none() && !node.is_shadow_root() => {
+                Self::DocumentFragment
+            }
             _ => return None,
         })
     }
 
-    /// Makes the node, which is in no tree yet and has no attributes, for `document`. Runs no script.
+    /// Makes the node for `document`, in no tree yet and without attributes. FragmentToMake then attaches its shadow
+    /// root or finds the contents of a template element. Runs no script.
     pub fn make(self, cx: impl OnMainThread, document: &NodeCell) -> NodeRef {
         let (mut main_thread, document) = may_run_script_and_node(cx, document);
         let main_thread = &mut main_thread;
@@ -415,7 +432,7 @@ pub(in crate::dom) enum NodeFlags {
     InEditableSubtree = NODE_IN_EDITABLE_SUBTREE,
     #[snapshot(made_again = "with the registered observers")]
     HasRegisteredObservers = NODE_HAS_REGISTERED_OBSERVERS,
-    #[snapshot(refused = "a shadow root")]
+    #[snapshot(made_again = "with the shadow root, whose head has it")]
     IsClosedShadowRoot = NODE_IS_CLOSED_SHADOW_ROOT,
     #[snapshot(waits_for = "steps that insert nodes")]
     AwaitsConnectionSteps = NODE_AWAITS_CONNECTION_STEPS,

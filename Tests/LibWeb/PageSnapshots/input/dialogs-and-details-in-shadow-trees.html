@@ -1,0 +1,117 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Dialogs and disclosure in shadow trees</title>
+    </head>
+    <body>
+        <button id="hadFocusBefore">had the focus before the dialog</button>
+        <div id="openHost">
+            <span slot="first">first</span>
+            <template shadowrootmode="open">
+                <dialog id="dialog"><input id="field" autofocus /></dialog>
+                <details id="one" name="group">
+                    <summary>one</summary>
+                    <slot name="first"></slot>
+                </details>
+                <details id="two" name="group">
+                    <summary>two</summary>
+                    second
+                </details>
+                <details id="shut">
+                    <summary>shut</summary>
+                    third
+                </details>
+                <dialog id="wasModal">modal</dialog>
+                <div id="popover" popover>popover</div>
+                <button id="button">button</button>
+            </template>
+            <template id="inTemplate">
+                <details id="withoutSummary" open>in a template</details>
+                <dialog id="openInTemplate" open>in a template</dialog>
+            </template>
+        </div>
+        <div id="closedHost"></div>
+        <details id="inDocument" name="group">
+            <summary>in the document</summary>
+            fourth
+        </details>
+        <script>
+            // A dialog in a shadow tree comes back open and closes as before. Only the details elements of one tree can close
+            // each other.
+            const { shadowRoot } = openHost;
+            const closedRoot = closedHost.attachShadow({ mode: "closed" });
+            closedRoot.innerHTML = `<dialog id="closedByEscape" closedby="closerequest">closed by the Escape key</dialog>`;
+            const byId = id =>
+                document.getElementById(id) ??
+                shadowRoot.getElementById(id) ??
+                closedRoot.getElementById(id) ??
+                inTemplate.content.getElementById(id);
+            const [dialog, one, two, shut, wasModal, popover, button, closedByEscape, withoutSummary] =
+                "dialog one two shut wasModal popover button closedByEscape withoutSummary".split(" ").map(byId);
+            const heard = [];
+            for (const element of [dialog, one, two, wasModal, popover, closedByEscape, inDocument])
+                for (const type of ["cancel", "close", "toggle"])
+                    element.addEventListener(type, ({ newState }) => heard.push([element.id, type, newState ?? null]));
+            const isHigh = ({ offsetHeight }) => offsetHeight > 1.5 * shut.offsetHeight;
+            const isOpen = () => [dialog, closedByEscape, one, two, inDocument].map(({ open }) => open);
+            button.popoverTargetElement = popover;
+
+            function beforeSave() {
+                wasModal.showModal();
+                wasModal.close("closed before");
+                popover.showPopover();
+                popover.hidePopover();
+                internals.click(innerWidth - 5, innerHeight - 5);
+                closedByEscape.show();
+                hadFocusBefore.focus();
+                dialog.returnValue = "from before";
+                dialog.show();
+                one.open = true;
+                inDocument.open = true;
+            }
+            function isReadyFor(step) {
+                const has = (id, type) => heard.some(event => event[0] === id && event[1] === type);
+                if (step === "save")
+                    return (
+                        has("wasModal", "close") &&
+                        [dialog, one, wasModal, popover, closedByEscape, inDocument].every(({ id }) =>
+                            has(id, "toggle")
+                        )
+                    );
+                if (step === "later") return has("dialog", "close") && has("two", "toggle") && has("one", "toggle");
+                return step !== "evenLater" || (has("closedByEscape", "close") && has("popover", "toggle"));
+            }
+            function rightBeforeSave() {
+                heard.length = 0;
+            }
+            function afterLoad() {
+                const found = {
+                    heardWhileAway: heard.splice(0),
+                    open: isOpen(),
+                    shown: [isHigh(one), isHigh(inDocument), dialog.matches(":open"), dialog.matches(":modal")],
+                    returnValues: [dialog.returnValue, wasModal.returnValue],
+                    focused: [document.activeElement.id, shadowRoot.activeElement.id],
+                    inTemplate: inTemplate.innerHTML.trim(),
+                };
+                dialog.close();
+                found.focusedOnceClosed = [document.activeElement.id, shadowRoot.activeElement];
+                two.open = true;
+                return found;
+            }
+            function later() {
+                const found = { heard: heard.splice(0).sort(), open: isOpen() };
+                internals.sendKey(document.body, "Escape");
+                button.click();
+                found.popover = popover.matches(":popover-open");
+                openHost.append(inTemplate.content);
+                shadowRoot.append(document.createElement("slot"));
+                found.fromTemplate = isHigh(withoutSummary);
+                return found;
+            }
+            function evenLater() {
+                return { heard: heard.sort(), open: isOpen() };
+            }
+        </script>
+    </body>
+</html>

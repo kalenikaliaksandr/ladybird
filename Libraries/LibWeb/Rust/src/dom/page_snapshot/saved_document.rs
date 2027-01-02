@@ -327,7 +327,7 @@ pub(in crate::dom) enum DocumentExtraFlags {
     HasFormOrFieldsetElement = DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT,
     #[snapshot(made_again = "as the page is laid out")]
     ImageMapAreasNeedPublication = DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION,
-    #[snapshot(refused = "a template element")]
+    #[snapshot(made_again = "with the document of templates")]
     CreatedForAppropriateTemplateContents = DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS,
 }
 

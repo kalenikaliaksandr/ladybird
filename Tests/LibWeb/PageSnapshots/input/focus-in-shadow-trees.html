@@ -1,0 +1,94 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Focus in shadow trees</title>
+    </head>
+    <body>
+        <div id="outer">
+            <template shadowrootmode="open">
+                <style>
+                    :host(:focus-within) {
+                        border-left: 3px solid;
+                    }
+                </style>
+                <button id="before">before</button>
+                <div id="inner"></div>
+                <button id="after">after</button>
+            </template>
+        </div>
+        <div id="delegating">
+            <template shadowrootmode="open" shadowrootdelegatesfocus>
+                <p id="text">text</p>
+                <input id="firstOfDelegating" />
+            </template>
+        </div>
+        <button id="last">last</button>
+        <script>
+            // The caret is in an input in a closed tree in an open one. Each tree only knows its own part of that.
+            const { shadowRoot } = outer;
+            const [before, inner, after] = ["before", "inner", "after"].map(id => shadowRoot.getElementById(id));
+            const closedRoot = inner.attachShadow({ mode: "closed" });
+            closedRoot.innerHTML = `<input id="field" /><input id="next" />`;
+            const field = closedRoot.getElementById("field");
+            const heard = [];
+            for (const [name, target] of Object.entries({ window, shadowRoot, closedRoot }))
+                for (const type of ["focusin", "focusout", "change"])
+                    target.addEventListener(type, ({ target: { id }, relatedTarget }) =>
+                        heard.push(`${type} at ${name}: ${id}, ${relatedTarget?.id}`)
+                    );
+            const click = element => {
+                const { x, y } = element.getBoundingClientRect();
+                internals.click(x + 5, y + 5);
+            };
+
+            function beforeSave() {
+                click(field);
+                internals.sendText(field, "Hllo");
+                for (let i = 0; i < 3; ++i) internals.sendKey(field, "Left");
+            }
+            function isReadyFor(step) {
+                if (step === "save") return field.value.length === 4 && field.selectionStart === 1;
+                if (step === "later") return field.value.length === 5;
+                return step !== "evenLater" || delegating.shadowRoot.activeElement !== null;
+            }
+            const describe = () => ({
+                active: [document, shadowRoot, closedRoot, delegating.shadowRoot].map(
+                    root => root.activeElement?.id ?? null
+                ),
+                matches: [outer, inner, field, after].map(element =>
+                    [":focus", ":focus-within", ":focus-visible"].map(selector => element.matches(selector))
+                ),
+                border: getComputedStyle(outer).borderLeftWidth,
+                caret: [field.selectionStart, field.selectionEnd],
+                selection: [getSelection().anchorNode?.nodeName, getSelection().anchorOffset, getSelection().type],
+            });
+            function afterLoad() {
+                heard.length = 0;
+                const found = describe();
+                internals.sendText(field, "e");
+                return found;
+            }
+            function later() {
+                const found = { heardWhileTyping: heard.splice(0), typed: [field.value, field.selectionStart] };
+                // The user goes on from where they were, out of the closed tree and then out of the open one.
+                const pressTab = () => {
+                    const active = closedRoot.activeElement ?? shadowRoot.activeElement ?? document.activeElement;
+                    internals.sendKey(active, "Tab");
+                    return describe().active;
+                };
+                found.tab = [pressTab(), pressTab(), pressTab()];
+                found.heard = heard.splice(0);
+                last.focus();
+                click(delegating.shadowRoot.getElementById("text"));
+                return found;
+            }
+            function evenLater() {
+                const { active } = describe();
+                const delegates = [delegating.shadowRoot.delegatesFocus, shadowRoot.delegatesFocus];
+                outer.focus();
+                return { active, delegates, activeAfterFocusOfHost: describe().active };
+            }
+        </script>
+    </body>
+</html>

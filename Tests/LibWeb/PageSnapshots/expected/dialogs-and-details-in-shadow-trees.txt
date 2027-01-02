@@ -1,0 +1,13 @@
+afterLoad, heardWhileAway: []
+afterLoad, open: [true,true,true,false,true]
+afterLoad, shown: [true,true,true,false]
+afterLoad, returnValues: ["from before","closed before"]
+afterLoad, focused: ["openHost","field"]
+afterLoad, inTemplate: "<details id=\"withoutSummary\" open=\"\">in a template</details>\n                <dialog id=\"openInTemplate\" open=\"\">in a template</dialog>"
+afterLoad, focusedOnceClosed: ["hadFocusBefore",null]
+later, heard: [["dialog","close",null],["dialog","toggle","closed"],["one","toggle","closed"],["two","toggle","open"]]
+later, open: [false,true,false,true,true]
+later, popover: true
+later, fromTemplate: true
+evenLater, heard: [["closedByEscape","cancel",null],["closedByEscape","close",null],["closedByEscape","toggle","closed"],["popover","toggle","open"]]
+evenLater, open: [false,false,false,true,true]

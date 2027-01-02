@@ -144,7 +144,7 @@ pub(crate) struct ImageCore {
     #[snapshot(waits_for = "an image that loads")]
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     /// The flags of the last "update the image data", if it waits until the node document is fully active.
-    #[snapshot(waits_for = "an image that is to load")]
+    #[snapshot(made_again = "none, but for an image in a template, whose document never becomes fully active")]
     flags_of_waiting_update: Cell<Option<u8>>,
     /// The source element whose width and height attributes the img element maps, or null for the img element itself.
     /// https://html.spec.whatwg.org/multipage/embedded-content.html#concept-img-dimension-attribute-source

@@ -1,0 +1,12 @@
+afterLoad, exceptions: [0,"InvalidStateError","InvalidStateError"]
+afterLoad, active: ["body",null]
+afterLoad, scrollTop: 0
+afterLoad, range: [true,1,""]
+afterLoad, dialog: [true,"of the template"]
+afterLoad, target: [null,null,"#target"]
+later, active: ["body",null]
+later, scrollTop: 0
+later, range: [false,0,""]
+later, dialog: [true,"of the template"]
+later, target: [null,null,"#target"]
+later, isShown: true

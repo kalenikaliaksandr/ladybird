@@ -384,10 +384,12 @@ pub struct DocumentFragmentPrefix {
 }
 
 /// The start of every DOM::ShadowRoot.
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 #[repr(C)]
 pub struct ShadowRootPrefix {
+    #[snapshot(in_parts)]
     pub(super) document_fragment: DocumentFragmentPrefix,
+    #[snapshot(in_parts)]
     pub(super) core: ShadowRootCore,
 }
 

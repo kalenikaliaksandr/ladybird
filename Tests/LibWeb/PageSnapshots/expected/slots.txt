@@ -1,0 +1,11 @@
+afterLoad, events so far: []
+afterLoad, modes: ["named","manual",null]
+afterLoad, assigned: {"first":["heading","otherTitle"],"second":[],"default":["text","ordinary"],"fallback":[],"outer":[],"inner":["subtitle"],"chosen":["right","middle","left"],"other":[],"outside":[]}
+afterLoad, flattened: {"first":["heading","otherTitle"],"second":[],"default":["text","ordinary"],"fallback":["fallback","bold"],"outer":["subtitle"],"inner":["subtitle"],"chosen":["right","middle","left"],"other":[],"outside":[]}
+afterLoad, slots: ["first","default","default","inner","first",null,null,null,null]
+afterLoad, slot of the text that left: ["default",null]
+afterLoad, after changes: {"first":["ignored"],"second":["otherTitle"],"default":["text","added"],"fallback":[],"outer":[],"inner":["heading","subtitle"],"chosen":["right","away","middle"],"other":["left"],"outside":[]}
+afterLoad, slots after changes: ["inner","default","inner","second","first","default",null,null,null,null]
+afterLoad, slot of the text that came back: "default"
+afterLoad, events before the microtask: []
+later, slotchange: ["first","inner","second","default","chosen","other"]

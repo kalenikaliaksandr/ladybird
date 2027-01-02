@@ -1,0 +1,7 @@
+afterLoad, as it was: ["inOtherSlot","fallback"]
+afterLoad, in each other's slots: ["inInertSlot","fallback"]
+afterLoad, nothing inert in the tree: ["inInertSlot","inOtherSlot","fallbackInInertPart","fallback","inInnerTree","edited"]
+afterLoad, no inert host: ["inInertSlot","inOtherSlot","inSlotOfInertHost","fallbackInInertPart","fallback","inInnerTree","inTreeOfInertHost","edited"]
+afterLoad, once the template is used: ["inInertSlot","inOtherSlot","inSlotOfInertHost","fallbackInInertPart","fallback","inInnerTree","inTreeOfInertHost","edited"]
+afterLoad, inert again: ["inInertSlot","inSlotOfInertHost","fallback","inTreeOfInertHost"]
+afterLoad, an inert host: ["inSlotOfInertHost","inTreeOfInertHost"]

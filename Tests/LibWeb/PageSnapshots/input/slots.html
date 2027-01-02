@@ -1,0 +1,78 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Slots</title>
+    </head>
+    <body>
+        <div id="namedHost"><b id="heading" slot="title"></b>text<span id="ordinary"></span><i id="subtitle" slot="subtitle"></i><b id="otherTitle" slot="title"></b><span id="ignored" slot="missing"></span></div>
+        <div id="manualHost"><span id="left"></span>middle<span id="right"></span></div>
+        <slot id="outside">outside</slot>
+        <script>
+            const log = [];
+            const named = namedHost.attachShadow({ mode: "open" });
+            const manual = manualHost.attachShadow({ mode: "closed", slotAssignment: "manual" });
+            const away = document.createElement("span");
+            away.id = "away";
+            const textThatLeaves = namedHost.appendChild(new Text("once in a slot"));
+            let slotBeforeItLeft;
+
+            function beforeSave() {
+                named.innerHTML =
+                    '<slot id="first" name="title"></slot><slot id="second" name="title"></slot>' +
+                    '<slot id="default"></slot><slot id="fallback" name="empty">fallback<b id="bold"></b></slot>' +
+                    '<slot id="outer" name="outer"><slot id="inner" name="subtitle"></slot></slot>';
+                manual.innerHTML = '<slot id="chosen"></slot><slot id="other"></slot>';
+                manual.getElementById("chosen").assign(right, away, left.nextSibling, left);
+                slotBeforeItLeft = textThatLeaves.assignedSlot.id;
+                textThatLeaves.remove();
+            }
+            function rightBeforeSave() {
+                for (const target of [named, manual, outside])
+                    target.addEventListener("slotchange", event => log.push(event.target.id));
+            }
+            function assignments(flatten) {
+                const slots = [...named.querySelectorAll("slot"), ...manual.querySelectorAll("slot"), outside];
+                return Object.fromEntries(
+                    slots.map(slot => {
+                        const nodes = flatten ? slot.assignedNodes({ flatten: true }) : slot.assignedNodes();
+                        return [slot.id, nodes.map(node => node.id || node.data)];
+                    })
+                );
+            }
+            function assignedSlots() {
+                return [...namedHost.childNodes, ...manualHost.childNodes].map(node => node.assignedSlot?.id ?? null);
+            }
+            function afterLoad() {
+                const result = {
+                    "events so far": log.splice(0),
+                    modes: [named.slotAssignment, manual.slotAssignment, manualHost.shadowRoot],
+                    assigned: assignments(false),
+                    flattened: assignments(true),
+                    slots: assignedSlots(),
+                    "slot of the text that left": [slotBeforeItLeft, textThatLeaves.assignedSlot],
+                };
+
+                heading.slot = "subtitle";
+                named.getElementById("first").name = "missing";
+                const added = document.createElement("span");
+                added.id = "added";
+                namedHost.append(added);
+                ordinary.remove();
+
+                // The next assignment also gives the first slot the node that has just joined the host.
+                manualHost.append(away);
+                manual.getElementById("other").assign(left);
+                result["after changes"] = assignments(false);
+                result["slots after changes"] = assignedSlots();
+                namedHost.append(textThatLeaves);
+                result["slot of the text that came back"] = textThatLeaves.assignedSlot.id;
+                result["events before the microtask"] = log.splice(0);
+                return result;
+            }
+            function later() {
+                return { slotchange: log };
+            }
+        </script>
+    </body>
+</html>

@@ -1,0 +1,107 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Images in shadow trees and templates</title>
+    </head>
+    <body>
+        <template id="template">
+            <style>
+                :host {
+                    background: url("../data/dot.png?host");
+                }
+                div {
+                    width: 40px;
+                    height: 40px;
+                    background: url("../data/dot.png?background");
+                }
+                span::before {
+                    content: url("../data/dot.png?generated");
+                }
+                b::before {
+                    content: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='17' height='19'/>");
+                }
+            </style>
+            <link rel="icon" href="../data/dot.png?icon" />
+            <img id="raster" src="../data/dot.png?raster" />
+            <img id="ofHighDensity" srcset="../data/dot.png?low 0.5x, ../data/dot.png?high 2x" />
+            <img
+                id="vector"
+                src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='30' height='10'><rect width='30' height='10'/></svg>"
+            />
+            <img id="failed" src="nowhere.png" alt="A picture that is not there" />
+            <div></div>
+            <span></span>
+            <b></b>
+        </template>
+        <div id="openHost"></div>
+        <div id="closedHost"></div>
+        <div style="height: 20000px"></div>
+        <div id="lazyHost">
+            <template shadowrootmode="open"><img id="lazy" loading="lazy" src="../data/dot.png?lazy" /></template>
+        </div>
+        <template id="movedInto"></template>
+        <img id="moved" src="../data/dot.png?moved" />
+        <img id="movedWhileLazy" loading="lazy" src="../data/dot.png?moved-while-lazy" />
+        <script>
+            // Each image in a shadow tree has its pixels, and no event says so. Those in a template still have to load.
+            const roots = [openHost.attachShadow({ mode: "open" }), closedHost.attachShadow({ mode: "closed" })];
+            const lazy = lazyHost.shadowRoot.getElementById("lazy");
+            const movedImages = [moved, movedWhileLazy];
+            const events = [];
+            const listenTo = image =>
+                (image.onload = image.onerror = ({ type }) => events.push(`${image.id}: ${type}`));
+            for (const root of roots) {
+                root.append(template.content.cloneNode(true));
+                root.querySelectorAll("img").forEach(listenTo);
+            }
+            [lazy, ...movedImages].forEach(listenTo);
+
+            const describeImage = image => [
+                image.complete,
+                image.naturalWidth,
+                image.naturalHeight,
+                image.currentSrc.startsWith("data:") ? "data:" : image.currentSrc.split("/").pop(),
+            ];
+            const describe = root => ({
+                images: [...root.querySelectorAll("img")].map(describeImage),
+                generated: [...root.querySelectorAll("span, b")].map(element => element.getBoundingClientRect().width),
+            });
+            const describeAll = () => ({
+                roots: roots.map(describe),
+                inTemplate: [...template.content.querySelectorAll("img")].map(describeImage),
+                lazy: describeImage(lazy),
+                isLoading: internals.hasPendingImageLoads,
+            });
+            let before;
+            function isReadyFor(step) {
+                if (step === "save") return events.length === 9 && !internals.hasPendingImageLoads;
+                if (step === "later") return events.length === 1;
+                return step !== "evenLater" || events.length === 6;
+            }
+            function rightBeforeSave() {
+                before = JSON.stringify(describeAll());
+                events.length = 0;
+                movedInto.content.append(...movedImages);
+            }
+            function afterLoad() {
+                const found = { isAsBefore: JSON.stringify(describeAll()) === before, ...describeAll() };
+                found.icon = internals.activeFavicon();
+                found.moved = movedImages.map(describeImage);
+                lazy.scrollIntoView();
+                return found;
+            }
+            function later() {
+                const found = { events: events.splice(0), lazy: describeImage(lazy) };
+                roots[0].replaceChildren(template.content);
+                roots[0].querySelectorAll("img").forEach(listenTo);
+                roots[1].replaceChildren(movedInto.content);
+                movedImages[1].scrollIntoView();
+                return found;
+            }
+            function evenLater() {
+                return { events: events.sort(), ...describe(roots[0]), moved: describe(roots[1]).images };
+            }
+        </script>
+    </body>
+</html>

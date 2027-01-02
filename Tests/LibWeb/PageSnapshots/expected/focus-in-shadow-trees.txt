@@ -1,0 +1,12 @@
+afterLoad, active: ["outer","inner","field",null]
+afterLoad, matches: [[true,true,false],[true,true,false],[true,true,true],[false,false,false]]
+afterLoad, border: "3px"
+afterLoad, caret: [1,1]
+afterLoad, selection: ["#document-fragment",0,"Caret"]
+later, heardWhileTyping: []
+later, typed: ["Hello",2]
+later, tab: [["outer","inner","next",null],["outer","after",null,null],["delegating",null,null,"firstOfDelegating"]]
+later, heard: ["change at closedRoot: field, undefined","focusout at closedRoot: field, next","focusin at closedRoot: next, field","focusout at closedRoot: next, after","focusout at shadowRoot: inner, after","focusin at shadowRoot: after, inner","focusout at shadowRoot: after, delegating","focusout at window: outer, delegating","focusin at window: delegating, outer"]
+evenLater, active: ["delegating",null,null,"firstOfDelegating"]
+evenLater, delegates: [true,false]
+evenLater, activeAfterFocusOfHost: ["delegating",null,null,"firstOfDelegating"]

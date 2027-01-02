@@ -3,12 +3,13 @@
 <script src="../include.js"></script>
 <script src="why-page-cannot-be-saved.js"></script>
 <script>
-    const elementWithStyle = style => {
+    const elementWithStyle = (style, parent = document.body) => {
         const element = document.createElement("div");
         element.style = style;
-        document.body.append(element);
+        parent.append(element);
         return element;
     };
+    const shadowTree = () => elementWithStyle("").attachShadow({ mode: "open" });
 
     // NB: A page that has asked for an animation frame can't be saved.
     const afterNextFrame = async () => {
@@ -19,10 +20,11 @@
         element.remove();
     };
 
-    const anchorWithBoxAbove = top => {
-        const anchor = elementWithStyle(`position: fixed; top: ${top}; height: 20px; anchor-name: --anchor`);
+    const anchorWithBoxAbove = (top, parent) => {
+        const anchor = elementWithStyle(`position: fixed; top: ${top}; height: 20px; anchor-name: --anchor`, parent);
         const box = elementWithStyle(
-            "position: fixed; height: 60px; position-anchor: --anchor; position-area: top; position-try-fallbacks: flip-block"
+            "position: fixed; height: 60px; position-anchor: --anchor; position-area: top; position-try-fallbacks: flip-block",
+            parent
         );
         return { anchor, box };
     };
@@ -45,6 +47,9 @@
         "an element that remembers its size": () => {
             elementWithStyle("contain-intrinsic-size: auto 50px; height: 100px");
         },
+        "an element of a shadow tree that remembers its size": () => {
+            elementWithStyle("contain-intrinsic-size: auto 50px; height: 100px", shadowTree());
+        },
         "an element that leaves with its size": () => {
             const element = elementWithStyle("contain-intrinsic-size: auto 50px; height: 100px");
             return () => element.remove();
@@ -58,6 +63,10 @@
         },
         "a box that stays at its fallback position": () => {
             const { anchor } = anchorWithBoxAbove("0px");
+            return () => (anchor.style.top = "100px");
+        },
+        "a box of a shadow tree that stays at its fallback position": () => {
+            const { anchor } = anchorWithBoxAbove("0px", shadowTree());
             return () => (anchor.style.top = "100px");
         },
         "a box that leaves from its fallback position": () => {

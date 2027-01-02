@@ -40,6 +40,7 @@ use ak::Utf16StringUnits;
 use hashbrown::HashSet;
 use libgc_api::Trace;
 use libgc_api::visitor::EdgeStores;
+use libsnapshot_rust::SnapshotInParts;
 
 use super::anchor_name_map::AnchorNameMapField;
 use super::attributes::fly_string_of;
@@ -63,6 +64,7 @@ use super::node_core::NodeMember;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
+use super::page_snapshot::saved_fragment::ShadowRootFlags;
 use super::rare_extras::ensure_rare_extras;
 use super::rare_extras::rare_extras;
 use super::raw_buffer::RawBuffer;
@@ -265,16 +267,20 @@ pub const SLOT_NEEDS_ASSIGNMENT: u8 = 1 << 0;
 
 /// The state of a slot, the payload of the element.
 /// https://dom.spec.whatwg.org/#concept-slot
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 #[repr(C)]
 pub struct SlotCore {
     /// https://dom.spec.whatwg.org/#slot-name, with none for the empty string.
+    #[snapshot(made_again = "from the name attribute")]
     name: OptionalFlyStringField,
     /// https://dom.spec.whatwg.org/#slot-assigned-nodes
+    #[snapshot(made_again = "as the nodes are inserted, and refuse_slot_that_files_lack() asks the slot")]
     assigned_nodes: NodeListField,
     /// https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
+    #[snapshot(made_again = "as restore_manually_assigned_nodes() assigns them")]
     manually_assigned_nodes: NodeListField,
     /// The SLOT_* flags.
+    #[snapshot(made_again = "as the nodes are inserted")]
     flags: Cell<u8>,
 }
 
@@ -351,35 +357,46 @@ pub const SLOT_ASSIGNMENT_NAMED: u8 = 1;
 /// The state of a shadow root beyond that of every DocumentFragment, which C++ embeds in DOM::ShadowRoot as its only
 /// storage of it.
 /// https://dom.spec.whatwg.org/#concept-shadow-root
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 #[repr(C)]
 pub struct ShadowRootCore {
     /// The slots of the shadow tree, in tree order. While it has none, the tree has no slot, so it doubles as the
     /// shadow root's summary of whether it has any.
+    #[snapshot(made_again = "as the nodes are inserted")]
     slots: NodeListField,
     /// The slots of the shadow tree that need assignment, once each, in the order they came to, which the next flush
     /// brings up to date.
+    #[snapshot(made_again = "as the nodes are inserted")]
     slots_needing_assignment: NodeListField,
     /// The SHADOW_ROOT_* flags.
+    #[snapshot(flags = ShadowRootFlags)]
     flags: Cell<u16>,
     /// The flags of the style scope of the shadow root, see css/style/scope_sheets.rs.
+    #[snapshot(made_again = "as style runs again")]
     style_scope_flags: Cell<u16>,
     /// https://dom.spec.whatwg.org/#shadowroot-custom-element-registry
+    #[snapshot(made_again = "from its document, and refuse_what_files_lack_of_node() asks for another one")]
     custom_element_registry: CustomElementRegistryMember,
     /// https://dom.spec.whatwg.org/#shadowroot-slot-assignment, as SLOT_ASSIGNMENT_*.
+    #[snapshot(made_again = "with the shadow root, whose head has it")]
     slot_assignment: Cell<u8>,
     /// The observable array of the adopted style sheets of the shadow root, or none where script did not ask for it,
     /// see Bindings/Rust/src/dom/adopted_style_sheets.rs.
+    #[snapshot(refused = "adopted style sheets")]
     adopted_style_sheets: WrappableMember,
     /// The elements of the shadow tree by their IDs, while it is connected, see id_map.rs.
     #[gc(untraced = "the map holds its elements weakly")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     ids: IdMapField,
     /// The style sheets of the shadow root, see css/style/scope_sheets.rs.
+    #[snapshot(in_parts)]
     style_scope: StyleScopeField,
     /// See document_shadow_roots.rs.
     #[gc(untraced = "a document holds its shadow roots weakly")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     document_links: ShadowRootLinks,
     /// The anchor names of the shadow tree, see anchor_name_map.rs.
+    #[snapshot(made_again = "as the nodes are inserted")]
     anchor_names: AnchorNameMapField,
 }
 
@@ -581,7 +598,7 @@ fn assigned_slot_changed(
 }
 
 /// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
-pub(super) fn manual_slot_assignment(slottable: NodeRef) -> Option<NodeRef> {
+fn manual_slot_assignment(slottable: NodeRef) -> Option<NodeRef> {
     let slot = rare_extras(slottable)?.rarer()?.manual_slot_assignment.get()?;
     // SAFETY: The extras of the slottable keep the slot alive.
     Some(unsafe { NodeRef::from_pointer(slot) })
@@ -607,7 +624,7 @@ pub(crate) fn is_slot(node: NodeRef) -> bool {
 
 /// https://dom.spec.whatwg.org/#concept-slotable
 #[inline(always)]
-fn is_slottable(node: NodeRef) -> bool {
+pub(super) fn is_slottable(node: NodeRef) -> bool {
     matches!(
         node.node_type(),
         NodeType::ELEMENT_NODE | NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE

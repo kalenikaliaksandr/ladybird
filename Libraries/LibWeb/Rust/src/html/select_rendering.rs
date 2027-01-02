@@ -545,6 +545,12 @@ pub(crate) fn options_did_change(main_thread: &mut MainThread<'_>, select: NodeR
     crate::css::style::arrival_walk::defer_list_box_update(main_thread, select);
 }
 
+/// Whether the slot of a list box of `select` has been assigned the children that `select` has now.
+pub(crate) fn has_list_box_of_current_children(select: NodeRef) -> bool {
+    element_of(&select_core(&select).list_box_slot).is_some()
+        && !select::has_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED)
+}
+
 fn index_of(index: u32) -> Option<usize> {
     (index != NO_LIST_BOX_INDEX).then_some(index as usize)
 }

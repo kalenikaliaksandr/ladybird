@@ -1,0 +1,15 @@
+afterLoad, events so far: []
+afterLoad, visible roots: ["open",null,null,"open","open","open"]
+afterLoad, open: ["open",false,"named",false,false,"<span id=\"inside\" class=\"sample\" onclick=\"log.push('attribute')\">inside</span><slot></slot><div id=\"nested\"></div><style>:host { color: green } .sample { color: blue } ::slotted(span) { color: purple }</style>"]
+afterLoad, closed: ["closed",false,"named",false,false,"<script>++window.shadowRuns</script>"]
+afterLoad, nested: ["open",false,"named",true,false,"<i>nested</i>"]
+afterLoad, detached: ["open",false,"named",false,true,"<b>detached</b>"]
+afterLoad, held by the root: ["section",true,"open",true,"named",false,false,"<p>held by the root</p>"]
+afterLoad, expandos: ["on the open root","on the closed root"]
+afterLoad, roots of nodes: [true,true,true,true,true,true,true,true,true]
+afterLoad, colors: ["rgb(0, 128, 0)","rgb(0, 0, 255)","rgb(128, 0, 128)"]
+afterLoad, script runs: 1
+afterLoad, serialized: "<template shadowrootmode=\"closed\" shadowrootdelegatesfocus=\"\" shadowrootserializable=\"\" shadowrootclonable=\"\"><b>hidden</b></template>"
+afterLoad, second attachment: "NotSupportedError"
+afterLoad, declarative root after attachment: ["closed",true,"named",true,true,""]
+afterLoad, click: ["attribute",["inside","inside",["inside","shadow of openHost","openHost","BODY","HTML","#document","window"]],["shadow of openHost","inside",["inside","shadow of openHost","openHost","BODY","HTML","#document","window"]],["openHost","openHost",["inside","shadow of openHost","openHost","BODY","HTML","#document","window"]]]

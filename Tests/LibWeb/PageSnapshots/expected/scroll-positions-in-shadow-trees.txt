@@ -1,0 +1,14 @@
+afterLoad, byUser: 120
+afterLoad, withSlot: 250
+afterLoad, snapping: 100
+afterLoad, text: [40,70]
+later, ended: []
+later, byUser: 120
+later, withSlot: 250
+later, snapping: 100
+later, text: [40,70]
+evenLater, byUser: 220
+evenLater, withSlot: 250
+evenLater, snapping: 150
+evenLater, text: [40,70]
+evenLater, isAtArea: true

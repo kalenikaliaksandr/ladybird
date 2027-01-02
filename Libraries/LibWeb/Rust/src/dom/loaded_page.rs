@@ -7,10 +7,11 @@
 //! Putting the trees of a page together again that is loaded from a file, without anything happening to the page that
 //! happened before it was saved.
 //!
-//! The loader makes each node on its own and gives an element its attributes with append_attributes(). It appends the
-//! nodes to each other with append_child(), all but the children of the root of each tree, which insert_children() then
-//! has join the root with their subtrees. Only that works out what follows from where the nodes are, such as IDs, names,
-//! styles and boxes. Each of these answers false where no page can be like that, and the loader has to give up.
+//! The loader makes the nodes, including the shadow roots and the contents of template elements, before it puts their
+//! trees together. It gives elements their attributes with append_attributes(). In each tree, append_child() links
+//! the descendants of the root to each other. Then insert_children() gives the root its children with their subtrees
+//! and works out what follows from where the nodes are, such as IDs, names, styles and boxes. Each of these answers
+//! false where no page can be like that, and the loader has to give up.
 
 use ak::Utf16FlyString;
 use ak::Utf16String;
@@ -88,12 +89,8 @@ pub fn can_have_element(cx: impl OnMainThread, element: &NodeCell) -> bool {
 }
 
 fn can_have_node(node: NodeRef) -> bool {
-    // FIXME: Support the shadow trees of pages. Joining one signals slot changes, which the page has seen already.
-    // NB: The shadow tree of an element that the user agent made is made again as the element joins its tree.
-    let has_shadow_tree_of_page = node
-        .shadow_root()
-        .is_some_and(|shadow_root| !shadow_root.is_user_agent_internal_shadow_root());
-    !node.is_shadow_root() && !has_shadow_tree_of_page && is_supported_in_loaded_page(node.class_id())
+    // NB: The user agent makes its own shadow trees again.
+    is_supported_in_loaded_page(node.class_id()) && !node.is_user_agent_internal_shadow_root()
 }
 
 /// Whether the steps of an attribute do what the file has the outcome of. Event handler content attributes set event

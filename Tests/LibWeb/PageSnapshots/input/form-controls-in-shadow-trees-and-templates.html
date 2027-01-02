@@ -1,0 +1,168 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Form controls in shadow trees and templates</title>
+    </head>
+    <body>
+        <template id="template">
+            <form id="form">
+                <input id="text" name="text" value="default" />
+                <input id="box" name="box" type="checkbox" />
+                <input id="first" name="radio" type="radio" value="first" checked />
+                <input id="second" name="radio" type="radio" value="second" />
+                <textarea id="area" name="area">default</textarea>
+                <input id="level" name="level" type="range" min="10" max="50" />
+                <input id="date" name="date" type="date" />
+                <select id="one" name="one">
+                    <option>a</option>
+                    <option selected>b</option>
+                    <option>c</option>
+                </select>
+                <select id="several" name="several" multiple>
+                    <option selected>1</option>
+                    <option>2</option>
+                    <option>3</option>
+                </select>
+                <select id="none" name="none">
+                    <option>a</option>
+                </select>
+                <select id="customized" name="customized">
+                    <button><selectedcontent id="content"></selectedcontent></button>
+                    <option value="a"><i>a</i></option>
+                    <option value="b"><b>b</b></option>
+                </select>
+                <output id="sum">1</output>
+                <fieldset disabled>
+                    <legend><input id="inLegend" name="inLegend" value="sent" /></legend>
+                    <input id="disabled" name="disabled" value="not sent" />
+                </fieldset>
+                <label id="label">of a <button id="button" type="button">button</button></label>
+            </form>
+            <input id="outside" name="outside" value="sent" form="form" />
+            <input id="third" name="radio" type="radio" value="third" form="form" />
+            <input id="withoutForm" name="without" type="radio" checked />
+            <input id="otherWithoutForm" name="without" type="radio" />
+        </template>
+        <form id="formAround">
+            <input id="ofDocument" name="radio" type="radio" checked />
+            <div id="openHost"></div>
+            <div id="closedHost"></div>
+        </form>
+        <script>
+            // Each tree has its own forms, whose controls have the state that script or the user gave them.
+            const makeTree = (host, mode) => {
+                const root = host.attachShadow({ mode });
+                root.append(template.content.cloneNode(true));
+                return root;
+            };
+            const roots = {
+                open: makeTree(openHost, "open"),
+                closed: makeTree(closedHost, "closed"),
+                detached: makeTree(document.createElement("div"), "open"),
+                template: template.content,
+                shadowTreeInTemplate: null,
+            };
+            roots.shadowTreeInTemplate = makeTree(
+                template.content.appendChild(document.createElement("div")),
+                "closed"
+            );
+            const find = (root, ids) => ids.split(" ").map(id => root.getElementById(id));
+
+            function beforeSave() {
+                for (const root of Object.values(roots)) {
+                    const [text, box, second, area, level, date] = find(root, "text box second area level date");
+                    text.value = "by script";
+                    text.setCustomValidity("not this");
+                    box.checked = true;
+                    box.indeterminate = true;
+                    second.checked = true;
+                    area.value = "line one\r\nline two";
+                    area.setSelectionRange(5, 8, "backward");
+                    level.value = 40;
+                    date.valueAsDate = new Date(0);
+                    const [one, several, none, customized, content, sum, otherWithoutForm] = find(
+                        root,
+                        "one several none customized content sum otherWithoutForm"
+                    );
+                    one.selectedIndex = 2;
+                    several.options[2].selected = true;
+                    none.selectedIndex = -1;
+                    customized.selectedIndex = 1;
+                    // What the user agent copied is a part of the page from then on.
+                    if (content.firstChild) content.firstChild.textContent = "changed";
+                    sum.value = 2;
+                    otherWithoutForm.checked = true;
+                }
+            }
+            const describe = root => {
+                const [form, text, box, area, first, second, third, several, sum, label, outside] = find(
+                    root,
+                    "form text box area first second third several sum label outside"
+                );
+                return {
+                    values: [...new FormData(form)].map(entry => entry.join("=")).join("&"),
+                    owners: [
+                        form.elements.length,
+                        outside.form === form,
+                        form.elements.radio.value,
+                        find(root, "first text one area sum").every(control => control.form === form),
+                    ],
+                    box: [box.checked, box.indeterminate, box.defaultChecked],
+                    radio: [first, second, third].map(({ checked }) => checked),
+                    area: [area.selectionStart, area.selectionEnd, area.selectionDirection],
+                    several: [...several.selectedOptions].map(({ value }) => value),
+                    none: root.getElementById("none").selectedIndex,
+                    content: root.getElementById("content").innerHTML,
+                    withoutForm: find(root, "withoutForm otherWithoutForm").map(({ checked }) => checked),
+                    validity: [text.validity.customError, text.validationMessage, form.checkValidity()],
+                    sum: [sum.value, sum.defaultValue],
+                    label: label.control === root.getElementById("button"),
+                };
+            };
+            const forEachRoot = step => Object.entries(roots).map(([name, root]) => [name, step(root)]);
+            function afterLoad() {
+                const { open, closed, detached, template, shadowTreeInTemplate } = Object.fromEntries(
+                    forEachRoot(describe)
+                );
+                const areSame = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+                // NB: A form attribute does nothing in a tree that is not connected.
+                return {
+                    open,
+                    closed: areSame(closed, open),
+                    detached,
+                    template: areSame(template, detached),
+                    shadowTreeInTemplate: areSame(shadowTreeInTemplate, detached),
+                    formAround: [formAround.elements.length, ofDocument.checked],
+                };
+            }
+            // A control follows its attribute unless script changed it, and the radio buttons of a form know each other.
+            function later() {
+                return forEachRoot(root => {
+                    const [form, text, inLegend, first, second, third] = find(
+                        root,
+                        "form text inLegend first second third"
+                    );
+                    for (const control of [text, inLegend]) control.setAttribute("value", "attribute");
+                    const values = [text.value, inLegend.value];
+                    third.checked = true;
+                    const radio = [first, second, third].map(({ checked }) => checked);
+                    root.getElementById("withoutForm").checked = true;
+                    text.setCustomValidity("");
+                    form.reset();
+                    const { values: valuesAfterReset, several, none, content, withoutForm, sum } = describe(root);
+                    return { values, radio, valuesAfterReset, several, none, content, withoutForm, sum };
+                });
+            }
+            // The controls of the template keep their state where they get into the document.
+            function evenLater() {
+                const [text, one] = find(roots.template, "text one");
+                text.value = "by script once more";
+                one.selectedIndex = 2;
+                roots.open.replaceChildren(template.content);
+                const { values, owners } = describe(roots.open);
+                return { values, owners };
+            }
+        </script>
+    </body>
+</html>

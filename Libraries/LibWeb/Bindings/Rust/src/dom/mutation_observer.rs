@@ -64,9 +64,19 @@ pub(crate) struct MutationObserversOfAgent {
     // https://dom.spec.whatwg.org/#signal-slot-list
     // Each similar-origin window agent has signal slots (a set of slots), which is initially empty.
     signal_slots: GcRefCell<Vec<CppCell>>,
+
+    /// While a page is loaded, assigning nodes to slots restores changes that the page has already heard of.
+    slots_get_back_what_they_had: Cell<bool>,
 }
 
 impl MutationObserversOfAgent {
+    pub(crate) fn while_slots_get_back_what_they_had<R>(&self, steps: impl FnOnce() -> R) -> R {
+        let previous = self.slots_get_back_what_they_had.replace(true);
+        let result = steps();
+        self.slots_get_back_what_they_had.set(previous);
+        result
+    }
+
     /// Appends the observer to the pending mutation observers.
     fn append_pending_mutation_observer(&self, vm: &Vm, observer: Ref<MutationObserver>) {
         let mut pending_mutation_observers = self.pending_mutation_observers.borrow_mut(vm);
@@ -556,6 +566,9 @@ fn transient_registered_observer_added(observer: &MutationObserverCell, node: &N
 fn signal_a_slot_change(slot: &NodeCell) {
     let vm = Vm::of_this_thread();
     let agent = agent_data(vm);
+    if agent.mutation_observers.slots_get_back_what_they_had.get() {
+        return;
+    }
 
     // 1. Append slot to slot’s relevant agent’s signal slots.
     // NB: The signal slots are a set, so a slot that is in it already stays where it is.

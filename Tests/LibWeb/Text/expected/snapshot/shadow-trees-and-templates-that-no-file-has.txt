@@ -1,0 +1,32 @@
+adopted style sheets: keeps the page from being saved
+a scoped custom element registry: keeps the page from being saved
+the document of the contents of templates: keeps the page from being saved
+the document of the contents of templates, which script has changed: keeps the page from being saved
+the document of the contents of templates, which script has changed: keeps the page from being saved
+the document of the contents of templates, which script has changed: keeps the page from being saved
+the document of the contents of templates, which script has changed: keeps the page from being saved
+the document of the contents of templates, which script has changed: keeps the page from being saved
+the document of the contents of templates, which script has changed: keeps the page from being saved
+a slot that is still to be given a node that script assigned to it: keeps the page from being saved
+a child that script took from a slot of the browser: keeps the page from being saved
+a child that script took from a slot of the browser: keeps the page from being saved
+a style sheet whose rules script has looked at: keeps the page from being saved
+an @import rule: keeps the page from being saved
+a NodeIterator: keeps the page from being saved
+an Attr node that script has changed: keeps the page from being saved
+a modal dialog that is open: keeps the page from being saved
+a popover that is open: keeps the page from being saved
+a selectedcontent element inside an option or another one: keeps the page from being saved
+a shadow tree of the browser: keeps the page from being saved
+the document of the contents of templates: keeps the page from being saved
+an observer or a media query list of another document: keeps the page from being saved
+a picture element: keeps the page from being saved
+a picture element: keeps the page from being saved
+an image button: keeps the page from being saved
+an image button: keeps the page from being saved
+IntersectionObserver: keeps the page from being saved
+Afterwards: can be saved
+a language for the contents of templates: keeps the page from being saved
+document.fonts: keeps the page from being saved
+a scoped custom element registry: keeps the page from being saved
+the document of the contents of templates, which script has changed: keeps the page from being saved

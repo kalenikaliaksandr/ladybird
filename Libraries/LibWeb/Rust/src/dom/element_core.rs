@@ -1460,7 +1460,7 @@ pub struct ElementCore {
     )]
     class_state: Cell<u8>,
     /// https://dom.spec.whatwg.org/#concept-element-shadow-root
-    #[snapshot(made_again = "by the user agent, and refuse_elements_that_files_lack() refuses any other")]
+    #[snapshot(made_again = "with the element, as saved_fragment says, and by the user agent")]
     shadow_root: ShadowRootMember,
     /// The generation of the parent's child list that `child_index` and `child_index_of_type` were counted in.
     /// See child_index.rs.
@@ -1475,7 +1475,7 @@ pub struct ElementCore {
     #[snapshot(made_again = "a cache")]
     child_index_of_type: Cell<u32>,
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
-    #[snapshot(made_again = "as the shadow tree of a control is, and the host of any other refuses the page")]
+    #[snapshot(made_again = "as the nodes are inserted")]
     assigned_slot: ElementMember,
     /// The ELEMENT_STYLE_* flags.
     #[snapshot(made_again = "as style runs again")]
