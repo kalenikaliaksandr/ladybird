@@ -190,8 +190,7 @@ private:
         m_timer->start();
     }
 
-    // Returns false once there is nothing left to do but to wait, or nothing at all.
-    bool may_go_on()
+    bool still_has_page_to_save()
     {
         if (!is_current())
             return false;
@@ -203,6 +202,14 @@ private:
             let_page_go_on("a page that went to another document before it was saved"_string);
             return false;
         }
+        return true;
+    }
+
+    // Returns false once there is nothing left to do but to wait, or nothing at all.
+    bool may_go_on()
+    {
+        if (!still_has_page_to_save())
+            return false;
         if (page().has_settled())
             return true;
         if (MonotonicTime::now() >= m_deadline && ++m_tries_after_deadline > most_tries_after_deadline)
@@ -236,6 +243,9 @@ private:
         web_page_snapshot_finish_without_rendering_update(*m_document);
         // NB: A hidden page may have no other task that the promises of its scrolls would be resolved after.
         HTML::perform_a_microtask_checkpoint();
+        // NB: Script that waits for a dialog or a request can take longer than the browser waits for the page.
+        if (!still_has_page_to_save())
+            return;
         // NB: What heard that the mouse left can have started one.
         if (waits_for_navigation_that_script_handles())
             return continue_after(shortest_pause);
