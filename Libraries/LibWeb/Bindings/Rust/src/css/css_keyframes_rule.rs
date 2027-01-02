@@ -17,16 +17,19 @@ use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::GcRefCell;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use libweb_rust::cssom::{
     is_valid_animation_name, parse_a_keyframe_rule, serialize_identifier, serialize_string_value,
 };
 use std::rc::Rc;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSKeyframesRule {
+    #[snapshot(in_parts)]
     rule: CSSRule,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     rules: GcRefCell<Option<Ref<CSSRuleList>>>,
 }
 

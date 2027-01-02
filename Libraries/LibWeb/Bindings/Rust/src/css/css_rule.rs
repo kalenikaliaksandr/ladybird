@@ -11,7 +11,8 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::Utf16String;
-use libjs_rust::api::{GcRefCell, ThrowCompletionOr, Trace, Value, Vm};
+use libjs_rust::api::{CellHeader, Gc, GcRefCell, ThrowCompletionOr, Trace, Value, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::{NativeRule, NativeRuleList, NativeRuleType, TextSink};
 
 use super::css_condition_rule::CSSConditionRule;
@@ -79,18 +80,23 @@ macro_rules! impl_rule_wrappable {
 pub(crate) use impl_rule_wrappable;
 
 /// A rule's part of every rule, which the attributes of CSSRule run on.
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 pub(crate) struct CSSRule {
     /// The rule of the sheet that the object represents.
     #[gc(untraced)]
+    #[snapshot(made_again = "with the rules of the sheet")]
     native_rule: Rc<NativeRule>,
     /// The object that this is the part of, which the steps that differ between the interfaces run on.
+    #[snapshot(made_again = "on the way to it from the sheet")]
     object: GcRefCell<Option<AnyCSSRule>>,
     /// https://drafts.csswg.org/cssom/#concept-css-rule-parent-css-rule
+    #[snapshot(made_again = "on the way to it from the sheet")]
     parent_rule: GcRefCell<Option<AnyCSSRule>>,
     /// https://drafts.csswg.org/cssom/#concept-css-rule-parent-css-style-sheet
+    #[snapshot(made_again = "on the way to it from the sheet")]
     parent_style_sheet: GcRefCell<Option<Ref<CSSStyleSheet>>>,
     /// The cell of the CSSStyleDeclaration of the declarations of the rule, once it is asked for.
+    #[snapshot(made_again = "on the way to it from the sheet")]
     declarations: GcRefCell<Option<CppCell>>,
 }
 
@@ -132,6 +138,13 @@ impl CSSRule {
     /// The rules of the sheet the rule is in, whose namespaces its selectors name.
     pub(crate) fn rules_of_parent_sheet(&self) -> Option<Rc<NativeRuleList>> {
         self.parent_sheet().map(|sheet| sheet.native_rules())
+    }
+
+    pub(crate) fn existing_declarations(&self) -> Option<Gc<CellHeader>> {
+        let declarations = self.declarations.borrow();
+        let cell = NonNull::new(declarations.as_ref()?.as_ptr()).expect("a cell is not null");
+        // SAFETY: The rule keeps the object.
+        Some(unsafe { Gc::from_non_null(cell.cast()) })
     }
 
     pub(crate) fn store_parent_rule(&self, vm: &Vm, parent_rule: Option<AnyCSSRule>) {
@@ -326,6 +339,27 @@ impl AnyCSSRule {
             Self::CSSSupportsRule(object) => Some(object),
             _ => None,
         }
+    }
+
+    pub(crate) fn cell(self) -> Gc<CellHeader> {
+        for_each_rule!(self, object => object.upcast())
+    }
+
+    /// The cell of what the style attribute of the object returns, if it has one.
+    pub(crate) fn declarations(self, cx: &BrandedCallContext<'_>) -> Option<Gc<CellHeader>> {
+        match self {
+            Self::CSSFontFaceRule(object) => object.style(cx).map(drop),
+            Self::CSSFunctionDeclarations(object) => object.style(cx).map(drop),
+            Self::CSSKeyframeRule(object) => object.style(cx).map(drop),
+            Self::CSSMarginRule(object) => object.style(cx).map(drop),
+            Self::CSSNestedDeclarations(object) => object.style(cx).map(drop),
+            Self::CSSPageRule(object) => object.style(cx).map(drop),
+            Self::CSSPositionTryRule(object) => object.style(cx).map(drop),
+            Self::CSSStyleRule(object) => object.style(cx).map(drop),
+            _ => return None,
+        }
+        .ok()?;
+        self.existing_declarations()
     }
 
     /// The list of child rules of the object, if it has made one.

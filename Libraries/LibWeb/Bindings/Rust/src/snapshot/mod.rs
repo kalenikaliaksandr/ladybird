@@ -51,6 +51,7 @@ mod nodes;
 mod objects_of_window;
 pub(crate) mod observers;
 mod page_file;
+mod parts_of_style_sheets;
 pub(crate) mod performance_timeline;
 mod policies;
 mod rendering_updates;
@@ -80,6 +81,7 @@ use crate::bindings::wrapper_world::world_to_compare_with_main_world;
 use crate::dom::document::CppDocument;
 use crate::html::microtask_queue::{number_of_microtasks, while_script_is_forbidden};
 use interfaces::ObjectsOfInterfaces;
+use parts_of_style_sheets::PartsOfStyleSheets;
 use wrappers::{NumberedCells, ReferenceToWrapper};
 
 /// What there is once while a page is written.
@@ -94,6 +96,7 @@ pub(crate) struct PageWriter<'a> {
     /// Those of the EVENT_TARGET kind.
     event_targets: NumberedCells,
     objects_of_interfaces: ObjectsOfInterfaces,
+    parts_of_style_sheets: PartsOfStyleSheets,
     /// What attributes of nodes return, and that no script has seen an object of. To find the attribute that an object
     /// comes from, the writer calls others, and the nodes keep what those make until the page is written again.
     kept_by_nodes_without_an_object: RefCell<HashSet<Gc<CellHeader>>>,
@@ -146,6 +149,8 @@ pub(crate) enum Stage {
     /// The state of elements.
     Elements,
     StyleSheets,
+    /// What comes from the style sheets of all elements together, and the objects that scripts know of them.
+    AfterStyleSheets,
     /// Where the user is in the document. Each part of it relies on the state of elements.
     Interaction,
     /// Listeners and handlers, so that nothing before this is heard.
@@ -204,6 +209,7 @@ impl<'a> PageLoader<'a> {
         for stage in [
             Stage::Elements,
             Stage::StyleSheets,
+            Stage::AfterStyleSheets,
             Stage::Interaction,
             Stage::Listeners,
             Stage::Timers,
@@ -455,6 +461,7 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
         // SAFETY: The window is live.
         let new_realm = unsafe { realm_of_world_for_window(vm, world, window.non_null()) };
         let_properties_lead_to_interface_prototype_objects(vm, realm);
+        let parts_of_style_sheets = PartsOfStyleSheets::of(vm, realm, &cells_when_writing_began);
         let page = PageWriter {
             vm,
             realm,
@@ -463,7 +470,8 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
             nodes: NumberedCells::starting_with(nodes::cell_of(document.cell())),
             event_targets: NumberedCells::default(),
             objects_of_interfaces: ObjectsOfInterfaces::default(),
-            kept_by_nodes_without_an_object: RefCell::default(),
+            kept_by_nodes_without_an_object: RefCell::new(parts_of_style_sheets.without_an_object()),
+            parts_of_style_sheets,
             cells_when_writing_began,
         };
         let embedder = EmbedderWithPage {

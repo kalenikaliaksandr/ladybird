@@ -17,14 +17,17 @@ use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::GcRefCell;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use std::rc::Rc;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSStyleRule {
+    #[snapshot(in_parts)]
     grouping_rule: CSSGroupingRule,
     /// The StylePropertyMap of the rule, once it is asked for.
+    #[snapshot(refused = "the StylePropertyMap of a rule")]
     style_map: GcRefCell<Option<Ref<StylePropertyMap>>>,
 }
 

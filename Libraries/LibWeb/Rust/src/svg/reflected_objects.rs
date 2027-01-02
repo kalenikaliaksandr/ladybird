@@ -51,7 +51,7 @@ impl ReflectedObjectKey {
     fn is_of_attribute_that_only_shows_node(self) -> bool {
         matches!(
             self,
-            Self::TokenList(_) | Self::Kept(KeptObject::Dataset | KeptObject::Implementation)
+            Self::TokenList(_) | Self::Kept(KeptObject::Dataset | KeptObject::Implementation | KeptObject::StyleSheets)
         )
     }
 }

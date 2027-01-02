@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::{NativeRule, RuleInsertionResult, RuleRemovalResult, cssom};
 
 use super::css_rule::CSSRule;
@@ -18,11 +19,13 @@ use crate::bindings::interface::{Ref, Wrappable, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSGroupingRule {
+    #[snapshot(in_parts)]
     rule: CSSRule,
     /// The list of the child rules, which the first read makes, as most style rules nest none.
+    #[snapshot(made_again = "on the way to it from the sheet")]
     rules: GcRefCell<Option<Ref<CSSRuleList>>>,
 }
 

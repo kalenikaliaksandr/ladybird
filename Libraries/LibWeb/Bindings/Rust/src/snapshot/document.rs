@@ -144,6 +144,7 @@ impl SavedCell for SavedDocument {
             writer.refuse("a box at a fallback position of position-try-fallbacks");
         }
         refuse_style_sheets_that_no_file_has(cx, document.cell(), writer);
+        page.parts_of_style_sheets.refuse_what_files_lack(writer);
         page.document.font_computer().refuse_what_files_lack(writer);
         page.document.history_if_any().refuse_what_files_lack(writer);
         refuse_images_without_request_of_document(&page.document, writer);
@@ -231,12 +232,8 @@ impl SavedCell for SavedDocument {
                 SavedEditing::tell_browser_of_user_edits(cx, document);
                 Ok(())
             });
-            // NB: The elements give the document its style sheets in the same stage, so this waits until they are done.
-            page.in_stage(Stage::StyleSheets, |page| {
-                page.in_stage(Stage::StyleSheets, |page| {
-                    head.restore_preferred_css_style_sheet_set_name(on_main_thread(page.vm), page.document.cell());
-                    Ok(())
-                });
+            page.in_stage(Stage::AfterStyleSheets, |page| {
+                head.restore_preferred_css_style_sheet_set_name(on_main_thread(page.vm), page.document.cell());
                 Ok(())
             });
             Ok(())

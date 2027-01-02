@@ -28,7 +28,7 @@ use libjs_rust::api::{
     ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject, JS_HOST_OBJECT_HOST_DATA_OFFSET,
     JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, JSHostObjectHooks, Object, PropertyAttributes, PropertyKey,
     RawNativeFunction, RawNativeFunctionPointer, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Vm,
-    WrapperOffsets, get_function_realm, host_class_of, host_data_of, is_host_instance_of,
+    WrapperOffsets, get_function_realm, host_class_of, host_data_of, is_host_instance_of, set_host_data,
 };
 use libsnapshot_rust::{SnapshotInParts, Writer};
 use libweb_rust::dom::bindings::InterfaceObjectRef;
@@ -639,6 +639,31 @@ pub(crate) fn wrap_in_realm<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref
 /// gets the EventTarget that it owns when fill_object_without_value() is called.
 pub(crate) fn wrap_object_without_value<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref<T>) -> Gc<Object> {
     find_or_create_wrapper(vm, realm, None, &ObjectToWrap::with_event_target(&object, None))
+}
+
+/// A wrapper that script of a page that is loaded knows, of an object that is only made later. give_wrapper_to_object()
+/// has to follow before any script runs.
+pub(crate) fn create_wrapper_without_object<T: Interface>(vm: &Vm, realm: Gc<Realm>) -> Gc<HostObject> {
+    const {
+        let has_members = T::UNFORGEABLE_MEMBERS_INTERFACE.is_some() || T::INITIALIZE_WRAPPER.is_some();
+        assert!(!has_members, "the wrapper gets members of its own from its object");
+    }
+    // SAFETY: The hooks of the class only look at an object once script runs. Without a parent in C++, there is no
+    //         wrappable.
+    unsafe { create_wrapper_with_kept_shape(vm, realm, T::INTERFACE_NAME, T::wrapper_class(), None, None) }
+}
+
+/// Returns false if the object has a wrapper already.
+#[must_use]
+pub(crate) fn give_wrapper_to_object<T: Interface>(object: Ref<T>, wrapper: Gc<HostObject>) -> bool {
+    let main_world_wrapper = main_world_wrapper_field(&object);
+    if main_world_wrapper.get().is_some() {
+        return false;
+    }
+    main_world_wrapper.set(Some(wrapper));
+    // SAFETY: The object is a live cell.
+    unsafe { set_host_data(&wrapper, Some(object.as_non_null().cast())) };
+    true
 }
 
 /// What creating the wrapper of an object of an interface reads of the object, so that all interfaces share the code

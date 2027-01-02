@@ -155,7 +155,7 @@ pub struct NativeStyleSheet {
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule
     #[snapshot(made_again = "a sheet with imports refuses the page")]
     pub(crate) owner_import: Cell<Weak<ImportState>>,
-    #[snapshot(refused = "a CSSStyleSheet object")]
+    #[snapshot(made_again = "as the bindings ask for it, which have answers for its fields")]
     pub(crate) cssom_sheet: CssomObject,
     /// The sheet whose loaded import rule imports this one.
     #[snapshot(made_again = "a sheet with imports refuses the page")]

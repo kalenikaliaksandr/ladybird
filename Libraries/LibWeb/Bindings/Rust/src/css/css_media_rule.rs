@@ -16,13 +16,16 @@ use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::GcRefCell;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use std::rc::Rc;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSMediaRule {
+    #[snapshot(in_parts)]
     condition_rule: CSSConditionRule,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     media: GcRefCell<Option<Ref<MediaList>>>,
 }
 
@@ -36,6 +39,10 @@ impl CSSMediaRule {
             condition_rule: CSSConditionRule::new(native_rule),
             media: GcRefCell::new(None),
         })
+    }
+
+    pub(crate) fn existing_media(&self) -> Option<Ref<MediaList>> {
+        *self.media.borrow()
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssmediarule-media

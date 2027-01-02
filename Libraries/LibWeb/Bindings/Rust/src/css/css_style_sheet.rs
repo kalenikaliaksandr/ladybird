@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::fonts::ScopeSheet;
 use libweb_rust::{
@@ -48,12 +49,15 @@ pub(crate) struct CSSStyleSheetInit {
     pub(crate) disabled: bool,
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSStyleSheet {
+    #[snapshot(in_parts)]
     style_sheet: StyleSheet,
     /// The object itself, which its rules refer to.
+    #[snapshot(made_again = "on the way to it from the sheet")]
     object: GcRefCell<Option<Ref<CSSStyleSheet>>>,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     rules: GcRefCell<Option<Ref<CSSRuleList>>>,
 }
 
@@ -90,6 +94,10 @@ impl CSSStyleSheet {
         });
         *object.object.borrow_mut(vm) = Some(object);
         object
+    }
+
+    pub(crate) fn existing_rule_list(&self) -> Option<Ref<CSSRuleList>> {
+        *self.rules.borrow()
     }
 
     /// The list of the rules, which the first call creates.

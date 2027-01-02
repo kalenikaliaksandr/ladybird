@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Objects of style sheets</title>
+        <link id="link" rel="stylesheet" href="data:text/css,.linked { color: red }" />
+        <style id="style" media="all, print">
+            @namespace url(http://www.w3.org/1999/xhtml);
+            @layer one, two;
+            @media all {
+                .in-media {
+                    color: rgb(1, 2, 3);
+                    &:hover {
+                        color: red;
+                    }
+                    color: rgb(4, 5, 6);
+                }
+            }
+            @supports (display: block) {
+            }
+            @container (width > 1px) {
+            }
+            @layer one {
+            }
+            @scope (a) {
+            }
+            @starting-style {
+            }
+            @page {
+                margin: 1px;
+                @top-left {
+                    color: red;
+                }
+            }
+            @keyframes frames {
+                from {
+                    left: 0;
+                }
+            }
+            @property --property {
+                syntax: "*";
+                inherits: true;
+            }
+            @counter-style counters {
+                symbols: a;
+            }
+            @font-palette-values --palette {
+                font-family: unused;
+            }
+            @font-feature-values unused {
+            }
+            @position-try --try {
+                top: 1px;
+            }
+            @function --function() {
+                result: 1px;
+            }
+            .last {
+                color: rgb(7, 8, 9);
+            }
+        </style>
+        <style id="seen-by-nobody">
+            b {
+                color: red;
+            }
+        </style>
+    </head>
+    <body>
+        <p class="in-media"></p>
+        <p class="last"></p>
+        <script>
+            const held = {};
+
+            // Each of the objects of a sheet, by the way to it.
+            function objectsOf(sheet) {
+                const objects = {};
+                const visit = (object, way) => {
+                    objects[way] = object;
+                    if (object instanceof CSSRuleList)
+                        return [...object].forEach((rule, index) => visit(rule, `${way}[${index}]`));
+                    if (object instanceof CSSStyleDeclaration || object instanceof MediaList) return;
+                    for (const name of ["cssRules", "style", "media"]) {
+                        // The media of an @import rule and of a sheet are objects, those of other rules are strings.
+                        if (object[name] instanceof Object) visit(object[name], `${way}.${name}`);
+                    }
+                };
+                visit(sheet, sheet.ownerNode.id);
+                return objects;
+            }
+
+            function beforeSave() {
+                const objects = { ...objectsOf(style.sheet), ...objectsOf(link.sheet) };
+                for (const [way, object] of Object.entries(objects)) {
+                    object.way = way;
+                    Object.defineProperty(object, "hidden", { value: [object], writable: false });
+                }
+                const last = style.sheet.cssRules[style.sheet.cssRules.length - 1];
+                Object.assign(held, {
+                    last,
+                    style: last.style,
+                    list: document.styleSheets,
+                    map: new Map([[last, "a key"]]),
+                    weak: new WeakRef(style.sheet.cssRules[2].cssRules[0].cssRules[0].style),
+                });
+                Object.setPrototypeOf(last, { __proto__: CSSStyleRule.prototype, inherited: "from another prototype" });
+                Object.freeze(link.sheet.cssRules[0]);
+                document.styleSheets.own = "a property of the list";
+            }
+
+            function afterLoad() {
+                const objects = { ...objectsOf(style.sheet), ...objectsOf(link.sheet) };
+                const all = Object.entries(objects);
+                const { cssRules } = style.sheet;
+                const last = cssRules[cssRules.length - 1];
+                const declarationsInMedia = cssRules[2].cssRules[0].cssRules[0].style;
+                const result = {
+                    objects: all.map(([way, object]) => `${way}: ${object.constructor.name}`),
+                    "objects without what script gave them": all
+                        .filter(([way, object]) => object.way !== way || object.hidden[0] !== object)
+                        .map(([way]) => way),
+                    "objects without what they come from": all
+                        .filter(([, object]) => object instanceof CSSRule && object.parentStyleSheet.way !== object.way.split(".")[0])
+                        .map(([way]) => way),
+                    "same objects": [
+                        last === held.last,
+                        last.style === held.style,
+                        held.style.parentRule === last,
+                        document.styleSheets === held.list,
+                        held.list[1] === style.sheet,
+                        held.map.get(last),
+                        held.weak.deref() === declarationsInMedia,
+                        declarationsInMedia.parentRule.parentRule.parentRule === cssRules[2],
+                    ],
+                    "own properties": [
+                        last.inherited,
+                        held.list.own,
+                        Object.isFrozen(link.sheet.cssRules[0]),
+                        Object.keys(last),
+                    ],
+                    "sheet that nobody has seen": Object.keys(document.styleSheets[2]),
+                };
+                held.style.color = "rgb(10, 11, 12)";
+                cssRules[2].media.mediaText = "print";
+                style.sheet.media.mediaText = "screen";
+                last.selectorText = "p";
+                result["after changes"] = [...document.querySelectorAll("p")].map(p => getComputedStyle(p).color);
+                style.sheet.deleteRule(cssRules.length - 1);
+                result["after the rule is removed"] = [
+                    held.last.parentStyleSheet,
+                    held.last.way,
+                    cssRules.length,
+                    getComputedStyle(document.querySelector("p")).color,
+                ];
+                const element = document.getElementById("style");
+                element.remove();
+                result["after the element is removed"] = [element.sheet, document.styleSheets.length];
+                return result;
+            }
+        </script>
+    </body>
+</html>

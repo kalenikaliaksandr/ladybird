@@ -8,6 +8,7 @@
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::fonts::ScopeSheet;
 use libweb_rust::{MediaListDeleteResult, NativeMediaList, NativeStyleSheet};
 
@@ -24,11 +25,13 @@ enum MediaListOwner {
     Rule(AnyCSSRule),
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 pub(crate) struct MediaList {
     /// The collection of media queries, which the sheet or the rule reads as well.
     #[gc(untraced)]
+    #[snapshot(made_again = "with the sheet or the rule")]
     media: NativeMediaList,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     owner: MediaListOwner,
 }
 

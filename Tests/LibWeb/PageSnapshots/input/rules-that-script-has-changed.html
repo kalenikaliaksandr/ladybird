@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Rules that script has changed</title>
+        <link id="link" rel="stylesheet" href="../data/linked-sheet.css" />
+        <style id="inserted"></style>
+        <style id="changed">
+            /* The text stays as it is. */
+            body {
+                --margin: 7px;
+                margin: 0;
+            }
+            #thirds {
+                width: 1200px;
+            }
+            #thirds > div {
+                float: left;
+                height: 10px;
+                width: 10%;
+            }
+            .removed {
+                color: red;
+            }
+            #changed-in-place {
+                color: red;
+                margin: var(--margin);
+                outline: 1.23456789px solid red;
+            }
+            @media print {
+                #in-media {
+                    color: rgb(4, 5, 6);
+                    & > b {
+                        color: rgb(7, 8, 9);
+                    }
+                }
+            }
+            @keyframes moves {
+                from {
+                    left: 0;
+                }
+                50% {
+                    left: 5px;
+                }
+                to {
+                    left: 10px;
+                }
+            }
+            @supports (display: grid) {
+                @layer one {
+                    #in-layer {
+                        color: rgb(10, 11, 12);
+                    }
+                }
+            }
+        </style>
+        <style id="switched-off">
+            #switched {
+                color: rgb(13, 14, 15);
+            }
+        </style>
+        <style id="with-media" media="print">
+            #with-other-media {
+                color: rgb(16, 17, 18);
+            }
+        </style>
+        <style id="emptied">
+            #emptied-sheet {
+                color: red;
+            }
+        </style>
+        <style id="untouched">
+            #untouched-sheet {
+                color: rgb(19, 20, 21);
+            }
+        </style>
+        <style id="broken-media-query" media="screen and">
+            #untouched-sheet {
+                color: red;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="thirds">
+            <div></div>
+            <div></div>
+            <div></div>
+        </div>
+        <div id="changed-in-place"></div>
+        <div id="in-media"><b></b></div>
+        <div id="in-layer"></div>
+        <div id="in-layers"></div>
+        <div id="switched"></div>
+        <div id="with-other-media"></div>
+        <div id="emptied-sheet"></div>
+        <div id="untouched-sheet"></div>
+        <div id="without-prefix"></div>
+        <div class="linked" id="of-link" hidden></div>
+        <svg><g id="in-namespace"></g></svg>
+        <script>
+            // Each of these is in no text of the page.
+            const insertedRules = [
+                "@namespace svg url(http://www.w3.org/2000/svg);",
+                "@layer lower, upper;",
+                "svg|g#in-namespace { color: rgb(22, 23, 24) }",
+                "@layer upper { #in-layers { color: rgb(25, 26, 27) } }",
+                "@layer lower { #in-layers { color: red } }",
+                `:is(#thirds, unknown\\:name) > div:nth-child(2n of :not(.a, [title="b" i])) { height: ${100 / 3}px }`,
+                "@container sized (min-width: 1px) and (not (max-width: 1.5px)) { a { color: red } }",
+                "@scope (.card) to (:scope > .content) { img { border: 1px solid } }",
+                "@supports not (selector(:unknown)) { a::before { content: '\\201c' counter(x) } }",
+                "@starting-style { a { opacity: 0 } }",
+                "@media (min-width: 100.5px) and (orientation: landscape), not print { a { width: calc(1px + 33.3333333%) } }",
+                "@counter-style steps-of-ten { system: additive; additive-symbols: 10 'X', 1 'I'; suffix: ' ' }",
+                "@page :first { margin: 1in; size: a4 landscape; @top-left { content: 'top' } }",
+                "@property --registered { syntax: '<length> | auto'; inherits: false; initial-value: 1.23456789px }",
+                "@font-palette-values --palette { font-family: Any; override-colors: 0 rgb(1 2 3 / 33.3%) }",
+                "@position-try --above { top: anchor(bottom); margin: 1px }",
+                "@keyframes 'fades out' { from, 33.3333333% { opacity: 1 } to { opacity: 0; animation-timing-function: ease } }",
+                "body { & .a { color: red } color: rgb(28, 29, 30); .b & { color: red } }",
+            ];
+
+            function beforeSave() {
+                for (const rule of insertedRules) inserted.sheet.insertRule(rule, inserted.sheet.cssRules.length);
+
+                const { sheet } = changed;
+                const rules = Object.fromEntries([...sheet.cssRules].map(rule => [rule.selectorText ?? rule.type, rule]));
+                rules["#thirds > div"].style.width = `${100 / 3}%`;
+                sheet.deleteRule([...sheet.cssRules].indexOf(rules[".removed"]));
+                const inPlace = rules["#changed-in-place"];
+                inPlace.style.color = "hsl(120deg 33.3% 50.5% / 30.03%)";
+                inPlace.style.setProperty("margin-top", "1px", "important");
+                inPlace.style.setProperty("--spaces", "  a  b /* c */ ");
+                inPlace.insertRule("&.nested { color: red }");
+                const media = rules[CSSRule.MEDIA_RULE];
+                media.media.mediaText = "all and (min-width: 1px)";
+                media.cssRules[0].cssRules[0].style.fontWeight = "calc(100 + 200)";
+                media.cssRules[0].selectorText = "div#in-media, #another";
+                const keyframes = rules[CSSRule.KEYFRAMES_RULE];
+                keyframes.deleteRule("50%");
+                keyframes.appendRule("33.3333333% { left: 3.3333333px }");
+                keyframes.cssRules[0].keyText = "0%, 1%";
+                keyframes.name = "moves-on";
+                const layer = rules[CSSRule.SUPPORTS_RULE].cssRules[0];
+                layer.insertRule("@media print { #in-layer { color: red } }");
+
+                document.getElementById("switched-off").sheet.disabled = true;
+                document.getElementById("with-media").sheet.media.appendMedium("(min-width: 1px)");
+                emptied.sheet.deleteRule(0);
+                link.sheet.insertRule("#of-link { background-color: rgb(31, 32, 33) }", 0);
+                link.sheet.media.mediaText = "screen";
+            }
+
+            const textOf = sheet => [...sheet.cssRules].map(rule => rule.cssText);
+            const valuesOf = (id, ...names) => {
+                const style = getComputedStyle(document.getElementById(id));
+                return names.map(name => style.getPropertyValue(name)).join(" ");
+            };
+            function appearance() {
+                const thirds = [...document.querySelectorAll("#thirds > div")].map(div => div.getBoundingClientRect());
+                return {
+                    "left edges of thirds": thirds.map(({ left }) => left - thirds[0].left),
+                    "height of the second third": thirds[1].height,
+                    "changed in place": valuesOf("changed-in-place", "color", "margin", "--spaces", "outline-width"),
+                    "in @media": [valuesOf("in-media", "color"), getComputedStyle(document.querySelector("b")).fontWeight],
+                    "in @layer": [valuesOf("in-layer", "color"), valuesOf("in-layers", "color")],
+                    "in a namespace": valuesOf("in-namespace", "color"),
+                    "after nested rules": getComputedStyle(document.body).color,
+                    "switched off": valuesOf("switched", "color"),
+                    "with other media": valuesOf("with-other-media", "color"),
+                    "of an emptied sheet": valuesOf("emptied-sheet", "color"),
+                    "of an untouched sheet": valuesOf("untouched-sheet", "color"),
+                    "of a link": valuesOf("of-link", "color", "background-color"),
+                };
+            }
+
+            function afterLoad() {
+                const result = appearance();
+                const sheets = Object.fromEntries([...document.styleSheets].map(sheet => [sheet.ownerNode.id, sheet]));
+                result.sheets = Object.values(sheets).map(({ disabled, media }) => [disabled, media.mediaText]);
+                for (const [name, sheet] of Object.entries(sheets)) result[`rules of ${name}`] = textOf(sheet);
+                result.text = changed.textContent.trim().split("\n")[0];
+
+                // The rules go on from what they were.
+                const { cssRules } = sheets.changed;
+                const inPlace = [...cssRules].find(rule => rule.selectorText === "#changed-in-place");
+                inPlace.style.marginLeft = "2px";
+                document.body.style.setProperty("--margin", "9px");
+                inserted.sheet.insertRule("svg|g#in-namespace { opacity: 0.5 }", 3);
+                sheets["switched-off"].disabled = false;
+                sheets["with-media"].media.mediaText = "print";
+                emptied.append("#emptied-sheet { color: rgb(34, 35, 36) }");
+                return { ...result, "appearance after changes": appearance() };
+            }
+        </script>
+    </body>
+</html>

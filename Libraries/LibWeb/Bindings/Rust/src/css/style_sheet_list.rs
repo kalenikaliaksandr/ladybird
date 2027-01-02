@@ -29,7 +29,7 @@ impl StyleSheetList {
         Self { node }
     }
 
-    fn node(&self) -> &NodeCell {
+    pub(crate) fn node(&self) -> &NodeCell {
         // SAFETY: The list holds its Document or ShadowRoot.
         unsafe { &*self.node.as_ptr().cast::<NodeCell>() }
     }

@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 
 use super::css_grouping_rule::CSSGroupingRule;
@@ -18,9 +19,10 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Wrappable, inherits};
 use crate::bindings::world::BrandedCallContext;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSConditionRule {
+    #[snapshot(in_parts)]
     grouping_rule: CSSGroupingRule,
 }
 

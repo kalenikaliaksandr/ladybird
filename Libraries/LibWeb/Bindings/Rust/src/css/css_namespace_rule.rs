@@ -14,13 +14,15 @@ use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use libweb_rust::cssom::{serialize_identifier, serialize_string_value};
 use std::rc::Rc;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSNamespaceRule {
+    #[snapshot(in_parts)]
     rule: CSSRule,
 }
 

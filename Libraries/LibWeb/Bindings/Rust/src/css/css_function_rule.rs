@@ -14,6 +14,7 @@ use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use std::rc::Rc;
 
@@ -24,9 +25,10 @@ pub(crate) struct FunctionParameter {
     pub(crate) default_value: Option<Utf16String>,
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSFunctionRule {
+    #[snapshot(in_parts)]
     grouping_rule: CSSGroupingRule,
 }
 

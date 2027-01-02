@@ -181,6 +181,12 @@ impl AtRest for Utf16String {
     }
 }
 
+impl<T: AtRest, const LENGTH: usize> AtRest for [T; LENGTH] {
+    fn is_at_rest(&self) -> bool {
+        self.iter().all(T::is_at_rest)
+    }
+}
+
 impl<K, V, S> AtRest for HashMap<K, V, S> {
     fn is_at_rest(&self) -> bool {
         self.is_empty()

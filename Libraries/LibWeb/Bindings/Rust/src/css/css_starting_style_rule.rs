@@ -12,12 +12,14 @@ use super::css_rule::{RuleText, serialize_block_of_rules};
 use crate::bindings::interface::{Ref, allocate, inherits};
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use std::rc::Rc;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSStartingStyleRule {
+    #[snapshot(in_parts)]
     grouping_rule: CSSGroupingRule,
 }
 

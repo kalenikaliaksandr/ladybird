@@ -241,7 +241,7 @@ impl PageLoader<'_> {
     }
 }
 
-fn object_at<T: Interface>(cell: Gc<CellHeader>) -> Ref<T> {
+pub(super) fn object_at<T: Interface>(cell: Gc<CellHeader>) -> Ref<T> {
     cell.downcast().expect("the kind has objects of the interface")
 }
 

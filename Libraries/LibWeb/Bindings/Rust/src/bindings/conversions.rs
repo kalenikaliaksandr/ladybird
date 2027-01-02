@@ -24,6 +24,7 @@ use libjs_rust::api::{
     make_data_view_with_buffer_witness_record, make_typed_array_with_buffer_witness_record,
     packed_array_iteration_is_unobservable, to_well_formed, typed_array_byte_length, wrappable_of,
 };
+use libsnapshot_rust::field::AtRest;
 use libsnapshot_rust::{Loader, Refusal, SnapshotField, Wire, Writer};
 
 use crate::ak_format::ak_formatted;
@@ -1733,6 +1734,12 @@ struct WorldArray {
 // Retain each world's array strongly so keeping an element alive also preserves its identity.
 #[derive(Default, Trace)]
 pub(crate) struct WorldArrays(GcRefCell<Vec<WorldArray>>);
+
+impl AtRest for WorldArrays {
+    fn is_at_rest(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+}
 
 impl WorldArrays {
     pub(crate) fn get_or_create(

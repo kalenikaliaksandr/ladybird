@@ -15,13 +15,16 @@ use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use std::rc::Rc;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSLayerStatementRule {
+    #[snapshot(in_parts)]
     rule: CSSRule,
+    #[snapshot(refused = "the array that the nameList of a CSSLayerStatementRule is")]
     name_list_arrays: WorldArrays,
 }
 

@@ -11,8 +11,9 @@
 macro_rules! descriptors_interface {
     (@attributes $interface:ident, $(($getter:ident, $setter:ident, $name:literal)),+ $(,)?) => {
         #[repr(transparent)]
-        #[derive(libjs_rust::api::Trace)]
+        #[derive(libjs_rust::api::Trace, libsnapshot_rust::SnapshotInParts)]
         pub(crate) struct $interface {
+            #[snapshot(made_again = "with the rule")]
             declaration: $crate::css::css_style_declaration::CSSStyleDeclaration,
         }
 

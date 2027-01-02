@@ -16,6 +16,7 @@ use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::GcRefCell;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::FontFeatureValuesRuleKind;
 use libweb_rust::NativeRule;
 use libweb_rust::cssom::{FONT_FEATURE_VALUES_KINDS, serialize_identifier, serialize_string_value};
@@ -27,11 +28,13 @@ fn is_ascii_whitespace(unit: u16) -> bool {
     matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20)
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSFontFeatureValuesRule {
+    #[snapshot(in_parts)]
     rule: CSSRule,
     /// The CSSFontFeatureValuesMaps of the rule, by the kind of its feature values.
+    #[snapshot(refused = "a CSSFontFeatureValuesMap")]
     maps: GcRefCell<[Option<Ref<CSSFontFeatureValuesMap>>; 7]>,
 }
 

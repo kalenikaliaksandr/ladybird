@@ -16,6 +16,7 @@ use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::NativeRule;
 use std::rc::Rc;
 
@@ -25,9 +26,10 @@ pub(crate) struct CSSContainerCondition {
     pub(crate) query: Utf16String,
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSContainerRule {
+    #[snapshot(in_parts)]
     condition_rule: CSSConditionRule,
 }
 

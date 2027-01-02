@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Visitor, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::{NativeRuleList, NativeRuleType};
 
 use super::css_import_rule::CSSImportRule;
@@ -33,12 +34,16 @@ unsafe impl Trace for RuleObjects {
     }
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 pub(crate) struct CSSRuleList {
     #[gc(untraced)]
+    #[snapshot(made_again = "with the rules of the sheet")]
     rules: Rc<NativeRuleList>,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     objects: GcRefCell<RuleObjects>,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     owner_rule: Option<AnyCSSRule>,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     parent_style_sheet: GcRefCell<Option<Ref<CSSStyleSheet>>>,
 }
 
@@ -86,6 +91,16 @@ impl CSSRuleList {
 
     fn existing_object(&self, identity: u64) -> Option<AnyCSSRule> {
         self.objects.borrow().0.get(&identity).copied()
+    }
+
+    /// The rules that have an object, with their indices.
+    pub(crate) fn existing_objects(&self) -> impl Iterator<Item = (u32, AnyCSSRule)> {
+        let object_at = |index| self.existing_object(self.rules.cssom_identity_at(index));
+        let indices = match self.objects.borrow().0.is_empty() {
+            true => 0..0,
+            false => 0..self.native_length(),
+        };
+        indices.filter_map(move |index| Some((index as u32, object_at(index)?)))
     }
 
     /// The object of the rule at the index, which the first call creates.

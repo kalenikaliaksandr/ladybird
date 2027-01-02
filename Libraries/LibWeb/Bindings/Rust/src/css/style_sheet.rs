@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::fonts::ScopeSheet;
 use libweb_rust::{NativeRuleList, NativeStyleSheet, NativeStyleSheetFlag};
 
@@ -23,13 +24,17 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 pub(crate) struct StyleSheet {
+    #[snapshot(made_again = "from the record that has the sheet")]
     sheet: ScopeSheet,
     /// The sheet that imported this one, which is its parent CSS style sheet for as long as it has the import rule.
+    #[snapshot(refused = "an @import rule")]
     importing_style_sheet: Option<Ref<CSSStyleSheet>>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule
+    #[snapshot(refused = "an @import rule")]
     owner_rule: Option<Ref<CSSImportRule>>,
+    #[snapshot(made_again = "on the way to it from the sheet")]
     media: GcRefCell<Option<Ref<MediaList>>>,
 }
 
@@ -70,6 +75,10 @@ impl StyleSheet {
 
     pub(crate) fn native_rules(&self) -> Rc<NativeRuleList> {
         self.sheet.native_rules()
+    }
+
+    pub(crate) fn existing_media(&self) -> Option<Ref<MediaList>> {
+        *self.media.borrow()
     }
 
     // https://drafts.csswg.org/cssom/#dom-stylesheet-type

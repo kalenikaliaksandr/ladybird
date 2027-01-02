@@ -24,6 +24,7 @@ use libweb_rust::dom::page_snapshot::saved_node::objects_of_attributes;
 
 use super::event_targets::is_event_target;
 use super::interfaces::interface_of;
+use super::parts_of_style_sheets::PlaceInStyleSheet;
 use super::{PageLoader, PageWriter, UNKNOWN, is_cpp_cell, kind_to_be_written, name_of_cell, nodes, write_reference};
 use crate::bindings::interface::{
     Interface, InterfaceCell, Ref, implementation_of as implementation_of_wrapper, is_exact_wrapper,
@@ -31,6 +32,7 @@ use crate::bindings::interface::{
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::{main_world_wrapper, wrap_wrappable_in_realm, wrapped_cell, wrapper_is_preserved};
 use crate::css::css_style_properties::CSSStyleProperties;
+use crate::css::style_sheet_list::StyleSheetList;
 use crate::dom::dom_implementation::DOMImplementation;
 use crate::dom::dom_token_list::DOMTokenList;
 use crate::dom::html_collection::HTMLCollection;
@@ -114,6 +116,7 @@ enum Subject {
     ObjectOfInterface(Gc<CellHeader>),
     /// An EventTarget that script made.
     EventTarget(Gc<CellHeader>),
+    PartOfStyleSheet(PlaceInStyleSheet),
 }
 
 impl Subject {
@@ -122,6 +125,9 @@ impl Subject {
             return Some(Self::Node(node));
         }
         let implementation = implementation_of(object)?;
+        if let Some(place) = page.parts_of_style_sheets.place_of(implementation) {
+            return Some(Self::PartOfStyleSheet(place.clone()));
+        }
         if let Some((node, attributes)) = node_shown_by(object) {
             // NB: Script can have changed the getters of the page, but not those of the new realm.
             let returns_it = |attribute: &&&str| {
@@ -143,13 +149,14 @@ impl Subject {
         match self {
             Self::Node(node) | Self::AttributeOfNode(node, _) => nodes::cell_of(node.cell()),
             Self::ObjectOfInterface(cell) | Self::EventTarget(cell) => *cell,
+            Self::PartOfStyleSheet(place) => place.owner,
         }
     }
 
     fn number_of_unforgeable_members(&self) -> usize {
         match self {
             Self::ObjectOfInterface(cell) => interface_of(*cell).map_or(0, |own| own.number_of_unforgeable_members),
-            Self::Node(_) | Self::AttributeOfNode(..) | Self::EventTarget(_) => 0,
+            Self::Node(_) | Self::AttributeOfNode(..) | Self::EventTarget(_) | Self::PartOfStyleSheet(_) => 0,
         }
     }
 
@@ -171,6 +178,11 @@ impl Subject {
             Self::EventTarget(cell) => {
                 output.byte(choice_of_subject::EVENT_TARGET);
                 page.event_targets.write(*cell, output);
+            }
+            Self::PartOfStyleSheet(place) => {
+                output.byte(choice_of_subject::PART_OF_STYLE_SHEET);
+                page.nodes.write(place.owner, output);
+                place.write_way(output);
             }
         }
     }
@@ -195,6 +207,9 @@ impl Subject {
                 let attribute = attribute.ok_or_else(|| Refusal::damaged("nodes have no such attribute"))?;
                 Ok(Self::AttributeOfNode(node, attribute))
             }
+            choice_of_subject::PART_OF_STYLE_SHEET => {
+                PlaceInStyleSheet::read_way(nodes::cell_of(node.cell()), input).map(Self::PartOfStyleSheet)
+            }
             _ => Err(Refusal::unknown_choice()),
         }
     }
@@ -202,18 +217,19 @@ impl Subject {
     /// The object of the page that is loaded, as its first script would have got it.
     fn wrapper(&self, page: &PageLoader<'_>) -> Result<Gc<Object>, Refusal> {
         let PageLoader { vm, realm, .. } = *page;
-        match *self {
-            Self::Node(node) => Ok(wrapper_of_node(vm, realm, node)),
-            Self::AttributeOfNode(node, attribute) => object_of_attribute(vm, realm, node, attribute)
+        match self {
+            Self::Node(node) => Ok(wrapper_of_node(vm, realm, *node)),
+            Self::AttributeOfNode(node, attribute) => object_of_attribute(vm, realm, *node, attribute)
                 .filter(|&object| node_shown_by(object).is_some())
                 .ok_or_else(|| Refusal::damaged("a node has no such attribute")),
             Self::ObjectOfInterface(cell) => {
-                let interface = interface_of(cell).expect("read() has an object of an interface");
-                let wrapper = (interface.wrap)(vm, realm, cell);
+                let interface = interface_of(*cell).expect("read() has an object of an interface");
+                let wrapper = (interface.wrap)(vm, realm, *cell);
                 Ok(wrapper.downcast().expect("it is an object"))
             }
             // SAFETY: An event target is a live wrappable.
             Self::EventTarget(cell) => Ok(unsafe { wrap_wrappable_in_realm(vm, realm, cell.as_non_null().cast()) }),
+            Self::PartOfStyleSheet(place) => Ok(place.make_wrapper(page)),
         }
     }
 }
@@ -223,6 +239,7 @@ mod choice_of_subject {
     pub(super) const ATTRIBUTE_OF_NODE: u8 = 1;
     pub(super) const OBJECT_OF_INTERFACE: u8 = 2;
     pub(super) const EVENT_TARGET: u8 = 3;
+    pub(super) const PART_OF_STYLE_SHEET: u8 = 4;
 }
 
 const ATTRIBUTES_OF_TYPE_DOM_TOKEN_LIST: &[&str] = &["classList", "relList", "part", "blocking", "sizes"];
@@ -252,6 +269,7 @@ const ATTRIBUTES_OF_NODES: &[&[&str]] = &[
     &["dataset"],
     &["implementation"],
     &["style"],
+    &["styleSheets"],
 ];
 
 fn implementation_if_exactly<T: Interface>(object: Gc<Object>) -> Option<Ref<T>> {
@@ -285,6 +303,9 @@ fn node_shown_by(object: Gc<Object>) -> Option<(NodeRef, &'static [&'static str]
     }
     if let Some(implementation) = implementation_if_exactly::<DOMImplementation>(object) {
         return Some((node_of(implementation.document().cell())?, &["implementation"]));
+    }
+    if let Some(list) = implementation_if_exactly::<StyleSheetList>(object) {
+        return Some((node_of(list.node())?, &["styleSheets"]));
     }
     let style = implementation_if_exactly::<CSSStyleProperties>(object)?;
     Some((node_of(style.declared()?.owner_node()?)?, &["style"]))
@@ -325,7 +346,8 @@ impl ReferenceToWrapper {
         cell.main_world_wrapper().map(|wrapper| Self(wrapper.upcast()))
     }
 
-    /// The objects that attributes of the node have returned to script, and return again each time.
+    /// The objects that attributes of the node have returned to script, and return again each time, and those of its style
+    /// sheet.
     pub(super) fn of_attributes_of_node(page: &PageWriter<'_>, node: NodeRef) -> Vec<Self> {
         let objects = objects_of_attributes(on_main_thread(page.vm), node.cell());
         let wrapper_of = |object: &NonNull<c_void>| {
@@ -337,7 +359,12 @@ impl ReferenceToWrapper {
             }
             wrapper
         };
-        objects.iter().filter_map(wrapper_of).collect()
+        let parts_of_style_sheet = page.parts_of_style_sheets.wrappers_of(nodes::cell_of(node.cell()));
+        objects
+            .iter()
+            .filter_map(wrapper_of)
+            .chain(parts_of_style_sheet)
+            .collect()
     }
 
     pub(super) fn cell(self) -> Gc<CellHeader> {

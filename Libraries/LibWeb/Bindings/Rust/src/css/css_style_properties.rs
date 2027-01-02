@@ -12,6 +12,7 @@ use libjs_rust::api::{
     AccessorPart, Attribute, FunctionObject, Gc, NativeAccessorFunctionMaker, NativeAccessorFunctions, NativeClosure,
     NativeFunction, PropertyAttributes, PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm,
 };
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::computed_style_read::ComputedStyleDeclarations;
 use libweb_rust::dom::bindings::InterfaceObjectRef;
 use libweb_rust::dom::node::NodeCell;
@@ -126,9 +127,10 @@ impl CSSPropertyAccessor {
     }
 }
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSStyleProperties {
+    #[snapshot(made_again = "with the rule or the element that it is of")]
     pub(crate) declaration: CSSStyleDeclaration,
 }
 

@@ -17,14 +17,16 @@ use crate::bindings::world::on_main_thread;
 use crate::css::font_computer::{font_computer_of_sheet, synchronize_fonts_after_rule_change};
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::fonts::FontFaceRuleDescriptors;
 use libweb_rust::sheet_input::flush_deferred_style_change_events;
 use libweb_rust::{NativeRule, NativeStyleSheet, at_rule_id};
 use std::rc::Rc;
 
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 #[repr(C)]
 pub(crate) struct CSSFontFaceRule {
+    #[snapshot(in_parts)]
     rule: CSSRule,
 }
 

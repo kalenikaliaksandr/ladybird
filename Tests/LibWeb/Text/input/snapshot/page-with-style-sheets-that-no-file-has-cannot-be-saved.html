@@ -5,10 +5,18 @@
     const element = (name, attributes) => Object.assign(document.createElement(name), attributes);
     const linkTo = text => element("link", { rel: "stylesheet", href: `data:text/css,${text}` });
 
+    const held = [];
+
     // Each has an element in the page and does something with it once its sheet is there.
     const reasons = {
         "a link that keeps its style sheet while it is disabled": [linkTo("i {}"), link => (link.disabled = true)],
-        "a CSSStyleSheet object": [linkTo("b {}"), link => void link.sheet],
+        "the object by which scripts know a CSSStyleSheet": [
+            linkTo("b {}"),
+            link => {
+                held.push(link.sheet);
+                link.remove();
+            },
+        ],
         "a rule of a style sheet that its text does not make again": [
             element("style", { textContent: "@font-feature-values One {}" }),
             style => (style.sheet.cssRules[0].fontFamily = "Two"),
@@ -16,6 +24,17 @@
         "media of a style sheet that their text does not make again": [
             element("style", { textContent: "u {}" }),
             style => (style.sheet.media.mediaText = "screen and"),
+        ],
+        "the object by which scripts know a CSSStyleRule": [
+            element("style", { textContent: "u {}" }),
+            style => {
+                held.push(style.sheet.cssRules[0]);
+                style.sheet.deleteRule(0);
+            },
+        ],
+        "the StylePropertyMap of a rule": [
+            element("style", { textContent: "u {}" }),
+            style => void style.sheet.cssRules[0].styleMap,
         ],
         "an @import rule": [linkTo("@import 'data:text/css,s {}';")],
     };
