@@ -205,7 +205,7 @@ void PageKeeper::save(Function<void(Optional<String> why_not_saved)> on_done)
                 // NB: The page can have gone to another entry of its history until it was frozen.
                 auto const& entry = *m_view.traversable().active_session_history_entry();
                 auto const& document = m_view.traversable().active_document();
-                m_page = adopt_ref(*new SavedPage(entry.navigation_api_id, document.creation_url(), document.response_status(), *document.response_headers(), move(file), key));
+                m_page = adopt_ref(*new SavedPage(entry.navigation_api_id, document.creation_url(), document.response_status(), *document.response_headers(), document.relevant_global_object().has_sticky_activation(), move(file), key));
                 on_done({});
             });
         };

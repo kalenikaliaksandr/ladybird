@@ -4,3 +4,5 @@ afterLoad, interactions: 4
 afterLoad, firstInput: [["pointerdown","button"]]
 later, counts: 3
 later, interactions: 4
+evenLater, soundOfFrame: "plays"
+evenLater, framesOfAnotherProcess: 1

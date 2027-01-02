@@ -21,11 +21,12 @@ namespace WebView {
 // comes back, and none from its file, which a renderer wrote.
 // NB: Shared, since navigation params can be copied, and a file can't.
 struct SavedPage final : public RefCounted<SavedPage> {
-    SavedPage(Utf16String history_entry_id, URL::URL creation_url, u16 response_status, NonnullRefPtr<HTTP::HeaderList const> response_headers, NonnullOwnPtr<Core::File> file, Web::SavedPageKey key)
+    SavedPage(Utf16String history_entry_id, URL::URL creation_url, u16 response_status, NonnullRefPtr<HTTP::HeaderList const> response_headers, bool window_had_sticky_activation, NonnullOwnPtr<Core::File> file, Web::SavedPageKey key)
         : history_entry_id(move(history_entry_id))
         , creation_url(move(creation_url))
         , response_status(response_status)
         , response_headers(move(response_headers))
+        , window_had_sticky_activation(window_had_sticky_activation)
         , file(move(file))
         , key(key)
     {
@@ -40,6 +41,7 @@ struct SavedPage final : public RefCounted<SavedPage> {
     URL::URL creation_url;
     u16 response_status { 0 };
     NonnullRefPtr<HTTP::HeaderList const> response_headers;
+    bool window_had_sticky_activation { false };
     // Null once a renderer got it.
     OwnPtr<Core::File> file;
     Web::SavedPageKey key;

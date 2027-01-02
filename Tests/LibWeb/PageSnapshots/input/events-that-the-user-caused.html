@@ -3,19 +3,42 @@
     <head>
         <meta charset="utf-8" />
         <title>Events that the user caused</title>
+        <script src="../../Text/input/include.js"></script>
     </head>
     <body>
         <button id="button">Press</button>
         <input id="field" />
         <script>
             // The browser knows that the user was here, and how long the page took to answer.
+            let soundOfFrame;
             function beforeSave() {
                 const { x, y } = button.getBoundingClientRect();
                 internals.click(x + 5, y + 5);
                 internals.sendText(field, "ab");
             }
             function isReadyFor(step) {
+                if (step === "evenLater") return soundOfFrame;
+                if (step === "later") return performance.eventCounts.get("keydown") === 3;
                 return step !== "save" || field.value === "ab";
+            }
+            // A frame that another process hosts may play sound if the user was active in the page around it.
+            async function addFrameWithSound() {
+                addEventListener("message", ({ data }) => (soundOfFrame = data), { once: true });
+                const server = httpTestServer().withEchoScope(location.hostname);
+                const body = `<!doctype html>
+                    <script>
+                        internals.setAutoplayPolicy("block-audio");
+                        const audio = new Audio();
+                        audio.play().catch(() => {});
+                        parent.postMessage(audio.paused ? "is blocked" : "plays", "*");
+                    <\/script>`;
+                const headers = { "Content-Type": "text/html" };
+                const url = new URL(await server.createEcho("GET", "/frame", { status: 200, headers, body }));
+                url.hostname = `frame-${location.hostname}`;
+                const frame = document.createElement("iframe");
+                frame.allow = "autoplay";
+                frame.src = url;
+                document.body.append(frame);
             }
             function afterLoad() {
                 const { hasBeenActive } = navigator.userActivation;
@@ -25,10 +48,14 @@
                 ]);
                 const firstInput = performance.getEntriesByType("first-input").map(({ name, target }) => [name, target?.id]);
                 internals.sendText(field, "c");
+                addFrameWithSound();
                 return { hasBeenActive, counts, interactions: performance.interactionCount, firstInput };
             }
             function later() {
                 return { counts: performance.eventCounts.get("keydown"), interactions: performance.interactionCount };
+            }
+            function evenLater() {
+                return { soundOfFrame, framesOfAnotherProcess: remoteFrameCount() };
             }
         </script>
     </body>

@@ -127,6 +127,7 @@ ErrorOr<void> add(SavedPage& page, SessionHistorySnapshot const& session_history
     description.set("creationURL"sv, page.creation_url.serialize());
     description.set("responseStatus"sv, page.response_status);
     description.set("responseHeaders"sv, move(headers));
+    description.set("windowHadStickyActivation"sv, page.window_had_sticky_activation);
     description.set("key"sv, TRY(encode_base64(page.key)));
     description.set("sessionHistory"sv, TRY(encode_session_history(session_history)));
 
@@ -204,7 +205,8 @@ ErrorOr<SnapshotToLoad> open(StringView name)
 
     auto file = TRY(Core::File::open(path_of(name, page_extension), Core::File::OpenMode::Read));
     auto const& history_entry_id = session_history.entries[session_history.current_used_step_index].navigation_api_id;
-    auto page = adopt_ref(*new SavedPage(history_entry_id, creation_url.release_value(), *response_status, move(headers), move(file), key));
+    auto window_had_sticky_activation = description.get_bool("windowHadStickyActivation"sv).value_or(false);
+    auto page = adopt_ref(*new SavedPage(history_entry_id, creation_url.release_value(), *response_status, move(headers), window_had_sticky_activation, move(file), key));
     return SnapshotToLoad { move(session_history), move(page) };
 }
 

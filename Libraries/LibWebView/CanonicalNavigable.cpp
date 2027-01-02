@@ -784,8 +784,10 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
     document->set_permissions_policy(initialization.permissions_policy);
     if (navigation_params.request || navigation_params.saved_page)
         document->set_response(navigation_params.response->status(), header_list);
-    if (navigation_params.saved_page)
+    if (navigation_params.saved_page) {
         document->set_is_of_saved_page();
+        document->relevant_global_object().set_has_sticky_activation(navigation_params.saved_page->window_had_sticky_activation);
+    }
 
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and navigationParams's iframe element referrer policy.
