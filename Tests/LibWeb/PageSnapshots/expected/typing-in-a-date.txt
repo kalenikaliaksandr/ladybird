@@ -1,6 +1,7 @@
 afterLoad, value: ""
 afterLoad, focused: true
 afterLoad, heard: ["exact input","exact change"]
+afterLoad, withZeros: ["00/00/yyyy","Week 00, 0000","00:00 --","00:00 AM"]
 later, value: "23:45"
 later, other: "2026-12-30"
 later, exact: "11:20:30"

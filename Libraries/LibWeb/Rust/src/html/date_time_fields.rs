@@ -232,6 +232,11 @@ pub(crate) fn describe_bad_input(input: NodeRef) -> bool {
     text_control_core(&input).value().is_empty() && state.fields.borrow().iter().any(|field| field.value.is_some())
 }
 
+/// Whether the hour on a 12-hour clock is a 0 that the user typed, which makes the same value as a 12.
+fn shows_zero_as_hour_of_12_hour_clock(state: &DateTimeFields) -> bool {
+    use_12_hour_clock(state) && field_value(state, FieldKind::Hour) == Some(0)
+}
+
 /// What the user has typed into the fields of `input` so far. None where its value says all that they show, and typing
 /// starts at the first one.
 pub(crate) fn saved_fields(main_thread: &MainThread<'_>, input: NodeRef) -> Option<SavedDateTimeFields> {
@@ -239,7 +244,9 @@ pub(crate) fn saved_fields(main_thread: &MainThread<'_>, input: NodeRef) -> Opti
     let state = state(input)?;
     let (active_field, typed_digits) = (state.active_field.get(), state.typed_digits.get());
     let show_seconds = state.show_seconds.get();
-    let show_what_value_lacks = describe_bad_input(input) || show_seconds != want_seconds(main_thread, input);
+    let show_what_value_lacks = describe_bad_input(input)
+        || show_seconds != want_seconds(main_thread, input)
+        || shows_zero_as_hour_of_12_hour_clock(state);
     let fields = state.fields.borrow();
     let numbers = fields.iter().filter_map(|field| Some((field.kind, field.value?)));
     (show_what_value_lacks || active_field != 0 || typed_digits != 0).then(|| SavedDateTimeFields {
@@ -261,8 +268,9 @@ pub(crate) fn restore_fields(main_thread: &mut MayRunScript<'_>, input: NodeRef,
     }
     for &(kind, number) in &saved.numbers {
         let index = state.fields.borrow().iter().position(|field| field.kind == kind);
+        // NB: A 0 stays in any field that the user leaves before typing another digit.
         if let Some(index) = index
-            && (field_minimum(state, kind)..=field_maximum(state, kind)).contains(&number)
+            && (0..=field_maximum(state, kind)).contains(&number)
         {
             set_field_value(state, index, Some(number));
         }
