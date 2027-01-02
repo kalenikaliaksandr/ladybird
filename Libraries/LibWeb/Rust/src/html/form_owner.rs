@@ -20,7 +20,7 @@
 //!     vector of the listed elements on the form.
 
 use crate::dom::attributes::literal_name_filter_bit;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
@@ -49,6 +49,7 @@ use crate::dom::rare_extras::rare_extras;
 use crate::dom::slots::NodeListField;
 use crate::dom::subtree_insertion_scope::nearest_inclusive_form_ancestor_of_parent_of_inserted_subtree;
 use crate::dom::subtree_insertion_scope::parent_of_inserted_subtree;
+use crate::dom::weak_node::WeakNode;
 use crate::html::custom_element_reactions::enqueue_a_form_associated_callback_reaction;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_controls::update_face_disabled_state;
@@ -125,14 +126,14 @@ struct FormLists {
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
     default_button: NodeMember,
     /// The listed form-associated elements whose form attribute was last set while the document was their node
-    /// document, and that have it, whose form owners the IDs of the document's elements decide.
-    elements_with_form_attribute: NodeListField,
+    /// document, and that have it, whose form owners the IDs of the document's elements decide. The document does not
+    /// keep them alive.
+    elements_with_form_attribute: RefCell<Vec<WeakNode>>,
 }
 
 impl Drop for FormLists {
     fn drop(&mut self) {
         self.associated_elements.free();
-        self.elements_with_form_attribute.free();
     }
 }
 
@@ -165,7 +166,6 @@ unsafe impl Trace for FormListsField {
             return;
         };
         lists.associated_elements.trace(visitor);
-        lists.elements_with_form_attribute.trace(visitor);
         // SAFETY: See above.
         unsafe { visitor.visit_owned_slots(&lists.default_button) };
     }
@@ -183,7 +183,7 @@ impl FormListsField {
             self.0.set(Box::into_raw(Box::new(FormLists {
                 associated_elements: NodeListField::new(),
                 default_button: NodeMember::null(),
-                elements_with_form_attribute: NodeListField::new(),
+                elements_with_form_attribute: RefCell::default(),
             })));
         }
         self.get().expect("the lists were allocated")
@@ -642,8 +642,8 @@ fn moving_steps(main_thread: &mut MainThread<'_>, element: NodeRef, subtree_root
     }
 }
 
-/// The elements of the document `document` with a form attribute, if it keeps any.
-fn elements_with_form_attribute<'a>(document: NodeRef) -> Option<&'a NodeListField> {
+/// The elements of the document `document` with a form attribute, if it knows any. Those that died are still among them.
+fn elements_with_form_attribute<'a>(document: NodeRef) -> Option<&'a RefCell<Vec<WeakNode>>> {
     form_lists(document).map(|lists| &lists.elements_with_form_attribute)
 }
 
@@ -653,14 +653,15 @@ fn reset_form_owners_of_elements_with_form_attribute(
     document: NodeRef,
     filter: impl Fn(NodeRef) -> bool,
 ) {
-    // NB: Resetting a form owner leaves the list as it is, but the list is read again for each element anyway.
-    let mut index = 0;
-    while let Some(list) = elements_with_form_attribute(document)
-        && index < list.len()
-    {
-        let element = list.get(index);
-        index += 1;
-        if filter(element) {
+    let Some(elements) = elements_with_form_attribute(document) else {
+        return;
+    };
+    elements.borrow_mut().retain(|element| element.get().is_some());
+    // NB: Resetting a form owner leaves the list as it is.
+    let count = elements.borrow().len();
+    for index in 0..count {
+        let element = elements.borrow()[index].get();
+        if let Some(element) = element.filter(|&element| filter(element)) {
             reset_form_owner(main_thread, element);
         }
     }
@@ -703,22 +704,25 @@ pub(crate) fn form_associated_element_was_moved(
 /// Runs the steps for the form content attribute of `element`, a form-associated element, which was set, changed or
 /// removed, and which had a value before where `had_value` is set.
 pub(crate) fn form_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, had_value: bool) {
-    // NB: The node document keeps the elements with a form attribute, whose form owners the IDs of its elements decide.
+    // NB: The node document knows the elements with a form attribute, whose form owners the IDs of its elements decide.
     let document = element.document();
     if has_form_attribute(main_thread, element) {
         let list = &ensure_rare_extras(main_thread, document)
             .form_lists
             .ensure()
             .elements_with_form_attribute;
+        let mut list = list.borrow_mut();
         // NB: An element whose attribute changed value is in the list already, unless it was adopted from another
         //     document since it got the attribute.
-        if !had_value || list.position(element).is_none() {
-            list.push(element);
+        if !had_value || list.iter().all(|other| other.get() != Some(element)) {
+            if list.len() == list.capacity() {
+                list.retain(|other| other.get().is_some());
+            }
+            list.push(WeakNode::new(element));
         }
     } else if let Some(list) = elements_with_form_attribute(document) {
-        while let Some(index) = list.position(element) {
-            list.remove(index);
-        }
+        list.borrow_mut()
+            .retain(|other| other.get().is_some_and(|other| other != element));
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#association-of-controls-and-forms:category-listed-3

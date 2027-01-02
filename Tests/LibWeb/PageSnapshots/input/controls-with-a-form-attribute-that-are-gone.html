@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Controls with a form attribute that are gone</title>
+    </head>
+    <body>
+        <form id="form"></form>
+        <input id="control" form="renamed" />
+        <script>
+            // The document knows its controls with a form attribute, but it does not keep those that have left it.
+            {
+                const gone = document.createElement("div");
+                gone.innerHTML = `<input form="form" />`;
+                document.body.append(gone);
+                gone.remove();
+            }
+
+            function afterLoad() {
+                const before = control.form;
+                const [form] = document.forms;
+                form.id = "renamed";
+                return { before, hasFormAfterwards: control.form === form };
+            }
+        </script>
+    </body>
+</html>
