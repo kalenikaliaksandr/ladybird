@@ -27,6 +27,7 @@ use crate::bindings::interface::{
 };
 use crate::content_security_policy::security_policy_violation_event::SecurityPolicyViolationEvent;
 use crate::css::css_style_sheet::CSSStyleSheet;
+use crate::css::font_face::FontFace;
 use crate::css::media_query_list::MediaQueryList;
 use crate::css::media_query_list_event::MediaQueryListEvent;
 use crate::dom::abort_controller::AbortController;
@@ -121,6 +122,7 @@ static INTERFACES: &[SavedInterface] = &[
     interface::<DOMRectList>(),
     interface::<DOMRectReadOnly>(),
     interface::<EventCounts>(),
+    interface::<FontFace>(),
     interface::<HTMLCollection>(),
     interface::<IdleDeadline>(),
     interface::<IntersectionObserver>(),

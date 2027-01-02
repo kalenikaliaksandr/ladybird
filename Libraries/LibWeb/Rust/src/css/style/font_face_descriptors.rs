@@ -171,6 +171,65 @@ impl FontFaceValues {
         &self.texts[descriptor as usize]
     }
 
+    /// The texts of the descriptors in the order of FontFaceDescriptor::ALL, each empty for one that is not set.
+    pub fn texts(&self) -> &[Utf16String] {
+        &self.texts
+    }
+
+    /// What has the texts. None if one of them is not that of a value.
+    pub fn from_texts(texts: &[Utf16String], length: &FfiLengthResolutionContext) -> Option<Self> {
+        let mut values = Self {
+            texts: texts.to_vec().try_into().ok()?,
+            ..Self::default()
+        };
+        // NB: The attribute returns the name of the family, which is not how a descriptor has it.
+        values.family = Utf16FlyString::from_utf16_string(values.text(FontFaceDescriptor::Family));
+        for descriptor in FontFaceDescriptor::ALL {
+            let text = values.text(descriptor).to_utf16();
+            if descriptor == FontFaceDescriptor::Family || text.is_empty() {
+                continue;
+            }
+            let name: Vec<u16> = descriptor.name().encode_utf16().collect();
+            let value = parse_descriptor_text(at_rule_id::FONT_FACE, &name, &text)?;
+            values.apply(descriptor, &RetainedStyleValueData::from_arc(value), length);
+        }
+        Some(values)
+    }
+
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        let Self {
+            family,
+            texts,
+            unicode_range,
+            feature_settings,
+            variation_settings,
+            size_adjust,
+            metrics_overrides,
+            width_descriptor,
+            weight,
+            slope,
+            width,
+            weight_descriptor_is_auto,
+            display,
+        } = self;
+        // NB: NaN stands for a metric that is not set.
+        let bits_of =
+            |metrics: &FfiFontMetricsOverrides| [metrics.ascent, metrics.descent, metrics.line_gap].map(f32::to_bits);
+        *family == other.family
+            && *texts == other.texts
+            && *unicode_range == other.unicode_range
+            && *feature_settings == other.feature_settings
+            && *variation_settings == other.variation_settings
+            && size_adjust.to_bits() == other.size_adjust.to_bits()
+            && bits_of(metrics_overrides) == bits_of(&other.metrics_overrides)
+            && *width_descriptor == other.width_descriptor
+            && *weight == other.weight
+            && *slope == other.slope
+            && *width == other.width
+            && *weight_descriptor_is_auto == other.weight_descriptor_is_auto
+            && *display == other.display
+    }
+
     pub fn matching_key(&self) -> FontFaceKey {
         FontFaceKey {
             family: super::font_face_snapshot::lowercase(&self.family.to_utf16()),

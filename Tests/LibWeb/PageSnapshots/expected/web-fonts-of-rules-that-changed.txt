@@ -1,0 +1,8 @@
+afterLoad, percentages: [100,110,110,120,100,140,150,100]
+afterLoad, order: ["160%","110%","120%","150%","140%"]
+afterLoad, renamed: ["Renamed","U+0-FF","\"kern\" 0","80.5%"]
+afterLoad, face that has lost its rule: ["loaded",false]
+later, named as before: [100,110,120,100,100,140,150,100]
+later, changed adopted rules: [[100,110,120,100,100,60,50,100],"60%"]
+later, face that script added: [100,110,120,100,130,60,50,100]
+later, without the adopted sheet: [[100,110,120,100,130,100,100,100],["160%","110%","120%","130%"]]

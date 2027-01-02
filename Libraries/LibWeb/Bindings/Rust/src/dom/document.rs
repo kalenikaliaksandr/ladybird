@@ -1537,7 +1537,7 @@ pub(crate) fn fonts(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<
     // SAFETY: The node is a live document.
     Ok(unsafe { CppDocument::from_raw(document_ptr(this)) }
         .font_computer()
-        .fonts_for_script())
+        .fonts())
 }
 
 /// `options`, (DOMString or ElementCreationOptions), as the options of createElement() and createElementNS().

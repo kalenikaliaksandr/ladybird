@@ -62,6 +62,7 @@ const NAMES: &[&str] = &[
     "crypto",
     "crypto.subtle",
     "document",
+    "document.fonts",
     "external",
     SELECTION,
     "history",

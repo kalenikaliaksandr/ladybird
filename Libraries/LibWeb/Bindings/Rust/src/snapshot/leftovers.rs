@@ -56,6 +56,7 @@ const AROUND_THE_PAGE: &[&str] = &[
 /// becomes of them.
 const OF_A_DOCUMENT_OR_A_WINDOW: &[&str] = &[
     "AnimationFrameCallbacks",
+    "CssConnection",
     "CssImageResources",
     "CustomElementRegistry",
     "DOMStringList",
@@ -70,6 +71,7 @@ const OF_A_DOCUMENT_OR_A_WINDOW: &[&str] = &[
     "Favicon",
     "FontComputer",
     "FontFaceSet",
+    "FontLoader",
     "GlobalScopeObjects",
     "HTMLGlobalTimers",
     "HTMLTimer",

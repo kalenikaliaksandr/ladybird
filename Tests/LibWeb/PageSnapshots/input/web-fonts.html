@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Web fonts</title>
+        <style id="rules">
+            @font-face {
+                font-family: "Never used";
+                src: url("../../Assets/HashSans.woff");
+                size-adjust: 110%;
+            }
+            @media (min-width: 1px) {
+                @font-face {
+                    font-family: Hash;
+                    src:
+                        url("there-is-no-such-font.woff"),
+                        url("../../Assets/HashSans.woff") format("woff");
+                    size-adjust: 120%;
+                }
+            }
+            @media print {
+                @font-face {
+                    font-family: Hash;
+                    src: url("there-is-no-such-font-for-print.woff");
+                }
+            }
+            @font-face {
+                font-family: Hash;
+                src:
+                    url("there-is-no-such-font.woff"),
+                    url("../../Assets/HashSans.woff") format("woff");
+                font-weight: bold;
+                size-adjust: 130%;
+            }
+            @font-face {
+                font-family: Missing;
+                src: url("there-is-no-such-font.woff");
+            }
+            span {
+                font-size: 100px;
+            }
+        </style>
+    </head>
+    <body>
+        <span id="fallback">#</span>
+        <span id="hash" style="font-family: Hash">#</span>
+        <span id="bold" style="font-family: Hash; font-weight: bold">#</span>
+        <span id="missing" style="font-family: Missing">#</span>
+        <span id="inserted" style="font-family: Inserted">#</span>
+        <span id="from-data">#</span>
+        <span id="from-url">#</span>
+        <span id="not-added">#</span>
+        <span id="used-later">#</span>
+        <script>
+            const held = {};
+            const events = [];
+            const settled = [];
+            const ids = [...document.querySelectorAll("span")].map(({ id }) => id);
+            // Each face has its own size-adjust, so this says which one a span is in.
+            const widthOf = id => document.getElementById(id).getBoundingClientRect().width;
+            const percentageOf = id => Math.round((100 * widthOf(id)) / widthOf("fallback"));
+            const percentages = () => Object.fromEntries(ids.map(id => [id, percentageOf(id)]));
+            const { sheet } = document.getElementById("rules");
+            let isReadyToBeSaved = false;
+
+            (async () => {
+                const source = "local(none), url(../../Assets/HashSans.woff)";
+                sheet.insertRule(`@font-face { font-family: Inserted; src: ${source}; size-adjust: 10% }`, 4);
+                sheet.cssRules[4].style.sizeAdjust = "140%";
+                document.fonts.onloadingdone = ({ type, fontfaces }) => events.push([type, fontfaces.length]);
+                const data = await (await fetch("../../Assets/HashSans.woff")).arrayBuffer();
+                held.fromData = new FontFace("From data", data, { sizeAdjust: "150%", weight: "100 900" });
+                held.fromUrl = new FontFace("From url", "url(../../Assets/HashSans.woff)", { sizeAdjust: "160%" });
+                held.notAdded = new FontFace("Not added", "url(../../Assets/HashSans.woff)", { sizeAdjust: "170%" });
+                held.unloaded = new FontFace("Not loaded", "local(none), url(../../Assets/HashSans.woff)", {
+                    display: "swap",
+                    unicodeRange: "U+20-7E, U+1F600",
+                    featureSettings: '"kern" 0',
+                    ascentOverride: "33.5%",
+                });
+                held.invalid = new FontFace("Invalid", "nothing", { weight: "none" });
+                document.fonts.add(held.fromUrl).add(held.fromData).add(held.unloaded);
+                for (const face of [held.fromData, held.fromUrl, held.notAdded]) await face.load();
+                await held.invalid.loaded.catch(error => settled.push(error.name));
+                await document.fonts.load("1px Missing").catch(error => settled.push(error.name));
+                document.getElementById("from-data").style.fontFamily = "From data";
+                document.getElementById("from-url").style.fontFamily = "From url";
+                document.getElementById("not-added").style.fontFamily = "Not added";
+                await document.fonts.ready;
+                await new Promise(resolve => setTimeout(resolve));
+                isReadyToBeSaved = true;
+            })();
+
+            function beforeSave() {
+                held.fonts = document.fonts;
+                held.fonts.own = "a property of the fonts";
+                held.ready = document.fonts.ready;
+                held.faces = [...document.fonts];
+                held.rules = [sheet.cssRules[4], sheet.cssRules[1].cssRules[0]];
+                held.declarations = held.rules.map(rule => rule.style);
+                held.faces.forEach((face, index) => (face.index = index));
+                held.loaded = held.faces.map(face => face.loaded);
+            }
+
+            function rightBeforeSave() {
+                held.numberOfEvents = events.length;
+                held.numberOfRequests = performance.getEntriesByType("resource").length;
+            }
+
+            function isReadyFor(step) {
+                if (step === "beforeSave") return isReadyToBeSaved;
+                if (step === "later") return events.length > held.numberOfEvents;
+                return true;
+            }
+
+            const descriptors = ["family", "style", "weight", "stretch", "unicodeRange", "featureSettings", "display"];
+            const describe = face => [
+                ...descriptors.map(name => face[name]),
+                face.sizeAdjust,
+                face.ascentOverride,
+                face.status,
+            ];
+
+            function afterLoad() {
+                const widths = percentages();
+                const faces = [...document.fonts];
+                setTimeout(() => {
+                    document.getElementById("used-later").style.fontFamily = "Never used";
+                });
+                document.fonts.add(held.notAdded);
+                held.ready.then(fonts => settled.push(`ready with ${fonts === held.fonts}`));
+                held.faces[1].loaded.then(face => settled.push(`loaded ${face === held.faces[1]}`));
+                held.faces[4].loaded.catch(error => settled.push(`${error.name} again`));
+                return {
+                    widths,
+                    faces: faces.map(describe),
+                    "faces that are not in the set": [held.invalid].map(describe),
+                    "same objects": [
+                        document.fonts === held.fonts,
+                        document.fonts.own,
+                        document.fonts.ready === held.ready,
+                        faces.every((face, index) => face === held.faces[index] && face.index === index),
+                        faces.every((face, index) => face.loaded === held.loaded[index]),
+                        sheet.cssRules[4] === held.rules[0] && sheet.cssRules[1].cssRules[0] === held.rules[1],
+                        held.rules.every((rule, index) => rule.style === held.declarations[index]),
+                        document.fonts.has(held.unloaded),
+                        document.fonts.has(held.notAdded),
+                    ],
+                    set: [document.fonts.status, document.fonts.size, document.fonts.check("1px Hash"), document.fonts.check("1px 'Not loaded'")],
+                    rules: held.rules.map(rule => rule.cssText.replace(/url\(.*?\)/g, "url")),
+                    "more events": events.length - held.numberOfEvents,
+                    "more requests": performance.getEntriesByType("resource").length - held.numberOfRequests,
+                    "width with an added face": percentageOf("not-added"),
+                };
+            }
+
+            function later() {
+                const result = {
+                    settled,
+                    "more events": events.length - held.numberOfEvents,
+                    "used later": [held.faces[0].status, percentageOf("used-later")],
+                };
+                // The faces are still those of the rules.
+                held.faces[1].weight = "900";
+                held.declarations[0].sizeAdjust = "180%";
+                result["changed faces"] = [held.declarations[1].fontWeight, percentageOf("inserted")];
+                sheet.deleteRule(1);
+                result["face without a rule"] = [document.fonts.has(held.faces[1]), held.faces[1].status];
+                document.fonts.delete(held.fromData);
+                result["widths without two faces"] = percentages();
+                return result;
+            }
+
+            function evenLater() {
+                return [...document.fonts].map(face => `${face.family} ${face.status}`);
+            }
+        </script>
+    </body>
+</html>

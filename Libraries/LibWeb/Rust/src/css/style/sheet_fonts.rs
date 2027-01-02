@@ -173,6 +173,27 @@ pub fn font_face_rules_of_document(cx: impl OnMainThread, document: &NodeCell) -
     crate::css::style_sheet::font_face_rules_with_layer_ranks(&sheets)
 }
 
+/// Numbers the @font-face rules of the document's sheets and adopted sheets, also those that don't apply now.
+pub fn for_each_font_face_rule_of_document(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    callback: &mut dyn FnMut(u32, &NativeStyleSheet, FontFaceRuleId, &FontFaceRuleDescriptors),
+) {
+    let mut number = 0;
+    for_each_sheet(
+        crate::dom::bindings::node(cx, document),
+        FfiScopeSheets::ListAndAdopted,
+        &mut |sheet| {
+            for rule in font_rules(sheet) {
+                if let FontRule::FontFace { id, descriptors } = rule {
+                    callback(number, sheet, id, &descriptors);
+                    number += 1;
+                }
+            }
+        },
+    );
+}
+
 /// The context that the lengths of a font face of `document` resolve against.
 pub fn length_resolution_context_of_document(cx: impl OnMainThread, document: &NodeCell) -> FfiLengthResolutionContext {
     let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);

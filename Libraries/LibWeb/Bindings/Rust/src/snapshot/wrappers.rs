@@ -25,6 +25,7 @@ use libweb_rust::dom::page_snapshot::saved_node::objects_of_attributes;
 use super::event_targets::is_event_target;
 use super::interfaces::interface_of;
 use super::parts_of_style_sheets::PlaceInStyleSheet;
+use super::web_fonts::make_wrapper_of_face;
 use super::{
     PageLoader, PageWriter, Stage, UNKNOWN, is_cpp_cell, kind_to_be_written, name_of_cell, nodes, write_reference,
 };
@@ -34,6 +35,7 @@ use crate::bindings::interface::{
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::{main_world_wrapper, wrap_wrappable_in_realm, wrapped_cell, wrapper_is_preserved};
 use crate::css::css_style_properties::CSSStyleProperties;
+use crate::css::font_face::FontFace;
 use crate::css::style_sheet_list::StyleSheetList;
 use crate::dom::adopted_style_sheets::{adopt_sheets_in_array, existing_array_of_document, make_array_of_document};
 use crate::dom::dom_implementation::DOMImplementation;
@@ -120,6 +122,8 @@ enum Subject {
     /// An EventTarget that script made.
     EventTarget(Gc<CellHeader>),
     PartOfStyleSheet(PlaceInStyleSheet),
+    /// The face of the @font-face rule of the document that has the number.
+    FontFaceOfRule(NodeRef, u32),
     /// The array of a document. Its elements are in the record as those of any other.
     AdoptedStyleSheets(NodeRef),
 }
@@ -132,6 +136,11 @@ impl Subject {
         let implementation = implementation_of(object)?;
         if let Some(place) = page.parts_of_style_sheets.place_of(implementation) {
             return Some(Self::PartOfStyleSheet(place.clone()));
+        }
+        if implementation_if_exactly::<FontFace>(object).is_some_and(|face| face.is_css_connected()) {
+            let document = nodes::as_node(nodes::cell_of(page.document.cell())).expect("it is a node");
+            let number = page.faces_of_rules.number_of(implementation);
+            return number.map(|number| Self::FontFaceOfRule(document, number));
         }
         if let Some(document) = nodes::as_node(implementation) {
             let array = document
@@ -158,9 +167,10 @@ impl Subject {
     /// What has to be in the file for the object.
     fn cell(&self) -> Gc<CellHeader> {
         match self {
-            Self::Node(node) | Self::AttributeOfNode(node, _) | Self::AdoptedStyleSheets(node) => {
-                nodes::cell_of(node.cell())
-            }
+            Self::Node(node)
+            | Self::AttributeOfNode(node, _)
+            | Self::FontFaceOfRule(node, _)
+            | Self::AdoptedStyleSheets(node) => nodes::cell_of(node.cell()),
             Self::ObjectOfInterface(cell) | Self::EventTarget(cell) => *cell,
             Self::PartOfStyleSheet(place) => place.owner,
         }
@@ -205,6 +215,11 @@ impl Subject {
                 }
                 place.write_way(output);
             }
+            &Self::FontFaceOfRule(_, number) => {
+                output.byte(choice_of_subject::FONT_FACE_OF_RULE);
+                page.nodes.write(self.cell(), output);
+                output.unsigned(number.into());
+            }
             Self::AdoptedStyleSheets(_) => {
                 output.byte(choice_of_subject::ADOPTED_STYLE_SHEETS);
                 page.nodes.write(self.cell(), output);
@@ -239,6 +254,7 @@ impl Subject {
             choice_of_subject::PART_OF_STYLE_SHEET_OF_ELEMENT => {
                 PlaceInStyleSheet::read_way(nodes::cell_of(node.cell()), input).map(Self::PartOfStyleSheet)
             }
+            choice_of_subject::FONT_FACE_OF_RULE => input.index().map(|number| Self::FontFaceOfRule(node, number)),
             choice_of_subject::ADOPTED_STYLE_SHEETS if node.is_document() => Ok(Self::AdoptedStyleSheets(node)),
             _ => Err(Refusal::unknown_choice()),
         }
@@ -260,6 +276,7 @@ impl Subject {
             // SAFETY: An event target is a live wrappable.
             Self::EventTarget(cell) => Ok(unsafe { wrap_wrappable_in_realm(vm, realm, cell.as_non_null().cast()) }),
             Self::PartOfStyleSheet(place) => Ok(place.make_wrapper(page)),
+            &Self::FontFaceOfRule(_, number) => Ok(make_wrapper_of_face(page, number)),
             &Self::AdoptedStyleSheets(document) => {
                 page.in_stage(Stage::AfterStyleSheets, move |page| {
                     match adopt_sheets_in_array(page.vm, document.cell()) {
@@ -281,6 +298,7 @@ mod choice_of_subject {
     pub(super) const PART_OF_STYLE_SHEET_OF_ELEMENT: u8 = 4;
     pub(super) const PART_OF_CONSTRUCTED_STYLE_SHEET: u8 = 5;
     pub(super) const ADOPTED_STYLE_SHEETS: u8 = 6;
+    pub(super) const FONT_FACE_OF_RULE: u8 = 7;
 }
 
 const ATTRIBUTES_OF_TYPE_DOM_TOKEN_LIST: &[&str] = &["classList", "relList", "part", "blocking", "sizes"];

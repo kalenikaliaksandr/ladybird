@@ -10,14 +10,16 @@ use super::font_face_descriptors::string_from_style_value;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::image_resource_key::ImageResourceKey;
 use crate::css::parser::fonts_parser::font_format_is_supported;
+use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
 use crate::css::style_value::{FontSourcePayload, RetainedRequestUrlModifier, RetainedStyleValueData, StyleValueData};
-use ak::Utf16FlyString;
+use ak::{Utf16FlyString, Utf16String};
 use liburl_rust::url::UrlInput;
 use liburl_rust::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 use std::rc::Rc;
 
 /// A source of a src descriptor that a font can load from.
+#[derive(PartialEq)]
 pub struct LoadableFontSource(RetainedStyleValueData);
 
 impl LoadableFontSource {
@@ -26,6 +28,13 @@ impl LoadableFontSource {
             unreachable!("a font source is one");
         };
         source
+    }
+
+    /// The source as a src descriptor has it.
+    pub fn text(&self) -> Utf16String {
+        let mut text = TextSink::new();
+        serialize_style_value(&mut text, self.0.data(), SerializationMode::Normal);
+        text.into_utf16_string()
     }
 
     /// The name of the face, of a local() source.

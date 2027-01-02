@@ -36,6 +36,17 @@
             element("style", { textContent: "u {}" }),
             style => void style.sheet.cssRules[0].styleMap,
         ],
+        "a FontFace with a descriptor that its text does not make again": [
+            element("style", { textContent: "@font-face { font-family: One; src: local(none) }" }),
+            style => {
+                held.push([...document.fonts][0]);
+                style.sheet.deleteRule(0);
+            },
+        ],
+        "an iterator of document.fonts": [
+            element("style", { textContent: "u {}" }),
+            () => held.push(document.fonts.values()),
+        ],
         "an @import rule": [linkTo("@import 'data:text/css,s {}';")],
     };
 
@@ -57,10 +68,13 @@
         }
 
         const server = httpTestServer().withEchoScope(`slow-sheet-${internals.webContentProcessId()}-${Date.now()}`);
-        const href = await server.createEcho("GET", "/slow.css", { status: 200, headers: {}, delay_ms: 60000 });
-        const link = element("link", { rel: "stylesheet", href });
+        const slowly = path => server.createEcho("GET", path, { status: 200, headers: {}, delay_ms: 60000 });
+        const link = element("link", { rel: "stylesheet", href: await slowly("/slow.css") });
         document.head.append(link);
         await waitUntilPageCannotBeSavedFor("a style sheet that loads", 500);
         link.remove();
+
+        new FontFace("Slow", `url(${await slowly("/slow.woff")})`).load();
+        await waitUntilPageCannotBeSavedFor("a web font that loads", 500);
     });
 </script>

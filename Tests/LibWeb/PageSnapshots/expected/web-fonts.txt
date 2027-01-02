@@ -1,0 +1,16 @@
+afterLoad, widths: {"fallback":100,"hash":120,"bold":130,"missing":100,"inserted":140,"from-data":150,"from-url":160,"not-added":100,"used-later":100}
+afterLoad, faces: [["Never used","normal","normal","normal","U+0-10FFFF","normal","auto","110%","normal","unloaded"],["Hash","normal","normal","normal","U+0-10FFFF","normal","auto","120%","normal","loaded"],["Hash","normal","bold","normal","U+0-10FFFF","normal","auto","130%","normal","loaded"],["Inserted","normal","normal","normal","U+0-10FFFF","normal","auto","140%","normal","loaded"],["Missing","normal","normal","normal","U+0-10FFFF","normal","auto","100%","normal","error"],["From url","normal","normal","normal","U+0-10FFFF","normal","auto","160%","normal","loaded"],["From data","normal","100 900","normal","U+0-10FFFF","normal","auto","150%","normal","loaded"],["Not loaded","normal","normal","normal","U+20-7E, U+1F600","\"kern\" 0","swap","100%","33.5%","unloaded"]]
+afterLoad, faces that are not in the set: [["Invalid","normal","","normal","U+0-10FFFF","normal","auto","100%","normal","error"]]
+afterLoad, same objects: [true,"a property of the fonts",true,true,true,true,true,true,true]
+afterLoad, set: ["loaded",9,true,false]
+afterLoad, rules: ["@font-face { font-family: Inserted; src: local(\"none\"), url; }","@font-face { font-family: Hash; src: url, url format(woff); }"]
+afterLoad, more events: 0
+afterLoad, more requests: 0
+afterLoad, width with an added face: 170
+later, settled: ["SyntaxError","NetworkError","ready with true","loaded true","NetworkError again"]
+later, more events: 1
+later, used later: ["loaded",110]
+later, changed faces: ["900",180]
+later, face without a rule: [false,"loaded"]
+later, widths without two faces: {"fallback":100,"hash":130,"bold":130,"missing":100,"inserted":180,"from-data":100,"from-url":160,"not-added":170,"used-later":110}
+evenLater: ["Never used loaded","Hash loaded","Inserted loaded","Missing error","From url loaded","Not loaded unloaded","Not added loaded"]

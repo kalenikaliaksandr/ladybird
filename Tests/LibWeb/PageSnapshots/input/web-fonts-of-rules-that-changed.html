@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Web fonts of rules that changed</title>
+        <style id="style">
+            span {
+                font-size: 100px;
+            }
+            @font-face {
+                font-family: First;
+                src: url("../../Assets/HashSans.woff");
+                size-adjust: 110%;
+            }
+            @font-face {
+                font-family: First;
+                src: url("../../Assets/HashSans.woff");
+                font-weight: bold;
+                size-adjust: 120%;
+            }
+        </style>
+        <style id="for-print-later" media="screen">
+            @font-face {
+                font-family: "For print";
+                src: url("../../Assets/HashSans.woff");
+                font-style: normal;
+                font-weight: normal;
+                font-width: normal;
+                size-adjust: 130%;
+            }
+        </style>
+    </head>
+    <body>
+        <span id="fallback">#</span>
+        <span style="font-family: First">#</span>
+        <span style="font-family: First; font-weight: bold">#</span>
+        <span style="font-family: Renamed">#</span>
+        <span style="font-family: &quot;For print&quot;">#</span>
+        <span style="font-family: Adopted">#</span>
+        <span style="font-family: &quot;Inserted into adopted&quot;">#</span>
+        <span style="font-family: &quot;Too late&quot;">#</span>
+        <script src="../../Text/input/include.js"></script>
+        <script>
+            const adopted = new CSSStyleSheet({ baseURL: "../../Assets/" });
+            let faces;
+            let isReadyToBeSaved = false;
+
+            // The text that has this font stays in another one, even once the font is there.
+            async function insertFontThatComesTooLate() {
+                const data = await (await fetch("../../Assets/HashSans.woff")).arrayBuffer();
+                const server = httpTestServer().withEchoScope(location.hostname);
+                const url = await server.createEcho("GET", "/late.woff", {
+                    status: 200,
+                    headers: { "Access-Control-Allow-Origin": "*" },
+                    body: btoa(String.fromCharCode(...new Uint8Array(data))),
+                    body_encoding: "base64",
+                    delay_ms: 500,
+                });
+                const descriptors = "font-display: optional; size-adjust: 160%";
+                style.sheet.insertRule(`@font-face { font-family: "Too late"; src: url("${url}"); ${descriptors} }`, 1);
+                document.body.getBoundingClientRect();
+            }
+
+            (async () => {
+                await insertFontThatComesTooLate();
+                const faceOf = (family, sizeAdjust) =>
+                    `@font-face { font-family: ${family}; src: url(HashSans.woff); size-adjust: ${sizeAdjust} }`;
+                adopted.replaceSync(faceOf("Adopted", "140%"));
+                adopted.insertRule(faceOf("'Inserted into adopted'", "150%"), 0);
+                document.adoptedStyleSheets = [adopted];
+                faces = Object.fromEntries([...document.fonts].map(face => [face.sizeAdjust, face]));
+                await Promise.all([...document.fonts].map(face => face.load()));
+
+                // What script changes about a face, it changes about the rule.
+                faces["120%"].family = "Renamed";
+                faces["120%"].unicodeRange = "U+0-FF";
+                faces["120%"].featureSettings = '"kern" 0';
+                faces["120%"].ascentOverride = "80.5%";
+                document.getElementById("for-print-later").media = "print";
+                document.body.getBoundingClientRect();
+                await document.fonts.ready;
+                isReadyToBeSaved = true;
+            })();
+
+            function isReadyFor(step) {
+                return step !== "beforeSave" || isReadyToBeSaved;
+            }
+
+            function percentages() {
+                const widths = [...document.querySelectorAll("span")].map(span => span.getBoundingClientRect().width);
+                return widths.map(width => Math.round((100 * width) / widths[0]));
+            }
+            const nameOf = face => Object.keys(faces).find(name => faces[name] === face) ?? "another";
+
+            function afterLoad() {
+                const renamed = faces["120%"];
+                const withoutRule = faces["130%"];
+                return {
+                    percentages: percentages(),
+                    order: [...document.fonts].map(nameOf),
+                    renamed: [renamed.family, renamed.unicodeRange, renamed.featureSettings, renamed.ascentOverride],
+                    "face that has lost its rule": [withoutRule.status, document.fonts.has(withoutRule)],
+                };
+            }
+
+            function later() {
+                faces["120%"].family = "First";
+                const result = { "named as before": percentages() };
+                adopted.cssRules[0].style.sizeAdjust = "50%";
+                faces["140%"].sizeAdjust = "60%";
+                result["changed adopted rules"] = [percentages(), adopted.cssRules[1].style.sizeAdjust];
+                document.fonts.add(faces["130%"]);
+                result["face that script added"] = percentages();
+                document.adoptedStyleSheets = [];
+                result["without the adopted sheet"] = [percentages(), [...document.fonts].map(nameOf)];
+                return result;
+            }
+        </script>
+    </body>
+</html>

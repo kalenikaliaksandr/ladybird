@@ -34,6 +34,7 @@ use super::listeners::SavedListeners;
 use super::nodes::{self, SavedTree};
 use super::observers::{SavedObserversOfDocument, SavedRegisteredObservers};
 use super::policies::{SavedPolicy, expect_policies, policies_of, refuse_policies_of_meta_elements};
+use super::web_fonts::SavedFonts;
 use super::window::window_of;
 use super::{PageLoader, PageWriter, SavedCell, Stage, kind_of};
 use crate::bindings::interface::Ref;
@@ -100,6 +101,8 @@ struct SavedDocument {
     registered_observers: SavedRegisteredObservers,
     #[snapshot("observers of the page")]
     observers: SavedObserversOfDocument,
+    #[snapshot("fonts")]
+    fonts: SavedFonts,
 }
 
 fn clock() -> MonotonicClock {
@@ -145,7 +148,7 @@ impl SavedCell for SavedDocument {
         }
         refuse_style_sheets_that_no_file_has(cx, document.cell(), writer);
         page.parts_of_style_sheets.refuse_what_files_lack(writer);
-        page.document.font_computer().refuse_what_files_lack(writer);
+        SavedFonts::refuse_what_files_lack(page, writer);
         page.document.history_if_any().refuse_what_files_lack(writer);
         refuse_images_without_request_of_document(&page.document, writer);
         wait_for_icons_being_decoded(&page.document, writer);
@@ -178,6 +181,7 @@ impl SavedCell for SavedDocument {
             listeners: SavedListeners::of(NonNull::from(document.cell()).cast()),
             registered_observers: SavedRegisteredObservers::of(page, document.cell()),
             observers: SavedObserversOfDocument::of(page),
+            fonts: SavedFonts::of(page),
         }
     }
 
@@ -245,6 +249,7 @@ impl SavedCell for SavedDocument {
         self.listeners.restore(page, NonNull::from(document.cell()).cast());
         self.registered_observers.restore(page, document);
         self.observers.restore(page);
+        self.fonts.restore(page);
         Ok(())
     }
 }

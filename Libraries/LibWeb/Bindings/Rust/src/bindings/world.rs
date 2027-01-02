@@ -496,6 +496,20 @@ impl ToJs for StoredValue {
 #[repr(transparent)]
 pub(crate) struct StoredPromise(WebIdlPromise);
 
+impl SnapshotField for StoredPromise {
+    fn wire() -> Wire {
+        WebIdlPromise::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.0.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        WebIdlPromise::read(loader).map(Self)
+    }
+}
+
 impl StoredPromise {
     /// A new promise in the realm, https://webidl.spec.whatwg.org/#a-new-promise
     pub(crate) fn create(vm: &Vm, realm: Gc<raw::Realm>) -> Self {

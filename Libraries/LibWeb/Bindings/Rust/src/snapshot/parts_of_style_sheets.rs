@@ -350,8 +350,9 @@ impl PartsOfStyleSheets {
     }
 }
 
-fn wrapper_of(cell: Gc<CellHeader>) -> Option<ReferenceToWrapper> {
-    // SAFETY: The cell is a live object of one of the interfaces.
+/// The object by which scripts know the cell, which has to be one of an interface.
+pub(super) fn wrapper_of(cell: Gc<CellHeader>) -> Option<ReferenceToWrapper> {
+    // SAFETY: The cell is a live object of an interface.
     ReferenceToWrapper::of_interface_cell(unsafe { InterfaceCell::from_raw(cell.as_ptr().cast()) })
 }
 

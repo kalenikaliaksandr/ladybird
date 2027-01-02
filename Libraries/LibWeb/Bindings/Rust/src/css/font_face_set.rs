@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
 use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Set, Trace, Value, Vm};
+use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::field::AtRest;
 use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::dom::rendering_pending::{fonts_are_pending_on_the_environment, number_of_loading_fonts_changed};
 use libweb_rust::dom::strings::equals_ignoring_ascii_case;
@@ -37,6 +39,7 @@ use crate::bindings::world::{self, BrandedCallContext, PromiseSteps, StoredPromi
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
+use crate::snapshot::web_fonts::SavedFontFaceSet;
 
 /// The enumeration FontFaceSetLoadStatus of CSS/FontFaceSet.idl.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -53,26 +56,49 @@ fn take_font_faces<'vm>(vm: &'vm Vm, list: &GcRefCell<Vec<Ref<FontFace>>>) -> Ma
 }
 
 // https://drafts.csswg.org/css-font-loading/#fontfaceset
-#[derive(Trace)]
+#[derive(SnapshotInParts, Trace)]
 pub(crate) struct FontFaceSet {
+    #[snapshot(made_again = "with the set, and its listeners have a record")]
     event_target: CppEventTarget,
+    #[snapshot(made_again = "the realm of the page")]
     realm: Gc<Realm>,
+    #[snapshot(made_again = "that of the document")]
     environment: CppEnvironmentSettingsObject,
+    #[snapshot(made_again = "with the set")]
     this: RecordedCell<Option<Ref<FontFaceSet>>>,
 
     /// The set entries of this setlike object, in insertion order.
+    #[snapshot(in_part = SavedFontFaceSet::faces_of_script)]
     font_faces: GcRefCell<Vec<Ref<FontFace>>>,
+    #[snapshot(refused = "an iterator of document.fonts")]
     set_entries: WorldEntries<Set>,
 
-    ready_promise: RecordedCell<Option<StoredPromise>>, // [[ReadyPromise]]
-    loading_fonts: GcRefCell<Vec<Ref<FontFace>>>,       // [[LoadingFonts]]
-    loaded_fonts: GcRefCell<Vec<Ref<FontFace>>>,        // [[LoadedFonts]]
-    failed_fonts: GcRefCell<Vec<Ref<FontFace>>>,        // [[FailedFonts]]
+    // [[ReadyPromise]]
+    #[snapshot(in_part = SavedFontFaceSet::ready_promise)]
+    ready_promise: RecordedCell<Option<StoredPromise>>,
+    // [[LoadingFonts]]
+    #[snapshot(waits_for = "a web font that loads")]
+    loading_fonts: GcRefCell<Vec<Ref<FontFace>>>,
+    // [[LoadedFonts]]
+    #[snapshot(waits_for = "an event about web fonts that have loaded")]
+    loaded_fonts: GcRefCell<Vec<Ref<FontFace>>>,
+    // [[FailedFonts]]
+    #[snapshot(waits_for = "an event about web fonts that have not loaded")]
+    failed_fonts: GcRefCell<Vec<Ref<FontFace>>>,
 
     #[gc(untraced)]
+    #[snapshot(waits_for = "document.fonts to have loaded")]
     status: Cell<FontFaceSetLoadStatus>,
+    #[snapshot(made_again = "a set whose promise is not resolved yet waits for the document again")]
     is_pending_on_the_environment: Cell<bool>,
+    #[snapshot(in_part = SavedFontFaceSet::ready_promise_is_resolved)]
     ready_promise_is_resolved: Cell<bool>,
+}
+
+impl AtRest for FontFaceSetLoadStatus {
+    fn is_at_rest(&self) -> bool {
+        *self == Self::Loaded
+    }
 }
 
 impl Wrappable for FontFaceSet {
@@ -112,6 +138,24 @@ impl FontFaceSet {
         self.this.get().expect("a FontFaceSet knows itself once it is created")
     }
 
+    pub(crate) fn for_each_face_that_script_added(&self, callback: &mut dyn FnMut(Ref<FontFace>)) {
+        for &face in self.font_faces.borrow().iter() {
+            if !face.is_css_connected() {
+                callback(face);
+            }
+        }
+    }
+
+    pub(crate) fn set_ready_promise(&self, promise: StoredPromise, is_resolved: bool) {
+        self.ready_promise.set(Some(promise));
+        self.ready_promise_is_resolved.set(is_resolved);
+        self.is_pending_on_the_environment.set(!is_resolved);
+    }
+
+    pub(crate) fn ready_promise_is_resolved(&self) -> bool {
+        self.ready_promise_is_resolved.get()
+    }
+
     /// The document whose fonts these are, if they are those of one.
     fn document(&self) -> Option<CppDocument> {
         Some(window_from_global_object(self.environment.global_object())?.associated_document())
@@ -124,7 +168,7 @@ impl FontFaceSet {
         }
     }
 
-    fn ready_promise(&self) -> StoredPromise {
+    pub(crate) fn ready_promise(&self) -> StoredPromise {
         self.ready_promise.get().expect("a FontFaceSet has a [[ReadyPromise]]")
     }
 

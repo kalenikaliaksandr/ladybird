@@ -101,8 +101,8 @@ pub mod fonts {
     pub use crate::css::style::font_face_sources::{FontLoadKey, LoadableFontSource, loadable_font_sources};
     pub use crate::css::style::sheet_fonts::{
         FontFaceRuleDescriptors, FontFaceRuleId, FontRule, effective_font_face_rules, families_with_font_values,
-        font_face_rules_of_document, font_rules, font_rules_of_rule, length_resolution_context_of_document,
-        set_font_face_rule_descriptor,
+        font_face_rules_of_document, font_rules, font_rules_of_rule, for_each_font_face_rule_of_document,
+        length_resolution_context_of_document, set_font_face_rule_descriptor,
     };
     pub use crate::css::style::{PublishedFontFaces, scope_sheets::ScopeSheet};
     pub use crate::css::style_compute::FfiLengthResolutionContext;

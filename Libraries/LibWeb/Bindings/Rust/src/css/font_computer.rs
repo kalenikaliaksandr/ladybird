@@ -18,12 +18,13 @@ use std::rc::Rc;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Visitor, Vm};
-use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::{SnapshotInParts, Writer};
 use libweb_rust::dom::bindings::{self as dom_bindings, OnMainThreadByContract, ScriptHook};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::fonts::{
     FontComputerHooks, FontComputerState, FontFaceKey, FontFaceRuleId, FontFaceTable, FontLoadKey, FontRule,
     LoadableFontSource, PublishedFontFaces, effective_font_face_rules, font_rules, font_rules_of_rule,
+    for_each_font_face_rule_of_document,
 };
 use libweb_rust::sheet_input::{
     FfiSheetFontsChange, flush_deferred_style_change_event_of, flush_deferred_style_change_events,
@@ -52,7 +53,7 @@ enum FontSource {
 
 /// The faces of a font source by the key that matching selects them by, each in order of definition.
 #[derive(Default, SnapshotInParts)]
-struct FontFaces(#[snapshot(refused = "a web font")] BTreeMap<FontFaceKey, Vec<Ref<FontFace>>>);
+struct FontFaces(#[snapshot(made_again = "as each face joins the fonts")] BTreeMap<FontFaceKey, Vec<Ref<FontFace>>>);
 
 // SAFETY: Visits every face.
 unsafe impl Trace for FontFaces {
@@ -63,7 +64,9 @@ unsafe impl Trace for FontFaces {
 
 /// The faces that are connected to an @font-face rule.
 #[derive(Default, SnapshotInParts)]
-struct ConnectedFontFaces(#[snapshot(refused = "a web font")] BTreeMap<FontFaceRuleId, Ref<FontFace>>);
+struct ConnectedFontFaces(
+    #[snapshot(made_again = "with the rules of the style sheets")] BTreeMap<FontFaceRuleId, Ref<FontFace>>,
+);
 
 // SAFETY: Visits every face.
 unsafe impl Trace for ConnectedFontFaces {
@@ -72,8 +75,17 @@ unsafe impl Trace for ConnectedFontFaces {
     }
 }
 
-#[derive(Default, SnapshotInParts)]
-struct FontLoaders(#[snapshot(refused = "a web font")] BTreeMap<FontLoadKey, FontLoaderRef>);
+#[derive(Default)]
+struct FontLoaders(BTreeMap<FontLoadKey, FontLoaderRef>);
+
+/// Once it has completed, each face that asked for the font has it.
+impl SnapshotInParts for FontLoaders {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        if self.0.values().any(|loader| !loader.has_completed()) {
+            writer.refuse_for_now("a web font that loads");
+        }
+    }
+}
 
 // SAFETY: Visits every loader.
 unsafe impl Trace for FontLoaders {
@@ -86,10 +98,8 @@ unsafe impl Trace for FontLoaders {
 pub(crate) struct FontComputer {
     #[snapshot(made_again = "with the document")]
     source: FontSource,
-    #[snapshot(made_again = "with the document, and no script has seen it")]
+    #[snapshot(made_again = "with the document, which has a record of it")]
     fonts: Ref<FontFaceSet>,
-    #[snapshot(refused = "document.fonts")]
-    script_has_seen_the_fonts: Cell<bool>,
     #[snapshot(in_parts)]
     font_faces: GcRefCell<FontFaces>,
     #[snapshot(in_parts)]
@@ -129,7 +139,6 @@ impl FontComputer {
         FONT_COMPUTER_CLASS.allocate(vm, |_| Self {
             source,
             fonts,
-            script_has_seen_the_fonts: Cell::new(false),
             font_faces: GcRefCell::default(),
             connected_font_faces: GcRefCell::default(),
             loaders: GcRefCell::default(),
@@ -154,11 +163,6 @@ impl FontComputer {
     }
 
     pub(crate) fn fonts(&self) -> Ref<FontFaceSet> {
-        self.fonts
-    }
-
-    pub(crate) fn fonts_for_script(&self) -> Ref<FontFaceSet> {
-        self.script_has_seen_the_fonts.set(true);
         self.fonts
     }
 
@@ -312,6 +316,33 @@ impl FontComputer {
 
     pub(crate) fn connected_font_face(&self, rule: FontFaceRuleId) -> Option<Ref<FontFace>> {
         self.connected_font_faces.borrow().0.get(&rule).copied()
+    }
+
+    /// Calls back with each face of an @font-face rule of the document and the number of the rule among them.
+    pub(crate) fn for_each_face_of_rule(&self, vm: &Vm, callback: &mut dyn FnMut(u32, Ref<FontFace>)) {
+        let document = self.document_cell().expect("only documents have style sheets");
+        for_each_font_face_rule_of_document(on_main_thread(vm), document, &mut |number, _, rule, _| {
+            if let Some(face) = self.connected_font_face(rule) {
+                callback(number, face);
+            }
+        });
+    }
+
+    /// The face of the rule with the number, also if nothing has found out yet that the rule applies. If it does not, the
+    /// next style update disconnects the face, as it does when media change.
+    pub(crate) fn connect_face_of_rule(&self, vm: &Vm, number: u32) -> Option<Ref<FontFace>> {
+        let document = self.document_cell().expect("only documents have style sheets");
+        let mut face = None;
+        for_each_font_face_rule_of_document(on_main_thread(vm), document, &mut |other, sheet, rule, descriptors| {
+            if other != number {
+                return;
+            }
+            if self.connected_font_face(rule).is_none() && descriptors.are_valid() {
+                self.connect_font_face(vm, sheet, rule, descriptors);
+            }
+            face = self.connected_font_face(rule);
+        });
+        face
     }
 
     pub(crate) fn set_connected_font_face(&self, vm: &Vm, rule: FontFaceRuleId, font_face: Ref<FontFace>) {

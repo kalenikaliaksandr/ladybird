@@ -4,5 +4,8 @@ a rule of a style sheet that its text does not make again
 media of a style sheet that their text does not make again
 the object by which scripts know a CSSStyleRule
 the StylePropertyMap of a rule
+a FontFace with a descriptor that its text does not make again
+an iterator of document.fonts
 an @import rule
 a style sheet that loads
+a web font that loads

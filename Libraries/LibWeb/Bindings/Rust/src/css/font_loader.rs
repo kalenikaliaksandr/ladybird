@@ -141,6 +141,10 @@ impl FontLoader {
         self.subscribers.borrow_mut(vm).push(font_face);
     }
 
+    pub(crate) fn has_completed(&self) -> bool {
+        self.has_completed.get()
+    }
+
     fn is_loading(&self) -> bool {
         self.fetch_controller.borrow().is_some() && self.typeface.borrow().is_none()
     }
