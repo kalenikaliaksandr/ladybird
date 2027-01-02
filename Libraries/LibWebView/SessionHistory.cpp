@@ -295,6 +295,19 @@ ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HT
             });
         }
     }
+
+    // NB: The IDs can come from an earlier run of the browser, and this one counts from the start again. Entries with the
+    //     same ID share their directive state.
+    HashMap<Web::HTML::CrossProcessId, Web::HTML::CrossProcessId> assigned_directive_state_ids;
+    HashTable<CanonicalSessionHistoryEntry const*> seen_entries;
+    for (auto& visit : m_visits) {
+        for_each_node(visit.top, [&](VisitNode& node) {
+            auto& id = node.entry->directive_state_id;
+            if (id.local_id == 0 || seen_entries.set(node.entry.ptr()) != HashSetResult::InsertedNewEntry)
+                return;
+            id = assigned_directive_state_ids.ensure(id, [&] { return allocate_cross_process_id(); });
+        });
+    }
     return {};
 }
 
