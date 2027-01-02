@@ -9,7 +9,7 @@
 
 use super::easing::CompactEasing;
 use super::effect::EffectHandle;
-use super::page_snapshot::{SavedAnimation, SavedCssAnimation};
+use super::page_snapshot::{SavedAnimation, SavedCssAnimation, SavedCssTransition};
 use super::timeline::TimelineHandle;
 use super::timeline_state::TimelineState;
 use super::timing::{AnimationPlayState, AnimationPlayback, TimeValue};
@@ -20,7 +20,7 @@ use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::effect_descriptions::{EffectAnimation, TransitionReversing};
 use crate::css::style_value::RetainedStyleValueData;
 use libgc_api::{Visitor, WeakImpl};
-use libsnapshot_rust::{SnapshotFlags, SnapshotInParts};
+use libsnapshot_rust::{Snapshot, SnapshotFlags, SnapshotInParts};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -166,49 +166,70 @@ pub(crate) const CSS_ANIMATION_PLAY_STATE_PAUSED: u8 = 0;
 pub(crate) const CSS_ANIMATION_PLAY_STATE_RUNNING: u8 = 1;
 
 /// https://drafts.csswg.org/css-transitions-2/#transition-phase
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub(crate) enum TransitionPhase {
+    #[snapshot("before")]
     Before,
+    #[snapshot("active")]
     Active,
+    #[snapshot("after")]
     After,
+    #[snapshot("idle")]
     Idle,
+    #[snapshot("pending")]
     Pending,
 }
 
 /// The state of a CSS transition.
 /// https://drafts.csswg.org/css-transitions-2/#the-CSSTransition-interface
+#[derive(SnapshotInParts)]
 pub(crate) struct CssTransitionState {
     /// The name of the custom property the transition runs, or none where it runs the longhand `property_id` names.
+    #[snapshot(in_part = SavedCssTransition::property)]
     pub(crate) custom_property_name: RetainedUtf16FlyString,
     /// https://drafts.csswg.org/css-transitions-2/#transition-generation
+    #[snapshot(in_part = SavedCssTransition::generation)]
     pub(crate) generation: u64,
     /// https://drafts.csswg.org/css-transitions/#transition-start-time
+    #[snapshot(in_part = SavedCssTransition::start_time)]
     pub(crate) start_time: f64,
     /// https://drafts.csswg.org/css-transitions/#transition-start-value
+    #[snapshot(in_part = SavedCssTransition::start_value)]
     pub(crate) start_value: RetainedStyleValueData,
     /// https://drafts.csswg.org/css-transitions/#transition-end-value
+    #[snapshot(in_part = SavedCssTransition::end_value)]
     pub(crate) end_value: RetainedStyleValueData,
     /// https://drafts.csswg.org/css-transitions/#transition-reversing-adjusted-start-value
+    #[snapshot(in_part = SavedCssTransition::reversing_adjusted_start_value)]
     pub(crate) reversing_adjusted_start_value: RetainedStyleValueData,
     /// https://drafts.csswg.org/css-transitions/#transition-reversing-shortening-factor
+    #[snapshot(in_part = SavedCssTransition::reversing_shortening_factor)]
     pub(crate) reversing_shortening_factor: f64,
     /// The host's `PropertyID` of the property the transition runs.
+    #[snapshot(in_part = SavedCssTransition::property)]
     pub(crate) property_id: u16,
     /// The phase the transition was in when its events were last established.
+    #[snapshot(in_part = SavedCssTransition::previous_phase)]
     pub(crate) previous_phase: TransitionPhase,
     /// Whether the transition was started provisionally and is neither committed nor discarded yet.
+    #[snapshot(waits_for = "a CSS transition that may start")]
     pub(crate) provisional: bool,
     /// The time the play that started the transition becomes ready at, or none where its pending play task decides it.
     /// It is cleared once that task runs or the play ends.
+    #[snapshot(in_part = SavedCssTransition::initial_ready_time)]
     pub(crate) initial_ready_time: Option<f64>,
     /// Whether the transition is one the hover of a clock lane started, which the host took in.
+    #[snapshot(made_again = "no lane runs it in a loaded page")]
     pub(crate) adopted_from_lane: bool,
     /// See [`AnimationRecord::is_dropped_by_style`].
+    #[snapshot(in_part = SavedCssTransition::is_dropped_by_style)]
     pub(crate) dropped_by_style: bool,
     /// See [`AnimationRecord::is_revived_by_script`].
+    #[snapshot(in_part = SavedCssTransition::is_revived_by_script)]
     pub(crate) revived_by_script: bool,
     /// The effect the transition was started with, which it keeps whatever script sets as its associated effect. Its
     /// timing function shapes the transition's interval.
+    #[snapshot(made_again = "SavedCssTransition::of() refuses any but the associated effect")]
     pub(crate) effect_started_with: Option<EffectHandle>,
 }
 

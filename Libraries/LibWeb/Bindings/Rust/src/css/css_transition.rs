@@ -13,6 +13,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Visitor, Vm};
+use libsnapshot_rust::Snapshot;
 
 use crate::animations::animation::Animation;
 use crate::bindings::WebIdlResult;
@@ -21,7 +22,9 @@ use crate::bindings::world::BrandedCallContext;
 
 // https://drafts.csswg.org/css-transitions-2/#the-CSSTransition-interface
 #[repr(C)]
+#[derive(Snapshot)]
 pub(crate) struct CSSTransition {
+    #[snapshot("Animation")]
     animation: Animation,
 }
 

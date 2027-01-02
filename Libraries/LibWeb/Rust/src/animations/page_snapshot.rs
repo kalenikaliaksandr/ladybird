@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use ak::Utf16String;
 use libsnapshot_rust::{Loader, Refusal, SavedFlags, Snapshot, SnapshotInParts, StandsFor, Writer};
@@ -24,7 +25,8 @@ use super::animatable::associate_with_animation;
 use super::animated_style_updates::animations_of;
 use super::animation::{
     AnimationHandle, AnimationKind, AnimationRecord, AnimationRecordRef, CSS_ANIMATION_PLAY_STATE_PAUSED,
-    CSS_ANIMATION_PLAY_STATE_RUNNING, CssAnimationFlag, GlobalAnimationListOrder, HostTaskId, OwningElement,
+    CSS_ANIMATION_PLAY_STATE_RUNNING, CssAnimationFlag, CssTransitionState, GlobalAnimationListOrder, HostTaskId,
+    OwningElement, TransitionPhase,
 };
 use super::animation_frame::update_animations_and_send_events;
 use super::bindings_api::{
@@ -33,18 +35,22 @@ use super::bindings_api::{
 };
 use super::easing::CompactEasing;
 use super::effect::{AnimationEffectRecord, EffectFlag};
-use super::element_animations::{AnimationOwnerSlot, ensure_element_animations};
+use super::element_animations::{AnimationOwnerSlot, TransitionProperty, ensure_element_animations};
 use super::ffi::{invalidate_effect, new_css_animation, pseudo_element_serialization};
-use super::keyframes::KeyframeOrigin;
+use super::keyframes::{KeyframeOrigin, KeyframeProperty, KeyframeSet};
 use super::timeline_host::default_document_timeline;
 use super::timing::{
     AnimationEffectPhase, AnimationPlayState, AnimationPlayback, AnimationReplaceState, FillMode, PlaybackDirection,
     SpecifiedEffectTiming, SpecifiedIterationDuration, TimeValue, TimeValueType,
 };
+use crate::css::absolutize::{Absolutized, absolutize_with_element_facts};
 use crate::css::animation::{FfiCompositeOperation, IterationCompositeOperation};
+use crate::css::media_features::FfiViewportSize;
 use crate::css::property_metadata::{property_id, property_name};
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::serialize::SerializationMode;
+use crate::css::style::document_style::raise_transition_generation;
+use crate::css::style_compute::FfiLengthResolutionContext;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::typed_om::{parse_declaration_value, property_from_name};
 use crate::dom::bindings::{main_thread_and_node, may_run_script_and_node, node};
@@ -159,6 +165,8 @@ pub(super) enum SavedKind {
     Script,
     #[snapshot("CSS animation")]
     CssAnimation(SavedCssAnimation),
+    #[snapshot("CSS transition")]
+    CssTransition(SavedCssTransition),
 }
 
 /// The style of the owning element gives the animation its definition and the keyframes of its rule again.
@@ -171,6 +179,36 @@ pub(super) struct SavedCssAnimation {
     pub(super) is_paused_by_style: Option<bool>,
     #[snapshot("flags")]
     pub(super) flags: SavedFlags<CssAnimationFlag>,
+}
+
+#[derive(Snapshot)]
+pub(super) struct SavedCssTransition {
+    #[snapshot("property")]
+    pub(super) property: Utf16String,
+    #[snapshot("generation")]
+    pub(super) generation: u64,
+    /// On the timeline of the document, as is the initial ready time.
+    #[snapshot("start time")]
+    pub(super) start_time: f64,
+    #[snapshot("start value")]
+    pub(super) start_value: Utf16String,
+    #[snapshot("end value")]
+    pub(super) end_value: Utf16String,
+    #[snapshot("reversing-adjusted start value")]
+    pub(super) reversing_adjusted_start_value: Utf16String,
+    #[snapshot("reversing shortening factor")]
+    pub(super) reversing_shortening_factor: f64,
+    #[snapshot("phase by its events")]
+    pub(super) previous_phase: TransitionPhase,
+    #[snapshot("initial ready time")]
+    pub(super) initial_ready_time: Option<f64>,
+    #[snapshot("dropped by the style of its element")]
+    pub(super) is_dropped_by_style: bool,
+    #[snapshot("revived by script")]
+    pub(super) is_revived_by_script: bool,
+    /// The zoom that the values of its keyframes were computed at. None if script gave it other keyframes.
+    #[snapshot("zoom of its keyframes")]
+    zoom_of_keyframes: Option<f32>,
 }
 
 /// The state of a KeyframeEffect but for the keyframes that script gave it.
@@ -237,6 +275,7 @@ pub struct SavedPropertyValues {
 /// What a loaded animation still needs once its effect and its timeline have their state.
 pub struct AnimationToLink {
     animation: AnimationHandle,
+    zoom_of_transition_keyframes: Option<f32>,
 }
 
 impl SavedAnimation {
@@ -267,7 +306,11 @@ impl SavedAnimation {
     }
 
     pub fn make(self) -> Result<(AnimationRecordRef, AnimationToLink), Refusal> {
-        let animation = self.kind.make();
+        let zoom_of_transition_keyframes = match &self.kind {
+            SavedKind::CssTransition(transition) => transition.zoom_of_keyframes,
+            SavedKind::Script | SavedKind::CssAnimation(_) => None,
+        };
+        let animation = self.kind.make()?;
         {
             let mut record = animation.borrow_mut();
             record.global_animation_list_order =
@@ -297,6 +340,7 @@ impl SavedAnimation {
         }
         let to_link = AnimationToLink {
             animation: animation.clone(),
+            zoom_of_transition_keyframes,
         };
         Ok((AnimationRecordRef::from_handle(animation), to_link))
     }
@@ -310,7 +354,10 @@ impl AnimationToLink {
         effect: Option<&EffectRecordRef>,
         timeline: Option<&TimelineRecordRef>,
     ) -> Result<(), Refusal> {
-        let Self { animation } = self;
+        let Self {
+            animation,
+            zoom_of_transition_keyframes,
+        } = self;
         if let Some(TimelineRecordRef(timeline)) = timeline {
             // NB: See set_replace_state().
             if animation.borrow().playback().replace_state != AnimationReplaceState::Removed {
@@ -319,11 +366,29 @@ impl AnimationToLink {
             timeline.animations_needing_update().borrow_mut().insert(&animation);
             animation.borrow_mut().replace_timeline(Some(timeline.clone()));
         }
+        let is_transition = matches!(animation.borrow().kind(), AnimationKind::CssTransition(_));
         let Some(EffectRecordRef(effect)) = effect else {
-            return Ok(());
+            return match is_transition {
+                true => Err(Refusal::damaged("a transition without an effect")),
+                false => Ok(()),
+            };
         };
         if effect.borrow().associated_animation().is_some() {
             return Err(Refusal::damaged("two animations with the same effect"));
+        }
+        if is_transition {
+            let mut record = animation.borrow_mut();
+            let state = record.css_transition_mut();
+            state.effect_started_with = Some(effect.clone());
+            if let Some(zoom) = zoom_of_transition_keyframes {
+                let property = match state.custom_property_name.raw() {
+                    0 => KeyframeProperty::Id(state.property_id),
+                    _ => KeyframeProperty::Custom(state.custom_property_name.clone()),
+                };
+                let (start, end) = (state.start_value.clone(), state.end_value.clone());
+                let keyframes = KeyframeSet::for_transition(property, start, end, zoom);
+                effect.borrow_mut().set_keyframes(Some(Arc::new(keyframes)));
+            }
         }
         let timeline = animation.borrow().timeline_state();
         effect
@@ -358,17 +423,17 @@ impl SavedKind {
                     flags: SavedFlags::new(state.flags),
                 })
             }
-            AnimationKind::CssTransition(_) => {
-                writer.refuse("a CSS transition");
-                Self::Script
+            AnimationKind::CssTransition(state) => {
+                state.refuse_what_files_lack(writer);
+                Self::CssTransition(SavedCssTransition::of(record, state, writer))
             }
             AnimationKind::Smil { .. } => unreachable!("script never sees the animation of an SVG animation element"),
         }
     }
 
-    fn make(self) -> AnimationHandle {
+    fn make(self) -> Result<AnimationHandle, Refusal> {
         match self {
-            Self::Script => AnimationHandle::new(AnimationKind::Script),
+            Self::Script => Ok(AnimationHandle::new(AnimationKind::Script)),
             Self::CssAnimation(saved) => {
                 let animation = new_css_animation(RetainedUtf16FlyString::from_utf16(&saved.name.to_utf16()));
                 let flags = Cell::new(0);
@@ -381,9 +446,77 @@ impl SavedKind {
                     false => CSS_ANIMATION_PLAY_STATE_RUNNING,
                 });
                 drop(record);
-                animation
+                Ok(animation)
+            }
+            Self::CssTransition(saved) => {
+                let state = saved.make()?;
+                Ok(AnimationHandle::new(AnimationKind::CssTransition(state)))
             }
         }
+    }
+}
+
+impl SavedCssTransition {
+    fn of(record: &AnimationRecord, state: &CssTransitionState, writer: &mut Writer<'_>) -> Self {
+        let has_effect_that_it_started_with = record
+            .effect()
+            .zip(state.effect_started_with.as_ref())
+            .is_some_and(|(effect, other)| effect.ptr_eq(other));
+        if !has_effect_that_it_started_with {
+            writer.refuse("a CSS transition with another effect than it started with");
+        }
+        let effect = record.effect().map(|effect| effect.borrow());
+        let keyframes = effect.as_ref().and_then(|effect| effect.keyframes());
+        let property = Utf16String::from_utf16(&state.property_name());
+        let mut text_of_value = |value| text_of_value(&property, value, computed_value_with_text, writer);
+        Self {
+            generation: state.generation,
+            start_time: state.start_time,
+            start_value: text_of_value(&state.start_value),
+            end_value: text_of_value(&state.end_value),
+            reversing_adjusted_start_value: text_of_value(&state.reversing_adjusted_start_value),
+            reversing_shortening_factor: state.reversing_shortening_factor,
+            previous_phase: state.previous_phase,
+            initial_ready_time: state.initial_ready_time,
+            is_dropped_by_style: state.dropped_by_style,
+            is_revived_by_script: state.revived_by_script,
+            zoom_of_keyframes: keyframes
+                .filter(|keyframes| keyframes.origin() == KeyframeOrigin::Transition)
+                .map(|keyframes| keyframes.computed_value_zoom()),
+            property,
+        }
+    }
+
+    fn make(self) -> Result<CssTransitionState, Refusal> {
+        let value = |text| {
+            let value = computed_value_with_text(&self.property, text);
+            value
+                .map(|(_, value)| value)
+                .ok_or_else(|| unknown_value(&self.property, text))
+        };
+        let (name, id) =
+            property_from_name(&self.property).ok_or_else(|| unknown_value(&self.property, &self.start_value))?;
+        let custom_property_name = match id {
+            property_id::CUSTOM => RetainedUtf16FlyString::from_utf16(&name.to_utf16()),
+            _ => RetainedUtf16FlyString::none(),
+        };
+        Ok(CssTransitionState {
+            custom_property_name,
+            generation: self.generation,
+            start_time: self.start_time,
+            start_value: value(&self.start_value)?,
+            end_value: value(&self.end_value)?,
+            reversing_adjusted_start_value: value(&self.reversing_adjusted_start_value)?,
+            reversing_shortening_factor: self.reversing_shortening_factor,
+            property_id: id,
+            previous_phase: self.previous_phase,
+            provisional: false,
+            initial_ready_time: self.initial_ready_time,
+            adopted_from_lane: false,
+            dropped_by_style: self.is_dropped_by_style,
+            revived_by_script: self.is_revived_by_script,
+            effect_started_with: None,
+        })
     }
 }
 
@@ -455,7 +588,7 @@ impl SavedEffect {
         }
     }
 
-    /// Whether the style of the target gives the effect its keyframes, which its object doesn't have.
+    /// Whether the style of the target or a transition gives the effect its keyframes, which its object doesn't have.
     pub fn runs_css_keyframes(&self) -> bool {
         self.runs_css_keyframes
     }
@@ -498,7 +631,7 @@ fn gets_keyframes_again(effect: &AnimationEffectRecord, origin: KeyframeOrigin) 
     let animation = animation.as_ref().map(|animation| animation.borrow());
     let kind = animation.as_ref().map(|animation| animation.kind());
     match (origin, kind) {
-        (KeyframeOrigin::Script, _) => true,
+        (KeyframeOrigin::Script, _) | (KeyframeOrigin::Transition, Some(AnimationKind::CssTransition(_))) => true,
         (KeyframeOrigin::KeyframesRule, Some(AnimationKind::CssAnimation(state))) => {
             // NB: Script can give an animation the effect of another one, which runs the keyframes of another rule.
             let definition = state.applied_definition.as_ref().zip(effect.given_keyframes());
@@ -583,7 +716,7 @@ impl StandsFor<Vec<(KeyframePropertyName, RetainedStyleValueData)>> for SavedPro
                 KeyframePropertyName::Id(id) => Utf16String::from_utf8(property_name(*id)),
                 KeyframePropertyName::Custom(name) => name.clone(),
             };
-            let text = text_of_value(&property, value, writer);
+            let text = text_of_value(&property, value, value_with_text, writer);
             (property, text)
         });
         Self {
@@ -604,8 +737,14 @@ impl StandsFor<Vec<(KeyframePropertyName, RetainedStyleValueData)>> for SavedPro
     }
 }
 
-/// The text that gives a value of the property back.
-fn text_of_value(property: &Utf16String, value: &RetainedStyleValueData, writer: &mut Writer<'_>) -> Utf16String {
+/// The text that gives a value of the property back. NB: A transition compares its end value with the one that the style
+/// of its element has, so a value that is only nearly the same would start another one.
+fn text_of_value(
+    property: &Utf16String,
+    value: &RetainedStyleValueData,
+    value_with_text: fn(&Utf16String, &Utf16String) -> Option<(u16, RetainedStyleValueData)>,
+    writer: &mut Writer<'_>,
+) -> Utf16String {
     let mut text = value.serialize(SerializationMode::AsWritten);
     if text.is_empty() {
         // NB: A custom property can be empty, and no text at all parses as no value.
@@ -624,6 +763,19 @@ fn text_of_value(property: &Utf16String, value: &RetainedStyleValueData, writer:
 fn value_with_text(property: &Utf16String, text: &Utf16String) -> Option<(u16, RetainedStyleValueData)> {
     let (name, id) = property_from_name(property)?;
     parse_declaration_value(id, &name, text, false).map(|value| (id, value))
+}
+
+/// As value_with_text(), for the text of a computed value, which has no lengths but absolute ones.
+fn computed_value_with_text(property: &Utf16String, text: &Utf16String) -> Option<(u16, RetainedStyleValueData)> {
+    let (id, value) = value_with_text(property, text)?;
+    let length = FfiLengthResolutionContext::outside_an_element(FfiViewportSize {
+        width: 0.0,
+        height: 0.0,
+    });
+    match absolutize_with_element_facts(value.data(), &length, None, &[], None) {
+        Some(Absolutized::Changed(computed)) => Some((id, computed)),
+        Some(Absolutized::Unchanged) | None => Some((id, value)),
+    }
 }
 
 fn unknown_value(property: &Utf16String, text: &Utf16String) -> Refusal {
@@ -679,6 +831,8 @@ pub struct AnimationsOfElement {
     pub associated: Vec<AnimationRecordRef>,
     /// Those that the element and its pseudo-elements own, each in the order of its `animation-name`.
     pub css_animations: Vec<AnimationRecordRef>,
+    /// The running and completed ones that the element and its pseudo-elements own.
+    pub transitions: Vec<AnimationRecordRef>,
 }
 
 impl AnimationsOfElement {
@@ -690,18 +844,18 @@ impl AnimationsOfElement {
             let animations = animations.into_iter();
             animations.map(AnimationRecordRef::from_handle).collect::<Vec<_>>()
         };
-        // NB: The others refuse the page.
-        let is_saved = |animation: &&AnimationHandle| {
-            matches!(
-                animation.borrow().kind(),
-                AnimationKind::Script | AnimationKind::CssAnimation(_)
-            )
-        };
+        let (css_animations, transitions) = lists.css_animations_and_transitions_of_all_owners();
+        // NB: No object is ever made for the animation of an SVG animation element, which refuses the page.
+        let has_object =
+            |animation: &&AnimationHandle| !matches!(animation.borrow().kind(), AnimationKind::Smil { .. });
         let animations = Self {
-            associated: references(lists.associated().iter().filter(is_saved).cloned().collect()),
-            css_animations: references(lists.css_animations_of_all_owners().cloned().collect()),
+            associated: references(lists.associated().iter().filter(has_object).cloned().collect()),
+            css_animations: references(css_animations),
+            transitions: references(transitions),
         };
-        let is_empty = animations.associated.is_empty() && animations.css_animations.is_empty();
+        let is_empty = animations.associated.is_empty()
+            && animations.css_animations.is_empty()
+            && animations.transitions.is_empty();
         (!is_empty).then_some(animations)
     }
 
@@ -745,6 +899,18 @@ impl AnimationsOfElement {
         for (slot, animations) in css_animations_by_slot {
             // NB: The style engine hears of them once the style of the element claims them.
             lists.set_css_animations(AnimationOwnerSlot(slot), animations.into_iter(), None);
+        }
+        for transition in handles(self.transitions) {
+            let slot = slot_of(&transition).ok_or_else(damaged)?;
+            let (property, generation) = {
+                let record = transition.borrow();
+                (TransitionProperty::of(&record), record.css_transition().generation)
+            };
+            if lists.transition(slot, property).is_some() {
+                return Err(Refusal::damaged("an element has two transitions of a property"));
+            }
+            lists.add_transition(slot, transition);
+            raise_transition_generation(element.document(), generation);
         }
         request_rendering_update(element.document());
         Ok(())

@@ -1,0 +1,143 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Animations change after their page is back</title>
+        <style>
+            @keyframes slide {
+                from {
+                    left: 0px;
+                }
+                to {
+                    left: 100px;
+                }
+            }
+            p {
+                left: 0px;
+                position: relative;
+                top: 0px;
+                width: 10px;
+            }
+            #iterates {
+                animation: slide 1000s linear infinite;
+            }
+            #ended {
+                animation: slide 1ms forwards;
+            }
+            #reversed,
+            #ordered,
+            #startsAsItFreezes {
+                transition: 1000s linear;
+                transition-property: left, top, width;
+            }
+        </style>
+    </head>
+    <body>
+        <p id="iterates"></p>
+        <p id="ended"></p>
+        <p id="reversed"></p>
+        <p id="ordered"></p>
+        <p id="startsAsItFreezes"></p>
+        <p id="animated"></p>
+        <script>
+            const heard = [];
+            const animations = {};
+            let timeOfFreeze;
+
+            for (const type of ["animationstart", "animationiteration", "animationend"])
+                document.addEventListener(type, event => heard.push(`${event.target.id}: ${type}`));
+
+            const pauseAt = (animation, time) => {
+                animation.pause();
+                animation.currentTime = time;
+                return animation;
+            };
+            // A style is computed for each change, so that each starts a transition of its own.
+            const change = (element, property, value) => {
+                getComputedStyle(element).left;
+                element.style.setProperty(property, value);
+                getComputedStyle(element).left;
+                return element.getAnimations().find(({ transitionProperty }) => transitionProperty === property);
+            };
+            const animate = (name, options) => {
+                animations[name] = animated.animate(
+                    { left: ["7px", "7px"] },
+                    { duration: 1000000, id: name, ...options }
+                );
+                animations[name].onfinish = () => heard.push(`${name}: finish`);
+            };
+
+            function beforeSave() {
+                [animations.iterates] = iterates.getAnimations();
+                pauseAt(animations.iterates, 2500000);
+
+                pauseAt(change(reversed, "left", "100px"), 500000);
+                animations.reversed = pauseAt(change(reversed, "left", "0px"), 250000);
+                change(ordered, "width", "100px");
+                change(ordered, "top", "100px");
+
+                animate("ended once", { duration: 1, fill: "forwards" });
+                animate("left its target", { duration: 1 });
+                animate("sought too far");
+                animations["sought too far"].currentTime = 3000000;
+                animate("gets faster");
+                animate("ends last");
+
+                document.addEventListener("freeze", () => {
+                    animations["gets faster"].updatePlaybackRate(3);
+                    animations.startsAsItFreezes = change(startsAsItFreezes, "left", "100px");
+                    timeOfFreeze = performance.now();
+                });
+            }
+
+            const hasAll = entries => entries.every(entry => heard.some(other => other.startsWith(entry)));
+
+            function isReadyFor(step) {
+                if (step === "save")
+                    return hasAll([
+                        "iterates: animationiteration",
+                        "ended: animationend",
+                        "ended once: finish",
+                        "left its target: finish",
+                        "sought too far: finish",
+                    ]);
+                if (step === "later")
+                    return (
+                        hasAll(["ends last: finish"]) &&
+                        !animations["gets faster"].pending &&
+                        !animations.startsAsItFreezes.pending
+                    );
+                return true;
+            }
+
+            const propertiesOf = element => element.getAnimations().map(({ transitionProperty }) => transitionProperty);
+
+            function afterLoad() {
+                const result = {
+                    ordered: propertiesOf(ordered),
+                    reversed: getComputedStyle(reversed).left,
+                    durationOfWayBack: change(reversed, "left", "100px").effect.getTiming().duration,
+                };
+
+                animations["ended once"].effect.updateTiming({ fill: "both" });
+                animations["left its target"].effect.updateTiming({ duration: 2000000000 });
+                animations["sought too far"].effect.updateTiming({ endDelay: 1 });
+                result.soughtTooFar = animations["sought too far"].currentTime;
+                result.inEffect = animated.getAnimations().map(({ id }) => id);
+                animations["ends last"].finish();
+
+                change(ended, "animation-fill-mode", "both");
+                result.ended = ended.getAnimations()[0].playState;
+                return result;
+            }
+
+            function later() {
+                return {
+                    heard: heard.sort(),
+                    playbackRate: animations["gets faster"].playbackRate,
+                    startedBeforeItWasFrozen: animations.startsAsItFreezes.startTime <= timeOfFreeze,
+                };
+            }
+        </script>
+    </body>
+</html>

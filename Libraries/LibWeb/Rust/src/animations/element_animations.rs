@@ -60,16 +60,8 @@ impl libsnapshot_rust::field::AtRest for ElementAnimationsField {
     fn is_at_rest(&self) -> bool {
         // SAFETY: The element owns its lists, and the borrow ends here.
         let animations = self.get().map(|animations| unsafe { animations.as_ref() });
-        animations.is_none_or(|animations| {
-            let is_refused = |animation: &AnimationHandle| {
-                matches!(
-                    animation.borrow().kind(),
-                    AnimationKind::CssTransition(_) | AnimationKind::Smil { .. }
-                )
-            };
-            !animations.associated.iter().any(is_refused)
-                && animations.owners.iter().all(|owner| owner.transitions.is_empty())
-        })
+        let is_of_svg = |animation: &AnimationHandle| matches!(animation.borrow().kind(), AnimationKind::Smil { .. });
+        !animations.is_some_and(|animations| animations.associated.iter().any(is_of_svg))
     }
 }
 
@@ -335,8 +327,13 @@ impl ElementAnimations {
             .map(|owner| (owner.slot, owner.css_animations.clone()))
     }
 
-    pub(super) fn css_animations_of_all_owners(&self) -> impl Iterator<Item = &AnimationHandle> {
-        self.owners.iter().flat_map(|owner| &owner.css_animations)
+    pub(super) fn css_animations_and_transitions_of_all_owners(&self) -> (Vec<AnimationHandle>, Vec<AnimationHandle>) {
+        let of_all_owners =
+            |list: fn(&OwnedAnimations) -> &[AnimationHandle]| self.owners.iter().flat_map(list).cloned().collect();
+        (
+            of_all_owners(|owner| &owner.css_animations),
+            of_all_owners(|owner| &owner.transitions),
+        )
     }
 
     pub(crate) fn css_animations(&self, slot: AnimationOwnerSlot) -> &[AnimationHandle] {

@@ -1,0 +1,9 @@
+afterLoad, ordered: ["width","top"]
+afterLoad, reversed: "25px"
+afterLoad, durationOfWayBack: 750000
+afterLoad, soughtTooFar: 3000000
+afterLoad, inEffect: ["ended once","left its target","gets faster","ends last"]
+afterLoad, ended: "finished"
+later, heard: ["ended once: finish","ended: animationend","ended: animationstart","ends last: finish","iterates: animationiteration","iterates: animationstart","left its target: finish","sought too far: finish"]
+later, playbackRate: 3
+later, startedBeforeItWasFrozen: true

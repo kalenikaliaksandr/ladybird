@@ -1,0 +1,194 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>CSS transitions</title>
+        <style>
+            p,
+            p::before {
+                position: relative;
+                left: 0px;
+                width: 100px;
+                transition: 1000000s steps(1);
+            }
+            .moved,
+            .moved::before {
+                left: 100px;
+            }
+            #paused {
+                transition: 1s -250ms linear;
+            }
+            #pseudo::before {
+                content: "before";
+            }
+            #ended {
+                transition: 1ms;
+            }
+            #reversed-later {
+                transition: 1000s linear;
+            }
+            #ends-meanwhile {
+                transition: 100ms;
+            }
+            #many {
+                transition: 1000000s linear;
+            }
+            #many.moved {
+                opacity: 0.3;
+                color: rgb(10 20 30 / 0.7);
+                background-color: oklch(50% 0.2 120);
+                width: calc(50% - 3px);
+                margin: 1.3px 2em;
+                transform: rotate(33deg) translate(10px, 20%) scale(1.1);
+                translate: 10% 3px;
+                box-shadow:
+                    1px 2px 3px 4px red,
+                    inset 5px 6px blue;
+                filter: blur(3px) brightness(1.2);
+                clip-path: circle(30% at 10px 20%);
+                background-position: 10% 20px;
+                font-size: 17.3px;
+                line-height: 1.7;
+                visibility: hidden;
+                z-index: 7;
+                font-weight: 650;
+                border: 3px solid currentcolor;
+                border-radius: 10% 3px;
+                text-shadow: 1px 2px 3px rgb(1 2 3);
+            }
+        </style>
+    </head>
+    <body>
+        <p id="runs"></p>
+        <p id="paused"></p>
+        <p id="pseudo"></p>
+        <p id="ended"></p>
+        <p id="ends-later"></p>
+        <p id="canceled-later"></p>
+        <p id="reversed-later"></p>
+        <p id="ends-meanwhile"></p>
+        <p id="starts-as-it-freezes"></p>
+        <p id="many"></p>
+        <p id="starts-later"></p>
+        <script>
+            const heard = [];
+            const events = ["transitionrun", "transitionstart", "transitionend", "transitioncancel"];
+            for (const type of events)
+                document.addEventListener(type, event =>
+                    heard.push(`${event.target.id}${event.pseudoElement}: ${type} of ${event.propertyName}`)
+                );
+            const has = text => heard.some(entry => entry.startsWith(text));
+            const entries = () => heard.splice(0).sort();
+
+            const element = id => document.getElementById(id);
+            const animationsOf = id => element(id).getAnimations({ subtree: true });
+            const ids = [...document.querySelectorAll("p")].map(({ id }) => id).filter(id => id !== "ends-meanwhile");
+            const startsLater = ["starts-later", "starts-as-it-freezes"];
+            const moveAll = ids => {
+                document.body.offsetWidth;
+                for (const id of ids) element(id).className = "moved";
+                document.body.offsetWidth;
+            };
+            let paused, endsLater;
+
+            function beforeSave() {
+                moveAll(ids.filter(id => !startsLater.includes(id)));
+                [paused] = animationsOf("paused");
+                paused.pause();
+                [endsLater] = animationsOf("ends-later");
+                endsLater.expando = "a CSSTransition with an expando";
+                endsLater.finished.then(animation => heard.push(`finished: ${animation.expando}`));
+            }
+
+            function isReadyFor(step) {
+                if (step === "later")
+                    return [
+                        "ends-meanwhile: transitionend",
+                        "ends-later: transitionend",
+                        "canceled-later: transitioncancel",
+                        "starts-as-it-freezes: transitionstart",
+                    ].every(entry => has(entry));
+                if (step === "evenLater")
+                    return [
+                        "starts-later: transitionstart",
+                        "reversed-later: transitionstart",
+                        "paused: transitionend",
+                    ].every(entry => has(entry));
+                return true;
+            }
+
+            function rightBeforeSave() {
+                moveAll(["ends-meanwhile"]);
+                // No frame shows this one before the page is saved.
+                document.addEventListener("freeze", () => moveAll(["starts-as-it-freezes"]), { once: true });
+            }
+
+            const left = id => getComputedStyle(element(id), id === "pseudo" ? "::before" : null).left;
+            const states = () =>
+                ids.map(id => [
+                    id,
+                    left(id),
+                    ...animationsOf(id).map(
+                        ({ transitionProperty, playState }) => `${transitionProperty} ${playState}`
+                    ),
+                ]);
+
+            function valuesOfMany() {
+                const style = getComputedStyle(element("many"));
+                return animationsOf("many").map(
+                    ({ transitionProperty }) => `${transitionProperty}: ${style.getPropertyValue(transitionProperty)}`
+                );
+            }
+
+            function afterLoad() {
+                const many = animationsOf("many");
+                for (const animation of many) {
+                    animation.pause();
+                    animation.currentTime = 500000000;
+                }
+                const result = {
+                    states: states().filter(([id]) => id !== "reversed-later"),
+                    time: paused.currentTime,
+                    sameObjects: [animationsOf("paused")[0] === paused, animationsOf("ends-later")[0] === endsLater],
+                    expando: endsLater.expando,
+                    keyframes: paused.effect.getKeyframes(),
+                    halfWay: valuesOfMany(),
+                    timing: paused.effect.getComputedTiming(),
+                };
+                endsLater.finish();
+                element("canceled-later").style.transitionProperty = "none";
+                element("canceled-later").style.left = "3px";
+                return result;
+            }
+
+            function later() {
+                const result = { heard: entries(), ended: left("ends-meanwhile") };
+                // It is somewhere on its way, and takes as long for the way back as it took until here.
+                element("reversed-later").className = "";
+                document.body.offsetWidth;
+                const [reversed] = animationsOf("reversed-later");
+                result.reversed = [
+                    parseFloat(left("reversed-later")) < 50,
+                    reversed.effect.getTiming().duration < 1000000,
+                ];
+                paused.play();
+                paused.finish();
+                for (const animation of animationsOf("many")) animation.finish();
+                moveAll(["starts-later"]);
+                result.states = states().filter(([id]) => id !== "reversed-later");
+                return result;
+            }
+
+            function evenLater() {
+                const style = getComputedStyle(element("many"));
+                return {
+                    heard: entries().filter(entry => !entry.startsWith("many")),
+                    many: ["opacity", "transform", "width", "text-shadow"].map(property =>
+                        style.getPropertyValue(property)
+                    ),
+                    transitionsOfMany: element("many").getAnimations().length,
+                };
+            }
+        </script>
+    </body>
+</html>

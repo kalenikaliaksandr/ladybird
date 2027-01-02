@@ -1,0 +1,92 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Order of animations</title>
+        <style>
+            @keyframes ten {
+                from,
+                to {
+                    left: 10px;
+                }
+            }
+            @keyframes twenty {
+                from,
+                to {
+                    left: 20px;
+                }
+            }
+            p {
+                animation:
+                    twenty 1000000s,
+                    ten 1000000s;
+                left: 1px;
+                position: relative;
+                top: 0px;
+                transition:
+                    top 1000000s,
+                    width 1000000s;
+                width: 10px;
+            }
+            p::before,
+            p::after {
+                animation: ten 1000000s;
+                content: "";
+                position: relative;
+            }
+        </style>
+    </head>
+    <body>
+        <p id="first"><b id="child"></b></p>
+        <p id="second"></p>
+        <script>
+            const animate = (element, left, options) =>
+                element.animate({ left: [left, left] }, { duration: 1000000000, id: `script ${left}`, ...options });
+
+            function beforeSave() {
+                animate(second, "40px");
+                animate(first, "50px", { composite: "add" });
+                animate(child, "55px");
+                animate(first, "60px", { pseudoElement: "::after" });
+                // Transitions are in the order in which they start, those of one style by their properties.
+                getComputedStyle(second).top;
+                second.style.top = "9px";
+                getComputedStyle(second).top;
+                first.style.width = "5px";
+                first.style.top = "9px";
+                getComputedStyle(first).top;
+                second.style.width = "5px";
+                getComputedStyle(second).top;
+                second.before(child);
+                animate(first, "70px", { composite: "accumulate" });
+            }
+
+            const nameOf = animation => {
+                const { target, pseudoElement } = animation.effect;
+                const name = animation.animationName ?? animation.transitionProperty ?? animation.id;
+                return `${target.id}${pseudoElement ?? ""}: ${name}`;
+            };
+            const describe = () => ({
+                all: document.getAnimations().map(nameOf),
+                ofFirst: first.getAnimations({ subtree: true }).map(nameOf),
+                left: [
+                    getComputedStyle(first).left,
+                    getComputedStyle(second).left,
+                    getComputedStyle(child).left,
+                    getComputedStyle(first, "::after").left,
+                ],
+            });
+
+            function afterLoad() {
+                return describe();
+            }
+
+            function later() {
+                first.style.animationName = "ten, twenty";
+                document.body.append(first);
+                animate(second, "80px", { composite: "add" });
+                return describe();
+            }
+        </script>
+    </body>
+</html>

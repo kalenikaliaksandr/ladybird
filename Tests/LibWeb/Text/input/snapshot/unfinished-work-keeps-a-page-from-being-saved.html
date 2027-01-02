@@ -237,6 +237,36 @@
                 element.remove();
             };
         },
+        "a CSS transition with another effect than it started with": () => {
+            const element = document.body.appendChild(document.createElement("div"));
+            element.style = "opacity: 1; transition: opacity 1000000s";
+            getComputedStyle(element).opacity;
+            element.style.opacity = 0;
+            const [transition] = element.getAnimations();
+            transition.effect = new KeyframeEffect(element, { opacity: [0, 1] }, 1000000000);
+            return () => {
+                transition.cancel();
+                element.remove();
+            };
+        },
+        "an animated value that its text does not say: --length: 0px": () => {
+            const element = document.body.appendChild(document.createElement("div"));
+            element.append(
+                Object.assign(document.createElement("style"), {
+                    textContent: `@property --length { syntax: "<length>"; inherits: false; initial-value: 0px }`,
+                })
+            );
+            element.style = "transition: --length 1000000s";
+            getComputedStyle(element).opacity;
+            element.style.setProperty("--length", "1px");
+            getComputedStyle(element).opacity;
+            return () => element.remove();
+        },
+        "the animation of an SVG animation element": () => {
+            const element = document.body.appendChild(document.createElement("div"));
+            element.innerHTML = `<svg><rect width="1" height="1"><animate attributeName="width" to="9" dur="1000000s" /></rect></svg>`;
+            return () => element.remove();
+        },
         "an Attr node that script has changed": () => {
             document.body.title = "a title";
             document.body.getAttributeNode("title").expando = "of an Attr node";

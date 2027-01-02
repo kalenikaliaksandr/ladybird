@@ -30,6 +30,7 @@ use crate::bindings::interface::{
 };
 use crate::content_security_policy::security_policy_violation_event::SecurityPolicyViolationEvent;
 use crate::css::css_animation::CSSAnimation;
+use crate::css::css_transition::CSSTransition;
 use crate::css::media_query_list::MediaQueryList;
 use crate::css::media_query_list_event::MediaQueryListEvent;
 use crate::dom::abort_controller::AbortController;
@@ -123,6 +124,7 @@ static INTERFACES: &[SavedInterface] = &[
     interface::<Animation>(),
     interface::<BroadcastChannel>(),
     interface::<CSSAnimation>(),
+    interface::<CSSTransition>(),
     interface::<DOMException>(),
     interface::<DOMParser>(),
     interface::<DOMRect>(),

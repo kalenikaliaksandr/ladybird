@@ -630,6 +630,12 @@ pub(super) fn transition_generation(document: NodeRef) -> u64 {
     style_of(&document).transition_generation.get()
 }
 
+/// Has the transitions that `document` starts from now on be of a later generation than `generation`.
+pub(crate) fn raise_transition_generation(document: NodeRef, generation: u64) {
+    let current = &style_of(&document).transition_generation;
+    current.set(current.get().max(generation));
+}
+
 pub(crate) fn begin_style_stabilization_epoch(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let style = style_of(&document);
     let depth = style.style_stabilization_epoch_depth.get();

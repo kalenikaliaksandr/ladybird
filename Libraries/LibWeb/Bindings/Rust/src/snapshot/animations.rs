@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The animations of elements, and what links them to their effects and timelines. A CSS animation and its effect
-//! only have objects once script has asked for them, but files always have these.
+//! The animations of elements, and what links them to their effects and timelines. A CSS animation or transition and its
+//! effect only have objects once script has asked for them, but files always have these.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -29,6 +29,7 @@ use crate::animations::keyframe_effect::KeyframeEffect;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::on_main_thread;
 use crate::css::css_animation::CSSAnimation;
+use crate::css::css_transition::CSSTransition;
 
 /// NB: The references also take those animations to the file that script has not asked for.
 #[derive(Snapshot)]
@@ -37,6 +38,8 @@ pub(super) struct SavedAnimationsOfElement {
     associated: Vec<AnyAnimation>,
     #[snapshot("CSS animations")]
     css_animations: Vec<AnyAnimation>,
+    #[snapshot("CSS transitions")]
+    transitions: Vec<AnyAnimation>,
 }
 
 impl SavedAnimationsOfElement {
@@ -44,6 +47,7 @@ impl SavedAnimationsOfElement {
         let AnimationsOfElement {
             associated,
             css_animations,
+            transitions,
         } = AnimationsOfElement::of(on_main_thread(page.vm), element)?;
         let objects = |animations: Vec<AnimationRecordRef>| {
             let animations = animations.iter();
@@ -54,6 +58,7 @@ impl SavedAnimationsOfElement {
         Some(Self {
             associated: objects(associated),
             css_animations: objects(css_animations),
+            transitions: objects(transitions),
         })
     }
 
@@ -73,6 +78,7 @@ impl SavedAnimationsOfElement {
             let animations = AnimationsOfElement {
                 associated: records(self.associated, None)?,
                 css_animations: records(self.css_animations, Some(AnimationInterfaceKind::CssAnimation))?,
+                transitions: records(self.transitions, Some(AnimationInterfaceKind::CssTransition))?,
             };
             animations.restore(on_main_thread(page.vm), element.cell())
         });
@@ -141,7 +147,8 @@ impl StandsFor<AnimationRecordRef> for SavedAnimationRecord {
         let object = match animation.kind() {
             AnimationInterfaceKind::Script => cell_being_read::<Animation>(page),
             AnimationInterfaceKind::CssAnimation => cell_being_read::<CSSAnimation>(page),
-            AnimationInterfaceKind::CssTransition | AnimationInterfaceKind::Smil => None,
+            AnimationInterfaceKind::CssTransition => cell_being_read::<CSSTransition>(page),
+            AnimationInterfaceKind::Smil => None,
         };
         let object = object.ok_or_else(|| Refusal::damaged("an animation is of another kind than its object"))?;
         animation.set_object_cell(Some(object));

@@ -1,0 +1,6 @@
+afterLoad, all: ["first: twenty","first: ten","first::before: ten","first::after: ten","second: twenty","second: ten","second::before: ten","second::after: ten","first: top","first: width","second: top","second: width","second: script 40px","first: script 50px","child: script 55px","first::after: script 60px","first: script 70px"]
+afterLoad, ofFirst: ["first: twenty","first: ten","first::before: ten","first::after: ten","first: top","first: width","first: script 50px","first::after: script 60px","first: script 70px"]
+afterLoad, left: ["130px","40px","55px","60px"]
+later, all: ["second: twenty","second: ten","second::before: ten","second::after: ten","first: ten","first: twenty","first::before: ten","first::after: ten","second: top","second: width","second: script 40px","first: script 50px","child: script 55px","first::after: script 60px","first: script 70px","second: script 80px"]
+later, ofFirst: ["first: ten","first: twenty","first::before: ten","first::after: ten","first: script 50px","first::after: script 60px","first: script 70px"]
+later, left: ["140px","120px","55px","60px"]

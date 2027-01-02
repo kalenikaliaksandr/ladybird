@@ -1,4 +1,4 @@
-a transition that no frame has shown: an animation
+a transition that no frame has shown: can be saved
 a new style without a transition: can be saved
 a new style that the transition of the element is not for: can be saved
 a CSS animation with the effect of another one: keyframes of CSS that the style of their element no longer has

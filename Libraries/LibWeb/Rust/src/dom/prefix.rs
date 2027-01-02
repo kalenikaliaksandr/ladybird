@@ -410,7 +410,7 @@ pub struct DocumentPrefix {
 pub struct ElementPrefix {
     #[snapshot(in_parts)]
     pub(super) parent_node: ParentNodePrefix,
-    #[snapshot(refused = "an animation")]
+    #[snapshot(refused = "the animation of an SVG animation element")]
     pub(super) animations: ElementAnimationsField,
     #[snapshot(in_parts)]
     pub(super) core: ElementCore,
