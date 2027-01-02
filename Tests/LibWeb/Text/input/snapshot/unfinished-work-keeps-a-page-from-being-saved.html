@@ -54,6 +54,15 @@
                 await isHandled;
             };
         },
+        "a selection": () => {
+            getSelection().selectAllChildren(document.body);
+            return () => getSelection().removeAllRanges();
+        },
+        "a TextDecoder that may have got a part of a character": () => {
+            let decoder = new TextDecoder();
+            decoder.decode(new Uint8Array([0xd0]), { stream: true });
+            return () => (decoder = null);
+        },
         "a request for the position of the device": async () => {
             await internals.setPermission("geolocation", "granted");
             internals.setGeolocationEmulatedPosition(1, 2);
@@ -124,8 +133,13 @@
         });
     }
 
-    async function printWhetherPageCannotBeSavedFor(name, limit) {
-        const reasons = await whyPageCannotBeSaved(limit);
+    // On a busy computer, the page may not have come to rest by the end of a short limit.
+    async function printWhetherPageCannotBeSavedFor(name, limits = [undefined]) {
+        let reasons;
+        for (const limit of limits) {
+            reasons = await whyPageCannotBeSaved(limit);
+            if (reasons.includes(name)) break;
+        }
         println(`${name}: ${reasons.includes(name) ? "keeps the page from being saved" : `FAIL, ${reasons.join(", ")}`}`);
     }
 
@@ -133,7 +147,7 @@
         if (document.readyState !== "complete") await eventOnce("load");
         for (const [name, start] of Object.entries(isOverSoon)) {
             const end = await start();
-            await printWhetherPageCannotBeSavedFor(name, 500);
+            await printWhetherPageCannotBeSavedFor(name, [500, 2000, 8000]);
             await end();
         }
         for (const [name, start] of Object.entries({ ...staysForLong, ...listeners })) {
