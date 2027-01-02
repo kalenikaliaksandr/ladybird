@@ -18,6 +18,7 @@ use crate::css::style::sheet_imports::{CssomObject, ImportState, StyleSheetImpor
 use crate::css::style::sheet_owners::SheetEngineState;
 use crate::dom::page_snapshot::saved_link_element::SavedLoadedStyleSheet;
 use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
+use crate::dom::page_snapshot::saved_style_sheet_source::SavedStyleSheetSource;
 use crate::dom::trace::InterfaceObjectRef;
 use crate::fast_hash::FastMap;
 use crate::heap_size::map_bytes;
@@ -44,9 +45,9 @@ pub enum NativeStyleSheetFlag {
     Alternate = 2,
     #[snapshot(in_part = SavedLoadedStyleSheet::is_origin_clean)]
     OriginClean = 4,
-    #[snapshot(refused = "a constructed style sheet")]
+    #[snapshot(made_again = "only script has such a sheet, whose CSSStyleSheet has a record")]
     Constructed = 8,
-    #[snapshot(refused = "a constructed style sheet")]
+    #[snapshot(waits_for = "a replace() of a CSSStyleSheet that is under way")]
     DisallowModification = 16,
     /// Whether the sheet was injected into its document from outside of it, as by a WebExtension.
     #[snapshot(refused = "a style sheet of an extension")]
@@ -60,14 +61,14 @@ pub enum NativeStyleSheetFlag {
 #[derive(Default, SnapshotInParts)]
 pub struct StyleSheetSource {
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-location
-    #[snapshot(in_part = SavedLoadedStyleSheet::location)]
+    #[snapshot(in_part = SavedStyleSheetSource::location)]
     pub location: Option<Url>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-stylesheet-base-url
-    #[snapshot(in_part = SavedLoadedStyleSheet::base_url)]
+    #[snapshot(in_part = SavedStyleSheetSource::base_url)]
     pub base_url: Option<Url>,
     /// AD-HOC: The referrer policy of the response that this style sheet was fetched from, or none if it was not
     ///         fetched.
-    #[snapshot(in_part = SavedLoadedStyleSheet::fetched_referrer_policy)]
+    #[snapshot(in_part = SavedStyleSheetSource::fetched_referrer_policy)]
     pub fetched_referrer_policy: Option<ReferrerPolicy>,
 }
 

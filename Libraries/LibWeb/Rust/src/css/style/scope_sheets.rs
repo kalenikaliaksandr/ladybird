@@ -248,7 +248,7 @@ pub struct StyleScopeData {
     #[snapshot(in_parts)]
     sheets: RefCell<Vec<ScopeSheet>>,
     /// The sheets of the array of adoptedStyleSheets of the main world, as the array held them after it last changed.
-    #[snapshot(refused = "an adopted style sheet")]
+    #[snapshot(made_again = "from the array")]
     adopted: RefCell<Vec<Rc<NativeStyleSheet>>>,
     /// The sheets added to a document, or by DevTools to a shadow root, from outside of it, see FfiInjectedOrigin.
     #[snapshot(refused = "a style sheet of an extension or of DevTools")]

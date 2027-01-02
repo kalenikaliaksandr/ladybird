@@ -1,0 +1,16 @@
+afterLoad, round: 1
+afterLoad, color: "rgb(1, 2, 3)"
+afterLoad, bottom: "3px"
+afterLoad, rules: ["p { color: rgb(1, 2, 3); }","p { left: 33.3333%; }",".second { top: 2px; }","@media all {\n  .in-media { top: 3px; }\n  .last-in-media { top: 4px; }\n}"]
+afterLoad, rules of the constructed sheet: ["p { top: 1px; }","p { bottom: 3px; }"]
+afterLoad, media: ""
+afterLoad, same objects: [true,true,true,true]
+afterLoad, marks: ["none","last"]
+afterLoad, round: 2
+afterLoad, color: "rgb(4, 5, 6)"
+afterLoad, bottom: "6px"
+afterLoad, rules: ["p { color: rgb(4, 5, 6) !important; }","p { left: 33.3333%; }","p { right: 4px; }","@media all {\n  .in-media { top: 3px; }\n  .new-in-media { top: 5px; }\n  .last-in-media { top: 4px; }\n}"]
+afterLoad, rules of the constructed sheet: ["p { bottom: 6px !important; }","p { bottom: 3px; }"]
+afterLoad, media: "screen"
+afterLoad, same objects: [true,true,true,true]
+afterLoad, marks: ["none","none","last"]

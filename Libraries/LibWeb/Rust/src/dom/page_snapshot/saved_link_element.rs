@@ -9,17 +9,16 @@
 
 use ak::Utf16String;
 use libsnapshot_rust::{Refusal, SavedFlags, Snapshot, SnapshotFlags};
-use liburl_rust::{BasicParseOptions, Url, basic_parse};
-use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
 use crate::css::media_list::MediaList;
 use crate::css::style::scope_sheets::ScopeSheet;
-use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
+use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 use crate::dom::bindings::main_thread_and_node;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
+use crate::dom::page_snapshot::saved_style_element::{SavedStyleSheet, media_of};
+use crate::dom::page_snapshot::saved_style_sheet_source::SavedStyleSheetSource;
 use crate::html::link::*;
 use crate::stage::{MainThread, OnMainThread};
 
@@ -51,12 +50,8 @@ pub(crate) struct SavedLoadedStyleSheet {
     /// It has an empty text if it failed to load.
     #[snapshot("sheet")]
     sheet: SavedStyleSheet,
-    #[snapshot("location")]
-    pub(crate) location: Option<String>,
-    #[snapshot("base URL")]
-    pub(crate) base_url: Option<String>,
-    #[snapshot("referrer policy of its response")]
-    pub(crate) fetched_referrer_policy: Option<String>,
+    #[snapshot("source")]
+    source: SavedStyleSheetSource,
     #[snapshot("origin-clean flag")]
     pub(crate) is_origin_clean: bool,
     #[snapshot("alternate flag")]
@@ -113,13 +108,9 @@ impl SavedLinkElement {
 
 impl SavedLoadedStyleSheet {
     fn of(main_thread: &MainThread<'_>, sheet: &NativeStyleSheet, link: NodeRef, is_of_earlier_fetch: bool) -> Self {
-        let source = sheet.source();
-        let text_of_url = |url: &Url| url.as_str().to_owned();
         Self {
-            sheet: SavedStyleSheet::of_sheet(main_thread, sheet, link, None),
-            location: source.location.as_ref().map(text_of_url),
-            base_url: source.base_url.as_ref().map(text_of_url),
-            fetched_referrer_policy: source.fetched_referrer_policy.map(|policy| policy.keyword().to_owned()),
+            sheet: SavedStyleSheet::of_sheet(sheet, link.document(), None, &media_of(main_thread, link)),
+            source: SavedStyleSheetSource::of(sheet.source()),
             is_origin_clean: sheet.flag(NativeStyleSheetFlag::OriginClean),
             is_alternate: sheet.flag(NativeStyleSheetFlag::Alternate),
             is_of_earlier_fetch,
@@ -127,23 +118,8 @@ impl SavedLoadedStyleSheet {
     }
 
     fn make(&self, document: NodeRef) -> Result<ScopeSheet, Refusal> {
-        let parse = |url: &Option<String>| match url {
-            Some(url) => basic_parse(url, BasicParseOptions::default())
-                .map(Some)
-                .ok_or_else(|| Refusal::damaged("no style sheet has this URL")),
-            None => Ok(None),
-        };
-        let parse_policy = |keyword: &String| match keyword.as_str() {
-            "" => Ok(ReferrerPolicy::EmptyString),
-            _ => ReferrerPolicy::from_keyword(Utf16String::from_utf8(keyword).as_units())
-                .ok_or_else(|| Refusal::damaged("no response has this referrer policy")),
-        };
-        let source = StyleSheetSource {
-            location: parse(&self.location)?,
-            base_url: parse(&self.base_url)?,
-            fetched_referrer_policy: self.fetched_referrer_policy.as_ref().map(parse_policy).transpose()?,
-        };
         let rules = self.sheet.make_rules(document, &Utf16String::default())?;
+        let source = self.source.make()?;
         Ok(ScopeSheet::create(Some(document), rules, MediaList::default(), source))
     }
 }

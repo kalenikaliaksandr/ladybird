@@ -5,14 +5,16 @@
  */
 
 //! The objects by which scripts know the style sheet of an element, its rules, the lists that they are in, their
-//! declarations and their media. An element makes each of them as script asks for it, so the file has the way to them,
-//! such as cssRules, 3, style, and what script has changed about them.
+//! declarations and their media. The sheet makes each of them as script asks for it, so the file has the way to them,
+//! such as cssRules, 3, style, and what script has changed about them. A sheet that script has constructed has a record of
+//! its own, see constructed_style_sheets, and so only the others are parts of it.
 
 use std::collections::{HashMap, HashSet};
 
 use libjs_rust::api::{CellHeader, Class, Gc, Object, Realm, Vm, class_of};
 use libsnapshot_rust::stream::{ByteReader, ByteWriter};
 use libsnapshot_rust::{Refusal, SnapshotInParts, Writer};
+use libweb_rust::NativeStyleSheetFlag;
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_ref::NodeRef;
 
@@ -216,7 +218,7 @@ impl Part {
 /// Which of the objects that come from a style sheet an object is.
 #[derive(Clone)]
 pub(super) struct PlaceInStyleSheet {
-    /// The element that has the style sheet.
+    /// The element that has the style sheet, or the CSSStyleSheet that script has constructed.
     pub(super) owner: Gc<CellHeader>,
     interface: &'static InterfaceOfPart,
     way: Vec<Step>,
@@ -259,7 +261,10 @@ impl PlaceInStyleSheet {
     }
 
     fn find(&self, cx: &BrandedCallContext<'_>) -> Option<Gc<CellHeader>> {
-        let sheet = sheet_of_element(cx, nodes::as_node(self.owner)?)?;
+        let sheet = match nodes::as_node(self.owner) {
+            Some(element) => sheet_of_element(cx, element)?,
+            None => self.owner.downcast()?,
+        };
         let mut way = self.way.iter();
         let part = way.try_fold(Part::Sheet(sheet), |part, &step| part.part(cx, step))?;
         let is_of_interface = core::ptr::eq(class_of(part.cell()), self.interface.class);
@@ -291,9 +296,12 @@ impl PartsOfStyleSheets {
         };
         with_call_context(vm, realm, |cx| {
             let cells_with_class = cells.iter().filter(|cell| !(EMBEDDER.has_no_class)(**cell));
-            for sheet in cells_with_class.filter_map(|cell| cell.downcast()) {
-                if let Some(owner) = element_with_sheet(cx, sheet) {
-                    parts.add_all_of(nodes::cell_of(owner.cell()), sheet);
+            let sheets = cells_with_class.filter_map(|cell| -> Option<Ref<CSSStyleSheet>> { cell.downcast() });
+            for sheet in sheets {
+                if sheet.native().flag(NativeStyleSheetFlag::Constructed) {
+                    parts.add_all_of(sheet.upcast(), sheet);
+                } else if let Some(element) = element_with_sheet(cx, sheet) {
+                    parts.add_all_of(nodes::cell_of(element.cell()), sheet);
                 }
             }
         });
@@ -308,6 +316,9 @@ impl PartsOfStyleSheets {
                 rest.push((next, [way.as_slice(), &[step]].concat()));
             }
             let cell = part.cell();
+            if cell == owner {
+                continue;
+            }
             let mut interfaces = INTERFACES.iter();
             // NB: What is of another interface, such as an @import rule, refuses the page as any other unknown object.
             if let Some(interface) = interfaces.find(|interface| core::ptr::eq(interface.class, class_of(cell))) {

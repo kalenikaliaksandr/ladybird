@@ -78,6 +78,23 @@ impl Wrappable for CSSStyleSheet {
 inherits!(CSSStyleSheet, StyleSheet, style_sheet);
 
 impl CSSStyleSheet {
+    /// What makes `object`, which the loaded page has already, the object of `sheet`.
+    #[cfg_attr(
+        ladybird_gc_lints,
+        expect(
+            gc_container_on_stack,
+            reason = "a new sheet holds no nodes, and garbage collection is deferred while a page is loaded"
+        )
+    )]
+    pub(crate) fn of_object_without_value(sheet: ScopeSheet, object: Ref<Self>) -> Self {
+        sheet.cssom_sheet(|| interface_object_ref(object));
+        Self {
+            style_sheet: StyleSheet::new(sheet, None, None),
+            object: GcRefCell::new(Some(object)),
+            rules: GcRefCell::new(None),
+        }
+    }
+
     /// The object of `sheet`, which the first call creates.
     pub(crate) fn of_native(vm: &Vm, sheet: &NativeStyleSheet) -> Ref<Self> {
         let object = sheet.cssom_sheet(|| interface_object_ref(Self::create(vm, sheet)));
@@ -98,6 +115,10 @@ impl CSSStyleSheet {
 
     pub(crate) fn existing_rule_list(&self) -> Option<Ref<CSSRuleList>> {
         *self.rules.borrow()
+    }
+
+    pub(crate) fn object(&self) -> Ref<Self> {
+        self.object.borrow().expect("a sheet knows its object")
     }
 
     /// The list of the rules, which the first call creates.

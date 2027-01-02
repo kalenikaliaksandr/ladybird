@@ -34,11 +34,11 @@ use crate::css::css_style_sheet::CSSStyleSheet;
 use crate::webidl::observable_array::{
     ObservableArrayType, append, clear, element_value, observable_array_hooks, set_the_length,
 };
-use libweb_rust::NativeStyleSheetFlag;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::scope_sheets;
 use libweb_rust::sheet_input::flush_deferred_style_change_event_of;
+use libweb_rust::{NativeStyleSheet, NativeStyleSheetFlag};
 
 /// The type of the observable arrays of adoptedStyleSheets, ObservableArray<CSSStyleSheet>, whose host data is the
 /// document or the shadow root they belong to.
@@ -245,6 +245,41 @@ fn adopted_style_sheets_of(vm: &Vm, node: *mut c_void) -> Gc<HostArray> {
     let array_cell = NonNull::new(array.as_ptr().cast()).expect("the array has a cell");
     scope_sheets::set_adopted_style_sheets(cx, cell, array_cell);
     array
+}
+
+/// The array of the document that script of the main world knows, if it has asked for one.
+pub(crate) fn existing_array_of_document(vm: &Vm, document: &NodeCell) -> Option<Gc<Object>> {
+    let array = scope_sheets::adopted_style_sheets(on_main_thread(vm), document)?;
+    Some(array_from_cell(array).upcast())
+}
+
+/// The array of the document of a page that is loaded, which has no sheets before adopt_sheets_in_array().
+pub(crate) fn make_array_of_document(vm: &Vm, document: &NodeCell) -> Gc<Object> {
+    adopted_style_sheets_of(vm, core::ptr::from_ref(document).cast_mut().cast()).upcast()
+}
+
+/// Has the document adopt the sheets that its array has got without the algorithms. Returns false if it can't have them.
+#[must_use]
+pub(crate) fn adopt_sheets_in_array(vm: &Vm, document: &NodeCell) -> bool {
+    let cx = on_main_thread(vm);
+    let Some(array) = scope_sheets::adopted_style_sheets(cx, document).map(array_from_cell) else {
+        return false;
+    };
+    let can_be_adopted = |sheet: &NativeStyleSheet| {
+        sheet.flag(NativeStyleSheetFlag::Constructed) && sheet.was_constructed_for(cx, document)
+    };
+    let sheets = || sheets_from(array, 0);
+    let adoptable_sheets = sheets().filter(|(_, sheet)| can_be_adopted(sheet.native()));
+    if adoptable_sheets.count() != array.indexed_array_like_size() as usize {
+        return false;
+    }
+    for (index, sheet) in sheets() {
+        if sheets_from(array, index + 1).all(|(_, later)| later != sheet) {
+            scope_sheets::adopted_sheet_attached(cx, document, sheet.native(), None);
+        }
+    }
+    AdoptedStyleSheets::backing_list_changed(array, None);
+    true
 }
 
 /// The arrays of other worlds that view the array of the main world, if script of another world read it.

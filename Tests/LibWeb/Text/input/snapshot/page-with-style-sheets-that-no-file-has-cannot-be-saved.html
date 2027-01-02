@@ -10,7 +10,7 @@
     // Each has an element in the page and does something with it once its sheet is there.
     const reasons = {
         "a link that keeps its style sheet while it is disabled": [linkTo("i {}"), link => (link.disabled = true)],
-        "the object by which scripts know a CSSStyleSheet": [
+        "a CSSStyleSheet that its element does not have any more": [
             linkTo("b {}"),
             link => {
                 held.push(link.sheet);

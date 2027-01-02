@@ -38,7 +38,7 @@ pub struct SheetEngineState {
     #[snapshot(made_again = "as the document gets its style sheets")]
     pub(super) owner_node: NodeMember,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-constructor-document
-    #[snapshot(refused = "a constructed style sheet")]
+    #[snapshot(made_again = "only script has such a sheet, whose CSSStyleSheet has a record")]
     pub(super) constructor_document: NodeMember,
     /// The document that the sheet was parsed for.
     #[snapshot(made_again = "as the document gets its style sheets")]
@@ -92,7 +92,7 @@ impl SheetEngineState {
         unsafe { NodeRef::from_member(&self.owner_node) }
     }
 
-    pub(super) fn constructor_document(&self) -> Option<NodeRef> {
+    pub(crate) fn constructor_document(&self) -> Option<NodeRef> {
         // SAFETY: The sheet traces its constructor document.
         unsafe { NodeRef::from_member(&self.constructor_document) }
     }

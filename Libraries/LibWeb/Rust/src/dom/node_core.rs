@@ -1360,7 +1360,7 @@ pub struct DocumentCore {
     media_query_lists: WrappableMember,
     /// The observable array of the adopted style sheets of the document, or none where script did not ask for it, see
     /// Bindings/Rust/src/dom/adopted_style_sheets.rs.
-    #[snapshot(refused = "adopted style sheets")]
+    #[snapshot(made_again = "with the record of the array, which scripts know")]
     adopted_style_sheets: WrappableMember,
     /// https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
     #[snapshot(in_part = SavedListOfAvailableImages::images)]

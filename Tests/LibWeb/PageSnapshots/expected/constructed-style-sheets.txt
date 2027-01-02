@@ -1,0 +1,20 @@
+afterLoad, colors: ["rgb(1, 2, 3)","rgb(4, 5, 6)","rgb(7, 8, 9)"]
+afterLoad, width of a third: 400
+afterLoad, images: [["first","styles","image.png\")"],["input","second","beside-the-page.png\")"]]
+afterLoad, results: [true]
+afterLoad, adopted: ["first","replaced","disabled","inserted","first","afterNewBase"]
+afterLoad, length: 6
+afterLoad, array: [true,"array",true,["0","1","2","3","4","5","mark"]]
+afterLoad, rule: [true,"second rule","replaced",true]
+afterLoad, list of the document: 1
+afterLoad, sheet replaced: [["#first { color: rgb(1, 2, 3); }","#second { color: rgb(4, 5, 6); }"],"",null,false,["input","first",""],null,null,null]
+afterLoad, sheet inserted: [["#wide > div { width: 33.3333%; }","#wide { width: 1200px; }","i { background-image: url(\"image.png\"); }","#third { color: red; }"],"all, not print","media",false,["input","first",""],null,null,null]
+afterLoad, sheet disabled: [["#third { color: red; }"],"",null,true,["input","first",""],null,null,null]
+afterLoad, sheet first: [["#third { color: rgb(7, 8, 9); }"],"",null,false,["input","first",""],null,null,null]
+afterLoad, sheet unused: [[],"",null,false,["input","first",""],null,null,"unused sheet"]
+afterLoad, sheet copied: [[],"all, not print",null,false,["input","first",""],null,null,null]
+afterLoad, sheet afterNewBase: [["b { background-image: url(\"beside-the-page.png\"); }"],"",null,false,["input","second",""],null,null,null]
+afterLoad, appearance after changes: {"colors":["rgb(13, 14, 15)","rgb(255, 0, 0)","rgb(7, 8, 9)"],"width of a third":400,"images":[["first","styles","image.png\")"],["input","second","beside-the-page.png\")"]]}
+afterLoad, rule of replaced rules: [null,"second rule"]
+afterLoad, errors: ["TypeError","NotAllowedError","NotAllowedError","SyntaxError"]
+afterLoad, color without them: "rgb(255, 0, 0)"

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Adopted style sheets that script only reads</title>
+    </head>
+    <body>
+        <p></p>
+        <script>
+            let array;
+
+            function beforeSave() {
+                array = document.adoptedStyleSheets;
+            }
+
+            function afterLoad() {
+                const result = [array === document.adoptedStyleSheets, array.length];
+                const sheet = new CSSStyleSheet();
+                sheet.replaceSync("p { color: rgb(1, 2, 3) }");
+                array.push(sheet);
+                return [...result, getComputedStyle(document.querySelector("p")).color];
+            }
+        </script>
+    </body>
+</html>

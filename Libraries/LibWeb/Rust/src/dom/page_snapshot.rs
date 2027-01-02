@@ -7,6 +7,7 @@
 //! The DOM as the file of a saved page has it, see crate::snapshot of the bindings.
 
 pub mod reference_to_node;
+pub mod saved_constructed_style_sheet;
 pub mod saved_dialog;
 pub mod saved_document;
 pub mod saved_editing;
@@ -22,6 +23,7 @@ pub mod saved_script_element;
 pub mod saved_scrolling;
 pub mod saved_selection;
 pub mod saved_style_element;
+pub(crate) mod saved_style_sheet_source;
 
 use core::cell::Cell;
 use core::ffi::c_void;

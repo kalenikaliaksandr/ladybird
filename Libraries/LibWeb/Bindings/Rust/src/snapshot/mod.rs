@@ -39,6 +39,7 @@
 
 mod abort_signals;
 mod callbacks;
+mod constructed_style_sheets;
 mod document;
 mod event_targets;
 pub(crate) mod fields;
@@ -90,7 +91,7 @@ pub(crate) struct PageWriter<'a> {
     realm: Gc<Realm>,
     /// The realm of the window in a world of its own, in which no script has run.
     new_realm: Gc<Realm>,
-    document: CppDocument,
+    pub(crate) document: CppDocument,
     /// The document, and then those of the NODE kind.
     nodes: NumberedCells,
     /// Those of the EVENT_TARGET kind.

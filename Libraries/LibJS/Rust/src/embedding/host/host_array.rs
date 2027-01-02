@@ -30,6 +30,7 @@ use crate::gc::foreign::ForeignCellSlot;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::host_class::{JS_HOST_CLASS_ARRAY, JSHostArrayHooks, JSHostClass};
+use crate::layout::object::object_flag;
 use crate::layout::value::Value;
 use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array};
 use crate::runtime::completion::ThrowCompletionOr;
@@ -82,6 +83,11 @@ fn host_array_methods(table: &'static JSHostClass) -> &'static ObjectMethods {
 /// The class of the arrays of `table`, which extends `parent`.
 pub fn derive_host_array_class(table: &'static JSHostClass, parent: &'static Class) -> &'static Class {
     Class::derive_runtime(parent, table.class_name(), host_array_methods(table))
+}
+
+/// As flags_of_new_host_object(), of kind JS_HOST_CLASS_ARRAY.
+pub fn flags_of_new_host_array(table: &'static JSHostClass) -> u16 {
+    object_flag::HAS_MAGICAL_LENGTH_PROPERTY | object_flags_of_host_class(table)
 }
 
 /// The host array an internal method of a host array class was called on.

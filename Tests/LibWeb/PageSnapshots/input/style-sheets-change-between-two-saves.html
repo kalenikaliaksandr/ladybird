@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Style sheets change between two saves</title>
+        <meta name="variant" content="?comes-back-twice" />
+        <style id="style">
+            p {
+                color: red;
+            }
+            .first {
+                top: 1px;
+            }
+            .second {
+                top: 2px;
+            }
+            @media all {
+                .in-media {
+                    top: 3px;
+                }
+                .last-in-media {
+                    top: 4px;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <p></p>
+        <script>
+            const { sheet } = style;
+            const constructed = new CSSStyleSheet();
+            const held = {};
+            let round = 0;
+
+            // The second time, the page changes what came out of its first file.
+            function beforeSave() {
+                ++round;
+                if (round === 1) {
+                    sheet.insertRule(`p { left: ${100 / 3}% }`, 2);
+                    sheet.deleteRule(1);
+                    sheet.cssRules[0].style.color = "rgb(1, 2, 3)";
+                    held.media = sheet.cssRules[3];
+                    held.lastInMedia = held.media.cssRules[1];
+                    held.lastInMedia.mark = "last";
+                    constructed.replaceSync("p { top: 1px } p { bottom: 2px }");
+                    constructed.cssRules[1].style.bottom = "3px";
+                    document.adoptedStyleSheets = [constructed];
+                } else {
+                    sheet.insertRule("p { right: 4px }", 2);
+                    sheet.deleteRule(3);
+                    sheet.cssRules[0].style.setProperty("color", "rgb(4, 5, 6)", "important");
+                    held.media.insertRule(".new-in-media { top: 5px }", 1);
+                    constructed.deleteRule(0);
+                    constructed.insertRule("p { bottom: 6px !important }", 0);
+                    constructed.media.mediaText = "screen";
+                }
+            }
+
+            const textOf = ({ cssRules }) => [...cssRules].map(rule => rule.cssText);
+
+            function afterLoad() {
+                const { color, bottom } = getComputedStyle(document.querySelector("p"));
+                return {
+                    round,
+                    color,
+                    bottom,
+                    rules: textOf(sheet),
+                    "rules of the constructed sheet": textOf(constructed),
+                    media: constructed.media.mediaText,
+                    "same objects": [
+                        style.sheet === sheet,
+                        sheet.cssRules[3] === held.media,
+                        [...held.media.cssRules].at(-1) === held.lastInMedia,
+                        document.adoptedStyleSheets[0] === constructed,
+                    ],
+                    marks: [...held.media.cssRules].map(({ mark }) => mark ?? "none"),
+                };
+            }
+        </script>
+    </body>
+</html>

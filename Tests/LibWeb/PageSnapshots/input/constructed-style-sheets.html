@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Constructed style sheets</title>
+        <base href="first/" />
+        <style>
+            p {
+                color: red;
+            }
+        </style>
+    </head>
+    <body>
+        <p id="first"></p>
+        <p id="second"></p>
+        <p id="third"></p>
+        <div id="wide"><div></div></div>
+        <i hidden></i>
+        <b hidden></b>
+        <script>
+            const sheets = {};
+            const held = {};
+            const results = [];
+
+            function beforeSave() {
+                sheets.replaced = new CSSStyleSheet();
+                sheets.replaced.replaceSync(`@import "other.css"; #first { color: rgb(1, 2, 3) } #second { color: red }`);
+                sheets.replaced.cssRules[1].style.color = "rgb(4, 5, 6)";
+                sheets.replaced.cssRules[1].mark = "second rule";
+
+                sheets.inserted = new CSSStyleSheet({ baseURL: "styles/", media: "all, not print" });
+                sheets.inserted.insertRule(`#wide > div { width: ${100 / 3}% }`);
+                sheets.inserted.insertRule("#wide { width: 1200px }", 1);
+                sheets.inserted.insertRule('i { background-image: url("image.png") }', 2);
+                sheets.inserted.insertRule("#third { color: red }", 3);
+                sheets.inserted.media.mark = "media";
+
+                sheets.disabled = new CSSStyleSheet({ disabled: true });
+                sheets.disabled.replaceSync("#third { color: red }");
+
+                sheets.first = new CSSStyleSheet();
+                sheets.first.replaceSync("#third { color: rgb(7, 8, 9) }");
+                sheets.unused = new CSSStyleSheet();
+                sheets.unused.mark = "unused sheet";
+                sheets.copied = new CSSStyleSheet({ media: sheets.inserted.media });
+
+                document.querySelector("base").href = "second/";
+                sheets.afterNewBase = new CSSStyleSheet();
+                sheets.afterNewBase.replace("b { background-image: url('beside-the-page.png') }").then(sheet => {
+                    results.push(sheet === sheets.afterNewBase);
+                });
+
+                // The last one of a sheet counts.
+                document.adoptedStyleSheets = [
+                    sheets.first,
+                    sheets.replaced,
+                    sheets.disabled,
+                    sheets.inserted,
+                    sheets.first,
+                    sheets.afterNewBase,
+                ];
+                document.adoptedStyleSheets.mark = "array";
+                held.array = document.adoptedStyleSheets;
+                held.rule = sheets.replaced.cssRules[1];
+            }
+
+            function isReadyFor(step) {
+                return step !== "save" || results.length === 1;
+            }
+
+            const nameOf = sheet => Object.keys(sheets).find(name => sheets[name] === sheet);
+            const appearance = () => ({
+                colors: [...document.querySelectorAll("p")].map(p => getComputedStyle(p).color),
+                "width of a third": document.querySelector("#wide > div").getBoundingClientRect().width,
+                images: ["i", "b"].map(name => {
+                    const { backgroundImage } = getComputedStyle(document.querySelector(name));
+                    return backgroundImage.split("/").slice(-3);
+                }),
+            });
+            const errorOf = action => {
+                try {
+                    return action();
+                } catch (error) {
+                    return error.name;
+                }
+            };
+
+            function afterLoad() {
+                const result = {
+                    ...appearance(),
+                    results,
+                    adopted: document.adoptedStyleSheets.map(nameOf),
+                    length: document.adoptedStyleSheets.length,
+                    array: [
+                        held.array === document.adoptedStyleSheets,
+                        held.array.mark,
+                        Array.isArray(held.array),
+                        Object.keys(held.array),
+                    ],
+                    rule: [
+                        held.rule === sheets.replaced.cssRules[1],
+                        held.rule.mark,
+                        nameOf(held.rule.parentStyleSheet),
+                        held.rule.style.parentRule === held.rule,
+                    ],
+                    "list of the document": document.styleSheets.length,
+                };
+                for (const [name, sheet] of Object.entries(sheets)) {
+                    result[`sheet ${name}`] = [
+                        [...sheet.cssRules].map(rule => rule.cssText),
+                        sheet.media.mediaText,
+                        sheet.media.mark,
+                        sheet.disabled,
+                        sheet.href.split("/").slice(-3),
+                        sheet.title,
+                        sheet.ownerNode,
+                        sheet.mark,
+                    ];
+                }
+
+                // They go on as they were.
+                sheets.disabled.disabled = false;
+                sheets.replaced.replaceSync("#second { color: rgb(10, 11, 12) }");
+                sheets.unused.insertRule("#first { color: rgb(13, 14, 15) }");
+                document.adoptedStyleSheets.push(sheets.unused);
+                document.adoptedStyleSheets[1] = new CSSStyleSheet();
+                result["appearance after changes"] = appearance();
+                result["rule of replaced rules"] = [held.rule.parentStyleSheet, held.rule.mark];
+                result.errors = [
+                    errorOf(() => document.adoptedStyleSheets.push({})),
+                    errorOf(() => document.adoptedStyleSheets.push(document.styleSheets[0])),
+                    errorOf(() => document.styleSheets[0].replaceSync("")),
+                    errorOf(() => sheets.unused.insertRule("@import 'other.css'")),
+                ];
+                document.adoptedStyleSheets.length = 0;
+                result["color without them"] = getComputedStyle(first).color;
+                return result;
+            }
+        </script>
+    </body>
+</html>

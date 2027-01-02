@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>Style sheets that functions still use</title>
+        <style id="style">
+            button {
+                position: absolute;
+                top: 0;
+                left: 0;
+                width: 50px;
+                height: 50px;
+            }
+        </style>
+    </head>
+    <body>
+        <button id="clicked"></button>
+        <p id="nested"></p>
+        <p id="awaited"></p>
+        <p id="listed"></p>
+        <script>
+            const log = [];
+            let changeNestedColor, weakNestedSheet, goOnWithClick, goOnWithColor, rules;
+
+            // Nobody adopts this sheet, and only the declarations of its innermost rule are held.
+            function keepDeclarationsOfNestedRule() {
+                const sheet = new CSSStyleSheet({ media: "(min-width: 1px)" });
+                sheet.replaceSync("@media all { #nested { color: red; &:not(.x) { color: rgb(1, 2, 3) } } }");
+                const { style } = sheet.cssRules[0].cssRules[0].cssRules[0];
+                weakNestedSheet = new WeakRef(sheet);
+                changeNestedColor = color => {
+                    style.color = color;
+                    return style.parentRule.parentRule.parentRule.parentStyleSheet;
+                };
+            }
+
+            async function waitWithRuleOfSheetThatWasAdopted() {
+                const sheet = new CSSStyleSheet();
+                sheet.replaceSync("#awaited { color: rgb(4, 5, 6) }");
+                document.adoptedStyleSheets.push(sheet);
+                const [rule] = document.adoptedStyleSheets.pop().cssRules;
+                const [weakSheet, weakRule] = [new WeakRef(sheet), new WeakRef(rule)];
+                rule.style.color = await new Promise(resolve => (goOnWithColor = resolve));
+                document.adoptedStyleSheets.push(rule.parentStyleSheet);
+                const color = getComputedStyle(awaited).color;
+                log.push([color, weakSheet.deref() === sheet, weakRule.deref() === rule]);
+            }
+
+            function* rulesOfDisabledSheet() {
+                const sheet = new CSSStyleSheet({ disabled: true });
+                sheet.replaceSync("#listed { color: red } #listed { color: rgb(7, 8, 9) } i {} b {}");
+                for (const rule of sheet.cssRules) {
+                    rule.wasSeen = true;
+                    yield rule;
+                }
+            }
+
+            clicked.addEventListener("click", async ({ type, isTrusted }) => {
+                const { sheet } = style;
+                const rule = sheet.cssRules[sheet.insertRule("#clicked { color: rgb(10, 11, 12) }", 1)];
+                rule.style.color = await new Promise(resolve => (goOnWithClick = resolve));
+                log.push([type, isTrusted, getComputedStyle(clicked).color, rule.parentStyleSheet === sheet]);
+                sheet.deleteRule([...sheet.cssRules].indexOf(rule));
+                log.push([rule.cssText, rule.parentStyleSheet, sheet.cssRules.length]);
+            });
+
+            function beforeSave() {
+                keepDeclarationsOfNestedRule();
+                waitWithRuleOfSheetThatWasAdopted();
+                rules = rulesOfDisabledSheet();
+                rules.next();
+                rules.next();
+                internals.click(10, 10);
+            }
+
+            function isReadyFor(step) {
+                if (step === "save") return Boolean(goOnWithClick);
+                if (step === "later") return log.length === 3;
+                return true;
+            }
+
+            function afterLoad() {
+                const colorOf = element => getComputedStyle(element).color;
+                const result = { "in the listener": colorOf(clicked) };
+                const nestedSheet = changeNestedColor("rgb(13, 14, 15)");
+                const before = colorOf(nested);
+                document.adoptedStyleSheets = [nestedSheet];
+                result["nested rule"] = [before, colorOf(nested), nestedSheet.media.mediaText];
+                result["same sheet"] = weakNestedSheet.deref() === nestedSheet;
+
+                const third = rules.next().value;
+                const { parentStyleSheet } = third;
+                result["rules that were seen"] = [...parentStyleSheet.cssRules].map(rule => Boolean(rule.wasSeen));
+                parentStyleSheet.insertRule("u {}", 4);
+                result["rest of the rules"] = [...rules].map(rule => rule.cssText);
+                document.adoptedStyleSheets.push(parentStyleSheet);
+                const whileDisabled = colorOf(listed);
+                parentStyleSheet.disabled = false;
+                result["disabled sheet"] = [whileDisabled, colorOf(listed)];
+
+                goOnWithColor("rgb(16, 17, 18)");
+                goOnWithClick("rgb(19, 20, 21)");
+                return result;
+            }
+
+            function later() {
+                return { log, adopted: document.adoptedStyleSheets.length };
+            }
+        </script>
+    </body>
+</html>

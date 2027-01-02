@@ -13,6 +13,7 @@ use libsnapshot_rust::{AnyCell, Field, Loader, Refusal, Snapshot, SnapshotField,
 
 use super::fields::{PropertyValue, describe_key};
 use super::{RealmLoader, RealmWriter, expect};
+use crate::embedding::host::host_array::{HostArray, flags_of_new_host_array};
 use crate::embedding::host::host_object::flags_of_new_host_object;
 use crate::gc::class::{Class, Extends, GcCell, downcast_ref};
 use crate::gc::class_id::ClassId;
@@ -37,7 +38,7 @@ use crate::runtime::typed_array::TypedArrayBase;
 type Marks = (u16, u8);
 
 /// The marks that the constructors of a class give all of its objects. A loaded typed array has those of a new one without
-/// this, see TypedArrayBase::without_buffer(), and so has a host object, which the embedder makes.
+/// this, see TypedArrayBase::without_buffer(), and so have a host object and a host array, which the embedder makes.
 fn marks_of_class(class: &'static Class) -> Marks {
     use ecmascript_function_flags::{HAS_RARE_DATA, IS_ECMASCRIPT_FUNCTION};
     use object_flag::*;
@@ -97,6 +98,8 @@ fn has_marks_that_loading_gives(object: &Object) -> bool {
         (flags.get(), class_bits.get())
     } else if let Some(host_object) = downcast_ref::<_, HostObject>(object) {
         (flags_of_new_host_object(host_object.host_class), 0)
+    } else if let Some(host_array) = downcast_ref::<_, HostArray>(object) {
+        (flags_of_new_host_array(host_array.host_class), 0)
     } else {
         marks_of_class(class)
     };

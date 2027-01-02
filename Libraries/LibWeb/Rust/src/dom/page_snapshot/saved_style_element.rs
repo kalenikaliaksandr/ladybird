@@ -55,23 +55,24 @@ impl SavedStyleSheet {
         }
         let sheet = associated_sheet(element)?;
         let text = child_text_content(main_thread, element);
-        Some(Self::of_sheet(main_thread, &sheet, element, Some(&text)))
+        let media = media_of(main_thread, element);
+        Some(Self::of_sheet(&sheet, element.document(), Some(&text), &media))
     }
 
     pub(super) fn of_sheet(
-        main_thread: &MainThread<'_>,
         sheet: &NativeStyleSheet,
-        owner: NodeRef,
+        document: NodeRef,
         text_of_owner: Option<&Utf16String>,
+        media_of_owner: &MediaList,
     ) -> Self {
         let text = sheet.native_rules().source_text().unwrap_or_default();
-        let has_media_of_owner = sheet.media().has_the_queries_of(&media_of(main_thread, owner));
+        let has_media_of_owner = sheet.media().has_the_queries_of(media_of_owner);
         Self {
             title: sheet.title(),
             is_disabled: sheet.flag(NativeStyleSheetFlag::Disabled),
             media: (!has_media_of_owner).then(|| sheet.media().text_for_reparse()),
             // NB: See refuse_style_sheets_that_no_file_has() for the rules that it can't have.
-            rules: SavedRules::of(&sheet.native_rules(), &text, owner.document()).unwrap_or_default(),
+            rules: SavedRules::of(&sheet.native_rules(), &text, document).unwrap_or_default(),
             text: (Some(&text) != text_of_owner).then_some(text),
         }
     }
@@ -89,7 +90,7 @@ impl SavedStyleSheet {
         .ok_or_else(|| Refusal::damaged("rules that no style sheet has"))
     }
 
-    /// For `sheet`, which has got its rules and its owner node.
+    /// For `sheet`, which has got its rules, and its owner node if it has one.
     pub(super) fn put_into(&self, main_thread: &mut MainThread<'_>, sheet: &NativeStyleSheet) {
         sheet.set_title(self.title.clone());
         if let Some(media) = &self.media {
@@ -113,7 +114,8 @@ impl SavedStyleSheet {
     }
 }
 
-fn media_of(main_thread: &MainThread<'_>, owner: NodeRef) -> MediaList {
+/// The media that the element says.
+pub(super) fn media_of(main_thread: &MainThread<'_>, owner: NodeRef) -> MediaList {
     let media = attribute(as_element(main_thread, owner), ak::fly_string_raw!("media"));
     MediaList::parse(media.map_or(Utf16StringUnits::Ascii(&[]), StringField::units))
 }

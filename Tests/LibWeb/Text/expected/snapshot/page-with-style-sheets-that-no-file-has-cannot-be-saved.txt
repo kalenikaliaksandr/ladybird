@@ -1,5 +1,5 @@
 a link that keeps its style sheet while it is disabled
-the object by which scripts know a CSSStyleSheet
+a CSSStyleSheet that its element does not have any more
 a rule of a style sheet that its text does not make again
 media of a style sheet that their text does not make again
 the object by which scripts know a CSSStyleRule

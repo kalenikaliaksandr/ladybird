@@ -1,0 +1,8 @@
+afterLoad, in the listener: "rgb(10, 11, 12)"
+afterLoad, nested rule: ["rgb(0, 0, 0)","rgb(13, 14, 15)","(min-width: 1px)"]
+afterLoad, same sheet: true
+afterLoad, rules that were seen: [true,true,true,false]
+afterLoad, rest of the rules: ["b { }","u { }"]
+afterLoad, disabled sheet: ["rgb(0, 0, 0)","rgb(7, 8, 9)"]
+later, log: [["rgb(16, 17, 18)",true,true],["click",true,"rgb(19, 20, 21)",true],["#clicked { color: rgb(19, 20, 21); }",null,1]]
+later, adopted: 3
