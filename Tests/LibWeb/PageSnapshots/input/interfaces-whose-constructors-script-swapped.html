@@ -1,0 +1,44 @@
+<!doctype html>
+<div id="box" class="a class" style="height: 10px"></div>
+<script>
+    const log = [];
+    const native = { IntersectionObserver, MutationObserver };
+    let collection, intersectionObserver, mutationObserver, tokens;
+
+    function beforeSave() {
+        window.MutationObserver = native.IntersectionObserver;
+        window.IntersectionObserver = native.MutationObserver;
+        mutationObserver = new IntersectionObserver(records => log.push(records.length));
+        mutationObserver.observe(box, { attributes: true });
+        intersectionObserver = new MutationObserver(() => {});
+
+        // Nothing has asked for these constructors yet.
+        delete window.HTMLCollection;
+        window.DOMTokenList = class {};
+        collection = document.getElementsByTagName("div");
+        tokens = box.classList;
+    }
+
+    function afterLoad() {
+        box.title = "a title";
+        return {
+            swapped: [
+                MutationObserver === native.IntersectionObserver,
+                IntersectionObserver === native.MutationObserver,
+                mutationObserver instanceof native.MutationObserver,
+                intersectionObserver instanceof native.IntersectionObserver,
+                MutationObserver.name,
+            ],
+            deleted: [typeof HTMLCollection, collection.constructor.name, collection.length],
+            replaced: [tokens instanceof DOMTokenList, tokens.constructor.name, tokens.value],
+        };
+    }
+
+    function isReadyFor(step) {
+        return step !== "later" || log.length > 0;
+    }
+
+    function later() {
+        return { "numbers of mutation records": log };
+    }
+</script>

@@ -177,6 +177,13 @@ impl<'a> Builtins<'a> {
                 builtins.pair(index, object);
             }
         }
+        if let Some(embedder) = embedder {
+            (embedder.embedder.for_each_object_of_both_realms)(vm, realm, new_realm, &mut |object, new_object| {
+                if let Some(&index) = builtins.of_new_realm.get(&new_object) {
+                    builtins.pair(index, object);
+                }
+            });
+        }
         builtins.pair_along(&steps);
         while builtins.make_values_to_define() {
             builtins.pair_along(&steps);

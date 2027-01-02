@@ -1,0 +1,4 @@
+afterLoad, IntersectionObserver: [true,true,true]
+afterLoad, URL: ["undefined","/path","URL","about:blank"]
+afterLoad, ResizeObserver: ["undefined","ResizeObserver"]
+later, numbers of mutation records: [1]

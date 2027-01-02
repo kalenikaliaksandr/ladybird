@@ -507,20 +507,18 @@ pub(crate) fn ensure_interface_object(vm: &Vm, realm: Gc<Realm>, interface_name:
         .unwrap_or_else(|| create_interface_object(vm, realm, interface_name))
 }
 
-/// Has the properties of the global object lead to each interface prototype object of the realm. The wrappers of an
-/// interface bring it without its interface object, which the first lookup of the property makes. Scripts can't tell.
-pub(crate) fn let_properties_lead_to_interface_prototype_objects(vm: &Vm, realm: Gc<Realm>) {
-    let data = realm_data(vm, realm);
-    let interface_names: Vec<u16> = {
-        let objects = data.intrinsics.objects.borrow();
-        let keys = objects.keys().filter(|key| key.0 == IntrinsicKind::Prototype);
-        keys.map(|key| key.1).collect()
-    };
-    for interface_name in interface_names {
-        let name = PropertyKey::from_utf8(interface_definition(interface_name).name);
-        realm.global_object().storage_get(vm, &name);
-        if let Some(interface_object) = intrinsic(vm, realm, IntrinsicKind::Constructor, interface_name) {
-            interface_object.storage_get(vm, &PropertyKey::from_utf8("prototype"));
+/// Calls back with each object that the bindings have created in both realms.
+pub(crate) fn for_each_intrinsic_of_both_realms(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    other_realm: Gc<Realm>,
+    callback: &mut dyn FnMut(Gc<Object>, Gc<Object>),
+) {
+    let (data, other_data) = (realm_data(vm, realm), realm_data(vm, other_realm));
+    let other_objects = other_data.intrinsics.objects.borrow();
+    for (key, object) in data.intrinsics.objects.borrow().iter() {
+        if let Some(other_object) = other_objects.get(key) {
+            callback(*object, *other_object);
         }
     }
 }

@@ -74,7 +74,7 @@ use libjs_rust::api::{CellHeader, DeferGc, Gc, Object, Realm, Vm, block_class_po
 use libsnapshot_rust::{AnyCell, Field, Kind, Loader, Refusal, Rule, SnapshotField, Writer};
 
 use crate::bindings::interface::with_temporary_execution_context;
-use crate::bindings::intrinsics::let_properties_lead_to_interface_prototype_objects;
+use crate::bindings::intrinsics::for_each_intrinsic_of_both_realms;
 use crate::bindings::world_realms::{forget_realm_of_world, has_realms_of_other_worlds, realm_of_world_for_window};
 use crate::bindings::wrapper_world::world_to_compare_with_main_world;
 use crate::dom::document::CppDocument;
@@ -245,6 +245,7 @@ static EMBEDDER: Embedder = Embedder {
         job_callback: &job_callbacks::JOB_CALLBACK_HOST_DEFINED,
     },
     hidden_objects: objects_of_window::HIDDEN_OBJECTS,
+    for_each_object_of_both_realms: for_each_intrinsic_of_both_realms,
     has_no_class: |cell| nodes::as_node(cell).is_some() || is_cpp_cell(cell),
     rule_of,
     refuse_what_was_not_met: leftovers::refuse_what_was_not_met,
@@ -458,7 +459,6 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
         let world = world_to_compare_with_main_world(vm);
         // SAFETY: The window is live.
         let new_realm = unsafe { realm_of_world_for_window(vm, world, window.non_null()) };
-        let_properties_lead_to_interface_prototype_objects(vm, realm);
         let page = PageWriter {
             vm,
             realm,

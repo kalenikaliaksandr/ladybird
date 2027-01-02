@@ -24,6 +24,9 @@ use crate::layout::realm::Realm;
 use crate::runtime::job_callback::JobCallback;
 use crate::script::Script;
 
+/// Takes an object of a realm and the one that is the same in a new realm.
+pub type OnPair<'a> = &'a mut dyn FnMut(Gc<Object>, Gc<Object>);
+
 pub struct Embedder {
     /// The loader makes their cells in this order, after those of the language.
     pub kinds_with_heads: &'static [KindWithHead],
@@ -31,6 +34,9 @@ pub struct Embedder {
     pub find_kind_without_heads: fn(&str) -> Option<&'static Kind>,
     pub kinds_in_host_defined: KindsInHostDefined,
     pub hidden_objects: HiddenObjects,
+    /// Calls back with the objects that the embedder has made in both of two realms. It knows them without a look at any
+    /// property, so also those that scripts took away from where they were.
+    pub for_each_object_of_both_realms: fn(&Vm, Gc<Realm>, Gc<Realm>, OnPair<'_>),
     /// Whether the cell is one that the embedder allocates without a class of this library.
     pub has_no_class: fn(Gc<CellHeader>) -> bool,
     /// What becomes of a cell without a class, of an EmbedderCell, or of a host object that no realm has from the start.

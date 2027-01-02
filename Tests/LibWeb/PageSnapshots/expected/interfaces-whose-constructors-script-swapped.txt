@@ -1,0 +1,4 @@
+afterLoad, swapped: [true,true,true,true,"IntersectionObserver"]
+afterLoad, deleted: ["undefined","HTMLCollection",1]
+afterLoad, replaced: [false,"DOMTokenList","a class"]
+later, numbers of mutation records: [1]

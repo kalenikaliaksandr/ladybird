@@ -1,0 +1,54 @@
+<!doctype html>
+<div id="box" style="height: 10px"></div>
+<script>
+    const log = [];
+    let intersectionObserver, mutationObserver, prototype, url;
+
+    // Some libraries patch the class as a whole, and call the one of the browser from there.
+    const NativeMutationObserver = MutationObserver;
+    window.MutationObserver = function (callback) {
+        this.native = new NativeMutationObserver(callback);
+    };
+    MutationObserver.prototype.observe = function (...values) {
+        this.native.observe(...values);
+    };
+
+    function beforeSave() {
+        mutationObserver = new MutationObserver(records => log.push(records.length));
+        mutationObserver.observe(box, { attributes: true });
+
+        window.IntersectionObserver = class extends IntersectionObserver {
+            isOfScript = true;
+        };
+        intersectionObserver = new IntersectionObserver(() => {});
+        intersectionObserver.observe(box);
+
+        url = new URL("https://example.com/path");
+        delete window.URL;
+
+        prototype = ResizeObserver.prototype;
+        window.ResizeObserver = undefined;
+    }
+
+    function afterLoad() {
+        box.title = "a title";
+        const constructorOfUrl = url.constructor;
+        return {
+            "IntersectionObserver": [
+                intersectionObserver.isOfScript,
+                intersectionObserver instanceof IntersectionObserver,
+                new IntersectionObserver(() => {}).isOfScript,
+            ],
+            "URL": [typeof URL, url.pathname, constructorOfUrl.name, new constructorOfUrl("about:blank").href],
+            "ResizeObserver": [typeof ResizeObserver, prototype.constructor.name],
+        };
+    }
+
+    function isReadyFor(step) {
+        return step !== "later" || log.length > 0;
+    }
+
+    function later() {
+        return { "numbers of mutation records": log };
+    }
+</script>
