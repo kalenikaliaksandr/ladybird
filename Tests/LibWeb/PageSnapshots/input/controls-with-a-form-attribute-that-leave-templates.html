@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Controls with a form attribute that leave templates</title>
+    </head>
+    <body>
+        <template id="template"
+            ><input id="parsed" form="form" /><output id="leftBefore" form="form"></output
+        ></template>
+        <script>
+            // A control that was in a template still finds the form that its attribute names, also if the form comes later.
+            const { content } = template;
+            const controls = [...content.children];
+            for (const id of ["moved", "changed"]) {
+                const control = document.createElement("input");
+                control.id = id;
+                control.setAttribute("form", id === "moved" ? "form" : "another");
+                controls.push(control);
+            }
+            const ownersOfControls = () => controls.map(({ id, form }) => [id, form?.id ?? null]);
+
+            function beforeSave() {
+                document.body.append(controls[1]);
+                content.append(controls[2], controls[3]);
+                controls[3].setAttribute("form", "form");
+            }
+            function afterLoad() {
+                document.body.append(content);
+                const form = document.createElement("form");
+                form.id = "form";
+                const found = { "without a form": ownersOfControls() };
+                document.body.append(form);
+                found["with a form"] = ownersOfControls();
+                form.id = "another";
+                found["with a form of another name"] = ownersOfControls();
+                form.id = "form";
+                controls[0].removeAttribute("form");
+                found["without an attribute"] = ownersOfControls();
+                content.append(controls[2]);
+                found["back in the template"] = ownersOfControls();
+                return found;
+            }
+        </script>
+    </body>
+</html>

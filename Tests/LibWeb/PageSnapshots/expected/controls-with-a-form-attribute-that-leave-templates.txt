@@ -1,0 +1,5 @@
+afterLoad, without a form: [["parsed",null],["leftBefore",null],["moved",null],["changed",null]]
+afterLoad, with a form: [["parsed","form"],["leftBefore","form"],["moved","form"],["changed","form"]]
+afterLoad, with a form of another name: [["parsed",null],["leftBefore",null],["moved",null],["changed",null]]
+afterLoad, without an attribute: [["parsed",null],["leftBefore","form"],["moved","form"],["changed","form"]]
+afterLoad, back in the template: [["parsed",null],["leftBefore","form"],["moved",null],["changed","form"]]

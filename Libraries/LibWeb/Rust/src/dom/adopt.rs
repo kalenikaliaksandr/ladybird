@@ -52,6 +52,7 @@ use crate::html::custom_element_registry::is_a_global_custom_element_registry;
 use crate::html::custom_element_registry::keep_custom_element_registry_null;
 use crate::html::custom_element_registry::look_up_a_custom_element_registry;
 use crate::html::custom_element_registry::set_custom_element_registry;
+use crate::html::form_owner;
 use crate::html::template::appropriate_template_contents_owner_document;
 use crate::layout::layout_changes;
 use crate::layout::layout_changes::LayoutChange;
@@ -209,6 +210,7 @@ pub(crate) fn adopt_from_other_document(
                 for_each_attribute_node(inclusive_descendant, |attribute| {
                     set_document(tree, attribute, document, preserves_wrappers);
                 });
+                form_owner::element_was_adopted(tree, inclusive_descendant, old_document);
 
                 // 2. If any of the following are true:
                 //    - inclusiveDescendant’s custom element registry is null and inclusiveDescendant’s keep custom element

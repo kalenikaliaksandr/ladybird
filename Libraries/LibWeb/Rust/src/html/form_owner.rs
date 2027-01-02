@@ -125,9 +125,8 @@ struct FormLists {
     associated_elements: NodeListField,
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
     default_button: NodeMember,
-    /// The listed form-associated elements whose form attribute was last set while the document was their node
-    /// document, and that have it, whose form owners the IDs of the document's elements decide. The document does not
-    /// keep them alive.
+    /// The form-associated elements whose node document is the document and that have a form attribute, whose form
+    /// owners the IDs of the document's elements decide. The document does not keep them alive.
     elements_with_form_attribute: RefCell<Vec<WeakNode>>,
 }
 
@@ -701,28 +700,50 @@ pub(crate) fn form_associated_element_was_moved(
     update_face_disabled_state(main_thread, element);
 }
 
+fn is_known_with_form_attribute(document: NodeRef, element: NodeRef) -> bool {
+    elements_with_form_attribute(document)
+        .is_some_and(|list| list.borrow().iter().any(|other| other.get() == Some(element)))
+}
+
+fn remember_element_with_form_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let list = &ensure_rare_extras(main_thread, element.document())
+        .form_lists
+        .ensure()
+        .elements_with_form_attribute;
+    let mut list = list.borrow_mut();
+    if list.len() == list.capacity() {
+        list.retain(|other| other.get().is_some());
+    }
+    list.push(WeakNode::new(element));
+}
+
+fn forget_element_with_form_attribute(document: NodeRef, element: NodeRef) {
+    if let Some(list) = elements_with_form_attribute(document) {
+        list.borrow_mut()
+            .retain(|other| other.get().is_some_and(|other| other != element));
+    }
+}
+
+/// Has the node document of `element` know of its form attribute, if it has one, in place of `old_document`.
+pub(crate) fn element_was_adopted(main_thread: &mut MainThread<'_>, element: NodeRef, old_document: NodeRef) {
+    if form_attribute_value(main_thread, element).is_some() && is_form_associated_element(element) {
+        forget_element_with_form_attribute(old_document, element);
+        remember_element_with_form_attribute(main_thread, element);
+    }
+}
+
 /// Runs the steps for the form content attribute of `element`, a form-associated element, which was set, changed or
 /// removed, and which had a value before where `had_value` is set.
 pub(crate) fn form_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, had_value: bool) {
     // NB: The node document knows the elements with a form attribute, whose form owners the IDs of its elements decide.
     let document = element.document();
-    if has_form_attribute(main_thread, element) {
-        let list = &ensure_rare_extras(main_thread, document)
-            .form_lists
-            .ensure()
-            .elements_with_form_attribute;
-        let mut list = list.borrow_mut();
-        // NB: An element whose attribute changed value is in the list already, unless it was adopted from another
-        //     document since it got the attribute.
-        if !had_value || list.iter().all(|other| other.get() != Some(element)) {
-            if list.len() == list.capacity() {
-                list.retain(|other| other.get().is_some());
-            }
-            list.push(WeakNode::new(element));
-        }
-    } else if let Some(list) = elements_with_form_attribute(document) {
-        list.borrow_mut()
-            .retain(|other| other.get().is_some_and(|other| other != element));
+    if !has_form_attribute(main_thread, element) {
+        forget_element_with_form_attribute(document, element);
+    }
+    // NB: An element whose attribute changed value is in the list already, unless it has only become form-associated
+    //     since it got the attribute, as a custom element does.
+    else if !had_value || !is_known_with_form_attribute(document, element) {
+        remember_element_with_form_attribute(main_thread, element);
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#association-of-controls-and-forms:category-listed-3
