@@ -11,16 +11,21 @@
 //!     was hidden for as long. Those of an animation or an effect count from its own start, and are the same whenever the
 //!     page is loaded.
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
 
 use ak::Utf16String;
-use libsnapshot_rust::{Loader, Refusal, Snapshot, SnapshotInParts, StandsFor, Writer};
+use libsnapshot_rust::{Loader, Refusal, SavedFlags, Snapshot, SnapshotInParts, StandsFor, Writer};
 
 use super::animatable::associate_with_animation;
 use super::animated_style_updates::animations_of;
-use super::animation::{AnimationHandle, AnimationKind, AnimationRecordRef, GlobalAnimationListOrder, HostTaskId};
+use super::animation::{
+    AnimationHandle, AnimationKind, AnimationRecord, AnimationRecordRef, CSS_ANIMATION_PLAY_STATE_PAUSED,
+    CSS_ANIMATION_PLAY_STATE_RUNNING, CssAnimationFlag, GlobalAnimationListOrder, HostTaskId, OwningElement,
+};
 use super::animation_frame::update_animations_and_send_events;
 use super::bindings_api::{
     EffectRecordRef, KeyframePropertyName, ParsedEasing, TimelineRecordRef, parse_easing_function,
@@ -28,8 +33,8 @@ use super::bindings_api::{
 };
 use super::easing::CompactEasing;
 use super::effect::{AnimationEffectRecord, EffectFlag};
-use super::element_animations::ensure_element_animations;
-use super::ffi::invalidate_effect;
+use super::element_animations::{AnimationOwnerSlot, ensure_element_animations};
+use super::ffi::{invalidate_effect, new_css_animation, pseudo_element_serialization};
 use super::keyframes::KeyframeOrigin;
 use super::timeline_host::default_document_timeline;
 use super::timing::{
@@ -100,10 +105,16 @@ names_in_files! {
 /// The state of an animation but for its associated effect and its timeline, which are objects of their own.
 #[derive(Snapshot)]
 pub struct SavedAnimation {
+    #[snapshot("kind")]
+    pub(super) kind: SavedKind,
     #[snapshot("id")]
     pub(super) id: Utf16String,
     #[snapshot("place in the global animation list")]
     pub(super) place_in_global_animation_list: u64,
+    #[snapshot("owning element")]
+    pub(super) owning_element: Option<ReferenceToNode>,
+    #[snapshot("owning pseudo-element")]
+    pub(super) owning_pseudo_element: Option<Utf16String>,
     #[snapshot("playback")]
     pub(super) playback: SavedPlayback,
     /// Of the animation, as is the next one.
@@ -142,6 +153,26 @@ pub(super) struct SavedPlayback {
     replace_state: SavedReplaceState,
 }
 
+#[derive(Snapshot)]
+pub(super) enum SavedKind {
+    #[snapshot("animation of script")]
+    Script,
+    #[snapshot("CSS animation")]
+    CssAnimation(SavedCssAnimation),
+}
+
+/// The style of the owning element gives the animation its definition and the keyframes of its rule again.
+#[derive(Snapshot)]
+pub(super) struct SavedCssAnimation {
+    #[snapshot("name")]
+    pub(super) name: Utf16String,
+    /// What `animation-play-state` last said.
+    #[snapshot("is paused by its style")]
+    pub(super) is_paused_by_style: Option<bool>,
+    #[snapshot("flags")]
+    pub(super) flags: SavedFlags<CssAnimationFlag>,
+}
+
 /// The state of a KeyframeEffect but for the keyframes that script gave it.
 #[derive(Snapshot)]
 pub struct SavedEffect {
@@ -165,6 +196,8 @@ pub struct SavedEffect {
     pub(super) was_skipped_by_frame: bool,
     #[snapshot("ignores the keyframes of CSS")]
     pub(super) ignores_css_keyframes: bool,
+    #[snapshot("runs keyframes of CSS")]
+    runs_css_keyframes: bool,
 }
 
 /// https://drafts.csswg.org/web-animations-1/#the-effecttiming-dictionaries
@@ -213,12 +246,15 @@ impl SavedAnimation {
         if !record.has_normal_range() {
             writer.refuse("an animation with an attachment range");
         }
-        if !matches!(record.kind(), AnimationKind::Script) {
-            writer.refuse("an animation");
-        }
+        let owner = record.owning_element();
         Self {
+            kind: SavedKind::of(&record, writer),
             id: text_of(&record.dom_id),
             place_in_global_animation_list: record.global_animation_list_order().0,
+            owning_element: owner.map(|owner| reference_to_element(owner.element)),
+            owning_pseudo_element: owner
+                .and_then(|owner| owner.pseudo_element)
+                .map(|kind| name_of_pseudo_element(kind, &pseudo_element_serialization(Some(kind)), writer)),
             playback: SavedPlayback::of(record.playback(), writer),
             previous_current_time: in_milliseconds(record.previous_current_time, writer),
             time_of_cancellation: in_milliseconds(record.saved_cancel_time, writer),
@@ -231,7 +267,7 @@ impl SavedAnimation {
     }
 
     pub fn make(self) -> Result<(AnimationRecordRef, AnimationToLink), Refusal> {
-        let animation = AnimationHandle::new(AnimationKind::Script);
+        let animation = self.kind.make();
         {
             let mut record = animation.borrow_mut();
             record.global_animation_list_order =
@@ -239,6 +275,15 @@ impl SavedAnimation {
                     .ok_or_else(|| Refusal::damaged("an animation is after all others"))?;
             if !self.id.is_empty() {
                 record.dom_id = RetainedUtf16FlyString::from_utf16(&self.id.to_utf16());
+            }
+            let pseudo_element = self.owning_pseudo_element.as_ref().map(kind_of_pseudo_element);
+            let pseudo_element = pseudo_element.transpose()?;
+            if let Some(ReferenceToNode(element)) = self.owning_element {
+                expect_element(element)?;
+                record.set_owning_element(Some(OwningElement {
+                    element: NonNull::from(element.cell()).cast(),
+                    pseudo_element,
+                }));
             }
             *record.playback_mut() = self.playback.make();
             record.previous_current_time = self.previous_current_time.map(TimeValue::milliseconds);
@@ -296,6 +341,52 @@ impl AnimationToLink {
     }
 }
 
+impl SavedKind {
+    fn of(record: &AnimationRecord, writer: &mut Writer<'_>) -> Self {
+        match record.kind() {
+            AnimationKind::Script => Self::Script,
+            AnimationKind::CssAnimation(state) => {
+                state.refuse_what_files_lack(writer);
+                if state.named_timeline.raw() != 0 {
+                    writer.refuse(ANIMATION_THAT_FOLLOWS_A_SCROLL_POSITION);
+                }
+                Self::CssAnimation(SavedCssAnimation {
+                    name: text_of(&state.name),
+                    is_paused_by_style: state
+                        .last_css_play_state
+                        .map(|play_state| play_state == CSS_ANIMATION_PLAY_STATE_PAUSED),
+                    flags: SavedFlags::new(state.flags),
+                })
+            }
+            AnimationKind::CssTransition(_) => {
+                writer.refuse("a CSS transition");
+                Self::Script
+            }
+            AnimationKind::Smil { .. } => unreachable!("script never sees the animation of an SVG animation element"),
+        }
+    }
+
+    fn make(self) -> AnimationHandle {
+        match self {
+            Self::Script => AnimationHandle::new(AnimationKind::Script),
+            Self::CssAnimation(saved) => {
+                let animation = new_css_animation(RetainedUtf16FlyString::from_utf16(&saved.name.to_utf16()));
+                let flags = Cell::new(0);
+                saved.flags.put_into(&flags);
+                let mut record = animation.borrow_mut();
+                let state = record.css_animation_mut();
+                state.flags = flags.get();
+                state.last_css_play_state = saved.is_paused_by_style.map(|is_paused| match is_paused {
+                    true => CSS_ANIMATION_PLAY_STATE_PAUSED,
+                    false => CSS_ANIMATION_PLAY_STATE_RUNNING,
+                });
+                drop(record);
+                animation
+            }
+        }
+    }
+}
+
 impl SavedPlayback {
     fn of(playback: &AnimationPlayback, writer: &mut Writer<'_>) -> Self {
         let AnimationPlayback {
@@ -344,8 +435,8 @@ impl SavedEffect {
         {
             writer.refuse("keyframes that script copied from a style sheet");
         }
-        if origin != KeyframeOrigin::Script {
-            writer.refuse("keyframes of CSS");
+        if !gets_keyframes_again(&record, origin) {
+            writer.refuse("keyframes of CSS that the style of their element no longer has");
         }
         Self {
             target: record.target_element().map(reference_to_element),
@@ -360,7 +451,13 @@ impl SavedEffect {
             previous_current_iteration: record.previous_current_iteration,
             was_skipped_by_frame: record.has_flag(EffectFlag::PerFrameAnimationTickWasSkipped),
             ignores_css_keyframes: record.ignores_css_keyframes(),
+            runs_css_keyframes: origin != KeyframeOrigin::Script,
         }
+    }
+
+    /// Whether the style of the target gives the effect its keyframes, which its object doesn't have.
+    pub fn runs_css_keyframes(&self) -> bool {
+        self.runs_css_keyframes
     }
 
     pub fn make(self) -> Result<EffectRecordRef, Refusal> {
@@ -392,6 +489,23 @@ impl SavedEffect {
             record.ignores_css_keyframes = self.ignores_css_keyframes;
         }
         Ok(effect)
+    }
+}
+
+/// Whether a loaded page finds the keyframes of the effect again.
+fn gets_keyframes_again(effect: &AnimationEffectRecord, origin: KeyframeOrigin) -> bool {
+    let animation = effect.associated_animation();
+    let animation = animation.as_ref().map(|animation| animation.borrow());
+    let kind = animation.as_ref().map(|animation| animation.kind());
+    match (origin, kind) {
+        (KeyframeOrigin::Script, _) => true,
+        (KeyframeOrigin::KeyframesRule, Some(AnimationKind::CssAnimation(state))) => {
+            // NB: Script can give an animation the effect of another one, which runs the keyframes of another rule.
+            let definition = state.applied_definition.as_ref().zip(effect.given_keyframes());
+            !state.has_flag(CssAnimationFlag::DroppedByStyle)
+                && definition.is_some_and(|(definition, keyframes)| definition.gives_keyframes(keyframes))
+        }
+        (KeyframeOrigin::Transition | KeyframeOrigin::KeyframesRule, _) => false,
     }
 }
 
@@ -563,6 +677,8 @@ fn expect_element(element: NodeRef) -> Result<(), Refusal> {
 pub struct AnimationsOfElement {
     /// Those whose effects target the element or one of its pseudo-elements.
     pub associated: Vec<AnimationRecordRef>,
+    /// Those that the element and its pseudo-elements own, each in the order of its `animation-name`.
+    pub css_animations: Vec<AnimationRecordRef>,
 }
 
 impl AnimationsOfElement {
@@ -575,11 +691,18 @@ impl AnimationsOfElement {
             animations.map(AnimationRecordRef::from_handle).collect::<Vec<_>>()
         };
         // NB: The others refuse the page.
-        let is_saved = |animation: &&AnimationHandle| matches!(animation.borrow().kind(), AnimationKind::Script);
+        let is_saved = |animation: &&AnimationHandle| {
+            matches!(
+                animation.borrow().kind(),
+                AnimationKind::Script | AnimationKind::CssAnimation(_)
+            )
+        };
         let animations = Self {
             associated: references(lists.associated().iter().filter(is_saved).cloned().collect()),
+            css_animations: references(lists.css_animations_of_all_owners().cloned().collect()),
         };
-        (!animations.associated.is_empty()).then_some(animations)
+        let is_empty = animations.associated.is_empty() && animations.css_animations.is_empty();
+        (!is_empty).then_some(animations)
     }
 
     /// Gives `element`, which has no style yet, the animations, which have their effects.
@@ -587,6 +710,11 @@ impl AnimationsOfElement {
         let (mut main_thread, element) = main_thread_and_node(cx, element);
         let cell: NonNull<c_void> = NonNull::from(element.cell()).cast();
         let damaged = || Refusal::damaged("an element has an animation of another one");
+        let slot_of = |animation: &AnimationHandle| {
+            let owner = animation.borrow().owning_element();
+            let owner = owner.filter(|owner| owner.element == cell);
+            owner.and_then(|owner| AnimationOwnerSlot::of(owner.pseudo_element))
+        };
         let handles = |animations: Vec<AnimationRecordRef>| animations.into_iter().map(AnimationRecordRef::into_handle);
 
         for animation in handles(self.associated) {
@@ -602,6 +730,22 @@ impl AnimationsOfElement {
             }
         }
 
+        let mut lists = ensure_element_animations(element);
+        // SAFETY: The element is live, and nothing else reads its lists until the end of this function.
+        let lists = unsafe { lists.as_mut() };
+        let mut css_animations_by_slot = BTreeMap::<u8, Vec<AnimationHandle>>::new();
+        for animation in handles(self.css_animations) {
+            let AnimationOwnerSlot(slot) = slot_of(&animation).ok_or_else(damaged)?;
+            animation
+                .borrow_mut()
+                .css_animation_mut()
+                .set_flag(CssAnimationFlag::WaitsForItsDefinition);
+            css_animations_by_slot.entry(slot).or_default().push(animation);
+        }
+        for (slot, animations) in css_animations_by_slot {
+            // NB: The style engine hears of them once the style of the element claims them.
+            lists.set_css_animations(AnimationOwnerSlot(slot), animations.into_iter(), None);
+        }
         request_rendering_update(element.document());
         Ok(())
     }
@@ -613,12 +757,14 @@ pub fn update_animations_before_saving(cx: impl OnMainThread, document: &NodeCel
     update_animations_and_send_events(&mut main_thread, document, current_high_resolution_time(document));
 }
 
-/// Refuses the page for the animations of an element that the browser makes again for a loaded page.
+/// Refuses the page for the animations of an element that the browser makes again for a loaded page. A CSS animation that
+/// is over would run once more, but the style of the new element starts no transition again.
 pub(crate) fn refuse_animations_of_element_that_user_agent_makes_again(element: NodeRef, writer: &mut Writer<'_>) {
-    if element
-        .element_animations()
-        .is_some_and(|lists| !lists.associated().is_empty())
-    {
+    let has_animations = element.element_animations().is_some_and(|lists| {
+        let (css_animations, _) = lists.css_animations_and_transitions_of_all_owners();
+        !lists.associated().is_empty() || !css_animations.is_empty()
+    });
+    if has_animations {
         writer.refuse("an animation in a part of an element that the browser has made for it");
     }
 }

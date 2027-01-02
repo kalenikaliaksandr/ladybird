@@ -55,15 +55,20 @@ impl AnimationOwnerSlot {
 #[repr(transparent)]
 pub struct ElementAnimationsField(Cell<*mut c_void>);
 
-/// NB: The file has the animations of script in the lists, see AnimationsOfElement.
+/// NB: The file has the other animations in the lists, see AnimationsOfElement.
 impl libsnapshot_rust::field::AtRest for ElementAnimationsField {
     fn is_at_rest(&self) -> bool {
         // SAFETY: The element owns its lists, and the borrow ends here.
         let animations = self.get().map(|animations| unsafe { animations.as_ref() });
         animations.is_none_or(|animations| {
-            let is_of_script = |animation: &AnimationHandle| matches!(animation.borrow().kind(), AnimationKind::Script);
-            let owns_none = |owner: &OwnedAnimations| owner.css_animations.is_empty() && owner.transitions.is_empty();
-            animations.associated.iter().all(is_of_script) && animations.owners.iter().all(owns_none)
+            let is_refused = |animation: &AnimationHandle| {
+                matches!(
+                    animation.borrow().kind(),
+                    AnimationKind::CssTransition(_) | AnimationKind::Smil { .. }
+                )
+            };
+            !animations.associated.iter().any(is_refused)
+                && animations.owners.iter().all(|owner| owner.transitions.is_empty())
         })
     }
 }
@@ -328,6 +333,10 @@ impl ElementAnimations {
             .filter(|owner| slot.is_none_or(|slot| owner.slot.0 > slot.0) && !owner.css_animations.is_empty())
             .min_by_key(|owner| owner.slot.0)
             .map(|owner| (owner.slot, owner.css_animations.clone()))
+    }
+
+    pub(super) fn css_animations_of_all_owners(&self) -> impl Iterator<Item = &AnimationHandle> {
+        self.owners.iter().flat_map(|owner| &owner.css_animations)
     }
 
     pub(crate) fn css_animations(&self, slot: AnimationOwnerSlot) -> &[AnimationHandle] {

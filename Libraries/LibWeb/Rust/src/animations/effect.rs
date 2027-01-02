@@ -411,6 +411,12 @@ impl AnimationEffectRecord {
             .is_some_and(|keyframes| keyframes.origin() != KeyframeOrigin::Script)
     }
 
+    #[must_use]
+    pub(super) fn has_keyframes_of_script(&self) -> bool {
+        self.given_keyframes()
+            .is_some_and(|keyframes| keyframes.origin() == KeyframeOrigin::Script)
+    }
+
     /// Notes that script is about to set the effect's keyframes, which keeps those it replaces of CSS from coming back.
     pub(crate) fn note_keyframes_set_by_script(&mut self) {
         self.ignores_css_keyframes |= self.keyframes_from_css();

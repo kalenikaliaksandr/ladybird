@@ -206,6 +206,37 @@
                 frame.remove();
             };
         },
+        "keyframes that script copied from a style sheet": () => {
+            const element = elementWithAnimation();
+            const copy = new Animation(new KeyframeEffect(element.getAnimations()[0].effect));
+            copy.play();
+            return () => {
+                copy.cancel();
+                element.remove();
+            };
+        },
+        "an animation in a part of an element that the browser has made for it": () => {
+            const style = Object.assign(document.createElement("style"), {
+                textContent: `input::placeholder { animation: fade 1s -1s } @keyframes fade { to { opacity: 0 } }`,
+            });
+            const input = Object.assign(document.createElement("input"), { placeholder: "a name" });
+            document.body.append(style, input);
+            return () => {
+                input.remove();
+                style.remove();
+            };
+        },
+        "keyframes of CSS that the style of their element no longer has": () => {
+            const element = elementWithAnimation();
+            const [animation] = element.getAnimations();
+            element.style.animationName = "none";
+            getComputedStyle(element).opacity;
+            animation.play();
+            return () => {
+                animation.cancel();
+                element.remove();
+            };
+        },
         "an Attr node that script has changed": () => {
             document.body.title = "a title";
             document.body.getAttributeNode("title").expando = "of an Attr node";
@@ -219,6 +250,12 @@
             animation.cancel();
             element.remove();
         };
+    }
+    function elementWithAnimation() {
+        const element = document.body.appendChild(document.createElement("div"));
+        element.style = "animation: fade 1000000s";
+        element.append(Object.assign(document.createElement("style"), { textContent: "@keyframes fade { to { opacity: 0 } }" }));
+        return element;
     }
     // The page would not hear of these while it is in its file.
     const listeners = Object.fromEntries(

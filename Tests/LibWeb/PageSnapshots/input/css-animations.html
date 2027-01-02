@@ -1,0 +1,248 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>CSS animations</title>
+        <style>
+            @keyframes move {
+                from {
+                    left: 0px;
+                    animation-timing-function: linear;
+                }
+                to {
+                    left: 100px;
+                }
+            }
+            @keyframes wait {
+                from {
+                    left: 2px;
+                    animation-timing-function: steps(1);
+                }
+                to {
+                    left: 100px;
+                }
+            }
+            @keyframes sink {
+                from {
+                    top: 0px;
+                }
+                to {
+                    top: 100px;
+                }
+            }
+            @keyframes turn {
+                from {
+                    transform: translate(10px, 10%);
+                }
+                to {
+                    transform: rotate(45deg);
+                }
+            }
+            p,
+            p::before {
+                position: relative;
+                width: 100px;
+                height: 20px;
+                left: 1px;
+                animation: 1s linear;
+            }
+            #runs {
+                animation: wait 1000000s;
+            }
+            #starts-later {
+                animation: move 1s 1000000s backwards;
+            }
+            #paused,
+            #pseudo::before {
+                content: "before";
+                animation: move 1s -250ms linear paused;
+            }
+            #ended {
+                animation: move 1ms forwards;
+            }
+            #ended-without-fill {
+                animation: move 1ms;
+            }
+            #two {
+                animation:
+                    move 4s -1s paused,
+                    sink 1s -500ms linear paused,
+                    move 1s -750ms linear paused;
+            }
+            #turned {
+                animation: turn 1s -500ms linear paused;
+            }
+            #ends-later,
+            #removed-later,
+            #hidden-later {
+                animation: wait 1000000s;
+            }
+            #seeked,
+            #paused-by-script,
+            #other-timing,
+            #other-keyframes {
+                animation: move 1000000s linear;
+            }
+            .starts-as-it-freezes {
+                animation: wait 1000000s;
+            }
+            .ends-meanwhile {
+                animation: move 100ms forwards;
+            }
+        </style>
+    </head>
+    <body>
+        <p id="runs"></p>
+        <p id="starts-later"></p>
+        <p id="paused"></p>
+        <p id="pseudo"></p>
+        <p id="ended"></p>
+        <p id="ended-without-fill"></p>
+        <p id="two"></p>
+        <p id="turned"></p>
+        <p id="ends-later"></p>
+        <p id="removed-later"></p>
+        <p id="hidden-later"></p>
+        <p id="seeked"></p>
+        <p id="paused-by-script"></p>
+        <p id="other-timing"></p>
+        <p id="other-keyframes"></p>
+        <p id="ends-meanwhile"></p>
+        <p id="starts-as-it-freezes"></p>
+        <script>
+            let heard = [];
+            for (const type of ["animationstart", "animationend", "animationcancel"])
+                document.addEventListener(type, event =>
+                    heard.push(`${event.target.id}${event.pseudoElement}: ${type} of ${event.animationName}`)
+                );
+            const has = (type, count = 1) => heard.filter(entry => entry.includes(type)).length >= count;
+            const entries = () => heard.splice(0).sort();
+
+            const element = id => document.getElementById(id);
+            const animationsOf = id => element(id).getAnimations({ subtree: true });
+            const held = {};
+
+            function isReadyFor(step) {
+                if (step === "beforeSave") return has("animationend", 2) && has("animationstart", 16);
+                if (step === "later")
+                    return [
+                        "ends-meanwhile: animationend",
+                        "ends-later: animationend",
+                        "finish of ends-later",
+                        "finished: ",
+                        "hidden-later: animationcancel",
+                        "removed-later: animationcancel",
+                        "starts-as-it-freezes: animationstart",
+                    ].every(entry => has(entry));
+                if (step === "evenLater")
+                    return ["starts-later: animationend", "hidden-later: animationstart", "two: animationcancel"].every(
+                        entry => has(entry)
+                    );
+                return true;
+            }
+
+            async function beforeSave() {
+                held.start = entries();
+                held.startTime = animationsOf("runs")[0].startTime;
+                for (const id of ["ends-later", "seeked", "paused-by-script", "other-timing", "other-keyframes"])
+                    [held[id]] = animationsOf(id);
+                held["ends-later"].expando = "a CSSAnimation with an expando";
+                held.finished = held["ends-later"].finished.then(animation =>
+                    heard.push(`finished: ${animation.expando}`)
+                );
+                held["ends-later"].onfinish = () => heard.push("finish of ends-later");
+                held.seeked.currentTime = 250000000;
+                held.seeked.playbackRate = 0;
+                held["paused-by-script"].pause();
+                await held["paused-by-script"].ready;
+                held["paused-by-script"].currentTime = 500000000;
+                held["other-timing"].effect.updateTiming({ duration: 1000, iterations: 3 });
+                held["other-timing"].pause();
+                held["other-timing"].currentTime = 2250;
+                held["other-keyframes"].effect.setKeyframes({ left: ["7px", "7px"] });
+            }
+
+            function rightBeforeSave() {
+                // No frame shows this one before the page is saved.
+                document.addEventListener(
+                    "freeze",
+                    () => (element("starts-as-it-freezes").className = "starts-as-it-freezes"),
+                    { once: true }
+                );
+                element("ends-meanwhile").className = "ends-meanwhile";
+                getComputedStyle(element("ends-meanwhile")).left;
+            }
+
+            const ids = [...document.querySelectorAll("p")].map(({ id }) => id).filter(id => id !== "ends-meanwhile");
+            const startsLater = () => [
+                left("starts-later"),
+                ...animationsOf("starts-later").map(({ playState }) => playState),
+            ];
+            const left = id => getComputedStyle(element(id), id === "pseudo" ? "::before" : null).left;
+            const styles = () => ids.filter(id => id !== "starts-later").map(id => `${id}: ${left(id)}`);
+            const states = () =>
+                ids
+                    .filter(id => id !== "starts-later")
+                    .map(id => [
+                        id,
+                        ...animationsOf(id).map(({ animationName, playState }) => `${animationName} ${playState}`),
+                    ]);
+
+            function afterLoad() {
+                const result = {
+                    start: held.start,
+                    styles: styles(),
+                    top: getComputedStyle(element("two")).top,
+                    turned: [
+                        getComputedStyle(element("turned")).transform,
+                        element("turned").getBoundingClientRect().width,
+                    ],
+                    sameStartTime: animationsOf("runs")[0].startTime === held.startTime,
+                    states: states(),
+                    times: ["paused", "two", "pseudo"].map(id =>
+                        animationsOf(id).map(({ currentTime }) => currentTime)
+                    ),
+                    sameObjects: Object.entries(held).filter(
+                        ([id, animation]) => element(id) && animationsOf(id)[0] !== animation
+                    ),
+                    expando: animationsOf("ends-later")[0].expando,
+                    keyframes: animationsOf("paused")[0].effect.getKeyframes(),
+                    startsLater: startsLater(),
+                    heard: heard.filter(
+                        entry => !entry.startsWith("ends-meanwhile") && !entry.startsWith("starts-as-it-freezes")
+                    ),
+                };
+                held["ends-later"].finish();
+                element("removed-later").style.animationName = "none";
+                element("hidden-later").style.display = "none";
+                return result;
+            }
+
+            function later() {
+                const result = {
+                    heard: entries(),
+                    left: left("ends-meanwhile"),
+                    gone: ["removed-later", "hidden-later", "ends-later"].map(id => animationsOf(id).length),
+                };
+                // The style still says what it does not leave to script by now.
+                element("paused").style.animationDuration = "500ms";
+                element("paused-by-script").style.animationPlayState = "paused";
+                element("paused-by-script").style.animationPlayState = "running";
+                element("other-timing").style.animationDirection = "reverse";
+                element("two").style.animationName = "sink, move, none";
+                element("starts-later").style.animationDelay = "0s";
+                element("starts-later").style.animationDuration = "10ms";
+                getComputedStyle(element("starts-later")).top;
+                element("hidden-later").style.display = "";
+                result.styles = styles();
+                result.top = getComputedStyle(element("two")).top;
+                result.states = states();
+                return result;
+            }
+
+            function evenLater() {
+                return { heard: entries() };
+            }
+        </script>
+    </body>
+</html>

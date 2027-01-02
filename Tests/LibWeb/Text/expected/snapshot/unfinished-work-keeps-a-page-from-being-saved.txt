@@ -27,6 +27,9 @@ an animation that follows a scroll position: keeps the page from being saved
 an animation with an attachment range: keeps the page from being saved
 a keyframe at a place of a timeline range: keeps the page from being saved
 a timeline of another document: keeps the page from being saved
+keyframes that script copied from a style sheet: keeps the page from being saved
+an animation in a part of an element that the browser has made for it: keeps the page from being saved
+keyframes of CSS that the style of their element no longer has: keeps the page from being saved
 an Attr node that script has changed: keeps the page from being saved
 a listener for deviceorientation events: keeps the page from being saved
 a listener for deviceorientationabsolute events: keeps the page from being saved

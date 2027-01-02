@@ -164,6 +164,13 @@ impl AppliedAnimationDefinition {
         &self.timing_function
     }
 
+    #[must_use]
+    pub(crate) fn gives_keyframes(&self, keyframes: &Arc<KeyframeSet>) -> bool {
+        self.keyframes
+            .as_ref()
+            .is_some_and(|given| Arc::ptr_eq(given, keyframes))
+    }
+
     /// Whether applying `self` to an animation sets the same properties as applying `other` does, whatever keyframes
     /// each gives its effect.
     #[must_use]

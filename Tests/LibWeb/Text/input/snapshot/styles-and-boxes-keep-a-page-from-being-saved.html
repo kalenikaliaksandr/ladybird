@@ -42,6 +42,18 @@
             getComputedStyle(element).color;
             element.style.color = "green";
         },
+        "a CSS animation with the effect of another one": () => {
+            const element = elementWithStyle("animation: fade 100s, slide 100s");
+            element.append(
+                Object.assign(document.createElement("style"), {
+                    textContent: "@keyframes fade { to { opacity: 0 } } @keyframes slide { to { left: 0 } }",
+                })
+            );
+            return () => {
+                const [fade, slide] = element.getAnimations();
+                fade.effect = slide.effect;
+            };
+        },
         "an element that remembers its size": () => {
             elementWithStyle("contain-intrinsic-size: auto 50px; height: 100px");
         },

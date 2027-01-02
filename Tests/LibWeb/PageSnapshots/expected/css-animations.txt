@@ -1,0 +1,19 @@
+afterLoad, start: ["ended-without-fill: animationend of move","ended-without-fill: animationstart of move","ended: animationend of move","ended: animationstart of move","ends-later: animationstart of wait","hidden-later: animationstart of wait","other-keyframes: animationstart of move","other-timing: animationstart of move","paused-by-script: animationstart of move","paused: animationstart of move","pseudo::before: animationstart of move","removed-later: animationstart of wait","runs: animationstart of wait","seeked: animationstart of move","turned: animationstart of turn","two: animationstart of move","two: animationstart of move","two: animationstart of sink"]
+afterLoad, styles: ["runs: 2px","paused: 25px","pseudo: 25px","ended: 100px","ended-without-fill: 1px","two: 75px","turned: 1px","ends-later: 2px","removed-later: 2px","hidden-later: 2px","seeked: 25px","paused-by-script: 50px","other-timing: 25px","other-keyframes: 7px","starts-as-it-freezes: 2px"]
+afterLoad, top: "50px"
+afterLoad, turned: ["matrix(0.92388, 0.382683, -0.382683, 0.92388, 5, 1)",100.046875]
+afterLoad, sameStartTime: true
+afterLoad, states: [["runs","wait running"],["paused","move paused"],["pseudo","move paused"],["ended","move finished"],["ended-without-fill"],["two","move paused","sink paused","move paused"],["turned","turn paused"],["ends-later","wait running"],["removed-later","wait running"],["hidden-later","wait running"],["seeked","move running"],["paused-by-script","move paused"],["other-timing","move paused"],["other-keyframes","move running"],["starts-as-it-freezes","wait running"]]
+afterLoad, times: [[0],[0,0,0],[0]]
+afterLoad, sameObjects: []
+afterLoad, expando: "a CSSAnimation with an expando"
+afterLoad, keyframes: [{"offset":0,"computedOffset":0,"easing":"linear","composite":"auto","left":"0px"},{"offset":1,"computedOffset":1,"easing":"linear","composite":"auto","left":"100px"}]
+afterLoad, startsLater: ["0px","running"]
+afterLoad, heard: []
+later, heard: ["ends-later: animationend of wait","ends-meanwhile: animationend of move","ends-meanwhile: animationstart of move","finish of ends-later","finished: a CSSAnimation with an expando","hidden-later: animationcancel of wait","removed-later: animationcancel of wait","starts-as-it-freezes: animationstart of wait"]
+later, left: "100px"
+later, gone: [0,0,0]
+later, styles: ["runs: 2px","paused: 50px","pseudo: 25px","ended: 100px","ended-without-fill: 1px","two: 50px","turned: 1px","ends-later: 1px","removed-later: 1px","hidden-later: 2px","seeked: 25px","paused-by-script: 50px","other-timing: 99.9998px","other-keyframes: 7px","starts-as-it-freezes: 2px"]
+later, top: "40.8511px"
+later, states: [["runs","wait running"],["paused","move paused"],["pseudo","move paused"],["ended","move finished"],["ended-without-fill"],["two","sink paused","move paused"],["turned","turn paused"],["ends-later"],["removed-later"],["hidden-later","wait running"],["seeked","move running"],["paused-by-script","move paused"],["other-timing","move paused"],["other-keyframes","move running"],["starts-as-it-freezes","wait running"]]
+evenLater, heard: ["hidden-later: animationstart of wait","starts-later: animationend of move","starts-later: animationstart of move","two: animationcancel of move"]

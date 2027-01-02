@@ -9,7 +9,7 @@
 
 use super::easing::CompactEasing;
 use super::effect::EffectHandle;
-use super::page_snapshot::SavedAnimation;
+use super::page_snapshot::{SavedAnimation, SavedCssAnimation};
 use super::timeline::TimelineHandle;
 use super::timeline_state::TimelineState;
 use super::timing::{AnimationPlayState, AnimationPlayback, TimeValue};
@@ -20,7 +20,7 @@ use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::effect_descriptions::{EffectAnimation, TransitionReversing};
 use crate::css::style_value::RetainedStyleValueData;
 use libgc_api::{Visitor, WeakImpl};
-use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::{SnapshotFlags, SnapshotInParts};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -84,44 +84,63 @@ pub(crate) struct OwningElement {
 }
 
 /// What the host's `CSSAnimation` notes of what script did to it and what it is doing, by bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SnapshotFlags)]
 pub enum CssAnimationFlag {
     /// Script changed the play state, which `animation-play-state` no longer changes.
+    #[snapshot("script overrode the play state")]
     ScriptOverrodePlayState = 1 << 0,
     /// Script set the timeline, which `animation-timeline` no longer changes.
+    #[snapshot("script set the timeline")]
     ScriptSetTimeline = 1 << 1,
     /// Script set the start of the attachment range, which `animation-range-start` no longer changes.
+    #[snapshot("script set the start of the range")]
     ScriptSetRangeStart = 1 << 2,
     /// Script set the end of the attachment range, which `animation-range-end` no longer changes.
+    #[snapshot("script set the end of the range")]
     ScriptSetRangeEnd = 1 << 3,
     /// See [`AnimationRecord::is_dropped_by_style`].
+    #[snapshot("dropped by the style of its element")]
     DroppedByStyle = 1 << 4,
     /// See [`AnimationRecord::is_revived_by_script`].
+    #[snapshot("revived by script")]
     RevivedByScript = 1 << 5,
+    /// The animation comes from a saved page, and the style of its element did not claim it yet. It already is as the
+    /// definition it is to get says, but for what script changed.
+    #[snapshot(made_again = "as the page is loaded")]
+    WaitsForItsDefinition = 1 << 6,
 }
 
 /// The state of a CSS animation.
 /// https://drafts.csswg.org/css-animations-2/#the-CSSAnimation-interface
+#[derive(SnapshotInParts)]
 pub(crate) struct CssAnimationState {
     /// https://drafts.csswg.org/css-animations-2/#dom-cssanimation-animationname
+    #[snapshot(in_part = SavedCssAnimation::name)]
     pub(crate) name: RetainedUtf16FlyString,
     /// https://drafts.csswg.org/css-animations-1/#animation-timing-function
     /// The easing a keyframe that declares none of its own runs, from the `animation-timing-function` of the owning
     /// element.
+    #[snapshot(made_again = "by the style of the element")]
     pub(crate) default_easing: CompactEasing,
     /// The definition the style computation last applied to the animation, which the style engine shares, or none where
     /// none has been applied yet.
+    #[snapshot(made_again = "by the style of the element")]
     pub(crate) applied_definition: Option<Arc<AppliedAnimationDefinition>>,
     /// The name of the named timeline the animation follows, which it looks up from its owning element again as the
     /// timelines its document declares change, or none where its `animation-timeline` names none or it was removed
     /// from its owning element.
     /// https://drafts.csswg.org/scroll-animations-1/#timeline-scoping
+    #[snapshot(made_again = "SavedKind::of() refuses it")]
     pub(crate) named_timeline: RetainedUtf16FlyString,
     /// The position of the animation in the computed value of `animation-name` of its owning element.
+    #[snapshot(made_again = "by the style of the element")]
     pub(crate) name_index: u32,
     /// The host's `AnimationPlayState` that `animation-play-state` last computed for the animation, if any.
+    #[snapshot(in_part = SavedCssAnimation::is_paused_by_style)]
     pub(crate) last_css_play_state: Option<u8>,
     /// The `CssAnimationFlag`s set.
+    #[snapshot(in_part = SavedCssAnimation::flags)]
     pub(crate) flags: u8,
 }
 
@@ -132,6 +151,13 @@ impl CssAnimationState {
 
     pub(crate) fn set_flag(&mut self, flag: CssAnimationFlag) {
         self.flags |= flag as u8;
+    }
+
+    /// Clears the flag, answering whether it was set.
+    pub(super) fn take_flag(&mut self, flag: CssAnimationFlag) -> bool {
+        let was_set = self.has_flag(flag);
+        self.flags &= !(flag as u8);
+        was_set
     }
 }
 
@@ -296,9 +322,9 @@ pub(crate) struct AnimationRecord {
     range_names: [u8; 2],
     /// https://www.w3.org/TR/css-animations-2/#owning-element-section
     /// The record can outlive the element, and then names none.
-    #[snapshot(refused = "an animation")]
+    #[snapshot(in_part = SavedAnimation::owning_element)]
     owning_element: Option<WeakImpl>,
-    #[snapshot(refused = "an animation")]
+    #[snapshot(in_part = SavedAnimation::owning_pseudo_element)]
     owning_pseudo_element: Option<u8>,
     /// The task the host last queued to run the finish notification steps of the animation, or to dispatch its finish
     /// event, if any.
@@ -306,7 +332,7 @@ pub(crate) struct AnimationRecord {
     ///     notification task from being queued until one is canceled.
     #[snapshot(in_part = SavedAnimation::had_finish_notification_task)]
     pub(crate) finish_notification_task: Option<HostTaskId>,
-    #[snapshot(made_again = "SavedAnimation::of() refuses any but that of script")]
+    #[snapshot(in_part = SavedAnimation::kind)]
     kind: AnimationKind,
 }
 

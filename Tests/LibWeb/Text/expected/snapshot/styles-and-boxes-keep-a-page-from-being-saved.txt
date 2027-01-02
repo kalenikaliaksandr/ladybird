@@ -1,6 +1,7 @@
 a transition that no frame has shown: an animation
 a new style without a transition: can be saved
 a new style that the transition of the element is not for: can be saved
+a CSS animation with the effect of another one: keyframes of CSS that the style of their element no longer has
 an element that remembers its size: a size that an element remembers for contain-intrinsic-size: auto
 an element that leaves with its size: a size that an element remembers for contain-intrinsic-size: auto
 an element that leaves with its size and is garbage: can be saved

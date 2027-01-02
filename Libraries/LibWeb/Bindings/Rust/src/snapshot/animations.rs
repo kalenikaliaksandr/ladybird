@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The animations of elements, and what links them to their effects and timelines.
+//! The animations of elements, and what links them to their effects and timelines. A CSS animation and its effect
+//! only have objects once script has asked for them, but files always have these.
 
+use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libsnapshot_rust::{Loader, Refusal, Snapshot, StandsFor, Writer};
@@ -16,7 +18,7 @@ use libweb_rust::web_animations::page_snapshot::{
     ANIMATION_THAT_FOLLOWS_A_SCROLL_POSITION, AnimationsOfElement, SavedAnimation, SavedEffect,
     origin_time_of_document_timeline, timelines_of,
 };
-use libweb_rust::web_animations::{EffectRecordRef, TimelineDescription, TimelineRecordRef};
+use libweb_rust::web_animations::{AnimationInterfaceKind, EffectRecordRef, TimelineDescription, TimelineRecordRef};
 
 use super::{PageLoader, PageWriter, Stage};
 use crate::animations::animation::{Animation, AnyAnimation, animation_object};
@@ -26,28 +28,51 @@ use crate::animations::document_timeline::DocumentTimeline;
 use crate::animations::keyframe_effect::KeyframeEffect;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::on_main_thread;
+use crate::css::css_animation::CSSAnimation;
 
-/// NB: The references also take those animations to the file that script has forgotten.
+/// NB: The references also take those animations to the file that script has not asked for.
 #[derive(Snapshot)]
 pub(super) struct SavedAnimationsOfElement {
     #[snapshot("associated animations")]
     associated: Vec<AnyAnimation>,
+    #[snapshot("CSS animations")]
+    css_animations: Vec<AnyAnimation>,
 }
 
 impl SavedAnimationsOfElement {
     pub(super) fn of(page: &PageWriter<'_>, element: &NodeCell) -> Option<Self> {
-        let AnimationsOfElement { associated } = AnimationsOfElement::of(on_main_thread(page.vm), element)?;
-        let objects = associated.iter().map(|animation| animation_object(page.vm, animation));
+        let AnimationsOfElement {
+            associated,
+            css_animations,
+        } = AnimationsOfElement::of(on_main_thread(page.vm), element)?;
+        let objects = |animations: Vec<AnimationRecordRef>| {
+            let animations = animations.iter();
+            animations
+                .map(|animation| animation_object(page.vm, animation))
+                .collect()
+        };
         Some(Self {
-            associated: objects.collect(),
+            associated: objects(associated),
+            css_animations: objects(css_animations),
         })
     }
 
     pub(super) fn restore(self, page: &PageLoader<'_>, element: NodeRef) {
         page.in_stage(Stage::OnceLoaded, move |page| {
-            let records = self.associated.iter().map(|animation| animation.record().clone());
+            let records = |animations: Vec<AnyAnimation>, kind: Option<AnimationInterfaceKind>| {
+                let records = animations.into_iter().map(|animation| animation.record().clone());
+                let records: Vec<_> = records.collect();
+                match records
+                    .iter()
+                    .all(|record| kind.is_none_or(|kind| record.kind() == kind))
+                {
+                    true => Ok(records),
+                    false => Err(Refusal::damaged("an animation is in a list of others")),
+                }
+            };
             let animations = AnimationsOfElement {
-                associated: records.collect(),
+                associated: records(self.associated, None)?,
+                css_animations: records(self.css_animations, Some(AnimationInterfaceKind::CssAnimation))?,
             };
             animations.restore(on_main_thread(page.vm), element.cell())
         });
@@ -113,8 +138,13 @@ impl StandsFor<AnimationRecordRef> for SavedAnimationRecord {
     fn into_field(self, loader: &mut Loader<'_>) -> Result<AnimationRecordRef, Refusal> {
         let page = PageLoader::of(loader);
         let (animation, to_link) = self.state.make()?;
-        let object = page.object_being_read::<Animation>();
-        animation.set_object_cell(Some(object.as_non_null().cast()));
+        let object = match animation.kind() {
+            AnimationInterfaceKind::Script => cell_being_read::<Animation>(page),
+            AnimationInterfaceKind::CssAnimation => cell_being_read::<CSSAnimation>(page),
+            AnimationInterfaceKind::CssTransition | AnimationInterfaceKind::Smil => None,
+        };
+        let object = object.ok_or_else(|| Refusal::damaged("an animation is of another kind than its object"))?;
+        animation.set_object_cell(Some(object));
         // NB: By then the effect and the timeline have been read, and no element has its animations yet.
         page.in_stage(Stage::Listeners, move |page| {
             to_link.link(
@@ -125,6 +155,11 @@ impl StandsFor<AnimationRecordRef> for SavedAnimationRecord {
         });
         Ok(animation)
     }
+}
+
+fn cell_being_read<T: crate::bindings::interface::Interface>(page: &PageLoader<'_>) -> Option<NonNull<c_void>> {
+    let object = page.object_being_read_if_of_interface::<T>()?;
+    Some(object.as_non_null().cast())
 }
 
 #[derive(Snapshot)]
@@ -143,13 +178,16 @@ impl StandsFor<EffectRecordRef> for SavedEffectRecord {
     fn into_field(self, loader: &mut Loader<'_>) -> Result<EffectRecordRef, Refusal> {
         let page = PageLoader::of(loader);
         let object = page.object_being_read::<KeyframeEffect>();
+        let runs_css_keyframes = self.state.runs_css_keyframes();
         let effect = self.state.make()?;
         effect.set_object_cell(Some(object.as_non_null().cast()));
-        // NB: The style of its target can ask for what the keyframes read, so the target has to be in its tree.
-        page.in_stage(Stage::OnceLoaded, move |page| {
-            object.run_keyframes_of_loaded_page(on_main_thread(page.vm));
-            Ok(())
-        });
+        if !runs_css_keyframes {
+            // NB: The style of its target can ask for what the keyframes read, so the target has to be in its tree.
+            page.in_stage(Stage::OnceLoaded, move |page| {
+                object.run_keyframes_of_loaded_page(on_main_thread(page.vm));
+                Ok(())
+            });
+        }
         Ok(effect)
     }
 }

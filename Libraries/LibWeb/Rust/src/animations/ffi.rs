@@ -58,7 +58,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-fn pseudo_element_serialization(pseudo_element: Option<u8>) -> RetainedUtf16FlyString {
+pub(super) fn pseudo_element_serialization(pseudo_element: Option<u8>) -> RetainedUtf16FlyString {
     match pseudo_element.map(crate::css::selector::pseudo_element_from_ffi) {
         Some(crate::css::selector::PseudoElementType::UnknownWebKit) => RetainedUtf16FlyString::from_utf16(&[]),
         Some(pseudo_element) => {
@@ -175,6 +175,21 @@ pub(super) fn remove_replaced_animations(
     perform_host_effects(main_thread, effects);
 }
 
+/// Gives the CSS animation `animation` the `animation-timing-function` of `definition`.
+///
+/// # Safety
+/// The values `definition` names must be live style values.
+unsafe fn set_default_easing(animation: &AnimationCell, definition: &crate::css::style_compute::FfiComputedAnimation) {
+    // SAFETY: Guaranteed by the caller.
+    let timing_function = unsafe { definition.timing_function.cast::<StyleValueData>().as_ref() }
+        .expect("a computed animation has a timing function");
+    let default_easing = crate::css::style::effect_descriptions::easing_from_computed_timing_function(timing_function)
+        .expect("a computed animation-timing-function describes an easing");
+    animation
+        .borrow_mut()
+        .set_css_animation_default_easing(CompactEasing::of(default_easing));
+}
+
 /// Applies the timing, attachment range, easing, composite operation and play state the style computation computed in
 /// `definition` to the CSS animation `animation`, whose timeline is updated.
 /// https://drafts.csswg.org/css-animations-2/#animations
@@ -268,13 +283,7 @@ unsafe fn apply_css_animation_properties(
     //     timing function remains linear. The effect's description for the style engine gives it to every keyframe that
     //     declares no easing of its own.
     // SAFETY: Guaranteed by the caller.
-    let timing_function = unsafe { definition.timing_function.cast::<StyleValueData>().as_ref() }
-        .expect("a computed animation has a timing function");
-    let default_easing = crate::css::style::effect_descriptions::easing_from_computed_timing_function(timing_function)
-        .expect("a computed animation-timing-function describes an easing");
-    animation
-        .borrow_mut()
-        .set_css_animation_default_easing(CompactEasing::of(default_easing));
+    unsafe { set_default_easing(animation, definition) };
     effect.borrow_mut().set_composite(match definition.composition {
         animation_composition::ACCUMULATE => FfiCompositeOperation::Accumulate,
         animation_composition::ADD => FfiCompositeOperation::Add,
@@ -568,6 +577,16 @@ unsafe fn apply_css_animation_definition(
     // SAFETY: Guaranteed by the caller.
     let applies_the_same_properties = unsafe { note_css_animation_definition(animation, definition, named_timeline) };
 
+    let comes_from_saved_page = animation
+        .borrow_mut()
+        .css_animation_mut()
+        .take_flag(CssAnimationFlag::WaitsForItsDefinition);
+    if comes_from_saved_page {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { set_default_easing(animation, definition) };
+        return;
+    }
+
     let script_set_timeline = animation
         .borrow()
         .css_animation()
@@ -640,7 +659,13 @@ pub(crate) unsafe fn apply_css_animation_definitions(
     //     `@keyframes` every style scope publishes.
     for (name_index, definition) in definitions.iter().enumerate().rev() {
         let name_index = u32::try_from(name_index).expect("animation-name has fewer than 2^32 entries");
-        let animation = if let Ok(matched_index) = usize::try_from(definition.matched_existing_index) {
+        // SAFETY: Guaranteed by the caller.
+        let matched_index = usize::try_from(definition.matched_existing_index)
+            .ok()
+            .or_else(|| unsafe {
+                animation_from_saved_page(definition, &existing_animations, &existing_animation_was_claimed)
+            });
+        let animation = if let Some(matched_index) = matched_index {
             assert!(
                 !existing_animation_was_claimed[matched_index],
                 "a definition claims an animation only once"
@@ -649,12 +674,22 @@ pub(crate) unsafe fn apply_css_animation_definitions(
             let animation = existing_animations[matched_index].clone();
             let effect = animation.borrow().effect().cloned();
             if let Some(effect) = effect {
+                let keeps_keyframes_of_script = animation
+                    .borrow()
+                    .css_animation()
+                    .has_flag(CssAnimationFlag::WaitsForItsDefinition)
+                    && effect.borrow().has_keyframes_of_script();
                 // SAFETY: Guaranteed by the caller.
-                if unsafe { set_effect_keyframes(&effect, definition.keyframe_set) } {
+                if !keeps_keyframes_of_script && unsafe { set_effect_keyframes(&effect, definition.keyframe_set) } {
                     invalidate_associated_effect(&animation);
                 }
                 // SAFETY: Guaranteed by the caller.
                 unsafe { apply_css_animation_definition(main_thread, &animation, definition, owner, application) };
+            } else {
+                animation
+                    .borrow_mut()
+                    .css_animation_mut()
+                    .take_flag(CssAnimationFlag::WaitsForItsDefinition);
             }
             if set_css_animation_name_index(&animation, name_index) {
                 let target = animation
@@ -728,6 +763,33 @@ pub(crate) unsafe fn apply_css_animation_definitions(
     new_animations.reverse();
     // SAFETY: Guaranteed by the caller.
     unsafe { &mut *animations }.set_css_animations(slot, new_animations.into_iter(), style_engine);
+}
+
+/// The index of the animation that `definition` had before its page was saved. The style engine has not heard of those
+/// animations yet, so the style computation finds no match for their definitions.
+/// https://drafts.csswg.org/css-animations-1/#animations
+/// The last of those with the same name matches, as the definitions are matched from the last to the first.
+///
+/// # Safety
+/// The definition must name a live CSS string.
+unsafe fn animation_from_saved_page(
+    definition: &crate::css::style_compute::FfiComputedAnimation,
+    existing_animations: &[AnimationHandle],
+    was_claimed: &[bool],
+) -> Option<usize> {
+    let waits_for_its_definition = |animation: &AnimationHandle| {
+        let record = animation.borrow();
+        record.css_animation().has_flag(CssAnimationFlag::WaitsForItsDefinition)
+    };
+    if !existing_animations.iter().any(waits_for_its_definition) {
+        return None;
+    }
+    // SAFETY: Guaranteed by the caller.
+    let name = unsafe { definition.name.as_ref() }?.to_fly_string();
+    (0..existing_animations.len()).rev().find(|&index| {
+        let animation = &existing_animations[index];
+        !was_claimed[index] && waits_for_its_definition(animation) && animation.borrow().css_animation().name == name
+    })
 }
 
 /// Has the CSS animations of `document` whose effects skipped per-frame animation ticks take their current phase and

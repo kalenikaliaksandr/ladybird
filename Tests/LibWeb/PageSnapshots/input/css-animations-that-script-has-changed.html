@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>CSS animations that script has changed</title>
+        <style>
+            @keyframes slide {
+                from {
+                    left: 10px;
+                }
+                to {
+                    left: 110px;
+                }
+            }
+            p {
+                animation: slide 1000000s linear;
+                left: 1px;
+                position: relative;
+                top: 1px;
+            }
+        </style>
+    </head>
+    <body>
+        <p id="canceled"></p>
+        <p id="finished"></p>
+        <p id="reversed"></p>
+        <p id="committed"></p>
+        <p id="hasNoEffect"></p>
+        <p id="hasNoTimeline"></p>
+        <p id="hasAnotherEffect"></p>
+        <p id="hasEffectOfAnotherElement"></p>
+        <p id="hasOtherKeyframes"></p>
+        <p id="hasOtherTiming"></p>
+        <script>
+            const halfOfDuration = 500000000;
+            const elements = [...document.querySelectorAll("p")];
+            const animations = {};
+
+            function beforeSave() {
+                for (const element of elements) [animations[element.id]] = element.getAnimations();
+                const pauseAt = (animation, time) => {
+                    animation.pause();
+                    animation.currentTime = time;
+                };
+                animations.canceled.cancel();
+                animations.finished.finish();
+                animations.reversed.playbackRate = -2;
+                pauseAt(animations.reversed, halfOfDuration / 2);
+                pauseAt(animations.committed, halfOfDuration);
+                animations.committed.commitStyles();
+                animations.committed.cancel();
+                animations.hasNoEffect.effect = null;
+                animations.hasNoTimeline.timeline = null;
+                animations.hasAnotherEffect.effect = new KeyframeEffect(
+                    hasAnotherEffect,
+                    { left: ["33px", "33px"] },
+                    1e9
+                );
+                animations.hasEffectOfAnotherElement.effect = new KeyframeEffect(
+                    canceled,
+                    { top: ["44px", "44px"] },
+                    1e9
+                );
+                animations.hasOtherKeyframes.effect.setKeyframes({ left: ["0px", "200px"] });
+                pauseAt(animations.hasOtherKeyframes, halfOfDuration);
+                animations.hasOtherTiming.effect.updateTiming({
+                    duration: 2 * halfOfDuration,
+                    direction: "reverse",
+                    delay: 1000,
+                });
+                pauseAt(animations.hasOtherTiming, 1000 + halfOfDuration / 2);
+            }
+
+            const describe = element => {
+                const animation = animations[element.id];
+                const style = getComputedStyle(element);
+                const found = element.getAnimations();
+                return [
+                    element.id,
+                    { left: style.left, top: style.top, inline: element.style.left },
+                    [animation.playState, animation.playbackRate, animation.timeline === document.timeline],
+                    [animation.effect?.getTiming().duration, animation.effect?.getKeyframes().length],
+                    [found.length, found.includes(animation)],
+                ];
+            };
+
+            function afterLoad() {
+                return elements.map(describe);
+            }
+
+            function later() {
+                const changed = [finished, reversed, hasNoTimeline, hasOtherKeyframes];
+                for (const element of changed) element.style.animationDuration = "800000s";
+                return changed.map(describe);
+            }
+        </script>
+    </body>
+</html>

@@ -29,6 +29,7 @@ use crate::bindings::interface::{
     Interface, InterfaceCell, Ref, Wrapped, fill_object_without_value, wrap_object_without_value,
 };
 use crate::content_security_policy::security_policy_violation_event::SecurityPolicyViolationEvent;
+use crate::css::css_animation::CSSAnimation;
 use crate::css::media_query_list::MediaQueryList;
 use crate::css::media_query_list_event::MediaQueryListEvent;
 use crate::dom::abort_controller::AbortController;
@@ -121,6 +122,7 @@ static INTERFACES: &[SavedInterface] = &[
     interface::<AbortSignal>(),
     interface::<Animation>(),
     interface::<BroadcastChannel>(),
+    interface::<CSSAnimation>(),
     interface::<DOMException>(),
     interface::<DOMParser>(),
     interface::<DOMRect>(),
@@ -250,6 +252,11 @@ impl PageLoader<'_> {
     /// For the read() of an implementation, if something of the object has to wait for a stage.
     pub(crate) fn object_being_read<T: Interface>(&self) -> Ref<T> {
         object_at(self.object_being_read.get().expect("an object of an interface is read"))
+    }
+
+    /// As object_being_read(), if what the record says can be of another interface.
+    pub(crate) fn object_being_read_if_of_interface<T: Interface>(&self) -> Option<Ref<T>> {
+        self.object_being_read.get()?.downcast()
     }
 }
 
