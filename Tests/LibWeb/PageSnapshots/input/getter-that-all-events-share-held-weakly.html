@@ -1,0 +1,27 @@
+<!doctype html>
+<script>
+    const weakMap = new WeakMap();
+    const collected = [];
+    const registry = new FinalizationRegistry(value => collected.push(value));
+    let weakRef;
+
+    function getterThatAllEventsShare() {
+        return Object.getOwnPropertyDescriptor(new Event("an event"), "isTrusted").get;
+    }
+
+    function beforeSave() {
+        const getter = getterThatAllEventsShare();
+        weakMap.set(getter, "of the getter");
+        weakRef = new WeakRef(getter);
+        registry.register(getter, "the getter");
+    }
+
+    function afterLoad() {
+        const getter = getterThatAllEventsShare();
+        return { "weakly held": [weakMap.get(getter), weakRef.deref() === getter] };
+    }
+
+    function later() {
+        return { collected };
+    }
+</script>

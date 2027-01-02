@@ -23,7 +23,6 @@ use libweb_rust::dom::page_snapshot::saved_selection::range_that_script_does_not
 use libweb_rust::dom::page_snapshot::{is_in_shadow_tree_of_user_agent, refuse_what_user_agent_does_not_make_again};
 
 use super::{EMBEDDER, PageWriter, name_of_cell, nodes, objects_of_window, wrappers};
-use crate::bindings::intrinsics::names_of_changed_unforgeable_functions;
 use crate::bindings::world::on_main_thread;
 use crate::html::shared_resource_request::as_shared_resource_request;
 use crate::intersection_observer::observers_of_documents::observer_for_lazy_loading_elements;
@@ -212,9 +211,6 @@ pub(super) fn refuse_what_was_not_met(realm_writer: &RealmWriter<'_>, writer: &m
     }
     for what in lost {
         writer.refuse_for_now(what);
-    }
-    for name in names_of_changed_unforgeable_functions(page.vm, realm_writer.realm) {
-        writer.refuse(format!("the function \"{name}\", which script has changed"));
     }
 }
 

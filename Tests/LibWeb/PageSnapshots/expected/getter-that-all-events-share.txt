@@ -1,0 +1,4 @@
+afterLoad, held: true
+afterLoad, changes: ["of script","an indexed property","renamed",0]
+afterLoad, result: false
+afterLoad, setter of location.href: "an indexed property"

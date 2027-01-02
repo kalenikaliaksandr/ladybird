@@ -630,22 +630,18 @@ pub(crate) fn ensure_unforgeable_function(
     function
 }
 
-/// The names that the accessor functions of [LegacyUnforgeable] attributes had before script changed them.
-pub(crate) fn names_of_changed_unforgeable_functions(vm: &Vm, realm: Gc<Realm>) -> Vec<String> {
+/// The accessor function of the type of the [LegacyUnforgeable] attribute of the interface in the realm, if the realm has
+/// made it.
+pub(crate) fn unforgeable_function(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    interface_name: u16,
+    attribute_name: &'static str,
+    function_type: UnforgeableFunctionType,
+) -> Option<Gc<Object>> {
+    let key = UnforgeableFunctionKey(interface_name, attribute_name, function_type);
     let data = realm_data(vm, realm);
-    let functions = data.intrinsics.unforgeable_functions.borrow();
-    let names = functions.iter().filter_map(|(key, function)| {
-        let UnforgeableFunctionKey(_, attribute_name, function_type) = key;
-        let (length, prefix) = function_type.length_and_prefix();
-        let name = format!("{prefix} {attribute_name}");
-        let has_name = |value: Value| value.is_string() && value.as_string().utf16_string() == *name;
-        // NB: A function with this shape has both as plain values, which script can only replace by others.
-        let is_as_made = function.shape() == realm.native_function_shape()
-            && function.get_direct(realm.native_function_length_offset()) == Value::from_i32(length)
-            && has_name(function.get_direct(realm.native_function_name_offset()));
-        (!is_as_made).then_some(name)
-    });
-    names.collect()
+    data.intrinsics.unforgeable_functions.borrow().get(&key).copied()
 }
 
 /// Defines a [LegacyUnforgeable] attribute on a wrapper, with the accessor functions that every wrapper in the realm

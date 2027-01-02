@@ -6,6 +6,7 @@
 
 //! The objects that a window has one of, such as its navigator. The loaded page has its own, so the file only has what
 //! script did to them: it gave them properties and listeners. What else they can have is in the record of the window.
+//! The getter that all events share is among them, as nothing but events leads to it.
 
 use libjs_rust::api::snapshot::HiddenObjects;
 use libjs_rust::api::{CellHeader, Gc, Object, PropertyKey, Realm, Vm, host_data_of, wrappable_of};
@@ -16,10 +17,14 @@ use super::wrappers::{ReferenceToWrapper, implementation_of};
 use super::{PageLoader, PageWriter, is_cpp_cell, nodes};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Interface, InterfaceCell, interface_cell, wrap_in_realm};
-use crate::bindings::intrinsics::{ensure_iterator_prototype_object, iterator_prototype_object_if_made};
+use crate::bindings::intrinsics::{
+    UnforgeableFunctionType, define_unforgeable_members, ensure_iterator_prototype_object,
+    iterator_prototype_object_if_made, unforgeable_function,
+};
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::{main_world_wrapper, preserve_wrapper_and_allow_cached_additions};
+use crate::dom::event::Event;
 use crate::domurl::url_search_params::URLSearchParams;
 use crate::fetch::headers::Headers;
 use crate::html::storage::StorageType;
@@ -35,6 +40,7 @@ pub(super) const HIDDEN_OBJECTS: HiddenObjects = HiddenObjects {
 const WINDOW_PROXY: &str = "WindowProxy";
 /// What the document has selected is in the record of the document.
 const SELECTION: &str = "getSelection()";
+const GETTER_OF_IS_TRUSTED: &str = "get isTrusted";
 
 /// The prototypes of iterators, which a realm makes once script asks for the first such iterator. Nothing else leads to
 /// them.
@@ -63,6 +69,7 @@ const NAMES: &[&str] = &[
     "crypto.subtle",
     "document",
     "external",
+    GETTER_OF_IS_TRUSTED,
     SELECTION,
     "history",
     "indexedDB",
@@ -121,6 +128,13 @@ fn find(name: &'static str, vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Object>> {
             interface_cell(&selection).object::<Selection>(),
         ));
     }
+    if name == GETTER_OF_IS_TRUSTED {
+        return getter_of_is_trusted(vm, realm).or_else(|| {
+            let object_like_an_event = Object::create(vm, realm, None);
+            define_unforgeable_members(vm, realm, object_like_an_event, Event::INTERFACE_NAME);
+            getter_of_is_trusted(vm, realm)
+        });
+    }
     let is_realm_to_compare_with = !wrapper_world_of(vm, realm).is_main_world();
     if is_realm_to_compare_with && is_storage_that_page_has_not_asked_for(name, realm) {
         return None;
@@ -146,12 +160,25 @@ fn is_storage_that_page_has_not_asked_for(name: &str, realm: Gc<Realm>) -> bool 
     document.storage_holder(storage_type).is_none()
 }
 
+fn getter_of_is_trusted(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Object>> {
+    unforgeable_function(
+        vm,
+        realm,
+        Event::INTERFACE_NAME,
+        "isTrusted",
+        UnforgeableFunctionType::Getter,
+    )
+}
+
 fn find_of_scripts(name: &'static str, realm: Gc<Realm>, object: Gc<Object>) -> Option<Gc<Object>> {
     if name == WINDOW_PROXY {
         return Some(realm.global_environment().global_this_value());
     }
     if let Some(interface) = interface_of_iterator_prototype(name) {
         return iterator_prototype_object_if_made(Vm::of_this_thread(), realm, interface);
+    }
+    if name == GETTER_OF_IS_TRUSTED {
+        return getter_of_is_trusted(Vm::of_this_thread(), realm);
     }
     let implementation = implementation_of(object).expect("LibWeb implements it");
     let start = implementation.as_non_null().cast();

@@ -1,0 +1,27 @@
+<!doctype html>
+<script>
+    let held;
+
+    function getterThatAllEventsShare() {
+        return Object.getOwnPropertyDescriptor(new Event("an event"), "isTrusted").get;
+    }
+
+    function beforeSave() {
+        held = getterThatAllEventsShare();
+        held.expando = "of script";
+        held[0] = "an indexed property";
+        Object.defineProperty(held, "name", { value: "renamed" });
+        const setter = Object.getOwnPropertyDescriptor(location, "href").set;
+        setter[0] = "an indexed property";
+    }
+
+    function afterLoad() {
+        const getter = getterThatAllEventsShare();
+        return {
+            "held": getter === held,
+            "changes": [getter.expando, getter[0], getter.name, getter.length],
+            "result": getter.call(new Event("another event")),
+            "setter of location.href": Object.getOwnPropertyDescriptor(location, "href").set[0],
+        };
+    }
+</script>
