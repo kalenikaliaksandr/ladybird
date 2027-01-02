@@ -10,6 +10,7 @@
         <img id="farAway" loading="lazy" src="../data/dot.png?far-away" />
         <img id="withDensity" loading="lazy" srcset="../data/dot.png?with-density 2x" />
         <img id="becomesEager" loading="lazy" src="../data/dot.png?becomes-eager" />
+        <img id="withPendingRequest" src="../data/dot.png?current" />
         <script>
             // What is far away is not loaded until the user comes near, or until it is no longer lazy.
             const images = [...document.images];
@@ -29,14 +30,21 @@
             const describe = () => ({
                 heard: heard.splice(0).sort(),
                 loaded: images.filter(image => image.naturalWidth).map(image => image.id),
+                shown: withPendingRequest.currentSrc.split("?").pop(),
             });
 
             function isReadyFor(step) {
                 const numberOfSights = { save: 1, evenLater: 2 }[step] ?? 0;
                 return (
-                    numberOfEvents >= ({ save: 1, later: 2, evenLater: 4 }[step] ?? 0) &&
-                    sights.length >= numberOfSights
+                    numberOfEvents >= ({ beforeSave: 2, later: 3, evenLater: 6 }[step] ?? 0) &&
+                    sights.length >= numberOfSights &&
+                    (step !== "later" || internals.whyPageCouldNotBeSaved() !== null)
                 );
+            }
+            function beforeSave() {
+                // It goes on showing its image until it comes into view and has the next one.
+                withPendingRequest.loading = "lazy";
+                withPendingRequest.srcset = "../data/dot.png?pending";
             }
             let before;
             function rightBeforeSave() {
@@ -45,10 +53,11 @@
             function afterLoad() {
                 const result = { before, ...describe() };
                 becomesEager.loading = "eager";
+                internals.tryToSavePage(10000);
                 return result;
             }
             function later() {
-                const result = describe();
+                const result = { ...describe(), whyNotSavedAgain: internals.whyPageCouldNotBeSaved() };
                 farAway.scrollIntoView();
                 return result;
             }

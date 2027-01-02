@@ -1,9 +1,13 @@
-afterLoad, before: {"heard":["inView: load"],"loaded":["inView"]}
+afterLoad, before: {"heard":["inView: load","withPendingRequest: load"],"loaded":["inView","withPendingRequest"],"shown":"current"}
 afterLoad, heard: []
-afterLoad, loaded: ["inView"]
+afterLoad, loaded: ["inView","withPendingRequest"]
+afterLoad, shown: "current"
 later, heard: ["becomesEager: load"]
-later, loaded: ["inView","becomesEager"]
-evenLater, heard: ["farAway: load","withDensity: load"]
-evenLater, loaded: ["inView","farAway","withDensity","becomesEager"]
+later, loaded: ["inView","becomesEager","withPendingRequest"]
+later, shown: "current"
+later, whyNotSavedAgain: ""
+evenLater, heard: ["farAway: load","withDensity: load","withPendingRequest: load"]
+evenLater, loaded: ["inView","farAway","withDensity","becomesEager","withPendingRequest"]
+evenLater, shown: "pending"
 evenLater, width: 12
 evenLater, sights: [false,true]

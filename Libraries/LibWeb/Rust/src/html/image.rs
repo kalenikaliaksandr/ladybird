@@ -160,7 +160,7 @@ pub(crate) struct ImageCore {
     #[snapshot(made_again = "as the loaded element looks at its environment")]
     pub(super) last_seen_viewport_size: Cell<FfiCssPixelSize>,
     /// Whether the environment changed while the img element had a pending request, which it reacts to after that.
-    #[snapshot(waits_for = "an image that loads")]
+    #[snapshot(made_again = "as the loaded element looks at its environment")]
     environment_changed_while_pending: Cell<bool>,
     /// The zoom level of the page that the img element of an image document fits the viewport at, or 0 for any other img
     /// element.
