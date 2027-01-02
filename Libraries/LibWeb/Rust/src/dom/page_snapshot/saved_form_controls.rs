@@ -35,7 +35,7 @@ use crate::html::option;
 use crate::html::output;
 use crate::html::select::*;
 use crate::html::select_rendering::{
-    anchor_and_focus_index_in_updated_list_box, clone_selected_option_into_select_button,
+    anchor_and_focus_index_in_updated_list_box, clone_selected_option_into_select_button, update_list_box_if_needed,
 };
 use crate::html::text_control::*;
 use crate::stage::{MainThread, OnMainThread};
@@ -388,8 +388,16 @@ impl SavedFormControl {
         }
         if let Some(select) = self.select {
             let core = select_core(&element);
-            core.list_box_anchor_index.set(select.list_box_anchor_index);
-            core.list_box_focus_index.set(select.list_box_focus_index);
+            // NB: Options in a group have no row yet, as they heard of their select after it built its rows.
+            update_list_box_if_needed(main_thread, element);
+            let row_count = core.list_box_options.len();
+            let index_of_row = |index: u32| match (index as usize) < row_count {
+                true => index,
+                false => NO_LIST_BOX_INDEX,
+            };
+            core.list_box_anchor_index
+                .set(index_of_row(select.list_box_anchor_index));
+            core.list_box_focus_index.set(index_of_row(select.list_box_focus_index));
             clone_selected_option_into_select_button(main_thread, element);
         }
         let past_names = self.past_names_of_form.into_iter();

@@ -555,6 +555,31 @@ fn list_box_index(index: Option<usize>) -> u32 {
         .unwrap_or(NO_LIST_BOX_INDEX)
 }
 
+/// The options of `select` that have a row in its list box, in the order of the rows.
+fn options_with_rows(select: NodeRef) -> Vec<NodeRef> {
+    let mut options = Vec::new();
+    for child in select.children() {
+        if matches!(
+            child.class_id(),
+            NodeClassId::HTMLHRElement | NodeClassId::HTMLButtonElement
+        ) {
+            continue;
+        }
+        let mut node = Some(child);
+        while let Some(current) = node {
+            if current.class_id() == NodeClassId::HTMLOptionElement {
+                if current == child || option::cached_nearest_ancestor_select(current) == Some(select) {
+                    options.push(current);
+                }
+                node = option::next_in_subtree_skipping_children(current, child);
+            } else {
+                node = current.next_in_subtree(child);
+            }
+        }
+    }
+    options
+}
+
 /// The anchor and the focus of the list box of `select` once its rows are built for the options that it has now.
 pub(crate) fn anchor_and_focus_index_in_updated_list_box(select: NodeRef) -> (u32, u32) {
     let core = select_core(&select);
@@ -562,9 +587,7 @@ pub(crate) fn anchor_and_focus_index_in_updated_list_box(select: NodeRef) -> (u3
         let option = index_of(index)
             .filter(|&index| index < core.list_box_options.len())
             .map(|index| core.list_box_options.get(index))?;
-        select::list_of_options(select)
-            .iter()
-            .position(|&other| other == option)
+        options_with_rows(select).iter().position(|&other| other == option)
     };
     (
         list_box_index(index_once_updated(core.list_box_anchor_index.get())),
@@ -616,29 +639,12 @@ fn update_list_box(main_thread: &mut MayRunScript<'_>, select: NodeRef) {
         }
         let kept = assigned.len();
         for child in select.children() {
-            match child.class_id() {
-                NodeClassId::HTMLOptionElement => {
-                    assigned.push(child);
-                    core.list_box_options.push(child);
-                }
-                NodeClassId::HTMLHRElement => assigned.push(child),
-                NodeClassId::HTMLButtonElement => {}
-                _ if child.is_element() => {
-                    assigned.push(child);
-                    let mut node = child.first_child();
-                    while let Some(current) = node {
-                        if current.class_id() == NodeClassId::HTMLOptionElement {
-                            if option::cached_nearest_ancestor_select(current) == Some(select) {
-                                core.list_box_options.push(current);
-                            }
-                            node = option::next_in_subtree_skipping_children(current, child);
-                        } else {
-                            node = current.next_in_subtree(child);
-                        }
-                    }
-                }
-                _ => {}
+            if child.is_element() && child.class_id() != NodeClassId::HTMLButtonElement {
+                assigned.push(child);
             }
+        }
+        for option in options_with_rows(select) {
+            core.list_box_options.push(option);
         }
         for index in 0..core.list_box_options.len() {
             update_option_list_box_label(main_thread, core.list_box_options.get(index));
