@@ -1,0 +1,2 @@
+afterLoad, focusedByClick: ["clicked",false]
+afterLoad, focused: ["next",true]

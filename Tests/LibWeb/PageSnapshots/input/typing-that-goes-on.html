@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Typing that goes on</title>
+    </head>
+    <body>
+        <input id="number" type="number" />
+        <textarea id="text"></textarea>
+        <script>
+            // The user has typed what is no number yet, and has selected a part of a text that no change event told of.
+            const heard = [];
+            text.onchange = () => heard.push(`change to ${text.value}`);
+            const describe = () => ({
+                number: [number.value, number.validity.badInput],
+                selection: [text.selectionStart, text.selectionEnd, text.selectionDirection],
+            });
+            function beforeSave() {
+                internals.sendText(number, "-");
+                internals.sendText(text, "0123456789");
+                for (let i = 0; i < 2; ++i) internals.sendKey(text, "Left");
+                for (let i = 0; i < 3; ++i) internals.sendKey(text, "Left", internals.MOD_SHIFT);
+            }
+            function isReadyFor(step) {
+                if (step === "save") return text.selectionStart === 5 && text.selectionEnd === 8;
+                if (step === "later") return text.selectionStart !== 5 || text.selectionEnd !== 8;
+                return step !== "evenLater" || number.value !== "";
+            }
+            function afterLoad() {
+                const found = { ...describe(), "has edits": internals.hadUserEdits };
+                internals.sendKey(text, "Left", internals.MOD_SHIFT);
+                return found;
+            }
+            function later() {
+                const found = describe();
+                number.focus();
+                internals.sendKey(number, "End");
+                internals.sendText(number, "4");
+                return found;
+            }
+            function evenLater() {
+                return { ...describe(), heard };
+            }
+        </script>
+    </body>
+</html>

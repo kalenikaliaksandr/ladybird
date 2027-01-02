@@ -14,7 +14,10 @@
         margin: 1500px 0;
     }
 </style>
+<input id="field" />
 <a id="link" href="#target">Link</a>
+<p id="target">Target</p>
+<p>Words to find</p>
 <script>
     const lengthAtStart = history.length;
     const eventOnce = type => new Promise(resolve => addEventListener(type, resolve, { once: true }));
@@ -45,6 +48,13 @@
         entriesBefore = navigation.entries();
     }
 
+    function rightBeforeSave() {
+        field.onblur = () => heard.push("blur");
+        field.focus({ preventScroll: true });
+        scrollTo(0, 200);
+        heard.length = 0;
+    }
+
     function afterLoad() {
         const entries = navigation.entries().map((entry, position) => {
             const { url, index, sameDocument } = entry;
@@ -56,14 +66,6 @@
     }
 
     async function walk() {
-        // NB: A page that has these, or that was scrolled, is not saved.
-        link.insertAdjacentHTML("beforebegin", '<input id="field" />');
-        link.insertAdjacentHTML("afterend", '<p id="target">Target</p><p>Words to find</p>');
-        field.onblur = () => heard.push("blur");
-        field.focus({ preventScroll: true });
-        heard.length = 0;
-        scrollTo(0, 200);
-
         for (const [step, delta] of [-1, -1, 2, 1, 1, -3, 1].entries()) {
             const hashBefore = location.hash;
             history.go(delta);

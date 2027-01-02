@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Events that are due</title>
+        <style>
+            .container {
+                height: 50px;
+                overflow: scroll;
+            }
+            .container div {
+                height: 900px;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="first" class="container"><div></div></div>
+        <div id="second" class="container"><div></div></div>
+        <div id="third" class="container"><div></div></div>
+        <details id="details"><summary>summary</summary></details>
+        <dialog id="dialog"></dialog>
+        <input id="field" value="text" />
+        <script>
+            // Script hears of what happened right before the page was saved, in the order in which it happened.
+            const heard = { scrolling: [], selecting: [], showing: [] };
+            const typesOf = {
+                scrolling: ["scroll", "scrollend"],
+                selecting: ["select", "selectionchange"],
+                showing: ["toggle", "close"],
+            };
+            for (const [kind, types] of Object.entries(typesOf))
+                for (const type of types)
+                    document.addEventListener(
+                        type,
+                        ({ target }) => heard[kind].push(`${type} ${target.id ?? "document"}`),
+                        true
+                    );
+            function rightBeforeSave() {
+                third.scrollTop = 30;
+                details.open = true;
+                field.select();
+                first.scrollTop = 10;
+                dialog.show();
+                dialog.close();
+                second.scrollTop = 20;
+                getSelection().collapse(document.body, 1);
+            }
+            function isReadyFor(step) {
+                if (step !== "later") return true;
+                const { scrolling, selecting, showing } = heard;
+                return scrolling.length >= 6 && selecting.length >= 3 && showing.length >= 3;
+            }
+            function afterLoad() {
+                return { positions: [first, second, third].map(({ scrollTop }) => scrollTop) };
+            }
+            function later() {
+                return heard;
+            }
+        </script>
+    </body>
+</html>

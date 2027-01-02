@@ -1,0 +1,3 @@
+afterLoad, value: ""
+afterLoad, is unfinished: true
+later, value: "23:45"

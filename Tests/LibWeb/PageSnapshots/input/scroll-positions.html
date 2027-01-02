@@ -7,6 +7,16 @@
             body {
                 margin: 0;
             }
+            html,
+            #container {
+                container-type: scroll-state;
+            }
+            @container scroll-state(scrolled: bottom) {
+                #last,
+                #container div {
+                    color: green;
+                }
+            }
             #container {
                 height: 100px;
                 overflow: scroll;
@@ -35,8 +45,8 @@
             let scrollEvents = 0;
             addEventListener("scroll", () => ++scrollEvents, true);
             function beforeSave() {
-                scrollTo(0, 700);
-                container.scrollTo(30, 400);
+                scrollBy(0, 700);
+                container.scrollBy(30, 400);
             }
             function isReadyFor(step) {
                 if (step === "save") return scrollEvents === 2;
@@ -46,6 +56,7 @@
                 page: [scrollX, scrollY],
                 container: [container.scrollLeft, container.scrollTop],
                 top: [sticky.getBoundingClientRect().top, last.getBoundingClientRect().top],
+                "scrolled down": [last, container.firstChild].map(element => getComputedStyle(element).color),
             });
             function afterLoad() {
                 scrollEvents = 0;

@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Half of an hour is typed</title>
+    </head>
+    <body>
+        <input id="time" type="time" />
+        <script>
+            // The next digit goes on with the hour that the user is in the middle of typing.
+            function beforeSave() {
+                time.focus();
+                internals.sendText(time, "1");
+            }
+            function isReadyFor(step) {
+                if (step === "save") return time.validity.badInput;
+                return step !== "later" || time.value !== "";
+            }
+            function afterLoad() {
+                const found = { value: time.value, "is unfinished": time.validity.badInput };
+                internals.sendText(time, "145P");
+                return found;
+            }
+            function later() {
+                return { value: time.value };
+            }
+        </script>
+    </body>
+</html>

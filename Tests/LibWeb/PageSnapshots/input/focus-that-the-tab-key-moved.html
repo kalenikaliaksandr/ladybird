@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Focus that the Tab key moved</title>
+    </head>
+    <body>
+        <button id="clicked">clicked</button>
+        <button id="next">next</button>
+        <script>
+            // A button doesn't show the focus that a click gave it, but the one that the Tab key gave it.
+            const focused = () => [document.activeElement.id, document.activeElement.matches(":focus-visible")];
+            let focusedByClick;
+            clicked.onclick = () => {
+                focusedByClick = focused();
+                internals.sendKey(clicked, "Tab");
+            };
+            function beforeSave() {
+                const { x, y } = clicked.getBoundingClientRect();
+                internals.click(x + 5, y + 5);
+            }
+            function isReadyFor(step) {
+                return step !== "save" || document.activeElement === next;
+            }
+            function afterLoad() {
+                return { focusedByClick, focused: focused() };
+            }
+        </script>
+    </body>
+</html>

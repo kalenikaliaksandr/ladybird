@@ -1,0 +1,8 @@
+afterLoad, number: ["",true]
+afterLoad, selection: [5,8,"backward"]
+afterLoad, has edits: true
+later, number: ["",true]
+later, selection: [4,8,"backward"]
+evenLater, number: ["-4",false]
+evenLater, selection: [4,8,"backward"]
+evenLater, heard: ["change to 0123456789"]

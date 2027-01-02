@@ -1,0 +1,3 @@
+afterLoad: ["far had the source undefined","far is in view: false","far loaded 24","near had the source undefined","near has the width 0","near has the width 24","near is in view: true","near loaded 24"]
+later: ["near had the source near","near has the width 120","near loaded 120"]
+evenLater: ["far had the source far","far is in view: true","far loaded 120","near is in view: false"]

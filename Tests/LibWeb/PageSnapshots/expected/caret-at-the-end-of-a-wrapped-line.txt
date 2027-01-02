@@ -1,0 +1,2 @@
+afterLoad, is at the start of the text: false
+later, is at the start of the text: true

@@ -8,6 +8,7 @@
         <button id="hadFocusBefore">had the focus before the dialog</button>
         <dialog id="dialog"><input id="field" autofocus /></dialog>
         <dialog id="shut">shut</dialog>
+        <dialog id="openedEarlier" closedby="any">closed by another click beside it</dialog>
         <dialog id="closedByClick" closedby="any">closed by a click beside it</dialog>
         <details id="one" name="group">
             <summary>one</summary>
@@ -27,6 +28,7 @@
                 shut.show();
                 shut.close("closed before");
                 dialog.returnValue = "from before";
+                openedEarlier.show();
                 closedByClick.show();
                 hadFocusBefore.focus();
                 dialog.show();
@@ -56,7 +58,7 @@
             function later() {
                 return {
                     heard,
-                    open: [dialog.open, closedByClick.open, one.open, two.open],
+                    open: [dialog.open, openedEarlier.open, closedByClick.open, one.open, two.open],
                     returnValue: dialog.returnValue,
                 };
             }

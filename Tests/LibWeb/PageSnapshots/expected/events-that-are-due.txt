@@ -1,0 +1,4 @@
+afterLoad, positions: [10,20,30]
+later, scrolling: ["scroll third","scroll first","scroll second","scrollend third","scrollend first","scrollend second"]
+later, selecting: ["select field","selectionchange field","selectionchange document"]
+later, showing: ["toggle details","toggle dialog","close dialog"]

@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Caret at the end of a wrapped line</title>
+        <style>
+            #editor {
+                width: 200px;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="editor" contenteditable>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda</div>
+        <script>
+            // The end of a line that wraps is the same place in the text as the start of the next line.
+            let caretOfLastChange = 0;
+            document.onselectionchange = () => (caretOfLastChange = getSelection().anchorOffset);
+            let caretAtEndOfLine;
+            function beforeSave() {
+                editor.focus();
+                internals.sendKey(editor, "End");
+            }
+            function isReadyFor(step) {
+                if (step === "save") return caretOfLastChange !== 0;
+                return step !== "later" || getSelection().anchorOffset !== caretAtEndOfLine;
+            }
+            function afterLoad() {
+                caretAtEndOfLine = getSelection().anchorOffset;
+                internals.sendKey(editor, "Home");
+                return { "is at the start of the text": caretAtEndOfLine === 0 };
+            }
+            function later() {
+                return { "is at the start of the text": getSelection().anchorOffset === 0 };
+            }
+        </script>
+    </body>
+</html>

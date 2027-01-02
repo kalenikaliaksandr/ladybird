@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Images with observers</title>
+    </head>
+    <body>
+        <img id="near" />
+        <div style="height: 5000px"></div>
+        <img id="far" />
+        <script>
+            // The observers and the listeners of an image hear of the next one, and not again of the one that it had.
+            const heard = [];
+            const hear = (type, describe) => entries =>
+                heard.push(...entries.map(entry => `${entry.target.id} ${type} ${describe(entry)}`));
+            new ResizeObserver(hear("has the width", ({ contentRect }) => contentRect.width)).observe(near);
+            new MutationObserver(hear("had the source", ({ oldValue }) => oldValue?.split("?")[1])).observe(
+                document.body,
+                {
+                    attributeFilter: ["src"],
+                    attributeOldValue: true,
+                    subtree: true,
+                }
+            );
+            const intersectionObserver = new IntersectionObserver(hear("is in view:", entry => entry.isIntersecting));
+            for (const image of [near, far]) {
+                intersectionObserver.observe(image);
+                image.addEventListener("load", event => heard.push(`${event.target.id} loaded ${image.naturalWidth}`));
+            }
+            const takeWhatWasHeard = () => heard.splice(0).sort();
+            function beforeSave() {
+                near.src = "../data/dot.png?near";
+                far.src = "../data/dot.png?far";
+            }
+            function isReadyFor(step) {
+                const expected = {
+                    beforeSave: ["near has the width 0", "near is in view: true", "far is in view: false"],
+                    save: ["near loaded 24", "far loaded 24", "near has the width 24", "near is in view: true"],
+                    later: ["near loaded 120", "near has the width 120"],
+                    evenLater: ["far loaded 120", "far is in view: true", "near is in view: false"],
+                };
+                return (expected[step] ?? []).every(line => heard.includes(line));
+            }
+            function afterLoad() {
+                const whileAway = takeWhatWasHeard();
+                near.src = "../../Assets/120.png?near";
+                return whileAway;
+            }
+            function later() {
+                const ofTheNextImage = takeWhatWasHeard();
+                far.scrollIntoView();
+                far.src = "../../Assets/120.png?far";
+                return ofTheNextImage;
+            }
+            function evenLater() {
+                return takeWhatWasHeard();
+            }
+        </script>
+    </body>
+</html>

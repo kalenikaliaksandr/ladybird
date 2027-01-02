@@ -1,0 +1,34 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Autofocus that is over</title>
+    </head>
+    <body>
+        <input id="first" autofocus />
+        <script>
+            // The page gives the focus to an element by itself only once, which the user may have taken away since.
+            const heard = [];
+            let framesSinceInsertion = 0;
+            addEventListener("focusin", ({ target }) => heard.push(target.id));
+            function isReadyFor(step) {
+                if (step === "beforeSave") return heard.length === 1;
+                return step !== "later" || framesSinceInsertion === 2;
+            }
+            function beforeSave() {
+                first.blur();
+            }
+            function afterLoad() {
+                document.body.append(Object.assign(document.createElement("input"), { id: "second", autofocus: true }));
+                const countFrame = () => {
+                    if (++framesSinceInsertion < 2) requestAnimationFrame(countFrame);
+                };
+                requestAnimationFrame(countFrame);
+                return { focused: document.activeElement.localName };
+            }
+            function later() {
+                return { focused: document.activeElement.localName, heard };
+            }
+        </script>
+    </body>
+</html>

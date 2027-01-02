@@ -57,6 +57,7 @@
                 first.defaultChecked = true;
                 const radioAfterDefaultChange = second.checked;
                 first.checked = true;
+                const radioAfterChange = second.checked;
                 const attributes = [byScript.value, untouched.value];
                 byScript.setCustomValidity("");
                 form.reset();
@@ -65,7 +66,7 @@
                     ...states,
                     attributes,
                     radioAfterDefaultChange,
-                    radioAfterChange: second.checked,
+                    radioAfterChange,
                     afterReset: values(),
                     outputAfterReset: sum.value,
                 };
