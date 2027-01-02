@@ -1,0 +1,142 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Message channels</title>
+    </head>
+    <body>
+        <script>
+            const log = [];
+            const record = (name, target) =>
+                function (event) {
+                    log.push([name, describe(event.data), event.target === (target?.() ?? this)]);
+                };
+            function describe(data) {
+                if (data instanceof Map) return ["Map", ...[...data].map(([key, value]) => [key, describe(value)])];
+                if (data instanceof Date) return ["Date", data.getTime()];
+                if (data instanceof ArrayBuffer) return ["ArrayBuffer", ...new Uint8Array(data)];
+                if (data && typeof data === "object")
+                    return Object.entries(data).map(([key, value]) => [key, value === data ? "itself" : describe(value)]);
+                return data;
+            }
+
+            // Does one piece of work in each message, and asks for another message while there is any left.
+            const work = ["first piece", "second piece", "third piece"];
+            const scheduler = new MessageChannel();
+            scheduler.port1.onmessage = () => {
+                log.push(["scheduler", work.shift()]);
+                if (work.length) scheduler.port2.postMessage(null);
+            };
+
+            let notStarted, started, portsOfStarted, closed, closedByPeer, handlerRemoved, portOfForgottenPeer, sent, received;
+
+            function beforeSave() {
+                notStarted = new MessageChannel();
+                const buffer = new Uint8Array([1, 2, 3]).buffer;
+                const itself = { buffer };
+                itself.itself = itself;
+                notStarted.port1.postMessage(new Map([["date", new Date(1234567890123)]]));
+                notStarted.port1.postMessage(itself);
+                notStarted.port2.addEventListener("message", record("not started", () => notStarted.port2));
+                notStarted.port2.expando = "a port with an expando";
+
+                started = new MessageChannel();
+                portsOfStarted = [started.port1, started.port2];
+                started.port2.addEventListener("message", record("started", () => started.port2), { once: true });
+                started.port2.addEventListener("message", record("started, second listener"));
+                started.port2.start();
+
+                closed = new MessageChannel();
+                closed.port1.onmessage = record("closed");
+                closed.port1.close();
+
+                closedByPeer = new MessageChannel();
+                closedByPeer.port1.onmessage = record("closed by its peer");
+                closedByPeer.port2.close();
+
+                handlerRemoved = new MessageChannel();
+                handlerRemoved.port1.onmessage = record("removed");
+                handlerRemoved.port1.onmessage = null;
+
+                const forgotten = new MessageChannel();
+                forgotten.port1.onmessage = record("forgotten by script");
+                portOfForgottenPeer = forgotten.port2;
+
+                const transferred = new MessageChannel();
+                sent = transferred.port2;
+                addEventListener(
+                    "message",
+                    event => {
+                        received = event.ports[0];
+                        received.onmessage = record("transferred", () => received);
+                        received.postMessage("from the transferred port");
+                    },
+                    { once: true }
+                );
+                transferred.port1.onmessage = record("stayed", () => transferred.port1);
+                transferred.port1.postMessage("before the transfer");
+                window.peerOfTransferred = transferred.port1;
+                postMessage("a port", "*", [transferred.port2]);
+            }
+
+            function rightBeforeSave() {
+                scheduler.port2.postMessage(null);
+                started.port1.postMessage("right before it was saved");
+                notStarted.port1.postMessage("the last one before it was saved");
+                peerOfTransferred?.postMessage("through the channel of a transferred port");
+            }
+
+            const has = (name, count = 1) => log.filter(([other]) => other === name).length >= count;
+
+            function isReadyFor(step) {
+                if (step === "later")
+                    return has("not started", 4) && has("scheduler", 5) && has("forgotten by script") && has("transferred", 3);
+                if (step === "evenLater") return has("removed, and back") && has("the other way");
+                return true;
+            }
+
+            const entriesByName = () => {
+                const names = [...new Set(log.map(([name]) => name))].sort();
+                const entries = names.map(name => [name, log.filter(([other]) => other === name).map(entry => entry.slice(1))]);
+                log.length = 0;
+                return entries;
+            };
+
+            function afterLoad() {
+                const result = {
+                    samePorts: [started.port1, started.port2].map(port => portsOfStarted.indexOf(port)),
+                    expando: notStarted.port2.expando,
+                    kind: [scheduler, scheduler.port1].map(object => Object.prototype.toString.call(object)),
+                    handlers: [scheduler.port1.onmessage, started.port1.onmessage, handlerRemoved.port1.onmessage].map(
+                        handler => typeof handler
+                    ),
+                    waitsForStart: !has("not started"),
+                };
+                notStarted.port1.postMessage("after it was loaded");
+                notStarted.port2.start();
+                work.push("fourth piece", "fifth piece");
+                scheduler.port2.postMessage(null);
+                portOfForgottenPeer.postMessage("is anybody there?");
+                peerOfTransferred.postMessage("to the transferred port");
+                sent.postMessage("to nobody");
+                return result;
+            }
+
+            function later() {
+                const entries = entriesByName();
+                closed.port2.postMessage("to a closed port");
+                closedByPeer.port1.postMessage("to a closed peer");
+                started.port1.postMessage("after it was loaded");
+                notStarted.port1.onmessage = record("the other way", () => notStarted.port1);
+                notStarted.port2.postMessage("back");
+                handlerRemoved.port1.onmessage = record("removed, and back");
+                handlerRemoved.port2.postMessage("again");
+                return entries;
+            }
+
+            function evenLater() {
+                return entriesByName();
+            }
+        </script>
+    </body>
+</html>

@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Message ports that were moved</title>
+    </head>
+    <body>
+        <script>
+            // A port that is transferred within its window is another object from then on, and its messages go through a
+            // channel between processes until it is known where the other port is.
+            const move = port => structuredClone(port, { transfer: [port] });
+            const ports = {};
+            let log = [];
+            let movedPorts;
+
+            function record(name) {
+                ports[name].onmessage = event => log.push(`${name}: ${event.data}`);
+            }
+
+            function beforeSave() {
+                const movedOften = new MessageChannel();
+                movedOften.port1.postMessage("one");
+                const movedOnce = move(movedOften.port2);
+                movedOften.port1.postMessage("two");
+                ports.movedTwice = move(movedOnce);
+                movedOften.port1.postMessage("three");
+                ports.itsPeer = move(movedOften.port1);
+                ports.itsPeer.postMessage("four");
+                movedPorts = [movedOften.port1, movedOften.port2, movedOnce];
+
+                const started = new MessageChannel();
+                ports.started = move(started.port1);
+                ports.peerOfStarted = started.port2;
+                record("started");
+                record("peerOfStarted");
+
+                const closed = new MessageChannel();
+                ports.peerWasClosed = move(closed.port2);
+                closed.port1.postMessage("before the end");
+                closed.port1.postMessage("the last one");
+                closed.port1.close();
+
+                const forgotten = new MessageChannel();
+                ports.peerIsForgotten = move(forgotten.port2);
+                forgotten.port1.postMessage("from a port that nobody has");
+
+                const sentToItsPeer = new MessageChannel();
+                sentToItsPeer.port1.postMessage("doomed", [sentToItsPeer.port2]);
+                ports.peerIsLost = sentToItsPeer.port1;
+                movedPorts.push(sentToItsPeer.port2);
+            }
+
+            function rightBeforeSave() {
+                ports.itsPeer.postMessage("five");
+                ports.started.postMessage("right before it was saved");
+                ports.peerOfStarted.postMessage("right before it was saved, the other way");
+            }
+
+            const nameOfError = port => {
+                try {
+                    move(port);
+                    return "was moved again";
+                } catch (error) {
+                    return error.name;
+                }
+            };
+
+            function afterLoad() {
+                for (const name of ["movedTwice", "itsPeer", "peerWasClosed", "peerIsForgotten", "peerIsLost"])
+                    record(name);
+                ports.movedTwice.postMessage("an answer");
+                ports.started.postMessage("after it was loaded");
+                ports.peerOfStarted.postMessage("after it was loaded, the other way");
+                for (const port of movedPorts) port.postMessage("from a port that is no longer there");
+                return movedPorts.map(nameOfError);
+            }
+
+            const hasAll = entries => entries.every(entry => log.includes(entry));
+
+            function isReadyFor(step) {
+                if (step === "later")
+                    return hasAll([
+                        "movedTwice: five",
+                        "itsPeer: an answer",
+                        "started: after it was loaded, the other way",
+                        "peerOfStarted: after it was loaded",
+                        "peerWasClosed: the last one",
+                        "peerIsForgotten: from a port that nobody has",
+                    ]);
+                if (step === "evenLater") return hasAll(["movedOnceMore: after it was moved once more"]);
+                return true;
+            }
+
+            // The messages of each port are in order, those of different ports are not.
+            const entriesByPort = () => {
+                const names = [...new Set(log.map(entry => entry.split(":")[0]))].sort();
+                const entries = names.map(name => log.filter(entry => entry.startsWith(`${name}:`)));
+                log = [];
+                return entries;
+            };
+
+            function later() {
+                const entries = entriesByPort();
+                ports.movedOnceMore = move(ports.movedTwice);
+                record("movedOnceMore");
+                ports.itsPeer.postMessage("after it was moved once more");
+                return entries;
+            }
+
+            function evenLater() {
+                return entriesByPort();
+            }
+        </script>
+    </body>
+</html>

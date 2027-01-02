@@ -14,6 +14,7 @@ use libweb_rust::dom::page_snapshot::KIND_OF_WINDOW;
 use libweb_rust::html::environments::refuse_what_files_lack_of_settings_object;
 use libweb_rust::html::window::WindowPrefix;
 
+use super::channels::SavedChannels;
 use super::listeners::SavedListeners;
 use super::objects_of_window::event_targets;
 use super::performance_timeline::SavedPerformanceTimeline;
@@ -55,6 +56,8 @@ pub(super) static WINDOW: Kind = kind_of::<SavedWindow>();
 pub(crate) struct SavedWindow {
     #[snapshot("animation frame callbacks")]
     animation_frame_callbacks: SavedAnimationFrameCallbacks,
+    #[snapshot("channels")]
+    channels: SavedChannels,
     #[snapshot("idle callbacks")]
     idle_callbacks: SavedIdleCallbacks,
     #[snapshot("timers")]
@@ -114,6 +117,7 @@ impl SavedCell for SavedWindow {
         let objects = global_scope_objects_if_any(page.vm, page.realm);
         Self {
             animation_frame_callbacks: SavedAnimationFrameCallbacks::of(page),
+            channels: SavedChannels::of(page),
             idle_callbacks: SavedIdleCallbacks::of(page),
             timers: SavedTimers::of(page),
             performance_timeline: SavedPerformanceTimeline::of(&PerformanceTimeline::of(page.vm, page.realm)),
@@ -142,6 +146,7 @@ impl SavedCell for SavedWindow {
 
     fn restore(self, (): (), page: &PageLoader<'_>) -> Result<(), Refusal> {
         self.animation_frame_callbacks.restore(page);
+        self.channels.restore(page);
         self.idle_callbacks.restore(page);
         self.timers.restore(page);
         let window = window_of(page.realm);

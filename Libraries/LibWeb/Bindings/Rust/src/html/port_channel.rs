@@ -112,6 +112,10 @@ impl PortChannelEnd {
         1 - self.index
     }
 
+    pub(crate) fn is_other_end_of(&self, peer: &Self) -> bool {
+        Arc::ptr_eq(&self.sides, &peer.sides) && self.index == peer.peer_index()
+    }
+
     /// Sets what tells the owner of this end that there is something to read, or nothing for an end on its way to another
     /// owner. Calls it if there is already something to read.
     pub(crate) fn set_wake(&self, wake: Option<Wake>) {

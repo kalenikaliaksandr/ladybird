@@ -1,0 +1,7 @@
+afterLoad, samePorts: [0,1]
+afterLoad, expando: "a port with an expando"
+afterLoad, kind: ["[object MessageChannel]","[object MessagePort]"]
+afterLoad, handlers: ["function","object","object"]
+afterLoad, waitsForStart: true
+later: [["forgotten by script",[["is anybody there?",true]]],["not started",[[["Map",["date",["Date",1234567890123]]],true],[[["buffer",["ArrayBuffer",1,2,3]],["itself","itself"]],true],["the last one before it was saved",true],["after it was loaded",true]]],["scheduler",[["first piece"],["second piece"],["third piece"],["fourth piece"],["fifth piece"]]],["started",[["right before it was saved",true]]],["started, second listener",[["right before it was saved",true]]],["stayed",[["from the transferred port",true]]],["transferred",[["before the transfer",true],["through the channel of a transferred port",true],["to the transferred port",true]]]]
+evenLater: [["removed, and back",[["again",true]]],["started, second listener",[["after it was loaded",true]]],["the other way",[["back",true]]]]

@@ -166,6 +166,25 @@
                 style.remove();
             };
         },
+        "a MessagePort whose other end is in another document or process": () => {
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const { port1, port2 } = new MessageChannel();
+            frame.contentWindow.port = frame.contentWindow.structuredClone(port2, { transfer: [port2] });
+            return () => {
+                port1.close();
+                frame.remove();
+            };
+        },
+        "a message that only its agent cluster can read": () => {
+            const { port1, port2 } = new MessageChannel();
+            port1.postMessage(new WebAssembly.Module(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])));
+            return () => port2.close();
+        },
+        "a message that transfers or shares something": () => {
+            const { port1, port2 } = new MessageChannel();
+            port1.postMessage("", [new MessageChannel().port1]);
+            return () => port2.close();
+        },
         "an Attr node that script has changed": () => {
             document.body.title = "a title";
             document.body.getAttributeNode("title").expando = "of an Attr node";

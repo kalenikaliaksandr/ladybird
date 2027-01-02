@@ -7,7 +7,9 @@
 
 //! MessageChannel, https://html.spec.whatwg.org/multipage/web-messaging.html#message-channels
 
+use libjs_rust::api::snapshot::RealmLoader;
 use libjs_rust::api::{Gc, Realm, Trace};
+use libsnapshot_rust::Snapshot;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable};
@@ -15,11 +17,14 @@ use crate::bindings::world::BrandedCallContext;
 use crate::html::message_port::MessagePort;
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messagechannel
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct MessageChannel {
+    #[snapshot(made_again = "the realm of the page", init = RealmLoader::of(loader).realm)]
     realm: Gc<Realm>,
     // Each MessageChannel object has an associated port 1 and an associated port 2, both MessagePort objects.
+    #[snapshot("port 1")]
     port1: Ref<MessagePort>,
+    #[snapshot("port 2")]
     port2: Ref<MessagePort>,
 }
 

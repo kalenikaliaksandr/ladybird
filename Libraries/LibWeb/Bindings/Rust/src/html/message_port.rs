@@ -22,10 +22,12 @@ use libcore_rust::core_event_loop::CoreEventLoop;
 use libcore_rust::event_loop_handle::LoopBoundWeak;
 use libipc_rust::transport::Transport;
 use libipc_rust::{Decoder, Encoder, TransportHandle};
+use libjs_rust::api::snapshot::RealmLoader;
 use libjs_rust::api::{
     CellRoot, DeferGc, EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm,
     is_host_instance_of,
 };
+use libsnapshot_rust::{Refusal, Snapshot};
 
 use crate::bindings::event_target::{CppEventTarget, set_event_handler_attribute};
 use crate::bindings::interface::{
@@ -44,6 +46,7 @@ use crate::html::structured_serialize::{
     TransferListEntry, resolve_transfer_list, structured_deserialize_with_transfer,
     structured_serialize_with_resolved_transfer,
 };
+use crate::snapshot::channels::SavedMessages;
 
 /// The dictionary StructuredSerializeOptions of HTML/MessagePort.idl, whose members the bindings convert.
 pub(crate) struct StructuredSerializeOptions<'vm> {
@@ -51,31 +54,44 @@ pub(crate) struct StructuredSerializeOptions<'vm> {
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports
-#[derive(Trace)]
+#[derive(Snapshot, Trace)]
 pub(crate) struct MessagePort {
+    #[snapshot("event target")]
     event_target: CppEventTarget,
+    #[snapshot(made_again = "the realm of the page", init = RealmLoader::of(loader).realm)]
     realm: Gc<Realm>,
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-event-target
+    #[snapshot("message event target")]
     message_event_target: GcRefCell<CppEventTarget>,
 
     // The port this port is entangled with, if that port is in this agent. A port entangled over a transport has none.
+    #[snapshot("entangled port")]
     remote_port: RecordedCell<Option<Ref<MessagePort>>>,
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#has-been-shipped
+    #[snapshot("has been shipped")]
     has_been_shipped: Cell<bool>,
+    #[snapshot("has ever been entangled")]
     has_ever_been_entangled: Cell<bool>,
+    #[snapshot(refused = "a MessagePort that a test has prepared")]
     fail_next_transfer_for_testing: Cell<bool>,
 
     #[gc(untraced)]
+    #[snapshot(refused = "a MessagePort whose other end is in another document or process")]
     transport: RefCell<Option<MessagePortTransport>>,
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#port-message-queue
     // NB: Holds the messages whose tasks have not run yet. Each task takes the message at the front.
+    #[snapshot("port message queue", with = SavedMessages)]
     port_message_queue: GcRefCell<VecDeque<TransferRecordRef>>,
+    #[snapshot(refused = "a message of a MessagePort that is not entangled yet")]
     pending_outgoing_messages: GcRefCell<Vec<TransferRecordRef>>,
+    #[snapshot(made_again = "it tells the queued tasks apart, and a page with one is not saved")]
     message_task_generation: Cell<u64>,
+    #[snapshot("closes once it is enabled")]
     should_shutdown_on_enable: Cell<bool>,
+    #[snapshot("is enabled")]
     enabled: Cell<bool>,
     // The root that keeps the port alive while it has a transport and its port message queue is enabled, which
     // update_keep_alive() creates and clears.
@@ -87,9 +103,11 @@ pub(crate) struct MessagePort {
             reason = "the port roots itself only while it has a transport and its port message queue is enabled, and clears the root when either goes"
         )
     )]
+    #[snapshot(made_again = "only with a transport")]
     keep_alive: RefCell<Option<CellRoot<EmbedderCell<Wrapped<MessagePort>>>>>,
 
     // https://html.spec.whatwg.org/multipage/structured-data.html#detached
+    #[snapshot("[[Detached]]")]
     detached: Cell<bool>,
 }
 
@@ -163,8 +181,72 @@ impl MessagePort {
 
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
         let port = allocate(vm, |defer_gc| Self::new(defer_gc, realm));
-        MESSAGE_PORTS.with_borrow_mut(|message_ports| message_ports.add(vm, port));
+        Self::join_ports_of_agent(port, vm);
         port
+    }
+
+    fn join_ports_of_agent(this: Ref<Self>, vm: &Vm) {
+        MESSAGE_PORTS.with_borrow_mut(|message_ports| message_ports.add(vm, this));
+    }
+
+    /// The ports of the thread's agent that `is_wanted` picks.
+    fn live_ports(vm: &Vm, is_wanted: impl Fn(&Self) -> bool) -> MarkedVec<'_, Ref<Self>> {
+        let ports = MarkedVec::new(vm);
+        MESSAGE_PORTS.with_borrow(|message_ports| {
+            for port in message_ports.ports.iter().filter_map(GcWeak::get) {
+                if is_wanted(&port) {
+                    ports.push(port);
+                }
+            }
+        });
+        ports
+    }
+
+    pub(crate) fn live_ports_of_realm(vm: &Vm, realm: Gc<Realm>) -> MarkedVec<'_, Ref<Self>> {
+        Self::live_ports(vm, |port| port.realm == realm)
+    }
+
+    /// For a port from the file of a page, once it has its value.
+    pub(crate) fn join_loaded_page(this: Ref<Self>, vm: &Vm) -> Result<(), Refusal> {
+        let is_entangled_with_this = |other: Ref<Self>| other.remote_port.get() == Some(this);
+        if !this.remote_port.get().is_none_or(is_entangled_with_this) {
+            return Err(Refusal::damaged(
+                "a MessagePort is entangled with one that is not entangled with it",
+            ));
+        }
+        Self::join_ports_of_agent(this, vm);
+        Ok(())
+    }
+
+    /// Entangles two ports of a realm directly if a channel connects them, which it does once one of them was
+    /// transferred within the realm. Script can't tell, and files have no channels.
+    pub(crate) fn entangle_ports_of_same_realm_directly(vm: &Vm) {
+        let ports = Self::live_ports(vm, |port| port.transport.borrow().is_some());
+        let ports = ports.values();
+        for &port in ports.iter() {
+            Self::read_from_transport(port, vm);
+            if port.transport_is_closed() {
+                *port.transport.borrow_mut() = None;
+                Self::update_keep_alive(port);
+            }
+        }
+        for &port in ports.iter() {
+            let is_at_other_end = |other: &&Ref<Self>| {
+                other.realm == port.realm
+                    && matches!(
+                        (&*port.transport.borrow(), &*other.transport.borrow()),
+                        (Some(own), Some(other)) if own.shares_channel_with(other)
+                    )
+            };
+            let Some(&other) = ports.iter().find(is_at_other_end) else {
+                continue;
+            };
+            for (this, other) in [(port, other), (other, port)] {
+                *this.transport.borrow_mut() = None;
+                this.remote_port.set(Some(other));
+                Self::update_keep_alive(this);
+            }
+        }
     }
 
     pub(crate) fn event_target(&self) -> &CppEventTarget {
@@ -209,15 +291,7 @@ impl MessagePort {
 
     /// Disentangles every port whose relevant realm is the realm, for a document that is destroyed.
     pub(crate) fn disentangle_ports_of_realm(vm: &Vm, realm: Gc<Realm>) {
-        let ports = MarkedVec::new(vm);
-        MESSAGE_PORTS.with_borrow(|message_ports| {
-            for port in message_ports.ports.iter().filter_map(GcWeak::get) {
-                if port.realm == realm {
-                    ports.push(port);
-                }
-            }
-        });
-        for port in ports.values().iter() {
+        for port in Self::live_ports_of_realm(vm, realm).values().iter() {
             port.disentangle();
         }
     }
@@ -843,6 +917,13 @@ struct MessagePortTransport {
 impl MessagePortTransport {
     fn is_channel(&self) -> bool {
         matches!(&*self.connection.borrow(), Connection::Channel(_))
+    }
+
+    fn shares_channel_with(&self, other: &Self) -> bool {
+        match (&*self.connection.borrow(), &*other.connection.borrow()) {
+            (Connection::Channel(end), Connection::Channel(other_end)) => end.is_other_end_of(other_end),
+            _ => false,
+        }
     }
 
     fn release_for_transfer(&self) -> Option<TransferredTransport> {

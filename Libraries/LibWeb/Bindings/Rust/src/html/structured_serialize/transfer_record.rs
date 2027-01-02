@@ -209,6 +209,38 @@ impl TransferRecord {
         })
     }
 
+    /// None if the message transfers or shares something, so that its bytes are not all of it.
+    pub(crate) fn bytes_of_self_contained_message(&self) -> Option<Vec<u8>> {
+        let serialized = self.serialized.borrow();
+        let MessageRecord {
+            bytes,
+            shared_array_buffers,
+            shared_memory,
+            shared_bytes,
+            shared_store_pin,
+        } = serialized.as_ref()?;
+        let is_self_contained = self.data_holders.borrow().is_empty()
+            && shared_array_buffers.is_empty()
+            && shared_memory.is_empty()
+            && shared_bytes.is_empty()
+            && shared_store_pin.is_none();
+        is_self_contained.then(|| bytes.clone())
+    }
+
+    pub(crate) fn of_self_contained_message(vm: &Vm, bytes: Vec<u8>) -> TransferRecordRef {
+        Self::create(
+            vm,
+            |_| MessageRecord {
+                bytes,
+                shared_array_buffers: Vec::new(),
+                shared_memory: Vec::new(),
+                shared_bytes: Vec::new(),
+                shared_store_pin: None,
+            },
+            Vec::new(),
+        )
+    }
+
     pub(crate) fn into_cpp(record: TransferRecordRef, vm: &Vm) -> OwnedSerializedTransferRecord {
         DeferGc::scope(vm, |_defer_gc| {
             let mut message = record.serialized.replace(None).expect("a record is handed over once");

@@ -25,6 +25,7 @@ use libweb_rust::dom::page_snapshot::{is_in_shadow_tree_of_user_agent, refuse_wh
 use super::{EMBEDDER, PageWriter, name_of_cell, nodes, objects_of_window, wrappers};
 use crate::bindings::intrinsics::names_of_changed_unforgeable_functions;
 use crate::bindings::world::on_main_thread;
+use crate::html::message_port::MessagePort;
 use crate::html::shared_resource_request::as_shared_resource_request;
 use crate::intersection_observer::observers_of_documents::observer_for_lazy_loading_elements;
 
@@ -105,13 +106,15 @@ const PARTS_OF_OTHERS: &[&str] = &[
     "HTMLScriptJavaScriptState",
     "PendingSteps",
     "RustEventTarget",
+    "SerializedTransferRecord",
     "Timer",
 ];
 
 /// The classes of OF_A_DOCUMENT_OR_A_WINDOW that make objects in the realm of the page before script asks for them.
 const HAVE_OBJECTS_THAT_SCRIPT_HAS_NOT_SEEN: &[&str] = &["DevToolsConsole", "FontFaceSet"];
 
-/// Frees what no script can reach any more, so that it does not keep the page from being saved.
+/// Frees what no script can reach any more, so that it does not keep the page from being saved. Messages that are on their
+/// way between two ports of the page arrive before that, which can queue tasks.
 ///
 /// # Safety
 ///
@@ -119,6 +122,7 @@ const HAVE_OBJECTS_THAT_SCRIPT_HAS_NOT_SEEN: &[&str] = &["DevToolsConsole", "Fon
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_page_snapshot_collect_garbage() {
     let vm = Vm::of_this_thread();
+    MessagePort::entangle_ports_of_same_realm_directly(vm);
     let cells = live_cells(vm).into_iter();
     // SAFETY: Guaranteed by the caller.
     unsafe { collect_garbage_before_writing(vm, cells.filter(|&cell| !(EMBEDDER.has_no_class)(cell))) };

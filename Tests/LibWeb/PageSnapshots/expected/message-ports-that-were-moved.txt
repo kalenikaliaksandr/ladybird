@@ -1,0 +1,3 @@
+afterLoad: ["DataCloneError","DataCloneError","DataCloneError","DataCloneError"]
+later: [["itsPeer: an answer"],["movedTwice: one","movedTwice: two","movedTwice: three","movedTwice: four","movedTwice: five"],["peerIsForgotten: from a port that nobody has"],["peerOfStarted: right before it was saved","peerOfStarted: after it was loaded"],["peerWasClosed: before the end","peerWasClosed: the last one"],["started: right before it was saved, the other way","started: after it was loaded, the other way"]]
+evenLater: [["movedOnceMore: after it was moved once more"]]
