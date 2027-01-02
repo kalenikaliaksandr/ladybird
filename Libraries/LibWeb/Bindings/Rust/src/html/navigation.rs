@@ -1111,6 +1111,12 @@ impl Navigation {
         self.ongoing_navigate_event.get().is_some()
     }
 
+    /// The state that the ongoing navigate() or reload() has for the entry that it commits to.
+    pub(crate) fn serialized_state_of_ongoing_api_method_tracker(&self) -> Option<Vec<u8>> {
+        let tracker = self.ongoing_api_method_tracker.get()?;
+        tracker.serialized_state.borrow().clone()
+    }
+
     /// Whether script has intercepted a navigation that is not finished.
     pub(crate) fn has_transition(&self) -> bool {
         self.transition.get().is_some()

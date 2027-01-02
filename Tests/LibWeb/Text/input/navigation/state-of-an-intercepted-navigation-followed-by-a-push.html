@@ -1,0 +1,36 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    const tick = () =>
+        new Promise(resolve => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = resolve;
+            channel.port2.postMessage(null);
+        });
+
+    promiseTest(async () => {
+        await new Promise(resolve => addEventListener("load", () => setTimeout(resolve), { once: true }));
+
+        // The browser takes a while to read a state this large.
+        const state = "x".repeat(1 << 21);
+        const entries = [];
+        for (let round = 1; round <= 3; ++round) {
+            navigation.addEventListener("navigate", event => event.intercept(), { once: true });
+            navigation.navigate(`?intercepted-${round}`, { state, history: "push" }).finished.catch(() => {});
+            entries.push(navigation.currentEntry);
+            history.pushState(null, "", `?pushed-${round}`);
+        }
+
+        // The browser goes back once it has heard of all the entries.
+        let isBack = false;
+        addEventListener("popstate", () => (isBack = true), { once: true });
+        history.back();
+        let timesWithoutState = 0;
+        while (!isBack) {
+            timesWithoutState += entries.some(entry => entry.getState() === undefined);
+            await tick();
+        }
+        println(`Times without the state: ${timesWithoutState}`);
+        println(`Back at ${location.search}, with the state: ${navigation.currentEntry.getState() === state}`);
+    });
+</script>

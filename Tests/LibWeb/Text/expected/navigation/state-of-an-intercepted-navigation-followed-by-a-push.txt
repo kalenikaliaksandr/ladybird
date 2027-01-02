@@ -1,0 +1,2 @@
+Times without the state: 0
+Back at ?intercepted-3, with the state: true

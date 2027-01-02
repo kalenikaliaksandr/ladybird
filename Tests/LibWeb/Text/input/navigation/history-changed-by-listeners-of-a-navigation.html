@@ -32,8 +32,8 @@
         await goBackAndForthAfter("push", navigation, "currententrychange", "replaceState", push);
         await goBackAndForthAfter("push-2", navigation, "currententrychange", "pushState", push);
 
-        // An intercepted navigation gives its entry the state after its listeners ran. A frame that comes back to the
-        // entry from another document gets the state from the browser.
+        // A frame that comes back to the entry of an intercepted navigation from another document gets the state from the
+        // browser.
         const frame = document.createElement("iframe");
         const loaded = () => new Promise(resolve => (frame.onload = () => setTimeout(resolve)));
         frame.src = "../../data/iframe-test-content-1.html";

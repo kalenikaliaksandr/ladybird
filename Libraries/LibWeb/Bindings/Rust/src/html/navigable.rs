@@ -1967,6 +1967,16 @@ pub(crate) fn perform_url_and_history_update_steps(
         .as_local_navigable_ref()
         .set_active_session_history_entry(new_entry.clone());
 
+    // NB: Step 12 gives newEntry this state as well, but the browser process would hand out the entry without it until it
+    //     hears of that.
+    let window = document.window().expect("the document has a Window");
+    let navigation = window.state().navigation(vm);
+    if !navigation.has_entries_and_events_disabled()
+        && let Some(navigation_api_state) = navigation.serialized_state_of_ongoing_api_method_tracker()
+    {
+        new_entry.set_navigation_api_state(navigation_api_state);
+    }
+
     // 13. Let traversable be navigable's traversable navigable.
     // 14. Append the following session history synchronous navigation steps involving navigable to traversable:
     // AD-HOC: This comes before step 12, whose event handlers can replace newEntry, or push another entry after it. Their
@@ -1984,11 +1994,7 @@ pub(crate) fn perform_url_and_history_update_steps(
 
     // 12. Update the navigation API entries for a same-document navigation given document's relevant global object's
     //     navigation API, newEntry, and historyHandling.
-    let window = document.window().expect("the document has a Window");
-    window
-        .state()
-        .navigation(vm)
-        .update_the_navigation_api_entries_for_a_same_document_navigation(vm, new_entry, history_handling.into());
+    navigation.update_the_navigation_api_entries_for_a_same_document_navigation(vm, new_entry, history_handling.into());
 
     // 14.2. Invoke WebDriver BiDi history updated with navigable.
     // NB: The Hub process names the navigable and its URL, which is its active document's URL.
