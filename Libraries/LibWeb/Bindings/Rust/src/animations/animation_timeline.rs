@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{Gc, Trace, Visitor, Vm};
 use libjs_rust::api::{ThrowCompletionOr, Value};
+use libsnapshot_rust::Snapshot;
 use libweb_rust::web_animations::{TimelineInterfaceKind, TimelineRecordRef};
 
 use super::animation_playback_event::time_value_as_css_numberish;
@@ -27,9 +28,12 @@ use crate::bindings::interface::{Interface, InterfaceCell, Ref, Wrappable, alloc
 use crate::bindings::world::BrandedCallContext;
 use crate::css::css_numeric_value::CSSNumberish;
 use crate::internals::internal_animation_timeline::InternalAnimationTimeline;
+use crate::snapshot::animations::SavedTimeline;
 
 // https://drafts.csswg.org/web-animations-2/#the-animationtimeline-interface
+#[derive(Snapshot)]
 pub(crate) struct AnimationTimeline {
+    #[snapshot("timeline", with = SavedTimeline)]
     record: TimelineRecordRef,
 }
 

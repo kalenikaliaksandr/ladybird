@@ -7,6 +7,7 @@
 //! DocumentTimeline, https://drafts.csswg.org/web-animations-1/#the-documenttimeline-interface
 
 use libjs_rust::api::{Trace, Visitor, Vm};
+use libsnapshot_rust::Snapshot;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::web_animations::{TimelineDescription, TimelineRecordRef};
 
@@ -23,7 +24,9 @@ pub(crate) struct DocumentTimelineOptions {
 
 // https://drafts.csswg.org/web-animations-1/#the-documenttimeline-interface
 #[repr(C)]
+#[derive(Snapshot)]
 pub(crate) struct DocumentTimeline {
+    #[snapshot("AnimationTimeline")]
     timeline: AnimationTimeline,
 }
 

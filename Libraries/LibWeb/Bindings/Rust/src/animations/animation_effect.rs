@@ -13,6 +13,7 @@ use ak::Utf16String;
 pub(crate) use libcompositing_rust::animation_timing::{FillMode, PlaybackDirection};
 use libcompositing_rust::animation_timing::{SpecifiedIterationDuration, TimeValue};
 use libjs_rust::api::{Gc, Realm, Trace, Visitor};
+use libsnapshot_rust::Snapshot;
 use libweb_rust::AnimationRecordRef;
 use libweb_rust::web_animations::{EffectRecordRef, ParsedEasing, parse_easing_function};
 
@@ -25,6 +26,7 @@ use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
+use crate::snapshot::animations::SavedEffectRecord;
 use core::ops::Deref;
 use libjs_rust::api::{ThrowCompletionOr, Value, Vm};
 
@@ -82,7 +84,9 @@ pub(crate) fn units_equal(units: &[u16], text: &str) -> bool {
 }
 
 // https://www.w3.org/TR/web-animations-1/#the-animationeffect-interface
+#[derive(Snapshot)]
 pub(crate) struct AnimationEffect {
+    #[snapshot("effect", with = SavedEffectRecord)]
     record: EffectRecordRef,
 }
 

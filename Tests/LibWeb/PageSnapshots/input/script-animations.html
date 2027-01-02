@@ -1,0 +1,206 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Animations that script made</title>
+        <style>
+            p {
+                position: relative;
+                left: 0px;
+            }
+            #before::before {
+                content: "before";
+            }
+        </style>
+    </head>
+    <body>
+        <p id="still">still</p>
+        <p id="before">before</p>
+        <p id="replaced">replaced</p>
+        <p id="made">made</p>
+        <p id="forgetful">forgetful</p>
+        <script>
+            const hour = 3600000;
+            const log = [];
+            const all = {};
+
+            function keep(name, animation) {
+                all[name] = animation;
+                for (const type of ["finish", "cancel", "remove"])
+                    animation.addEventListener(type, event => log.push(`${name}: ${type} at ${event.currentTime}`));
+                const settled = promise => value =>
+                    log.push(`${name}: ${promise} with ${value === animation ? "itself" : value.name}`);
+                animation.finished.then(settled("finished"), settled("not finished"));
+                return animation;
+            }
+
+            const move = (element, options, left = ["0px", "100px"]) => element.animate({ left }, options);
+            const forAnHour = { duration: hour, easing: "steps(1)" };
+
+            function beforeSave() {
+                keep("running", move(still, { ...forAnHour, id: "the one that runs" }));
+                keep("backwards", move(still, forAnHour)).reverse();
+                keep("ends later", move(still, forAnHour));
+                keep("canceled later", move(still, forAnHour));
+                keep("canceled", move(still, forAnHour)).cancel();
+                keep("faster", move(still, forAnHour)).updatePlaybackRate(2);
+                keep("paused", move(still, { duration: 1000, easing: "steps(4, jump-end)" })).pause();
+                all.paused.currentTime = 600;
+                keep("added", move(still, { duration: 1000, composite: "add" }, ["10px", "20px"])).pause();
+                all.added.currentTime = 500;
+                keep("finished", move(still, { duration: 1, fill: "none", iterations: 2 })).finish();
+                keep("persisted", move(replaced, { duration: 1, fill: "forwards" }, ["0px", "1px"])).finish();
+                all.persisted.persist();
+                keep("replaced", move(replaced, { duration: 1, fill: "forwards" }, ["0px", "2px"])).finish();
+                keep("replaces", move(replaced, { duration: 1, fill: "forwards" }, ["0px", "3px"])).finish();
+                keep("pseudo-element", move(before, { duration: 1000, pseudoElement: "::before" })).pause();
+                all["pseudo-element"].currentTime = 250;
+
+                const effect = new KeyframeEffect(
+                    document.createElement("p"),
+                    [
+                        { offset: 0, width: "calc(1px + 2%)", color: "red", easing: "ease-in", composite: "add" },
+                        { offset: 0.3, marginLeft: "3px", "--custom": " of its own" },
+                        {
+                            padding: "1px 2px",
+                            transform: "rotate(30deg) translate(10px, 20%)",
+                            easing: "cubic-bezier(0.1, 0.2, 0.3, 0.4)",
+                        },
+                        { width: "30px", color: "oklch(50% 0.2 120)", backgroundImage: "linear-gradient(red, blue)" },
+                    ],
+                    {
+                        delay: 10,
+                        endDelay: -20,
+                        iterationStart: 0.5,
+                        iterations: Infinity,
+                        duration: "auto",
+                        direction: "alternate-reverse",
+                        fill: "both",
+                        easing: "linear(0, 0.3 20%, 1)",
+                        composite: "accumulate",
+                        iterationComposite: "accumulate",
+                    }
+                );
+                keep("of a constructor", new Animation(effect, new DocumentTimeline({ originTime: 1000 })));
+                keep("without effect", new Animation()).play();
+                keep("without timeline", new Animation(new KeyframeEffect(still, null, hour), null));
+                all["without timeline"].expando = "an animation with an expando";
+                window.effectOfNoAnimation = new KeyframeEffect(still, { top: ["1px", "2px"] }, 1000);
+                window.timelines = [
+                    document.timeline,
+                    all["of a constructor"].timeline,
+                    new DocumentTimeline({ originTime: -5 }),
+                ];
+                document.timeline.expando = "a timeline with an expando";
+                window.startOfRunning = all.running.ready.then(() => all.running.startTime);
+                move(forgetful, forAnHour).onfinish = ({ type }) => log.push(`forgotten by script: ${type}`);
+                // No frame shows this one before the page is saved.
+                document.addEventListener("freeze", () => keep("made as it froze", move(made, forAnHour)), {
+                    once: true,
+                });
+                window.promises = [all.running, all.finished].map(({ ready, finished }) => [ready, finished]);
+            }
+
+            function rightBeforeSave() {
+                window.timeBefore = document.timeline.currentTime;
+            }
+
+            function isReadyFor(step) {
+                if (step === "later")
+                    return [
+                        "ends later: finish ",
+                        "canceled later: cancel",
+                        "of no animation: finish ",
+                        "forgotten by script: finish",
+                    ].every(has);
+                if (step === "evenLater") return has("finished: finish ");
+                return true;
+            }
+            const has = text => log.some(entry => entry.startsWith(text));
+            const entries = () => log.splice(0).sort();
+
+            const state = ({ id, playState, playbackRate, replaceState, effect, timeline }) => [
+                playState,
+                playbackRate,
+                replaceState,
+                id,
+                effect?.target?.id ?? null,
+                timelines.indexOf(timeline),
+            ];
+
+            const timing = effect => {
+                const { progress, currentIteration, localTime, ...rest } = effect.getComputedTiming();
+                return rest;
+            };
+
+            function afterLoad() {
+                const result = {
+                    states: Object.entries(all).map(([name, animation]) => [name, ...state(animation)]),
+                    times: ["paused", "added", "finished", "replaced", "pseudo-element", "of a constructor"].map(
+                        name => [name, all[name].startTime === null, all[name].currentTime]
+                    ),
+                    styles: [
+                        getComputedStyle(still).left,
+                        getComputedStyle(replaced).left,
+                        getComputedStyle(before, "::before").left,
+                    ],
+                    inOrder: [still, before, replaced, document].map(node =>
+                        node.getAnimations({ subtree: true }).map(animation => Object.values(all).indexOf(animation))
+                    ),
+                    keyframes: [all["of a constructor"].effect, effectOfNoAnimation].map(effect =>
+                        effect.getKeyframes()
+                    ),
+                    timings: [all["of a constructor"].effect, all.finished.effect].map(timing),
+                    composites: [all.added, all["of a constructor"]].map(({ effect }) => [
+                        effect.composite,
+                        effect.iterationComposite,
+                        effect.pseudoElement,
+                    ]),
+                    pseudoElement: all["pseudo-element"].effect.pseudoElement,
+                    expandos: [all["without timeline"].expando, document.timeline.expando],
+                    originTimes: timelines.map(({ currentTime }) =>
+                        Math.round(document.timeline.currentTime - currentTime)
+                    ),
+                    timeGoesOn: document.timeline.currentTime >= timeBefore,
+                    promises: [all.running, all.finished].map(({ ready, finished }, index) => [
+                        ready === promises[index][0],
+                        finished === promises[index][1],
+                    ]),
+                    heard: entries(),
+                };
+                startOfRunning.then(startTime =>
+                    log.push(`running since the same time: ${all.running.startTime === startTime}`)
+                );
+                all["ends later"].finish();
+                forgetful.getAnimations()[0].finish();
+                all["canceled later"].cancel();
+                keep("of no animation", new Animation(effectOfNoAnimation)).finish();
+                return result;
+            }
+
+            function later() {
+                const heard = entries();
+                all.paused.currentTime = 250;
+                all.added.effect.updateTiming({ duration: 500, fill: "forwards" });
+                all.finished.play();
+                all.finished.finish();
+                return {
+                    heard,
+                    left: getComputedStyle(still).left,
+                    states: ["ends later", "canceled later", "faster", "without effect"].map(name => [
+                        name,
+                        ...state(all[name]),
+                    ]),
+                    pending: Object.keys(all).filter(name => all[name].pending),
+                    effectOfNoAnimation: getComputedStyle(still).top,
+                };
+            }
+
+            function evenLater() {
+                const heard = entries();
+                for (const animation of document.getAnimations()) animation.cancel();
+                return { heard, left: getComputedStyle(still).left };
+            }
+        </script>
+    </body>
+</html>

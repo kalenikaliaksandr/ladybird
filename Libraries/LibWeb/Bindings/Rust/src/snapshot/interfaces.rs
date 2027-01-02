@@ -21,6 +21,9 @@ use libsnapshot_rust::{AnyCell, Field, Kind, Loader, Refusal, Rule, SnapshotFiel
 
 use super::wrappers::ReferenceToWrapper;
 use super::{PageLoader, PageWriter};
+use crate::animations::animation::Animation;
+use crate::animations::document_timeline::DocumentTimeline;
+use crate::animations::keyframe_effect::KeyframeEffect;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{
     Interface, InterfaceCell, Ref, Wrapped, fill_object_without_value, wrap_object_without_value,
@@ -116,16 +119,19 @@ static INTERFACES: &[SavedInterface] = &[
     event::<WheelEvent>(),
     interface::<AbortController>(),
     interface::<AbortSignal>(),
+    interface::<Animation>(),
     interface::<BroadcastChannel>(),
     interface::<DOMException>(),
     interface::<DOMParser>(),
     interface::<DOMRect>(),
     interface::<DOMRectList>(),
     interface::<DOMRectReadOnly>(),
+    interface::<DocumentTimeline>(),
     interface::<EventCounts>(),
     interface::<HTMLCollection>(),
     interface::<IdleDeadline>(),
     interface::<IntersectionObserver>(),
+    interface::<KeyframeEffect>(),
     interface::<LargestContentfulPaint>(),
     interface::<MediaQueryList>(),
     interface::<MessageChannel>(),

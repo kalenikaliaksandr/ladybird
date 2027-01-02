@@ -9,7 +9,9 @@
 //! publish what the style engine reads of them to the engine the host names as it changes them.
 //! https://www.w3.org/TR/web-animations-1/#the-animatable-interface-mixin
 
-use super::animation::{AnimationCell, AnimationHandle, AnimationRecord, SmilHolder, WeakAnimationHandle};
+use super::animation::{
+    AnimationCell, AnimationHandle, AnimationKind, AnimationRecord, SmilHolder, WeakAnimationHandle,
+};
 use super::composite_order::{TreeOrder, composite_order};
 use super::keyframes::KeyframeSet;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
@@ -53,11 +55,16 @@ impl AnimationOwnerSlot {
 #[repr(transparent)]
 pub struct ElementAnimationsField(Cell<*mut c_void>);
 
+/// NB: The file has the animations of script in the lists, see AnimationsOfElement.
 impl libsnapshot_rust::field::AtRest for ElementAnimationsField {
     fn is_at_rest(&self) -> bool {
-        // SAFETY: The element owns its lists, which nothing changes while its page is saved.
-        self.get()
-            .is_none_or(|animations| unsafe { animations.as_ref() }.is_empty())
+        // SAFETY: The element owns its lists, and the borrow ends here.
+        let animations = self.get().map(|animations| unsafe { animations.as_ref() });
+        animations.is_none_or(|animations| {
+            let is_of_script = |animation: &AnimationHandle| matches!(animation.borrow().kind(), AnimationKind::Script);
+            let owns_none = |owner: &OwnedAnimations| owner.css_animations.is_empty() && owner.transitions.is_empty();
+            animations.associated.iter().all(is_of_script) && animations.owners.iter().all(owns_none)
+        })
     }
 }
 
@@ -210,15 +217,6 @@ impl Drop for ElementAnimations {
 }
 
 impl ElementAnimations {
-    /// Whether the element is as one that never held any lists. Each new style of an element with a transition property
-    /// creates them, whether or not it starts a transition.
-    fn is_empty(&self) -> bool {
-        self.associated.is_empty()
-            && self.owners.iter().all(OwnedAnimations::is_empty)
-            && self.disassociated.iter().all(|animation| animation.upgrade().is_none())
-            && !self.has_css_defined_animations
-    }
-
     fn owner(&self, slot: AnimationOwnerSlot) -> Option<&OwnedAnimations> {
         self.owners.iter().find(|owner| owner.slot == slot)
     }
@@ -285,6 +283,11 @@ impl ElementAnimations {
                 effect.borrow_mut().forget_finalized_target();
             }
         }
+    }
+
+    /// Notes that the effect of `animation`, which is not associated with the element, targets it.
+    pub(super) fn note_target_of_disassociated(&mut self, animation: &AnimationHandle) {
+        self.disassociated.push(animation.downgrade());
     }
 
     pub(crate) fn associated(&self) -> &[AnimationHandle] {

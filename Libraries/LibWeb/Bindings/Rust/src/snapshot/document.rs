@@ -30,6 +30,7 @@ use libweb_rust::dom::page_snapshot::saved_style_element::refuse_style_sheets_wi
 use libweb_rust::html::image_provider::SharedResourceRequestRef;
 use libweb_rust::html::meta::referrer_policy_follows_from_meta_elements;
 
+use super::animations::SavedTimelines;
 use super::listeners::SavedListeners;
 use super::nodes::{self, SavedTree};
 use super::observers::{SavedObserversOfDocument, SavedRegisteredObservers};
@@ -100,6 +101,8 @@ struct SavedDocument {
     registered_observers: SavedRegisteredObservers,
     #[snapshot("observers of the page")]
     observers: SavedObserversOfDocument,
+    #[snapshot("timelines")]
+    timelines: SavedTimelines,
 }
 
 fn clock() -> MonotonicClock {
@@ -177,6 +180,7 @@ impl SavedCell for SavedDocument {
             listeners: SavedListeners::of(NonNull::from(document.cell()).cast()),
             registered_observers: SavedRegisteredObservers::of(page, document.cell()),
             observers: SavedObserversOfDocument::of(page),
+            timelines: SavedTimelines::of(page),
         }
     }
 

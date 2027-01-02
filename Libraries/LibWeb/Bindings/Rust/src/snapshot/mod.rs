@@ -39,6 +39,7 @@
 )]
 
 mod abort_signals;
+pub(crate) mod animations;
 mod callbacks;
 pub(crate) mod channels;
 mod document;

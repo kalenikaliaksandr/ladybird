@@ -51,6 +51,15 @@ impl DocumentAnimationsField {
     }
 }
 
+/// NB: The elements and the objects of script lead to the animations and timelines themselves.
+impl libsnapshot_rust::field::AtRest for DocumentAnimationsField {
+    fn is_at_rest(&self) -> bool {
+        // SAFETY: The document is live, and the borrow ends here.
+        let animations = unsafe { self.get().as_ref() };
+        animations.pending_events.is_empty() && animations.provisional_transitions.is_empty()
+    }
+}
+
 // SAFETY: Visits live cells, on the thread that owns the heap of the document, which alone traces documents. The
 //         allocators of documents have no write barriers, so every collection traces them.
 unsafe impl Trace for DocumentAnimationsField {

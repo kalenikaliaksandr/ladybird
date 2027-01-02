@@ -1,0 +1,20 @@
+afterLoad, states: [["running","running",1,"active","the one that runs","still",0],["backwards","running",-1,"active","","still",0],["ends later","running",1,"active","","still",0],["canceled later","running",1,"active","","still",0],["canceled","idle",1,"active","","still",0],["faster","running",2,"active","","still",0],["paused","paused",1,"active","","still",0],["added","paused",1,"active","","still",0],["finished","finished",1,"active","","still",0],["persisted","finished",1,"persisted","","replaced",0],["replaced","finished",1,"removed","","replaced",0],["replaces","finished",1,"active","","replaced",0],["pseudo-element","paused",1,"active","","before",0],["of a constructor","idle",1,"active","","",1],["without effect","finished",1,"active","",null,0],["without timeline","idle",1,"active","","still",-1],["made as it froze","running",1,"active","","made",0]]
+afterLoad, times: [["paused",true,600],["added",true,500],["finished",false,2],["replaced",false,1],["pseudo-element",true,250],["of a constructor",true,null]]
+afterLoad, styles: ["65px","3px","25px"]
+afterLoad, inOrder: [[0,1,2,3,5,6,7],[12],[9,11],[0,1,2,3,5,6,7,9,11,12,-1,16]]
+afterLoad, keyframes: [[{"offset":0,"computedOffset":0,"easing":"ease-in","composite":"add","color":"red","width":"calc(2% + 1px)"},{"offset":0.3,"computedOffset":0.3,"easing":"linear","composite":"auto","--custom":"of its own","marginLeft":"3px"},{"offset":null,"computedOffset":0.6499999999999999,"easing":"cubic-bezier(0.1, 0.2, 0.3, 0.4)","composite":"auto","padding":"1px 2px","transform":"rotate(30deg) translate(10px, 20%)"},{"offset":null,"computedOffset":1,"easing":"linear","composite":"auto","backgroundImage":"linear-gradient(red, blue)","color":"oklch(0.5 0.2 120)","width":"30px"}],[{"offset":null,"computedOffset":0,"easing":"linear","composite":"auto","top":"1px"},{"offset":null,"computedOffset":1,"easing":"linear","composite":"auto","top":"2px"}]]
+afterLoad, timings: [{"delay":10,"direction":"alternate-reverse","duration":0,"easing":"linear(0, 0.3 20%, 1)","endDelay":-20,"fill":"both","iterationStart":0.5,"iterations":null,"activeDuration":0,"endTime":0},{"delay":0,"direction":"normal","duration":1,"easing":"linear","endDelay":0,"fill":"none","iterationStart":0,"iterations":2,"activeDuration":2,"endTime":2}]
+afterLoad, composites: [["add","replace",null],["accumulate","accumulate",null]]
+afterLoad, pseudoElement: "::before"
+afterLoad, expandos: ["an animation with an expando","a timeline with an expando"]
+afterLoad, originTimes: [0,1000,-5]
+afterLoad, timeGoesOn: true
+afterLoad, promises: [[true,true],[true,true]]
+afterLoad, heard: ["canceled: cancel at null","canceled: not finished with AbortError","finished: finish at 2","finished: finished with itself","persisted: finish at 1","persisted: finished with itself","replaced: finish at 1","replaced: finished with itself","replaced: remove at 1","replaces: finish at 1","replaces: finished with itself","without effect: finish at 0","without effect: finished with itself"]
+later, heard: ["canceled later: cancel at null","canceled later: not finished with AbortError","ends later: finish at 3600000","ends later: finished with itself","forgotten by script: finish","of no animation: finish at 1000","of no animation: finished with itself","running since the same time: true"]
+later, left: "45px"
+later, states: [["ends later","finished",1,"active","","still",0],["canceled later","idle",1,"active","","still",0],["faster","running",2,"active","","still",0],["without effect","finished",1,"active","",null,0]]
+later, pending: []
+later, effectOfNoAnimation: "0px"
+evenLater, heard: ["finished: finish at 2"]
+evenLater, left: "0px"

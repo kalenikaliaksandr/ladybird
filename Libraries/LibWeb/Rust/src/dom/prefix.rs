@@ -332,7 +332,7 @@ pub struct NodePrefix {
     pub(super) core: NodeCore,
     /// The number of animations associated with the elements of the node's shadow-including inclusive subtree, which
     /// C++ reads as DOM::Node::m_associated_animation_count_in_subtree, and which only Rust writes, see links.rs.
-    #[snapshot(refused = "an animation")]
+    #[snapshot(made_again = "as the elements get their animations")]
     pub(super) associated_animation_count_in_subtree: Cell<u32>,
     /// DOM::Node::m_node_directory_slot, the node's slot in the node directory, or 0 where it has none, which only Rust
     /// reads and writes, see node_directory.rs.

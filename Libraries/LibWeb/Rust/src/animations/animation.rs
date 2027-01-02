@@ -9,6 +9,7 @@
 
 use super::easing::CompactEasing;
 use super::effect::EffectHandle;
+use super::page_snapshot::SavedAnimation;
 use super::timeline::TimelineHandle;
 use super::timeline_state::TimelineState;
 use super::timing::{AnimationPlayState, AnimationPlayback, TimeValue};
@@ -19,6 +20,7 @@ use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::effect_descriptions::{EffectAnimation, TransitionReversing};
 use crate::css::style_value::RetainedStyleValueData;
 use libgc_api::{Visitor, WeakImpl};
+use libsnapshot_rust::SnapshotInParts;
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -34,9 +36,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct GlobalAnimationListOrder(pub u64);
 
 impl GlobalAnimationListOrder {
-    fn mint() -> Self {
+    fn next() -> &'static AtomicU64 {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        &NEXT
+    }
+
+    fn mint() -> Self {
+        Self(Self::next().fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The position that an animation had before its page was saved. Those created from now on are after it.
+    pub(super) fn of_loaded_animation(position: u64) -> Option<Self> {
+        Self::next().fetch_max(position.checked_add(1)?, Ordering::Relaxed);
+        Some(Self(position))
     }
 }
 
@@ -237,45 +249,64 @@ pub(crate) struct AttachmentInterval {
 
 /// The state of an animation.
 /// https://www.w3.org/TR/web-animations-1/#the-animation-interface
+#[derive(SnapshotInParts)]
 pub(crate) struct AnimationRecord {
     /// https://www.w3.org/TR/web-animations-1/#animation-associated-effect
+    #[snapshot(made_again = "from the KeyframeEffect that the file has for the Animation")]
     effect: Option<EffectHandle>,
     /// https://www.w3.org/TR/web-animations-1/#animation-timeline
+    #[snapshot(made_again = "from the DocumentTimeline that the file has for the Animation")]
     timeline: Option<TimelineHandle>,
     /// The start time, hold time, playback rate, pending playback rate, pending tasks, whether the animation was last
     /// found finished, and the replace state.
+    #[snapshot(in_part = SavedAnimation::playback)]
     playback: AnimationPlayback,
     /// https://www.w3.org/TR/web-animations-1/#previous-current-time
+    #[snapshot(in_part = SavedAnimation::previous_current_time)]
     pub(crate) previous_current_time: Option<TimeValue>,
     /// The current time of the associated effect where the animation was last canceled, until the host takes it.
+    #[snapshot(in_part = SavedAnimation::time_of_cancellation)]
     pub(crate) saved_cancel_time: Option<TimeValue>,
     /// The attachment interval the effect's timing was last normalized against.
+    #[snapshot(made_again = "a document timeline has none")]
     pub(crate) normalized_attachment_interval: Option<AttachmentInterval>,
     /// The play state the animation was in when it was disassociated from its target as inert.
+    #[snapshot(in_part = SavedAnimation::play_state_in_which_it_left_its_target)]
     pub(crate) play_state_when_disassociated_from_target: Option<AnimationPlayState>,
     /// https://drafts.csswg.org/web-animations-2/#auto-aligning-start-time
+    #[snapshot(refused = "an animation that follows a scroll position")]
     pub(crate) auto_align_start_time: bool,
     /// Whether the animation is disassociated from its target once it is inert.
+    #[snapshot(in_part = SavedAnimation::leaves_its_target_if_inert)]
     pub(crate) disassociation_from_target_pending: bool,
+    #[snapshot(made_again = "the next update finds the animation")]
     pub(crate) waits_for_update: WaitsForUpdate,
     /// https://www.w3.org/TR/web-animations-1/#dom-animation-id
     /// None where it is the empty string.
+    #[snapshot(in_part = SavedAnimation::id)]
     pub(crate) dom_id: RetainedUtf16FlyString,
     /// https://www.w3.org/TR/web-animations-1/#global-animation-list
-    global_animation_list_order: GlobalAnimationListOrder,
+    #[snapshot(in_part = SavedAnimation::place_in_global_animation_list)]
+    pub(super) global_animation_list_order: GlobalAnimationListOrder,
     /// https://drafts.csswg.org/scroll-animations-1/#animation-attachment-range
     /// The offsets of the start and the end edge, and the host's `TimelineRangeName` of each.
+    #[snapshot(made_again = "SavedAnimation::of() refuses any but that of a new animation")]
     range_offsets: [AttachmentRangeEdgeOffset; 2],
+    #[snapshot(made_again = "SavedAnimation::of() refuses any but that of a new animation")]
     range_names: [u8; 2],
     /// https://www.w3.org/TR/css-animations-2/#owning-element-section
     /// The record can outlive the element, and then names none.
+    #[snapshot(refused = "an animation")]
     owning_element: Option<WeakImpl>,
+    #[snapshot(refused = "an animation")]
     owning_pseudo_element: Option<u8>,
     /// The task the host last queued to run the finish notification steps of the animation, or to dispatch its finish
     /// event, if any.
     /// NB: Canceling the task forgets it. Nothing forgets the task once it ran, which keeps a later finish
     ///     notification task from being queued until one is canceled.
+    #[snapshot(in_part = SavedAnimation::had_finish_notification_task)]
     pub(crate) finish_notification_task: Option<HostTaskId>,
+    #[snapshot(made_again = "SavedAnimation::of() refuses any but that of script")]
     kind: AnimationKind,
 }
 
@@ -294,25 +325,26 @@ impl AnimationRecord {
             waits_for_update: WaitsForUpdate::No,
             dom_id: RetainedUtf16FlyString::none(),
             global_animation_list_order: GlobalAnimationListOrder::mint(),
-            // NB: The initial edges, normal, are the start and the end of the entire timeline.
-            range_offsets: [
-                AttachmentRangeEdgeOffset {
-                    px: 0.0,
-                    percentage: 0.0,
-                    calculated: RetainedStyleValueData::none(),
-                },
-                AttachmentRangeEdgeOffset {
-                    px: 0.0,
-                    percentage: 100.0,
-                    calculated: RetainedStyleValueData::none(),
-                },
-            ],
+            range_offsets: Self::offsets_of_normal_range(),
             range_names: [0, 0],
             owning_element: None,
             owning_pseudo_element: None,
             finish_notification_task: None,
             kind,
         }
+    }
+
+    /// The initial edges, normal, are the start and the end of the entire timeline.
+    fn offsets_of_normal_range() -> [AttachmentRangeEdgeOffset; 2] {
+        [0.0, 100.0].map(|percentage| AttachmentRangeEdgeOffset {
+            px: 0.0,
+            percentage,
+            calculated: RetainedStyleValueData::none(),
+        })
+    }
+
+    pub(super) fn has_normal_range(&self) -> bool {
+        self.range_names == [0, 0] && self.range_offsets == Self::offsets_of_normal_range()
     }
 
     #[must_use]

@@ -1373,6 +1373,15 @@ impl TimelineCell {
         }
     }
 
+    /// https://www.w3.org/TR/web-animations-1/#origin-time
+    /// None for a timeline that is no document timeline.
+    pub(super) fn origin_time(&self) -> Option<f64> {
+        match self.borrow().kind {
+            TimelineKind::Document { origin_time } => Some(origin_time),
+            TimelineKind::Scroll(_) | TimelineKind::Internal { .. } => None,
+        }
+    }
+
     /// https://www.w3.org/TR/web-animations-1/#timeline-time-to-origin-relative-time
     #[must_use]
     pub(crate) fn convert_a_timeline_time_to_an_origin_relative_time(

@@ -190,12 +190,36 @@
             channel.onmessage = () => {};
             return () => channel.close();
         },
+        "an animation that follows a scroll position": () =>
+            animate({ opacity: [0, 1] }, { timeline: new ScrollTimeline({ source: document.documentElement }) }),
+        "an animation with an attachment range": () =>
+            animate({ opacity: [0, 1] }, { duration: 1000000, rangeStart: "10%" }),
+        "a keyframe at a place of a timeline range": () =>
+            animate([{ offset: { rangeName: "entry", offset: CSS.percent(10) }, opacity: 0 }, { opacity: 1 }], 1000000),
+        "a timeline of another document": () => {
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const animation = new Animation(null, frame.contentDocument.timeline);
+            animation.startTime = 0;
+            document.body.animation = animation;
+            return () => {
+                delete document.body.animation;
+                frame.remove();
+            };
+        },
         "an Attr node that script has changed": () => {
             document.body.title = "a title";
             document.body.getAttributeNode("title").expando = "of an Attr node";
             return () => document.body.removeAttribute("title");
         },
     };
+    function animate(keyframes, options) {
+        const element = document.body.appendChild(document.createElement("div"));
+        const animation = element.animate(keyframes, options);
+        return () => {
+            animation.cancel();
+            element.remove();
+        };
+    }
     // The page would not hear of these while it is in its file.
     const listeners = Object.fromEntries(
         [

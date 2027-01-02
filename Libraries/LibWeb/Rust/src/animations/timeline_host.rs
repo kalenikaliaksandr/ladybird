@@ -290,20 +290,19 @@ pub(crate) fn associate_new_timeline(timeline: &TimelineHandle) {
     }
 }
 
-/// Has the default timeline of `document`, a loaded one, go on from the time that its page knows, rather than from its
+/// Has the document timelines of `document`, a loaded one, go on from the time that its page knows, rather than from its
 /// time origin until the first frame.
-pub(crate) fn restore_time_of_default_document_timeline(document: NodeRef) {
+pub(crate) fn restore_times_of_document_timelines(document: NodeRef) {
     let now = current_high_resolution_time(document);
     let document_cell = NonNull::from(document.cell()).cast();
     // SAFETY: The document is live, and the borrow ends here.
     unsafe { document_animations(document_cell) }.last_frame_timestamp = Some(now);
-    // NB: No animation is associated with the timeline yet.
-    default_document_timeline(document_cell).update_current_time(
-        TimelineUpdate::Timestamp(now),
-        task_generation(),
-        false,
-        || {},
-    );
+    default_document_timeline(document_cell);
+    // SAFETY: As above.
+    for timeline in unsafe { document_animations(document_cell) }.timelines.clone() {
+        // NB: No animation is associated with the timeline yet.
+        timeline.update_current_time(TimelineUpdate::Timestamp(now), task_generation(), false, || {});
+    }
 }
 
 /// Sets the current time of the Internals interface's timeline `timeline` to `time`, in milliseconds, or, where

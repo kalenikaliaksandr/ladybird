@@ -16,6 +16,7 @@ use crate::css::style_value_arc::StyleValueArc;
 use ak::math;
 use libgfx_rust::matrix::DoubleMatrix4x4;
 use libgfx_rust::trigonometry;
+use libsnapshot_rust::Snapshot;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -775,17 +776,22 @@ struct AnimationKeyframePlan {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Snapshot)]
 pub enum FfiCompositeOperation {
+    #[snapshot("replace")]
     Replace,
+    #[snapshot("add")]
     Add,
+    #[snapshot("accumulate")]
     Accumulate,
 }
 
 /// https://drafts.csswg.org/web-animations-2/#iteration-composite-operation
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum IterationCompositeOperation {
+    #[snapshot("replace")]
     Replace,
+    #[snapshot("accumulate")]
     Accumulate,
 }
 

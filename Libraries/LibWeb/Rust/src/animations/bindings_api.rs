@@ -43,7 +43,9 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::stage::MayRunScript;
 use crate::stage::{MainThread, OnMainThread};
-use libcompositing_rust::easing::Easing;
+use libcompositing_rust::easing::{
+    Easing, STEP_POSITION_JUMP_BOTH, STEP_POSITION_JUMP_NONE, STEP_POSITION_JUMP_START, STEP_POSITION_START,
+};
 use libgc_api::Visitor;
 
 /// Updates the compositor animations of the document as a frame of it does.
@@ -72,6 +74,7 @@ pub use super::compositor_timers::{
     fire_compositor_animation_wakeup_for_testing,
 };
 pub use super::keyframes::CompositeOperationOrAuto;
+pub use super::page_snapshot;
 pub use crate::css::animation::FfiCompositeOperation as CompositeOperation;
 pub use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
 
@@ -90,6 +93,29 @@ impl ParsedEasing {
 
     pub(crate) fn into_parts(self) -> (Easing, ak::Utf16String) {
         (self.easing, self.serialization)
+    }
+
+    pub(super) fn from_parts(easing: Easing, serialization: ak::Utf16String) -> Self {
+        Self { easing, serialization }
+    }
+
+    pub(super) fn is_same_function_as(&self, other: &Self) -> bool {
+        // NB: `start` and `end` are other names of `jump-start` and `jump-end`.
+        let steps = |easing: &Easing| match *easing {
+            Easing::Steps {
+                interval_count,
+                position,
+            } => Some(match position {
+                STEP_POSITION_JUMP_START | STEP_POSITION_START => (interval_count, Some(STEP_POSITION_JUMP_START)),
+                STEP_POSITION_JUMP_NONE | STEP_POSITION_JUMP_BOTH => (interval_count, Some(position)),
+                _ => (interval_count, None),
+            }),
+            Easing::Linear(_) | Easing::CubicBezier { .. } => None,
+        };
+        match steps(&self.easing) {
+            Some(own) => steps(&other.easing) == Some(own),
+            None => self.easing == other.easing,
+        }
     }
 
     /// The `linear` keyword.
@@ -401,7 +427,7 @@ fn note_attr_names_read_by_keyframes(
 
 /// A strong reference to an animation effect, as what libweb_bindings_rust holds of one.
 #[derive(Clone)]
-pub struct EffectRecordRef(EffectHandle);
+pub struct EffectRecordRef(pub(super) EffectHandle);
 
 impl Default for EffectRecordRef {
     fn default() -> Self {
@@ -725,7 +751,7 @@ pub enum TimelineInterfaceKind {
 
 /// A strong reference to a timeline, as what libweb_bindings_rust holds of one.
 #[derive(Clone)]
-pub struct TimelineRecordRef(TimelineHandle);
+pub struct TimelineRecordRef(pub(super) TimelineHandle);
 
 impl TimelineRecordRef {
     /// A new timeline associated with `document`, which keeps it alive.

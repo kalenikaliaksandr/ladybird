@@ -27,6 +27,7 @@ use libweb_rust::html::image::saved_image_element::{
     SavedImageElement, expect_requests_from_file, go_on_after_loading_page,
 };
 
+use super::animations::SavedAnimationsOfElement;
 use super::document::DOCUMENT;
 use super::listeners::SavedListeners;
 use super::observers::SavedRegisteredObservers;
@@ -99,6 +100,8 @@ struct SavedNode {
     listeners: SavedListeners,
     #[snapshot("observers")]
     registered_observers: SavedRegisteredObservers,
+    #[snapshot("animations")]
+    animations: Option<SavedAnimationsOfElement>,
 }
 
 impl SavedCell for SavedNode {
@@ -125,6 +128,7 @@ impl SavedCell for SavedNode {
             wrappers_of_attributes: ReferenceToWrapper::of_attributes_of_node(page, node),
             listeners: SavedListeners::of(NonNull::from(node.cell()).cast()),
             registered_observers: SavedRegisteredObservers::of(page, node.cell()),
+            animations: SavedAnimationsOfElement::of(page, node.cell()),
         }
     }
 
@@ -200,6 +204,9 @@ impl SavedCell for SavedNode {
         }
         self.listeners.restore(page, NonNull::from(node.cell()).cast());
         self.registered_observers.restore(page, node);
+        if let Some(animations) = self.animations {
+            animations.restore(page, node);
+        }
         Ok(())
     }
 }

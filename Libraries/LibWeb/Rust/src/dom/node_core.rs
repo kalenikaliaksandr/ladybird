@@ -1109,7 +1109,7 @@ pub struct DocumentCore {
     #[snapshot(in_parts)]
     editing: DocumentEditingField,
     /// What the document knows of the animations associated with its elements.
-    #[snapshot(made_again = "with the document, and any animation refuses its element")]
+    #[snapshot(waits_for = "an event of an animation")]
     animations: DocumentAnimationsField,
     /// The state of the steps of "the end" that run for the document, see html/the_end.rs.
     #[snapshot(made_again = "the parser of a page that is saved is done")]

@@ -79,6 +79,10 @@ pub(crate) struct PendingAnimationEvents {
 }
 
 impl PendingAnimationEvents {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.provisional.is_empty()
+    }
+
     /// Appends an event to the pending animation event queue, or, where `provisional`, to the provisional events.
     pub(crate) fn append(&mut self, event: PendingAnimationEvent, provisional: bool) {
         if provisional {

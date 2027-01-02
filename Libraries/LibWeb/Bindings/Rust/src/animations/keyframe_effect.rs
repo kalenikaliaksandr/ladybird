@@ -16,8 +16,10 @@ use libjs_rust::api::{
     ErrorKind, ErrorType, Gc, MarkedVec, Object, PropertyKey, PropertyKind, Realm, Trace, Value, Visitor, Vm,
     get_iterator_from_method_impl, is_host_instance_of, iterator_step_value,
 };
+use libsnapshot_rust::Snapshot;
 use libweb_rust::dom::view_transition_tree::{view_transition_pseudo_element_target, view_transition_tree_element_for};
 use libweb_rust::typed_om::parse_a_numeric_value;
+use libweb_rust::web_animations::page_snapshot::{SavedEasing, SavedPropertyValues};
 pub(crate) use libweb_rust::web_animations::{CompositeOperation, IterationCompositeOperation};
 use libweb_rust::web_animations::{
     CompositeOperationOrAuto, CssKeyframeValues, EffectRecordRef, KeyframePropertyName, KeyframeSetInput,
@@ -124,14 +126,21 @@ impl Default for BaseKeyframe {
 
 /// A keyframe of a KeyframeEffect, https://drafts.csswg.org/web-animations-1/#keyframe, with its property values and
 /// its easing parsed.
+#[derive(Snapshot)]
 pub(crate) struct ProcessedKeyframe {
+    #[snapshot("offset")]
     offset: Option<f64>,
     /// The named timeline range and the percentage of it the keyframe is attached to, if any, where the computed
     /// offset is where the timeline places them instead.
+    #[snapshot(refused = "a keyframe at a place of a timeline range")]
     named_range_offset: Option<(u8, f64)>,
+    #[snapshot("computed offset")]
     computed_offset: f64,
+    #[snapshot("easing", with = SavedEasing)]
     easing: ParsedEasing,
+    #[snapshot("composite")]
     composite: CompositeOperationOrAuto,
+    #[snapshot("properties", with = SavedPropertyValues)]
     properties: Vec<(KeyframePropertyName, StyleValue)>,
 }
 
@@ -971,9 +980,13 @@ pub(crate) enum KeyframesArgument<'w> {
 
 // https://www.w3.org/TR/web-animations-1/#the-keyframeeffect-interface
 #[repr(C)]
+#[derive(Snapshot)]
 pub(crate) struct KeyframeEffect {
+    #[snapshot("AnimationEffect")]
     effect: AnimationEffect,
     // https://www.w3.org/TR/web-animations-1/#keyframe
+    // NB: Those of CSS are not among them.
+    #[snapshot("keyframes")]
     keyframes: RefCell<Vec<ProcessedKeyframe>>,
 }
 
@@ -1057,6 +1070,12 @@ impl KeyframeEffect {
     /// Sets the keyframes of the effect to the processed keyframes.
     pub(crate) fn set_processed_keyframes(&self, cx: impl OnMainThread, keyframes: Vec<ProcessedKeyframe>) {
         self.set_processed_keyframes_copied_from(cx, keyframes, None);
+    }
+
+    /// Has the effect run the keyframes that the object has from its file.
+    pub(crate) fn run_keyframes_of_loaded_page(&self, cx: impl OnMainThread) {
+        let keyframes = self.keyframes.take();
+        self.set_processed_keyframes(cx, keyframes);
     }
 
     /// Sets the keyframes of the effect to the processed keyframes, which resolve what they reference against the

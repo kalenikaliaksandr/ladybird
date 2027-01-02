@@ -11,7 +11,7 @@ use libsnapshot_rust::{Refusal, Snapshot, SnapshotFlags};
 use liburl_rust::url::{BasicParseOptions, basic_parse};
 use libweb_html_tokenizer::parser::QuirksMode;
 
-use crate::animations::timeline_host::restore_time_of_default_document_timeline;
+use crate::animations::timeline_host::restore_times_of_document_timelines;
 use crate::css::style::document_style::{
     script_has_matched_dark_color_scheme, set_script_has_matched_dark_color_scheme,
 };
@@ -215,7 +215,7 @@ impl DocumentTimes {
             ..self.load_timing
         });
         core.set_previous_document_unload_timing(self.unload_timing_of_previous_document);
-        restore_time_of_default_document_timeline(document);
+        restore_times_of_document_timelines(document);
         Ok(())
     }
 }

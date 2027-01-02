@@ -10,6 +10,7 @@
 use super::animation::{AnimationCell, AnimationHandle, WeakAnimationHandle};
 use super::easing::CompactEasing;
 use super::keyframes::{KeyframeOrigin, KeyframeSet};
+use super::page_snapshot::SavedEffect;
 use super::timeline_state::{TimelineState, time_unit};
 use super::timing::{self, AnimationEffectPhase, AnimationEffectTiming, FillMode, SpecifiedEffectTiming, TimeValue};
 use super::weak_record_set::WeakRecordSet;
@@ -19,6 +20,7 @@ use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::effect_descriptions::{EffectAnimation, EffectDescription};
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::visual_animation_builder::CompositorAnimationEffectState;
+use libsnapshot_rust::SnapshotInParts;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
 use std::num::NonZeroU64;
@@ -146,53 +148,75 @@ pub(crate) struct EffectPseudoElement<'a> {
 /// The state of an animation effect.
 /// https://www.w3.org/TR/web-animations-1/#the-animationeffect-interface
 /// https://www.w3.org/TR/web-animations-1/#the-keyframeeffect-interface
+#[derive(SnapshotInParts)]
 pub(crate) struct AnimationEffectRecord {
+    #[snapshot(made_again = "with the record")]
     id: AnimationEffectId,
     /// https://www.w3.org/TR/web-animations-1/#the-effecttiming-dictionaries
+    #[snapshot(in_part = SavedEffect::timing)]
     specified: SpecifiedEffectTiming,
     /// The start delay, end delay and iteration duration, as normalizing the specified timing last made them.
     /// https://www.w3.org/TR/web-animations-1/#start-delay
+    #[snapshot(made_again = "from the specified timing")]
     start_delay: TimeValue,
     /// https://www.w3.org/TR/web-animations-1/#end-delay
+    #[snapshot(made_again = "from the specified timing")]
     end_delay: TimeValue,
     /// https://www.w3.org/TR/web-animations-1/#iteration-duration
+    #[snapshot(made_again = "from the specified timing")]
     iteration_duration: TimeValue,
     /// The keyframes, timing function and composite operation, and what the associated animation is, which the
     /// effect keeps in its description for the style engine, whose lists of the effects of elements share it.
+    #[snapshot(made_again = "from what SavedEffect has of it, and the keyframes of the KeyframeEffect or of CSS")]
     description: Arc<EffectDescription>,
     /// The serialization of the value the timing function was made from, which script reads.
+    #[snapshot(in_part = SavedEffect::easing)]
     timing_function_serialization: RetainedUtf16FlyString,
     /// https://www.w3.org/TR/web-animations-1/#animation-associated-effect
     /// The animation whose associated effect the effect is, if any, which keeps the effect alive.
+    #[snapshot(made_again = "the file has the effect of each Animation")]
     associated_animation: WeakAnimationHandle,
     /// https://www.w3.org/TR/web-animations-1/#effect-target-target-element
     /// The host's `DOM::Element`, which the host's effect keeps alive.
+    #[snapshot(in_part = SavedEffect::target)]
     target_element: Option<NonNull<c_void>>,
     /// The serialization of the target pseudo-selector, or none where the effect has none.
     /// https://www.w3.org/TR/web-animations-1/#dom-keyframeeffect-pseudoelement
+    #[snapshot(in_part = SavedEffect::pseudo_element)]
     pseudo_element_serialization: RetainedUtf16FlyString,
     /// The current iteration the effect was at when the host last dispatched its style events.
+    #[snapshot(in_part = SavedEffect::previous_current_iteration)]
     pub(crate) previous_current_iteration: f64,
     /// The host's `PseudoElement` of the target pseudo-selector.
+    #[snapshot(in_part = SavedEffect::pseudo_element)]
     pseudo_element_kind: u8,
     /// The phase the effect was in when the host last dispatched its style events.
+    #[snapshot(in_part = SavedEffect::previous_phase)]
     pub(crate) previous_phase: AnimationEffectPhase,
     /// The `EffectFlag`s set.
+    /// NB: But for the one in the file, they say how the effect runs now.
+    #[snapshot(in_part = SavedEffect::was_skipped_by_frame)]
     flags: u8,
     /// Whether script replaced keyframes the effect took from CSS, after which it takes no more from CSS.
-    ignores_css_keyframes: bool,
+    #[snapshot(in_part = SavedEffect::ignores_css_keyframes)]
+    pub(super) ignores_css_keyframes: bool,
     /// Whether a frame can skip the style update of the effect, as the host last found it, and what from.
+    #[snapshot(made_again = "by the next frame")]
     per_frame_style_update_skip_decision: Option<RememberedPerFrameStyleUpdateSkipDecision>,
     /// The generation of the task in which the host last asked for an observation sample of the effect on behalf of a
     /// read of an element, plus one, which keeps the field the size of a generation.
+    #[snapshot(made_again = "it is of a task that is over")]
     observation_sample_task_generation: Option<NonZeroU64>,
     /// The size of the transform reference box of the target that the last sample of the effect resolved percentages of
     /// transforms against, or none where the target had no box yet.
+    #[snapshot(made_again = "by the first sample")]
     pub(crate) transform_percentages_resolved_against: Option<CssPixelSize>,
     /// What the host built of the effect for the compositor, made when it first builds anything.
+    #[snapshot(made_again = "by the first frame")]
     compositor_animation_state: Option<Box<CompositorAnimationEffectState>>,
     /// The keyframes the effect was given, where some are attached to named timeline ranges, which the keyframes it
     /// runs are made of once the timeline of the associated animation places them.
+    #[snapshot(refused = "a keyframe at a place of a timeline range")]
     named_range_keyframes: Option<Box<PlacedNamedRangeKeyframes>>,
 }
 

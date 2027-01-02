@@ -18,10 +18,12 @@ use libweb_rust::dom::bindings::ScriptHook;
 use ak::Utf16String;
 pub(crate) use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
 use libcompositing_rust::animation_timing::{TimeValue, TimeValueType};
+use libjs_rust::api::snapshot::RealmLoader;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Realm, RecordedCell, ThrowCompletionOr, Trace, Value,
     Visitor, Vm,
 };
+use libsnapshot_rust::Snapshot;
 use libweb_rust::AnimationRecordRef;
 use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::node::NodeCell;
@@ -59,6 +61,7 @@ use crate::css::css_transition::CSSTransition;
 use crate::css::typed_om::reify_a_numeric_value;
 use crate::dom::event::{AnyEvent, EventInit};
 use crate::dom::event_target::dispatch;
+use crate::snapshot::animations::SavedAnimationRecord;
 
 // https://drafts.csswg.org/web-animations-2/#dictdef-timelinerangeoffset
 pub(crate) struct TimelineRangeOffset {
@@ -157,20 +160,26 @@ pub(crate) fn animation_relevant_realm(animation: &AnimationRecordRef) -> Option
 }
 
 // https://www.w3.org/TR/web-animations-1/#the-animation-interface
+#[derive(Snapshot)]
 pub(crate) struct Animation {
+    #[snapshot("event target")]
     event_target: CppEventTarget,
+    #[snapshot(made_again = "the realm of the page", init = RealmLoader::of(loader).realm)]
     realm: Gc<Realm>,
     // NB: The animation's state, which lives as long as the animation.
+    #[snapshot("animation", with = SavedAnimationRecord)]
     record: AnimationRecordRef,
 
     // https://www.w3.org/TR/web-animations-1/#current-ready-promise
     // NB: Created as script first asks for it. Until then, it is pending while the animation has a pending play or
     //     pause task, and resolved otherwise.
+    #[snapshot("ready promise")]
     current_ready_promise: RecordedCell<Option<StoredPromise>>,
 
     // https://www.w3.org/TR/web-animations-1/#current-finished-promise
     // NB: Created as script first asks for it. Until then, it is resolved while the animation is finished, and pending
     //     otherwise.
+    #[snapshot("finished promise")]
     current_finished_promise: RecordedCell<Option<StoredPromise>>,
 }
 
@@ -206,7 +215,7 @@ impl Wrappable for Animation {
 }
 
 /// An object script sees of an animation, of the interface its kind picks.
-#[derive(Clone, Copy, PartialEq, Trace)]
+#[derive(Clone, Copy, PartialEq, Snapshot, Trace)]
 #[allow(clippy::enum_variant_names, reason = "the variants have the interfaces’ names")]
 pub(crate) enum AnyAnimation {
     Animation(Ref<Animation>),

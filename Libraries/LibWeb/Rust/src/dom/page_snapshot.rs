@@ -45,6 +45,7 @@ use super::strings::{FlyStringField, OptionalStringField, StringField};
 use super::top_layer::process_top_layer_removals_without_rendering_update;
 use super::trace::{ForeignCellMember, InterfaceObjectMember, WrappableMember};
 use super::weak_cells::WeakCoreListField;
+use crate::animations::page_snapshot::refuse_animations_of_element_that_user_agent_makes_again;
 use crate::css::scroll_state::refuse_snapped_pseudo_elements;
 use crate::stage::OnMainThread;
 use reference_to_node::{KIND_OF_DOCUMENT, KIND_OF_OTHER_NODES};
@@ -72,6 +73,7 @@ pub fn refuse_what_user_agent_does_not_make_again(node: NodeRef, writer: &mut Wr
     }
     if node.is_element() {
         saved_scrolling::refuse_scrolled_part_of_element(node, writer);
+        refuse_animations_of_element_that_user_agent_makes_again(node, writer);
     }
 }
 

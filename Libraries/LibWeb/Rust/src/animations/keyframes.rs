@@ -15,6 +15,7 @@ use super::timeline_state::TimelineState;
 use crate::css::easing::Easing;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
+use libsnapshot_rust::Snapshot;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -93,11 +94,15 @@ pub(crate) fn offset_of_key(key: f64) -> f64 {
 /// https://drafts.csswg.org/web-animations-1/#enumdef-compositeoperationorauto
 /// In the order of the host's `Bindings::CompositeOperationOrAuto`.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum CompositeOperationOrAuto {
+    #[snapshot("replace")]
     Replace,
+    #[snapshot("add")]
     Add,
+    #[snapshot("accumulate")]
     Accumulate,
+    #[snapshot("auto")]
     Auto,
 }
 
