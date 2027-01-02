@@ -1,4 +1,7 @@
 <!doctype html>
+<meta name="variant" content="?stays" />
+<meta name="variant" content="?comes-back" />
+<meta name="variant" content="?from-the-list" />
 <script>
     const describeEntry = ({ id, key, url }) => [id, key, url].join();
     const whereThePageIs = () => [new URL(navigation.currentEntry.url).search, history.state];

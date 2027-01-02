@@ -9,6 +9,8 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/LexicalPath.h>
+#include <AK/MemoryStream.h>
+#include <AK/Queue.h>
 #include <AK/QuickSort.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Time.h>
@@ -17,6 +19,9 @@
 #include <LibCore/Directory.h>
 #include <LibCore/File.h>
 #include <LibFileSystem/FileSystem.h>
+#include <LibIPC/Decoder.h>
+#include <LibIPC/Encoder.h>
+#include <LibIPC/Message.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibTextCodec/Encoder.h>
 #include <LibURL/Parser.h>
@@ -72,10 +77,38 @@ static bool is_of_this_build(JsonObject const& description)
     return description.get_string("version"sv) == BROWSER_VERSION ""sv && description.get_string("commit"sv) == LADYBIRD_COMMIT;
 }
 
-ErrorOr<void> add(SavedPage& page, URL::URL const& url, Utf16String const& title)
+static ErrorOr<String> encode_session_history(SessionHistorySnapshot const& session_history)
+{
+    IPC::MessageBuffer message;
+    IPC::Encoder encoder { message };
+    TRY(encoder.encode(session_history.entries));
+    TRY(encoder.encode(session_history.used_steps));
+    TRY(encoder.encode(static_cast<u64>(session_history.current_used_step_index)));
+    TRY(encoder.encode(session_history.document_states_holding_local_file_content));
+    return encode_base64(message.data());
+}
+
+static ErrorOr<SessionHistorySnapshot> decode_session_history(StringView encoded)
+{
+    auto bytes = TRY(decode_base64(encoded));
+    FixedMemoryStream stream { bytes.bytes() };
+    Queue<IPC::Attachment> attachments;
+    IPC::Decoder decoder { stream, attachments };
+    SessionHistorySnapshot session_history;
+    session_history.entries = TRY(decoder.decode<decltype(session_history.entries)>());
+    session_history.used_steps = TRY(decoder.decode<decltype(session_history.used_steps)>());
+    session_history.current_used_step_index = TRY(decoder.decode<u64>());
+    session_history.document_states_holding_local_file_content = TRY(decoder.decode<decltype(session_history.document_states_holding_local_file_content)>());
+    TRY(validate_snapshot_is_restorable(session_history.entries, session_history.used_steps, session_history.current_used_step_index));
+    return session_history;
+}
+
+ErrorOr<void> add(SavedPage& page, SessionHistorySnapshot const& session_history, URL::URL const& url, Utf16String const& title)
 {
     auto contents = TRY(page.file->read_until_eof());
     auto now = UnixDateTime::now().milliseconds_since_epoch();
+    while (FileSystem::exists(path_of(ByteString::number(now), page_extension)))
+        ++now;
 
     JsonArray headers;
     for (auto const& header : *page.response_headers) {
@@ -95,6 +128,7 @@ ErrorOr<void> add(SavedPage& page, URL::URL const& url, Utf16String const& title
     description.set("responseStatus"sv, page.response_status);
     description.set("responseHeaders"sv, move(headers));
     description.set("key"sv, TRY(encode_base64(page.key)));
+    description.set("sessionHistory"sv, TRY(encode_session_history(session_history)));
 
     TRY(Core::Directory::create(directory(), Core::Directory::CreateDirectories::Yes, 0700));
     auto name = ByteString::number(now);
@@ -151,13 +185,13 @@ ErrorOr<SnapshotToLoad> open(StringView name)
     if (!is_of_this_build(description))
         return Error::from_string_literal("it was made by another build");
 
-    auto url = URL::Parser::basic_parse(description.get_string("url"sv).value_or({}));
+    auto session_history = TRY(decode_session_history(description.get_string("sessionHistory"sv).value_or({})));
     auto creation_url = URL::Parser::basic_parse(description.get_string("creationURL"sv).value_or({}));
     auto response_status = description.get_integer<u16>("responseStatus"sv);
     auto response_headers = description.get_array("responseHeaders"sv);
     auto key_bytes = TRY(decode_base64(description.get_string("key"sv).value_or({})));
     Web::SavedPageKey key;
-    if (!url.has_value() || !creation_url.has_value() || !response_status.has_value() || !response_headers.has_value() || key_bytes.size() != key.size())
+    if (!creation_url.has_value() || !response_status.has_value() || !response_headers.has_value() || key_bytes.size() != key.size())
         return Error::from_string_literal("its description is damaged");
     key_bytes.bytes().copy_to(key);
 
@@ -169,8 +203,9 @@ ErrorOr<SnapshotToLoad> open(StringView name)
     }
 
     auto file = TRY(Core::File::open(path_of(name, page_extension), Core::File::OpenMode::Read));
-    auto page = adopt_ref(*new SavedPage(*url, creation_url.release_value(), *response_status, move(headers), move(file), key));
-    return SnapshotToLoad { url.release_value(), move(page) };
+    auto const& history_entry_id = session_history.entries[session_history.current_used_step_index].navigation_api_id;
+    auto page = adopt_ref(*new SavedPage(history_entry_id, creation_url.release_value(), *response_status, move(headers), move(file), key));
+    return SnapshotToLoad { move(session_history), move(page) };
 }
 
 void remove_all()

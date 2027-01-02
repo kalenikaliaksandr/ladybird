@@ -12,19 +12,20 @@
 #include <AK/Utf16String.h>
 #include <LibURL/URL.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/SessionHistory.h>
 
 // The pages that the user saved from the debug menu, which stay until the user removes them. Each has two files in the
 // cache directory of the profile: the page as its process wrote it, and what the browser process knew of it.
 // NB: The second file has the key of the first. Whoever can read the profile can read these pages.
 namespace WebView::PageSnapshotList {
 
-ErrorOr<void> add(SavedPage&, URL::URL const&, Utf16String const& title);
+ErrorOr<void> add(SavedPage&, SessionHistorySnapshot const&, URL::URL const&, Utf16String const& title);
 
 // The newest first, with whether this build can load it.
 WEBVIEW_API String to_json();
 
 struct SnapshotToLoad {
-    URL::URL url;
+    SessionHistorySnapshot session_history;
     NonnullRefPtr<SavedPage> page;
 };
 ErrorOr<SnapshotToLoad> open(StringView name);

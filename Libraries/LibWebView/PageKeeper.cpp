@@ -231,7 +231,7 @@ void PageKeeper::add_page_to_snapshot_list(Function<void(Optional<String> why_no
             return on_done(why_not_saved);
         NonnullRefPtr page = exchange(m_page, nullptr).release_nonnull();
         m_view.page().async_resume_saved_page();
-        if (auto result = PageSnapshotList::add(*page, m_view.traversable().active_session_history_entry()->url, m_view.title()); result.is_error())
+        if (auto result = PageSnapshotList::add(*page, m_view.session_history_snapshot(), m_view.traversable().active_session_history_entry()->url, m_view.title()); result.is_error())
             return on_done(MUST(String::formatted("its file can't be kept: {}", result.error())));
         on_done({});
     });
@@ -274,9 +274,9 @@ void PageKeeper::did_lose_process(WebContentClient& process)
     if (lost.host->displays_tab())
         return;
     m_page = nullptr;
-    Core::deferred_invoke([view = m_view.make_weak_ptr(), page = move(lost.page)] {
+    Core::deferred_invoke([view = m_view.make_weak_ptr()] {
         if (view)
-            view->load_anew_instead_of(*page);
+            view->load_lost_saved_page_anew();
     });
 }
 
@@ -291,10 +291,7 @@ RefPtr<SavedPage> PageKeeper::page_to_load_for(Web::HTML::PendingSessionHistoryE
 {
     if (!m_page)
         return {};
-    auto is_of_entry = m_page->history_entry_id_or_url.visit(
-        [&](Utf16String const& history_entry_id) { return history_entry_id == entry.navigation_api_id; },
-        [&](URL::URL const& url) { return url == entry.url; });
-    if (!is_of_entry)
+    if (m_page->history_entry_id != entry.navigation_api_id)
         return {};
     if (!m_page->file) {
         m_page_coming_back.clear();

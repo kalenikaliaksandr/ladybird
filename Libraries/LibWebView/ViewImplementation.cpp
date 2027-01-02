@@ -6534,12 +6534,8 @@ void ViewImplementation::recover_current_session_history_entry_with_history_oper
 }
 
 // The saved page was lost before its document became the active one.
-void ViewImplementation::load_anew_instead_of(SavedPage const& page)
+void ViewImplementation::load_lost_saved_page_anew()
 {
-    if (auto const* url = page.history_entry_id_or_url.get_pointer<URL::URL>()) {
-        load_from_browser_ui(*url);
-        return;
-    }
     if (traversable().has_uncommitted_navigation() || !ensure_open_page())
         return;
     // NB: The page standing in for the saved one can have been lost along with it.
@@ -6728,7 +6724,7 @@ void ViewImplementation::load_page_snapshot(String const& name)
         return;
     }
     m_page_keeper->load_snapshot(move(snapshot.value().page));
-    load(traversable().prepare_navigation(snapshot.value().url, {}, Web::Bindings::NavigationHistoryBehavior::Auto), WebContentPage::BrowserUI {});
+    MUST(restore_session_history_from_snapshot(move(snapshot.value().session_history)));
 }
 
 // The UI agrees to discard this tab. An extension discard leaves the view in place.

@@ -43,7 +43,7 @@ public:
 
     // The page goes on afterwards.
     void add_page_to_snapshot_list(Function<void(Optional<String> why_not_added)> on_done);
-    // The page comes to the tab once that navigates to its URL.
+    // The page comes to the tab once that goes to its history entry.
     void load_snapshot(NonnullRefPtr<SavedPage>);
 
     RefPtr<SavedPage> const& saved_page() const { return m_page; }
