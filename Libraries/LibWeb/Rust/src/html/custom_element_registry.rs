@@ -241,7 +241,7 @@ impl CustomElementDefinition {
     }
 
     /// https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-form-associated
-    fn is_form_associated(self) -> bool {
+    pub(crate) fn is_form_associated(self) -> bool {
         (hooks().definition_is_form_associated)(self)
     }
 
@@ -259,10 +259,10 @@ pub(crate) struct CustomElementFields {
     #[snapshot(made_again = "with the document, which has only the global one")]
     registry: CustomElementRegistryMember,
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-definition
-    #[snapshot(refused = "a custom element")]
+    #[snapshot(made_again = "as restore_custom_element() sets it")]
     definition: WrappableMember,
     /// https://dom.spec.whatwg.org/#concept-element-is-value
-    #[snapshot(refused = "a customized built-in element")]
+    #[snapshot(made_again = "as restore_custom_element() sets it")]
     is_value: RefCell<Option<ak::Utf16FlyString>>,
     /// https://dom.spec.whatwg.org/#element-keep-custom-element-registry-null
     #[snapshot(refused = "an element without a custom element registry")]

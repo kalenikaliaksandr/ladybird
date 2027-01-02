@@ -1,0 +1,8 @@
+afterLoad, heard so far: [["one",null,""],["five","left"],["three","n"],["three","no"]]
+afterLoad, states: [["one",40,true,"",false],["two",30,false,"",true],["three",30,false,"no",false],["four",30,false,"",false],["six",30,false,"",false]]
+afterLoad, scrolled: 45
+afterLoad, focused: [true,"note",null]
+afterLoad, menu: true
+afterLoad, heard: [["three","not"],["three","note"],["one","",null],["four",null,""],["two","left"]]
+afterLoad, states once used: [["one",30,false,"",false],["three",30,false,"note",false],["four",40,true,"",false],["six",30,false,"",false],["seven",30,false,"",false]]
+afterLoad, title of the next: ""

@@ -8,9 +8,15 @@
         <div id="host"></div>
         <script>
             // The user deleted elements with trees of their own. Only the edit still knows them, which no file has.
+            class Note extends HTMLElement {
+                connectedCallback() {
+                    this.attachShadow({ mode: "closed" }).innerHTML = "<p>a note</p>";
+                }
+            }
+            customElements.define("x-note", Note);
             const root = host.attachShadow({ mode: "open" });
             root.setHTMLUnsafe(
-                `<div id="editor" contenteditable>one<b><template shadowrootmode="open"><input value="a" /><div><template shadowrootmode="open">deep</template></div></template></b><template><i>in a template</i></template>two</div>`
+                `<div id="editor" contenteditable>one<b><template shadowrootmode="open"><input value="a" /><div><template shadowrootmode="open">deep</template></div></template></b><template><i>in a template</i></template><x-note></x-note>two</div>`
             );
             const editor = root.getElementById("editor");
             const { firstChild: one, lastChild: two } = editor;

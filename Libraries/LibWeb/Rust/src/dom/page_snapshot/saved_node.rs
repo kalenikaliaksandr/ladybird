@@ -28,6 +28,7 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::*;
 use crate::dom::node_objects;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::saved_custom_element::is_being_upgraded;
 use crate::dom::page_snapshot::saved_dialog::SavedDialog;
 use crate::dom::page_snapshot::saved_form_controls::{SavedFormControl, refuse_class_state_that_files_lack};
 use crate::dom::page_snapshot::saved_fragment::{
@@ -39,6 +40,7 @@ use crate::dom::page_snapshot::saved_script_element::SavedScriptElement;
 use crate::dom::page_snapshot::saved_scrolling::SavedScrollPosition;
 use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
 use crate::dom::prefix::*;
+use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::slots::SlotCore;
 use crate::html::custom_element_registry::{CustomElementRegistry, look_up_a_custom_element_registry};
@@ -68,6 +70,7 @@ pub enum NodeToMake {
         namespace: Option<Utf16FlyString>,
         prefix: Option<Utf16FlyString>,
         local_name: Utf16FlyString,
+        is_unknown: bool,
     },
     Text(Utf16String),
     CDATASection(Utf16String),
@@ -196,6 +199,20 @@ pub(super) unsafe fn refuse_elements_that_files_lack(element: NodeRef, writer: &
     let main_thread = &mut MainThread::of(cx);
     let core = element.element_core().expect("the caller has an element");
     let class = element.class_id();
+    if class != NodeClassId::HTMLUnknownElement && class != class_for_name(core.qualified_name().parts()) {
+        writer.refuse("an element of another class than its name says");
+    }
+    if is_being_upgraded(element) {
+        writer.refuse_for_now("a custom element that is being constructed");
+    }
+    let registry = look_up_a_custom_element_registry(element);
+    if registry != CustomElementRegistry::of_document(element.document()) {
+        if registry.is_some_and(CustomElementRegistry::is_scoped) {
+            writer.refuse("a scoped custom element registry");
+        } else {
+            writer.refuse("an element with another custom element registry than its document");
+        }
+    }
     if !is_class_of_saved_elements(class) || !can_have_element(cx, element.cell()) {
         let name = core.qualified_name().parts().local_name().to_fly_string();
         writer.refuse(format!("the element {}", name.to_utf8()));
@@ -246,12 +263,6 @@ pub(super) unsafe fn refuse_elements_that_files_lack(element: NodeRef, writer: &
         svg_element.refuse_what_files_lack(writer);
     } else {
         refuse_class_state_that_files_lack(element, writer);
-    }
-    if core.custom_element_state() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED {
-        writer.refuse("an element that awaits its definition as a custom element");
-    }
-    if look_up_a_custom_element_registry(element) != CustomElementRegistry::of_document(element.document()) {
-        writer.refuse("an element with another custom element registry than its document");
     }
     if let Some(inline_style) = SavedInlineStyle::of(main_thread, element) {
         // NB: The user agent gives the elements of some documents such a style.
@@ -308,6 +319,19 @@ fn data_of(node: NodeRef) -> Utf16String {
         .to_utf16_string()
 }
 
+fn class_for_name(name: &QualifiedNameImpl) -> NodeClassId {
+    let namespace_identity = name.namespace().map(|namespace| namespace.raw_identity());
+    if namespace_identity == Some(namespace::HTML.raw_identity()) {
+        html_element_interface(name.local_name())
+    } else if namespace_identity == Some(namespace::SVG.raw_identity()) {
+        svg_element_interface(name.local_name())
+    } else if namespace_identity == Some(namespace::MATHML.raw_identity()) {
+        mathml_element_interface(name.local_name())
+    } else {
+        NodeClassId::Element
+    }
+}
+
 impl NodeToMake {
     /// None for a document, an Attr node, a shadow root or the contents of a template element. FragmentToMake
     /// handles the two kinds of fragments that belong to an element.
@@ -320,6 +344,9 @@ impl NodeToMake {
                     namespace: name.namespace().map(|namespace| namespace.to_fly_string()),
                     prefix: name.prefix().map(|prefix| prefix.to_fly_string()),
                     local_name: name.local_name().to_fly_string(),
+                    // A failed synchronous construction can give a custom element name an HTMLUnknownElement.
+                    is_unknown: node.class_id() == NodeClassId::HTMLUnknownElement
+                        && class_for_name(name) != NodeClassId::HTMLUnknownElement,
                 }
             }
             NodeType::TEXT_NODE => Self::Text(data_of(node)),
@@ -354,21 +381,17 @@ impl NodeToMake {
                 namespace,
                 prefix,
                 local_name,
+                is_unknown,
             } => with_qualified_name(
                 main_thread,
                 &local_name,
                 prefix.as_ref(),
                 namespace.as_ref(),
                 |main_thread, name| {
-                    let is = |other: &Utf16FlyString| namespace.as_ref() == Some(other);
-                    let interface = if is(&namespace::HTML) {
-                        html_element_interface(name.local_name())
-                    } else if is(&namespace::SVG) {
-                        svg_element_interface(name.local_name())
-                    } else if is(&namespace::MATHML) {
-                        mathml_element_interface(name.local_name())
+                    let interface = if is_unknown {
+                        NodeClassId::HTMLUnknownElement
                     } else {
-                        NodeClassId::Element
+                        class_for_name(name)
                     };
                     let registry = ElementRegistry::of_document(document);
                     create_an_uncustomized_element(main_thread, document, interface.into(), name, registry)
@@ -449,7 +472,7 @@ pub(in crate::dom) enum NodeFlags {
 pub(in crate::dom) enum ElementFlags {
     #[snapshot(made_again = "as the element is made")]
     UsesDocumentGlobalCustomElementRegistry = ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY,
-    #[snapshot(refused = "a custom element")]
+    #[snapshot(refused = "a form-associated custom element")]
     IsFormAssociatedCustom = ELEMENT_IS_FORM_ASSOCIATED_CUSTOM,
     #[snapshot(made_again = "as style runs again")]
     IsInert = ELEMENT_IS_INERT,
@@ -457,7 +480,7 @@ pub(in crate::dom) enum ElementFlags {
     HasContentEditableState = ELEMENT_HAS_CONTENT_EDITABLE_STATE,
     #[snapshot(made_again = "as style runs again")]
     MayHaveSyntheticPseudoElements = ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS,
-    #[snapshot(refused = "a custom element")]
+    #[snapshot(made_again = "with the custom element state")]
     IsCustom = ELEMENT_IS_CUSTOM,
     #[snapshot(made_again = "as style runs again")]
     ChildStyleUsesTreeCountingFunction = ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION,

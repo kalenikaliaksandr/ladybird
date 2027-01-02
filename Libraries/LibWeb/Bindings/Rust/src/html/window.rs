@@ -1520,7 +1520,7 @@ pub(crate) fn custom_elements(
 ) -> WebIdlResult<Option<Ref<CustomElementRegistry>>> {
     // AD-HOC: Script of a wrapper world other than the main one gets null, as at least one other browser does. Custom
     //         elements are those of the main world, whose constructors and registry state no other world shares.
-    if !wrapper_world_of(cx.vm(), cx.realm()).is_main_world() {
+    if !wrapper_world_of(cx.vm(), cx.realm()).has_what_the_main_world_starts_with() {
         return Ok(None);
     }
 

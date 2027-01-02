@@ -1482,7 +1482,7 @@ pub struct ElementCore {
     style_flags: Cell<u16>,
     /// A CustomElementState, see element.rs.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
-    #[snapshot(made_again = "as the element is made, as any custom element refuses the page")]
+    #[snapshot(made_again = "as restore_custom_element() sets it")]
     custom_element_state: Cell<u8>,
     /// The state of an HTML element that fits in bits, see the HTML_ELEMENT_STATE_* masks. Only an HTML element reads
     /// or writes it.

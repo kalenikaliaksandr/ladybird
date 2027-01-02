@@ -1,0 +1,90 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Custom elements with styles and observers</title>
+        <script>
+            const calls = [];
+            class Box extends HTMLElement {
+                static observedAttributes = ["style"];
+                constructor() {
+                    super();
+                    this.attachShadow({ mode: "open" }).innerHTML =
+                        '<link rel="stylesheet" href="data:text/css,b { color: rgb(1, 2, 3) }" /><b><slot></slot></b>';
+                    new MutationObserver(records => {
+                        for (const { attributeName } of records) calls.push(["mutation", attributeName]);
+                    }).observe(this, { attributes: true });
+                    new ResizeObserver(([{ contentRect }]) => {
+                        calls.push(["size", contentRect.width, Math.round(contentRect.height)]);
+                    }).observe(this);
+                }
+                attributeChangedCallback(...args) {
+                    calls.push(["attribute", ...args]);
+                }
+            }
+            class Style extends HTMLStyleElement {}
+            class Gauge extends HTMLMeterElement {}
+            customElements.define("x-box", Box);
+            customElements.define("x-style", Style, { extends: "style" });
+            customElements.define("x-gauge", Gauge, { extends: "meter" });
+        </script>
+        <style is="x-style">
+            x-box {
+                display: block;
+                height: 10px;
+            }
+        </style>
+    </head>
+    <body>
+        <x-box id="box" style="width: 30px"></x-box>
+        <meter is="x-gauge" id="gauge" value="0.5"></meter>
+        <script>
+            const held = { boxes: document.getElementsByTagName("x-box") };
+            const numberOf = name => calls.filter(call => call[0] === name).length;
+            const colorInShadow = () => getComputedStyle(box.shadowRoot.querySelector("b")).color;
+            const fillOf = meter => internals.getShadowRoot(meter).firstChild.firstChild.getAttribute("style");
+
+            function beforeSave() {
+                // The style attribute is only written once something asks for it.
+                box.style.height = `${100 / 3}px`;
+                held.event = new FocusEvent("focus", { relatedTarget: box });
+                held.range = new Range();
+                held.range.selectNode(box);
+                held.height = box.getBoundingClientRect().height;
+            }
+            function isReadyFor(step) {
+                if (step === "save") return calls.at(-1)?.[2] === 33 && colorInShadow() === "rgb(1, 2, 3)";
+                if (step === "later") return numberOf("size") === 1;
+                return true;
+            }
+            function rightBeforeSave() {
+                calls.length = 0;
+            }
+            function afterLoad() {
+                const style = document.querySelector("style");
+                const result = {
+                    "calls so far": calls.splice(0),
+                    styles: [
+                        box.getBoundingClientRect().height === held.height,
+                        colorInShadow(),
+                        document.styleSheets.length,
+                    ],
+                    classes: [box instanceof Box, style instanceof Style, gauge instanceof Gauge],
+                    gauge: fillOf(gauge),
+                    held: [
+                        held.boxes === document.getElementsByTagName("x-box") && held.boxes[0] === box,
+                        held.event.relatedTarget === box,
+                        held.range.startContainer.childNodes[held.range.startOffset] === box,
+                    ],
+                };
+                box.style.width = "40px";
+                gauge.value = 0.25;
+                result["after a change"] = [calls.splice(0), fillOf(gauge)];
+                return result;
+            }
+            function later() {
+                return calls.sort();
+            }
+        </script>
+    </body>
+</html>

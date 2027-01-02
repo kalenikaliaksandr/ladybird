@@ -1,0 +1,113 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Customized built-in elements with state</title>
+    </head>
+    <body>
+        <form id="form">
+            <input is="x-input" id="text" name="text" value="default" />
+            <input is="x-input" id="box" name="box" type="checkbox" />
+            <textarea is="x-textarea" id="area" name="area">default</textarea>
+            <select is="x-select" id="select" name="select">
+                <option>a</option>
+                <option is="x-option">b</option>
+            </select>
+            <button is="x-button" id="button" type="button">button</button>
+        </form>
+        <details is="x-details" id="details">
+            <summary>summary</summary>
+            contents
+        </details>
+        <dialog is="x-dialog" id="dialog">dialog</dialog>
+        <img is="x-img" id="image" src="../data/dot.png?parsed" />
+        <div id="scrolled"></div>
+        <script>
+            // These elements have the state of the built-in element and that of the class of script.
+            const calls = [];
+            const classes = {};
+            const interfaces = {
+                input: HTMLInputElement,
+                textarea: HTMLTextAreaElement,
+                select: HTMLSelectElement,
+                option: HTMLOptionElement,
+                button: HTMLButtonElement,
+                details: HTMLDetailsElement,
+                dialog: HTMLDialogElement,
+                img: HTMLImageElement,
+            };
+            for (const [name, Interface] of Object.entries(interfaces)) {
+                classes[name] = class extends Interface {
+                    static observedAttributes = ["open", "value"];
+                    #note = "initial";
+                    constructor() {
+                        super();
+                        calls.push(`${this.id || name} constructor`);
+                    }
+                    get note() {
+                        return this.#note;
+                    }
+                    set note(value) {
+                        this.#note = value;
+                    }
+                    connectedCallback() {
+                        calls.push(`${this.id || name} connectedCallback`);
+                    }
+                    attributeChangedCallback(attribute, _, value) {
+                        calls.push(`${this.id || name} ${attribute}: ${value}`);
+                    }
+                };
+                customElements.define(`x-${name}`, classes[name], { extends: name });
+            }
+            const madeByScript = new classes.img();
+            madeByScript.id = "madeByScript";
+            madeByScript.src = "../data/dot.png?made";
+            const field = document.createElement("x-field");
+            field.attachShadow({ mode: "closed" }).append(new classes.input());
+            const all = [text, box, area, select, select.options[1], button, details, dialog, image, madeByScript];
+            const hasHeard = new Set();
+            for (const element of [details, dialog]) element.ontoggle = () => hasHeard.add(element.id);
+            for (const element of [image, madeByScript]) element.onload = () => hasHeard.add(element.id);
+
+            function beforeSave() {
+                document.body.append(field);
+                for (const element of all) element.note = `of ${element.id || "option"}`;
+                text.value = "typed";
+                box.checked = true;
+                area.value = "written";
+                select.selectedIndex = 1;
+                details.open = true;
+                dialog.show();
+                area.focus();
+                area.setSelectionRange(2, 4);
+            }
+            function isReadyFor(step) {
+                return step !== "save" || hasHeard.size === 4;
+            }
+            function rightBeforeSave() {
+                calls.length = 0;
+            }
+            function afterLoad() {
+                const found = {
+                    calls: calls.splice(0),
+                    notes: all.map(({ note }) => note),
+                    areOfClass: all.map(element => element instanceof classes[element.localName]),
+                    values: [...new FormData(form)],
+                    selection: [document.activeElement.id, area.selectionStart, area.selectionEnd],
+                    open: [
+                        details.open,
+                        dialog.open,
+                        details.offsetHeight > 1.5 * details.firstElementChild.offsetHeight,
+                    ],
+                    images: [image, madeByScript].map(({ complete, naturalWidth }) => [complete, naturalWidth]),
+                };
+                dialog.close();
+                form.reset();
+                text.setAttribute("value", "attribute");
+                found.valuesAfterReset = [...new FormData(form)];
+                found.callsThen = calls;
+                return found;
+            }
+        </script>
+    </body>
+</html>

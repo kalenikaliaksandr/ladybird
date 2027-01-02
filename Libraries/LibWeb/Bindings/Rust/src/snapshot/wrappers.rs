@@ -26,7 +26,8 @@ use super::event_targets::is_event_target;
 use super::interfaces::interface_of;
 use super::{PageLoader, PageWriter, UNKNOWN, is_cpp_cell, kind_to_be_written, name_of_cell, nodes, write_reference};
 use crate::bindings::interface::{
-    Interface, InterfaceCell, Ref, implementation_of as implementation_of_wrapper, is_exact_wrapper,
+    Interface, InterfaceCell, Ref, implementation_if_wrapper, implementation_of as implementation_of_wrapper,
+    is_exact_wrapper,
 };
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::{main_world_wrapper, wrap_wrappable_in_realm, wrapped_cell, wrapper_is_preserved};
@@ -36,6 +37,7 @@ use crate::dom::dom_token_list::DOMTokenList;
 use crate::dom::html_collection::HTMLCollection;
 use crate::dom::named_node_map::NamedNodeMap;
 use crate::dom::node_list::NodeList;
+use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::dom_string_map::DOMStringMap;
 use crate::html::html_form_controls_collection::HTMLFormControlsCollection;
 use crate::html::html_options_collection::HTMLOptionsCollection;
@@ -46,6 +48,9 @@ pub(super) fn rule_of(page: &PageWriter<'_>, object: Gc<Object>) -> Rule {
     }
     if Subject::of(page, object).is_some() {
         return Rule::Written(&WRAPPER);
+    }
+    if implementation_if_wrapper::<CustomElementRegistry>(object).is_some_and(|registry| registry.is_scoped()) {
+        return Rule::Refused("a scoped custom element registry");
     }
     match implementation_of(object) {
         Some(_) => Rule::Written(&WRAPPER_OF_SOMETHING_ELSE),

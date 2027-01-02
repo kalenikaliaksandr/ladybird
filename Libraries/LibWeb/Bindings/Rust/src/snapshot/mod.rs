@@ -11,6 +11,7 @@
 //! - `page_file` is the way of a page to its file and back.
 //! - `nodes` has the nodes of the page and the trees that they are in.
 //! - `fragments` has the shadow roots and the contents of template elements.
+//! - `custom_elements` has the definitions of the page and the elements that use them.
 //! - `interfaces` has the objects of interfaces, and `wrappers` what scripts know those and the nodes by.
 //! - `event_targets` has those that are neither nodes nor the window, `listeners` the event listeners of all, and
 //!   `abort_signals` what removes them.
@@ -40,6 +41,7 @@
 
 mod abort_signals;
 mod callbacks;
+pub(crate) mod custom_elements;
 mod document;
 mod event_targets;
 pub(crate) mod fields;
@@ -77,11 +79,12 @@ use libsnapshot_rust::{AnyCell, Field, Kind, Loader, Refusal, Rule, SnapshotFiel
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::saved_fragment::document_of_templates;
 
-use crate::bindings::interface::with_temporary_execution_context;
+use crate::bindings::interface::{Ref, with_temporary_execution_context};
 use crate::bindings::intrinsics::let_properties_lead_to_interface_prototype_objects;
 use crate::bindings::world_realms::{forget_realm_of_world, has_realms_of_other_worlds, realm_of_world_for_window};
 use crate::bindings::wrapper_world::world_to_compare_with_main_world;
 use crate::dom::document::CppDocument;
+use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::environments::agent_data;
 use crate::html::microtask_queue::{number_of_microtasks, while_script_is_forbidden};
 use interfaces::ObjectsOfInterfaces;
@@ -94,6 +97,7 @@ pub(crate) struct PageWriter<'a> {
     /// The realm of the window in a world of its own, in which no script has run.
     new_realm: Gc<Realm>,
     document: CppDocument,
+    custom_element_registry: Ref<CustomElementRegistry>,
     document_of_templates: Option<NodeRef>,
     /// The document, and then those of the NODE kind and of the FRAGMENT kind.
     nodes: NumberedCells,
@@ -125,6 +129,7 @@ pub(crate) struct PageLoader<'a> {
     pub(crate) realm: Gc<Realm>,
     /// The document that the navigation has made, which has no nodes yet.
     pub(crate) document: CppDocument,
+    custom_element_registry: Ref<CustomElementRegistry>,
     /// The document, and then those of the NODE kind and of the FRAGMENT kind.
     nodes: NumberedCells,
     event_targets: NumberedCells,
@@ -239,6 +244,7 @@ static EMBEDDER: Embedder = Embedder {
             &document::DOCUMENT,
             &window::WINDOW,
             &job_callbacks::JOB_CALLBACK_HOST_DEFINED,
+            &custom_elements::CUSTOM_ELEMENT_DEFINITION,
         ];
         let kind = kinds.into_iter().find(|kind| kind.name == name);
         kind.or_else(|| interfaces::find_kind(name))
@@ -279,6 +285,9 @@ fn rule_of(writer: &RealmWriter<'_>, cell: Gc<CellHeader>) -> Rule {
     }
     if let Some(object) = cell.downcast::<Object>() {
         return wrappers::rule_of(page, object);
+    }
+    if custom_elements::is_definition(cell) {
+        return Rule::Written(&custom_elements::CUSTOM_ELEMENT_DEFINITION);
     }
     if let Some(rule) = interfaces::rule_of(page, cell) {
         return rule;
@@ -452,6 +461,9 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
     if number_of_microtasks(vm) > 0 {
         return refuse_for_now("a microtask");
     }
+    let Some(custom_element_registry) = custom_elements::registry_of_document(vm, document) else {
+        return refuse("a document without a custom element registry");
+    };
     let realm = window.realm();
     if has_realms_of_other_worlds(vm, realm) {
         return refuse("a script of an extension");
@@ -469,6 +481,7 @@ fn write_page(vm: &Vm, document: &CppDocument) -> Result<Vec<u8>, Vec<Refusal>> 
             realm,
             new_realm,
             document: document.clone(),
+            custom_element_registry,
             document_of_templates: document_of_templates(document_node),
             nodes: NumberedCells::starting_with(roots[0]),
             event_targets: NumberedCells::default(),
@@ -499,12 +512,15 @@ fn load_page(vm: &Vm, document: &CppDocument, file: &[u8]) -> Result<(), Refusal
     if !document.is_completely_loaded() {
         return Err(Refusal::new("the document to load the page into is not done loading"));
     }
+    let custom_element_registry = custom_elements::registry_of_document(vm, document)
+        .ok_or_else(|| Refusal::damaged("a document without a custom element registry"))?;
     let realm = document.relevant_settings_object().realm();
     DeferGc::scope_that_a_failure_never_ends(vm, |_| {
         let page = PageLoader {
             vm,
             realm,
             document: document.clone(),
+            custom_element_registry,
             nodes: NumberedCells::starting_with(nodes::cell_of(document.cell())),
             event_targets: NumberedCells::default(),
             objects_of_interfaces: ObjectsOfInterfaces::default(),

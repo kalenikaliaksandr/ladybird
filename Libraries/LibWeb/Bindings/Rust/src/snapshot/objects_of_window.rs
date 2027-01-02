@@ -61,6 +61,7 @@ const NAMES: &[&str] = &[
     "cookieStore",
     "crypto",
     "crypto.subtle",
+    "customElements",
     "document",
     "external",
     SELECTION,

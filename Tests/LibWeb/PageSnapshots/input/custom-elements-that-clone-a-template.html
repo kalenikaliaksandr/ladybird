@@ -1,0 +1,128 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>A list of custom elements that clone a template</title>
+        <style>
+            #list {
+                height: 100px;
+                overflow: auto;
+            }
+        </style>
+    </head>
+    <body>
+        <template id="cardTemplate">
+            <style>
+                :host {
+                    display: block;
+                    height: 30px;
+                    overflow: hidden;
+                }
+                :host([done]) {
+                    height: 40px;
+                }
+            </style>
+            <label><input id="box" type="checkbox" /><slot name="title">untitled</slot></label>
+            <input id="note" />
+            <details>
+                <summary>more</summary>
+                <slot></slot>
+            </details>
+            <div id="menu" popover><button id="remove">remove</button></div>
+        </template>
+        <div id="list"></div>
+        <form id="adding"><input id="title" name="title" /><button id="add">add</button></form>
+        <script>
+            // Nothing but private fields and listeners leads to what is in a card.
+            const heard = [];
+            class Card extends HTMLElement {
+                #root = this.attachShadow({ mode: "closed" });
+                #note;
+                static observedAttributes = ["done"];
+
+                constructor() {
+                    super();
+                    this.#root.append(cardTemplate.content.cloneNode(true));
+                    this.#note = this.getPart("note");
+                    this.#note.addEventListener("input", () => heard.push([this.name, this.#note.value]));
+                    this.getPart("box").addEventListener("change", ({ target }) =>
+                        this.toggleAttribute("done", target.checked)
+                    );
+                    this.getPart("remove").addEventListener("click", () => this.remove(), { once: true });
+                }
+                attributeChangedCallback(name, before, now) {
+                    heard.push([this.name, before, now]);
+                }
+                disconnectedCallback() {
+                    heard.push([this.name, "left"]);
+                }
+                getPart(id) {
+                    return this.#root.getElementById(id);
+                }
+                get name() {
+                    return this.firstElementChild?.textContent;
+                }
+                get state() {
+                    const isOpen = this.#root.querySelector("details").open;
+                    return [this.name, this.offsetHeight, this.getPart("box").checked, this.#note.value, isOpen];
+                }
+                open() {
+                    this.#root.querySelector("summary").click();
+                }
+                get focused() {
+                    return this.#root.activeElement?.id ?? null;
+                }
+            }
+            customElements.define("to-do", Card);
+
+            function addCard(name) {
+                const card = document.createElement("to-do");
+                const heading = document.createElement("b");
+                heading.slot = "title";
+                heading.textContent = name;
+                card.append(heading, "body");
+                list.append(card);
+            }
+            adding.addEventListener("submit", event => {
+                event.preventDefault();
+                addCard(title.value);
+                adding.reset();
+            });
+            const states = () => [...list.children].map(({ state }) => state);
+
+            function beforeSave() {
+                for (const name of ["one", "two", "three", "four", "five", "six"]) addCard(name);
+                const [one, two, three, four, five] = list.children;
+                one.getPart("box").click();
+                two.open();
+                five.getPart("remove").click();
+                title.value = "seven";
+                three.getPart("note").focus({ preventScroll: true });
+                internals.sendText(document.activeElement, "no");
+                list.scrollTop = 45;
+            }
+            function afterLoad() {
+                const [one, two, three, four] = list.children;
+                const found = {
+                    "heard so far": heard.splice(0),
+                    states: states(),
+                    scrolled: list.scrollTop,
+                    focused: [document.activeElement === three, three.focused, three.shadowRoot],
+                };
+                internals.sendText(document.activeElement, "te");
+                one.getPart("box").click();
+                four.getPart("box").click();
+                add.click();
+                two.getPart("remove").click();
+                two.getPart("remove").click();
+                four.getPart("menu").showPopover();
+                found.menu = four.getPart("menu").matches(":popover-open");
+                four.getPart("menu").hidePopover();
+                found.heard = heard.splice(0);
+                found["states once used"] = states();
+                found["title of the next"] = title.value;
+                return found;
+            }
+        </script>
+    </body>
+</html>

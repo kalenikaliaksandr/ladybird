@@ -1121,7 +1121,7 @@ pub struct DocumentCore {
     pub(crate) selection: InterfaceCellMember,
     /// The custom element registry of the document, in what was padding after the selection.
     /// https://dom.spec.whatwg.org/#document-custom-element-registry
-    #[snapshot(made_again = "with the document, and the bindings refuse one with definitions")]
+    #[snapshot(made_again = "with the document, whose record has the definitions and promises")]
     custom_element_registry: CustomElementRegistryMember,
     /// The focused area of the document, or null where its viewport is focused, see html/focus.rs.
     /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document

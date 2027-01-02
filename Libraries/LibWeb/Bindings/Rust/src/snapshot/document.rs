@@ -12,7 +12,6 @@ use core::ptr::NonNull;
 use libcompositing_rust::css_pixels::{CssPixels, FfiCssPixelSize};
 use libjs_rust::api::snapshot::header;
 use libsnapshot_rust::{AnyCell, Kind, Loader, Refusal, Snapshot, SnapshotInParts, Writer};
-use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::page_snapshot::reference_to_node::KIND_OF_DOCUMENT;
 use libweb_rust::dom::page_snapshot::refuse_what_files_lack_of_node;
@@ -31,6 +30,7 @@ use libweb_rust::dom::page_snapshot::saved_style_element::refuse_style_sheets_wi
 use libweb_rust::html::image_provider::SharedResourceRequestRef;
 use libweb_rust::html::meta::referrer_policy_follows_from_meta_elements;
 
+use super::custom_elements::SavedCustomElementRegistry;
 use super::listeners::SavedListeners;
 use super::nodes::{self, SavedTree};
 use super::observers::{SavedObserversOfDocument, SavedRegisteredObservers};
@@ -43,7 +43,6 @@ use crate::css::image_resources::refuse_images_without_request_of_document;
 use crate::dom::abstract_range::cell_of_range;
 use crate::dom::document::CppDocument;
 use crate::dom::range::Range;
-use crate::html::custom_element_registry::registry_of;
 use crate::html::favicon::{SavedFavicon, wait_for_icons_being_decoded};
 use crate::html::navigable_scrolling::page_snapshot::refuse_scrolls_under_way;
 use crate::html::preload_entry::refuse_preloaded_resources;
@@ -76,6 +75,8 @@ struct SavedDocument {
     had_system_focus: bool,
     #[snapshot("policies")]
     policies: Vec<SavedPolicy>,
+    #[snapshot("custom elements")]
+    custom_elements: SavedCustomElementRegistry,
     #[snapshot("requests for images")]
     requests_for_images: Vec<SharedResourceRequestRef>,
     #[snapshot("list of available images")]
@@ -159,10 +160,7 @@ impl SavedCell for SavedDocument {
         refuse_preloaded_resources(&page.document, writer);
         refuse_what_files_lack_of_intersection_observers(&page.document, writer);
         refuse_responses_that_requests_wait_for(&page.document, writer);
-        let registry = dom_bindings::look_up_a_custom_element_registry(on_main_thread(page.vm), document.cell());
-        if let Some(registry) = registry {
-            registry_of(registry).refuse_what_files_lack(writer);
-        }
+        page.custom_element_registry.refuse_what_files_lack(writer);
     }
 
     fn of(document: NodeRef, page: &PageWriter<'_>) -> Self {
@@ -171,6 +169,7 @@ impl SavedCell for SavedDocument {
             times: DocumentTimes::of(on_main_thread(page.vm), document.cell(), clock()),
             had_system_focus: page.document.page().had_system_focus_when_frozen(),
             policies: policies_of(&page.document),
+            custom_elements: page.custom_element_registry.saved(),
             requests_for_images: requests_to_save(&page.document),
             available_images: SavedListOfAvailableImages::of(on_main_thread(page.vm), document.cell()),
             fallback_icon: SavedFavicon::fallback_of(&page.document),
@@ -213,6 +212,7 @@ impl SavedCell for SavedDocument {
             width: CssPixels::from_raw(width),
             height: CssPixels::from_raw(height),
         });
+        page.custom_element_registry.restore(page.vm, self.custom_elements);
         page.document
             .page()
             .set_had_system_focus_when_frozen(self.had_system_focus);

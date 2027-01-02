@@ -1,0 +1,267 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Custom elements</title>
+        <style>
+            x-later { color: green; }
+            x-later:not(:defined) { color: red; }
+        </style>
+    </head>
+    <body>
+        <x-note id="parsed" data-value="old"></x-note>
+        <x-important id="unheld"></x-important>
+        <p is="x-paragraph" id="markup"></p>
+        <x-broken id="failedUpgrade"></x-broken>
+        <x-later id="first"></x-later>
+        <x-book id="book"></x-book>
+        <template id="source"><x-later id="inTemplate"></x-later></template>
+        <x-later id="last"></x-later>
+        <script>
+            const calls = [];
+            const registry = customElements;
+            const resolutions = [];
+            const pending = registry.whenDefined("x-later");
+            pending.then(constructor => resolutions.push(["pending", constructor === Later]));
+            const notInserted = document.createElement("x-not-inserted");
+            registry.whenDefined("x-later-paragraph").then(constructor => {
+                resolutions.push(["held by registry", constructor === registry.get("x-later-paragraph")]);
+            });
+
+            class Note extends HTMLElement {
+                static observedAttributes = ["data-value"];
+                static category = "note";
+                #text = "initial";
+                constructor() {
+                    super();
+                    calls.push([this.id, "constructor"]);
+                }
+                get text() {
+                    return this.#text;
+                }
+                set text(value) {
+                    this.#text = value;
+                }
+                connectedCallback() {
+                    calls.push([this.id, "connectedCallback"]);
+                }
+                disconnectedCallback() {
+                    calls.push([this.id, "disconnectedCallback"]);
+                }
+                connectedMoveCallback() {
+                    calls.push([this.id, "connectedMoveCallback"]);
+                }
+                adoptedCallback(oldDocument, newDocument) {
+                    calls.push([this.id, "adoptedCallback", oldDocument === document, newDocument === document]);
+                }
+                attributeChangedCallback(...args) {
+                    calls.push([this.id, "attributeChangedCallback", ...args]);
+                }
+            }
+            class ImportantNote extends Note {
+                static disabledFeatures = ["shadow"];
+                static priority = 7;
+                #mark = "!";
+                markedText() {
+                    return super.text + this.#mark;
+                }
+            }
+            class Book extends HTMLElement {
+                #root;
+                constructor() {
+                    super();
+                    calls.push([this.id, "constructor"]);
+                    this.#root = this.attachShadow({ mode: "closed" });
+                    this.#root.innerHTML = '<x-note id="inside"></x-note><x-later id="middle"></x-later>';
+                }
+                find(id) {
+                    return this.#root.getElementById(id);
+                }
+            }
+            class Paragraph extends HTMLParagraphElement {
+                constructor() {
+                    super();
+                    calls.push([this.id, "constructor"]);
+                }
+            }
+            class Broken extends HTMLElement {
+                constructor() {
+                    super();
+                    calls.push([this.id, "constructor"]);
+                    throw new Error("failed construction");
+                }
+            }
+            class Control extends HTMLElement {
+                static formAssociated = true;
+                constructor() {
+                    super();
+                    calls.push([this.id, "constructor"]);
+                }
+                formAssociatedCallback(form) {
+                    calls.push([this.id, "formAssociatedCallback", form?.id]);
+                }
+            }
+            class Later extends HTMLElement {
+                constructor() {
+                    super();
+                    calls.push([this.id, "constructor"]);
+                }
+                connectedCallback() {
+                    calls.push([this.id, "connectedCallback"]);
+                }
+            }
+
+            class NotInserted extends Later {
+                static disabledFeatures = ["internals"];
+            }
+
+            registry.define("x-note", Note);
+            registry.define("x-important", ImportantNote);
+            registry.define("x-book", Book);
+            registry.define("x-paragraph", Paragraph, { extends: "p" });
+            registry.define("x-control", Control);
+            const made = document.createElement("x-note");
+            const detached = document.createElementNS("http://www.w3.org/1999/xhtml", "n:x-note");
+            const uncustomized = document.createElementNS("urn:test", "item", { is: "x-note" });
+            const paragraph = document.createElement("p", { is: "x-paragraph" });
+            const waitingParagraph = document.createElement("p", { is: "x-later-paragraph" });
+            let failures = 0;
+
+            function beforeSave() {
+                function countFailure(event) {
+                    if (event.error?.message === "failed construction") {
+                        event.preventDefault();
+                        ++failures;
+                    }
+                }
+                window.addEventListener("error", countFailure);
+                // Its elements are only upgraded once they are inserted.
+                notInserted.id = "notInserted";
+                registry.define("x-not-inserted", NotInserted);
+                registry.define("x-broken", Broken);
+                const failedCreation = document.createElement("x-broken");
+                failedCreation.id = "failedCreation";
+                document.body.append(failedCreation);
+                window.removeEventListener("error", countFailure);
+
+                made.id = "made";
+                detached.id = "detached";
+                paragraph.id = "paragraph";
+                paragraph.innerHTML = "<b>child</b>";
+                markup.removeAttribute("is");
+                waitingParagraph.id = "waitingParagraph";
+                document.body.append(made, paragraph, waitingParagraph);
+                customElements.expando = "on the registry";
+                document.getElementById("unheld").text = "kept";
+                document.getElementById("unheld").expando = "on the element";
+                book.find("inside").text = "in the book";
+                detached.text = "away";
+
+                // The definition keeps the callback and the list it read at define() time.
+                delete Note.prototype.attributeChangedCallback;
+                Note.observedAttributes.length = 0;
+            }
+            function rightBeforeSave() {
+                calls.length = 0;
+            }
+            function describe(element, constructor) {
+                return [
+                    element instanceof constructor,
+                    Object.getPrototypeOf(element) === constructor.prototype,
+                    element.matches(":defined"),
+                ];
+            }
+            function exceptionName(steps) {
+                try {
+                    steps();
+                } catch (error) {
+                    return error.name;
+                }
+            }
+            function afterLoad() {
+                const result = { "calls so far": calls.splice(0) };
+                const important = document.getElementById("unheld");
+                const inside = book.find("inside");
+                const middle = book.find("middle");
+                const inTemplate = source.content.firstElementChild;
+                result.registry = [registry === customElements, registry.expando, registry === document.customElementRegistry];
+                result.definitions = [Note, ImportantNote, Book, Paragraph, Control, Broken].map(constructor => {
+                    const name = customElements.getName(constructor);
+                    return [name, customElements.get(name) === constructor];
+                });
+                result.parsed = describe(parsed, Note);
+                result.made = describe(made, Note);
+                result.detached = [...describe(detached, Note), detached.isConnected, detached.prefix, detached.text];
+                result.unheld = [...describe(important, ImportantNote), important.markedText(), important.expando];
+                result.inheritance = [important instanceof Note, ImportantNote.category, ImportantNote.priority];
+                result.book = [...describe(book, Book), book.shadowRoot];
+                result["shadow root of its internals"] = book.attachInternals().shadowRoot === inside.getRootNode();
+                result.inside = [...describe(inside, Note), inside.text, inside.getRootNode().host === book];
+                result.paragraphs = [markup, paragraph].map(element => describe(element, Paragraph));
+                result["is values"] = [markup.outerHTML, paragraph.outerHTML, uncustomized.outerHTML];
+                result.failures = [failures, describe(failedCreation, HTMLUnknownElement), describe(failedUpgrade, Broken)];
+                registry.upgrade(failedCreation);
+                registry.upgrade(failedUpgrade);
+                result["retry failed elements"] = calls.splice(0);
+                result.waiting = [first, middle, last, inTemplate].map(element => describe(element, HTMLElement));
+                result["waiting paragraph"] = describe(waitingParagraph, HTMLParagraphElement);
+                result["before definition"] = [getComputedStyle(first).color, registry.get("x-later"), registry.getName(Later)];
+
+                parsed.setAttribute("data-value", "new");
+                parsed.setAttribute("other", "ignored");
+                parsed.removeAttribute("data-value");
+                parsed.removeAttribute("other");
+                important.setAttribute("data-value", "inherited");
+                result.attributes = calls.splice(0);
+                made.remove();
+                document.body.append(made);
+                document.body.moveBefore(made, parsed);
+                result.connections = calls.splice(0);
+                const other = document.implementation.createHTMLDocument();
+                other.adoptNode(detached);
+                document.adoptNode(detached);
+                result.adoption = calls.splice(0);
+
+                result["not inserted"] = describe(notInserted, HTMLElement);
+                document.body.append(notInserted);
+                result["inserted"] = [...describe(notInserted, NotInserted), calls.splice(0)];
+                result["disabled features"] = [important, notInserted].map(element => [
+                    exceptionName(() => element.attachInternals()),
+                    exceptionName(() => element.attachShadow({ mode: "open" })),
+                ]);
+
+                const clone = paragraph.cloneNode(true);
+                result.clone = [...describe(clone, Paragraph), clone.innerHTML, calls.splice(0)];
+                const container = document.createElement("div");
+                container.innerHTML = '<x-note id="newNote" data-value="from markup"></x-note>';
+                result.innerHTML = [...describe(container.firstChild, Note), calls.splice(0)];
+                result.new = [...describe(new Note(), Note), calls.splice(0)];
+                const form = document.createElement("form");
+                form.id = "owner";
+                document.body.append(form);
+                const control = new Control();
+                control.id = "control";
+                form.append(control);
+                result["form association"] = [control.attachInternals().form === form, calls.splice(0)];
+                result.duplicate = exceptionName(() => registry.define("x-note", class extends HTMLElement {}));
+
+                result["same promise"] = pending === customElements.whenDefined("x-later");
+                registry.define("x-later", Later);
+                result.upgrades = calls.splice(0);
+                result.defined = [first, middle, last].map(element => describe(element, Later));
+                result["after definition"] = getComputedStyle(first).color;
+                result.template = describe(inTemplate, HTMLElement);
+                document.body.append(source.content.cloneNode(true));
+                result["from template"] = [...describe(document.getElementById("inTemplate"), Later), calls.splice(0)];
+                class LaterParagraph extends Paragraph {}
+                registry.define("x-later-paragraph", LaterParagraph, { extends: "p" });
+                result["upgraded paragraph"] = [...describe(waitingParagraph, LaterParagraph), calls.splice(0)];
+                registry.whenDefined("x-note").then(constructor => resolutions.push(["defined", constructor === Note]));
+                return result;
+            }
+            function later() {
+                return { resolutions, "other calls": calls };
+            }
+        </script>
+    </body>
+</html>

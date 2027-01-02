@@ -14,7 +14,7 @@
 //! Rust/src/html/custom_element_registry.rs.
 
 use core::cell::{Cell, RefCell};
-use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::{Refusal, Snapshot, SnapshotInParts};
 use libweb_rust::dom::bindings::ScriptHook;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -37,6 +37,7 @@ use crate::html::custom_element_algorithms::{
     construct_autonomous_custom_element_and_report, upgrade_an_element_and_report,
 };
 use crate::html::custom_element_reactions::invoke_callback_reaction;
+use crate::snapshot::custom_elements::{SavedCustomElementRegistry, SavedDefinition};
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
@@ -44,6 +45,17 @@ use libweb_rust::dom::strings::BorrowedString;
 use libweb_rust::html::custom_element_registry::{self as engine, LifecycleCallback};
 
 const LIFECYCLE_CALLBACK_COUNT: usize = 9;
+const LIFECYCLE_CALLBACKS: [LifecycleCallback; LIFECYCLE_CALLBACK_COUNT] = [
+    LifecycleCallback::ConnectedCallback,
+    LifecycleCallback::DisconnectedCallback,
+    LifecycleCallback::ConnectedMoveCallback,
+    LifecycleCallback::AdoptedCallback,
+    LifecycleCallback::AttributeChangedCallback,
+    LifecycleCallback::FormAssociatedCallback,
+    LifecycleCallback::FormResetCallback,
+    LifecycleCallback::FormDisabledCallback,
+    LifecycleCallback::FormStateRestoreCallback,
+];
 
 /// The property key of the name of the lifecycle callback.
 fn lifecycle_callback_name(callback: LifecycleCallback) -> &'static PropertyKey {
@@ -61,28 +73,32 @@ fn lifecycle_callback_name(callback: LifecycleCallback) -> &'static PropertyKey 
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-definition
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub(crate) struct CustomElementDefinition {
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-name
     // A name
     //     A valid custom element name
     #[gc(untraced)]
+    #[snapshot(in_part = SavedDefinition::name)]
     name: Utf16FlyString,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-local-name
     // A local name
     //     A local name
     #[gc(untraced)]
+    #[snapshot(in_part = SavedDefinition::local_name)]
     local_name: Utf16FlyString,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-constructor
     // A Web IDL CustomElementConstructor callback function type value wrapping the custom element constructor
+    #[snapshot(in_part = SavedDefinition::constructor)]
     constructor: CallbackFunction,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-observed-attributes
     // A list of observed attributes
     //     A sequence<DOMString>
     #[gc(untraced)]
+    #[snapshot(in_part = SavedDefinition::observed_attributes)]
     observed_attributes: Vec<Utf16FlyString>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-lifecycle-callbacks
@@ -92,6 +108,7 @@ pub(crate) struct CustomElementDefinition {
     //     "formResetCallback", and "formStateRestoreCallback".
     //     The corresponding values are either a Web IDL Function callback function type value, or null.
     //     By default the value of each entry is null.
+    #[snapshot(in_part = SavedDefinition::lifecycle_callbacks)]
     lifecycle_callbacks: [Option<CallbackFunction>; LIFECYCLE_CALLBACK_COUNT],
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-construction-stack
@@ -99,6 +116,7 @@ pub(crate) struct CustomElementDefinition {
     //     A list, initially empty, that is manipulated by the upgrade an element algorithm and the HTML element
     //     constructors. Each entry in the list will be either an element or an already constructed marker.
     // NB: None is an already constructed marker.
+    #[snapshot(waits_for = "a custom element that is being constructed")]
     construction_stack: GcRefCell<Vec<Option<CppCell>>>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-form-associated
@@ -106,18 +124,21 @@ pub(crate) struct CustomElementDefinition {
     //     If this is true, user agent treats elements associated to this custom element definition as form-associated
     //     custom elements.
     #[gc(untraced)]
+    #[snapshot(in_part = SavedDefinition::is_form_associated)]
     form_associated: bool,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-disable-internals
     // A disable internals boolean
     //     Controls attachInternals().
     #[gc(untraced)]
+    #[snapshot(in_part = SavedDefinition::disables_internals)]
     pub(crate) disable_internals: bool,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-disable-shadow
     // A disable shadow boolean
     //     Controls attachShadow().
     #[gc(untraced)]
+    #[snapshot(in_part = SavedDefinition::disables_shadow)]
     disable_shadow: bool,
 }
 
@@ -173,6 +194,56 @@ impl CustomElementDefinition {
     }
 }
 
+#[cfg_attr(
+    ladybird_gc_lints,
+    expect(
+        gc_container_on_stack,
+        reason = "nothing is collected while a page is saved or loaded"
+    )
+)]
+impl CustomElementDefinition {
+    pub(crate) fn saved(&self) -> SavedDefinition {
+        let lifecycle_callbacks = LIFECYCLE_CALLBACKS.into_iter().filter_map(|callback| {
+            let function = self.lifecycle_callbacks[callback as usize].as_ref()?;
+            Some((lifecycle_callback_name(callback).as_string().clone(), function.clone()))
+        });
+        SavedDefinition {
+            name: self.name.clone(),
+            local_name: self.local_name.clone(),
+            constructor: self.constructor.clone(),
+            observed_attributes: self.observed_attributes.clone(),
+            lifecycle_callbacks: lifecycle_callbacks.collect(),
+            is_form_associated: self.form_associated,
+            disables_internals: self.disable_internals,
+            disables_shadow: self.disable_shadow,
+        }
+    }
+
+    pub(crate) fn from_saved(saved: SavedDefinition) -> Result<Self, Refusal> {
+        let mut lifecycle_callbacks: [Option<CallbackFunction>; LIFECYCLE_CALLBACK_COUNT] = Default::default();
+        for (name, function) in saved.lifecycle_callbacks {
+            let callback = LIFECYCLE_CALLBACKS
+                .into_iter()
+                .find(|&callback| lifecycle_callback_name(callback).as_string() == &name)
+                .ok_or_else(|| Refusal::damaged("no custom element lifecycle callback has this name"))?;
+            if lifecycle_callbacks[callback as usize].replace(function).is_some() {
+                return Err(Refusal::damaged("a custom element lifecycle callback occurs twice"));
+            }
+        }
+        Ok(Self {
+            name: saved.name,
+            local_name: saved.local_name,
+            constructor: saved.constructor,
+            observed_attributes: saved.observed_attributes,
+            lifecycle_callbacks,
+            construction_stack: GcRefCell::new(Vec::new()),
+            form_associated: saved.is_form_associated,
+            disable_internals: saved.disables_internals,
+            disable_shadow: saved.disables_shadow,
+        })
+    }
+}
+
 pub(crate) type DefinitionRef = Gc<EmbedderCell<CustomElementDefinition>>;
 
 /// The constructor of a definition as script of the realm gets it from the registry: the constructor itself, or
@@ -185,10 +256,12 @@ fn constructor_for_realm(vm: &Vm, realm: Gc<Realm>, constructor: Gc<Object>) -> 
 }
 
 /// An entry of the when-defined promise map.
-#[derive(Trace)]
-struct WhenDefinedPromise {
+#[derive(Clone, Trace, Snapshot)]
+pub(crate) struct WhenDefinedPromise {
     #[gc(untraced)]
+    #[snapshot("name")]
     name: Utf16FlyString,
+    #[snapshot("promise")]
     promise: StoredPromise,
 }
 
@@ -217,7 +290,7 @@ pub(crate) struct CustomElementRegistry {
     // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-definition-set
     // Every CustomElementRegistry has a custom element definition set, a set of custom element definitions,
     // initially « ». Lookup of items in this set uses their name, local name, or constructor.
-    #[snapshot(refused = "a custom element that the page has defined")]
+    #[snapshot(in_part = SavedCustomElementRegistry::definitions)]
     custom_element_definitions: GcRefCell<Vec<DefinitionRef>>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#element-definition-is-running
@@ -230,8 +303,29 @@ pub(crate) struct CustomElementRegistry {
     // https://html.spec.whatwg.org/multipage/custom-elements.html#when-defined-promise-map
     // Every CustomElementRegistry also has a when-defined promise map, mapping valid custom element names to
     // promises. It is used to implement the whenDefined() method.
-    #[snapshot(refused = "a promise of customElements.whenDefined()")]
+    #[snapshot(in_part = SavedCustomElementRegistry::promises)]
     when_defined_promise_map: GcRefCell<Vec<WhenDefinedPromise>>,
+}
+
+#[cfg_attr(
+    ladybird_gc_lints,
+    expect(
+        gc_container_on_stack,
+        reason = "nothing is collected while a page is saved or loaded"
+    )
+)]
+impl CustomElementRegistry {
+    pub(crate) fn saved(&self) -> SavedCustomElementRegistry {
+        SavedCustomElementRegistry {
+            definitions: self.custom_element_definitions.borrow().clone(),
+            promises: self.when_defined_promise_map.borrow().clone(),
+        }
+    }
+
+    pub(crate) fn restore(&self, vm: &Vm, saved: SavedCustomElementRegistry) {
+        *self.custom_element_definitions.borrow_mut(vm) = saved.definitions;
+        *self.when_defined_promise_map.borrow_mut(vm) = saved.promises;
+    }
 }
 
 impl Wrappable for CustomElementRegistry {
@@ -270,6 +364,10 @@ pub(crate) struct ElementDefinitionOptions {
 }
 
 impl CustomElementRegistry {
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.is_scoped
+    }
+
     pub(crate) fn create(vm: &Vm, global_document: Option<CppDocument>, is_scoped: bool) -> Ref<Self> {
         allocate(vm, |_| Self {
             global_document,

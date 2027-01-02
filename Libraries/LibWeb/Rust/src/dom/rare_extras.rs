@@ -167,7 +167,7 @@ pub(crate) struct RareExtras {
     /// The custom element reaction queue of an element.
     // NB: Pages can have many custom elements that keep nothing else in their extras, so these are not among the rarer
     //     extras, whose allocation is much larger.
-    #[snapshot(in_parts)]
+    #[snapshot(waits_for = "a reaction of a custom element")]
     pub(crate) custom_element_reaction_queue: CustomElementReactionQueueField,
     /// The pseudo-elements of an element.
     #[snapshot(in_parts)]

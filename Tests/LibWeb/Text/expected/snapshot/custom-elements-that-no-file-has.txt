@@ -1,0 +1,6 @@
+the ElementInternals of a custom element: keeps the page from being saved
+a form-associated custom element: keeps the page from being saved
+a scoped custom element registry: keeps the page from being saved
+a scoped custom element registry: keeps the page from being saved
+an element of another class than its name says: keeps the page from being saved
+Afterwards: can be saved

@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Custom elements that no file has</title>
+        <script src="../include.js"></script>
+        <script src="why-page-cannot-be-saved.js"></script>
+    </head>
+    <body>
+        <script>
+            customElements.define("x-internals", class extends HTMLElement {});
+            customElements.define("x-control", class extends HTMLElement {
+                static formAssociated = true;
+            });
+            class Summary extends HTMLElement {}
+            customElements.define("x-summary", Summary, { extends: "summary" });
+            let heldRegistry;
+
+            async function printWhetherPageCannotBeSavedFor(name) {
+                const reasons = await whyPageCannotBeSaved();
+                const result = reasons.includes(name) ? "keeps the page from being saved" : `FAIL, ${reasons.join(", ")}`;
+                println(`${name}: ${result}`);
+            }
+            promiseTest(async () => {
+                if (document.readyState !== "complete")
+                    await new Promise(resolve => addEventListener("load", resolve, { once: true }));
+
+                let element = document.createElement("x-internals");
+                document.body.append(element);
+                element.attachInternals();
+                await printWhetherPageCannotBeSavedFor("the ElementInternals of a custom element");
+                element.remove();
+
+                element = document.createElement("x-control");
+                document.body.append(element);
+                await printWhetherPageCannotBeSavedFor("a form-associated custom element");
+                element.remove();
+
+                element = document.createElement("x-scoped", { customElementRegistry: new CustomElementRegistry() });
+                document.body.append(element);
+                await printWhetherPageCannotBeSavedFor("a scoped custom element registry");
+                element.remove();
+                element = null;
+
+                heldRegistry = new CustomElementRegistry();
+                await printWhetherPageCannotBeSavedFor("a scoped custom element registry");
+                heldRegistry = null;
+
+                // The constructor makes an HTMLElement, but the name gives an HTMLSummaryElement.
+                element = new Summary();
+                document.body.append(element);
+                await printWhetherPageCannotBeSavedFor("an element of another class than its name says");
+                element.remove();
+                element = null;
+
+                println(`Afterwards: ${(await whyPageCannotBeSaved()).join(", ") || "can be saved"}`);
+            });
+        </script>
+    </body>
+</html>

@@ -1,0 +1,6 @@
+Before: visible, seen 1x: typed; 1; 3; true; true; true; private, changed; in a template, changed
+Unloaded for the first time: true
+After: visible, seen 2x: typed; 1; 3; true; true; true; private, changed; in a template, changed
+Unloaded for the second time: true
+After: visible, seen 3x: typed; 1; 3; true; true; true; private, changed; in a template, changed
+Requests for the page: 1

@@ -15,7 +15,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
-use libsnapshot_rust::SnapshotInParts;
+use libsnapshot_rust::{Snapshot, SnapshotInParts};
 use std::sync::Arc;
 
 use hashbrown::HashMap;
@@ -237,12 +237,17 @@ pub(crate) fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) 
 /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
 /// An element’s custom element state is one of "undefined", "failed", "uncustomized", "precustomized", or "custom".
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum CustomElementState {
+    #[snapshot("undefined")]
     Undefined = CUSTOM_ELEMENT_STATE_UNDEFINED,
+    #[snapshot("failed")]
     Failed = CUSTOM_ELEMENT_STATE_FAILED,
+    #[snapshot("uncustomized")]
     Uncustomized = CUSTOM_ELEMENT_STATE_UNCUSTOMIZED,
+    #[snapshot("precustomized")]
     Precustomized = CUSTOM_ELEMENT_STATE_PRECUSTOMIZED,
+    #[snapshot("custom")]
     Custom = CUSTOM_ELEMENT_STATE_CUSTOM,
 }
 

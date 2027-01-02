@@ -31,6 +31,7 @@ use libweb_rust::html::image::saved_image_element::{
     SavedImageElement, expect_requests_from_file, go_on_after_loading_page,
 };
 
+use super::custom_elements::SavedCustomElement;
 use super::document::DOCUMENT;
 use super::fragments::FRAGMENT;
 use super::listeners::SavedListeners;
@@ -109,6 +110,8 @@ pub(super) const NODE_WITH_HEAD: KindWithHead = KindWithHead {
 pub(super) struct SavedNode {
     #[snapshot("element")]
     element: Option<SavedElement>,
+    #[snapshot("custom element")]
+    custom_element: Option<SavedCustomElement>,
     #[snapshot("fragment")]
     fragment: Option<ReferenceToNode>,
     #[snapshot("manually assigned nodes")]
@@ -145,6 +148,7 @@ impl SavedCell for SavedNode {
     fn of(node: NodeRef, page: &PageWriter<'_>) -> Self {
         Self {
             element: SavedElement::of(on_main_thread(page.vm), node.cell()),
+            custom_element: SavedCustomElement::of(page, node),
             fragment: fragment_of_element(node).map(ReferenceToNode),
             manually_assigned_nodes: manually_assigned_nodes(node).into_iter().map(ReferenceToNode).collect(),
             icon: SavedFavicon::of_node(node),
@@ -221,6 +225,9 @@ impl SavedCell for SavedNode {
             page.in_stage(Stage::OnceLoaded, move |page| {
                 icon.restore_of_node(page.vm, &page.document, node)
             });
+        }
+        if let Some(custom_element) = self.custom_element {
+            custom_element.restore(page, node);
         }
         if fragment_of_element(node) != self.fragment.map(|fragment| fragment.0) {
             return Err(Refusal::damaged("an element has another fragment than its record says"));
@@ -368,10 +375,12 @@ fn write_head(node: &NodeToMake, output: &mut ByteWriter) {
             namespace,
             prefix,
             local_name,
+            is_unknown,
         } => {
             name_or_none(output, namespace);
             name_or_none(output, prefix);
             name(output, local_name);
+            output.boolean(*is_unknown);
         }
         NodeToMake::Text(data) | NodeToMake::CDATASection(data) | NodeToMake::Comment(data) => text(output, data),
         NodeToMake::ProcessingInstruction { target, data } => {
@@ -399,6 +408,7 @@ fn read_head(input: &mut ByteReader<'_>) -> Result<NodeToMake, Refusal> {
             namespace: name_or_none(input)?,
             prefix: name_or_none(input)?,
             local_name: name(input)?,
+            is_unknown: input.boolean()?,
         },
         NodeType::TEXT_NODE => NodeToMake::Text(input.text()?),
         NodeType::CDATA_SECTION_NODE => NodeToMake::CDATASection(input.text()?),
