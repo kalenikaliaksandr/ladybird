@@ -35,7 +35,7 @@ pub struct SavedInlineStyle {
 }
 
 #[derive(Snapshot)]
-struct SavedDeclaration {
+pub(super) struct SavedDeclaration {
     #[snapshot("property")]
     property: Utf16String,
     #[snapshot("value")]
@@ -85,13 +85,17 @@ impl SavedInlineStyle {
     }
 
     fn make(&self, element: NodeRef) -> Option<SharedDeclarationBlock> {
-        let in_quirks_mode = element.document().document_core().in_quirks_mode();
-        let mut block = DeclarationBlockBuilder::default();
-        for declaration in &self.declarations {
-            declaration.append_to(&mut block, in_quirks_mode)?;
-        }
-        Some(block.finish())
+        make_declarations(&self.declarations, element.document().document_core().in_quirks_mode())
     }
+}
+
+/// None for what this build does not parse.
+pub(super) fn make_declarations(saved: &[SavedDeclaration], in_quirks_mode: bool) -> Option<SharedDeclarationBlock> {
+    let mut block = DeclarationBlockBuilder::default();
+    for declaration in saved {
+        declaration.append_to(&mut block, in_quirks_mode)?;
+    }
+    Some(block.finish())
 }
 
 impl SavedDeclaration {
@@ -112,7 +116,7 @@ impl SavedDeclaration {
         }
     }
 
-    fn all_of(block: &SharedDeclarationBlock) -> Vec<Self> {
+    pub(super) fn all_of(block: &SharedDeclarationBlock) -> Vec<Self> {
         let custom_properties = block.custom_properties().iter().map(|property| {
             let DeclarationRef { value, important, .. } = property.declaration;
             Self::new(Utf16String::from_utf16(property.name.units()), value, important)

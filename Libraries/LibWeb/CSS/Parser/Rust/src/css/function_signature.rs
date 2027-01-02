@@ -9,12 +9,14 @@ use crate::css::parser::syntax::SyntaxNode;
 use crate::css::style_value_arc::StyleValueArc;
 use std::sync::Arc;
 
+#[derive(PartialEq)]
 pub struct FunctionParameterData {
     pub name: ak::Utf16FlyString,
     pub syntax: Arc<SyntaxNode>,
     pub default_value: Option<StyleValueArc>,
 }
 
+#[derive(PartialEq)]
 pub struct FunctionSignature {
     pub name: CssString,
     pub parameters: Box<[FunctionParameterData]>,

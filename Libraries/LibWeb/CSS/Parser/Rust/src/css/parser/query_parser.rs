@@ -25,7 +25,9 @@ use crate::css::parser::value_parser::{
 use crate::css::property_metadata::is_custom_property_name;
 use crate::css::selector_operations::contains_unsupported_selector;
 use crate::css::selector_parser::{SelectorParsingMode, SelectorType, parse_selector_list};
-use crate::css::serialize::{StringUnits, TextSink, serialize_an_identifier, serialize_component_values_to_utf16};
+use crate::css::serialize::{
+    SerializationMode, StringUnits, TextSink, serialize_an_identifier, serialize_component_values_to_utf16,
+};
 use crate::css::style_compute::{FfiLengthResolutionContext, LENGTH_UNIT_NAMES, absolutize_length, px_length_unit};
 use crate::css::style_value::RatioPayload;
 use crate::css::style_value::StyleValueData;
@@ -1710,7 +1712,7 @@ enum QueryTree {
     Expression { expression: Expression, kind: QueryKind },
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct FfiQueryHandle {
     tree: QueryTree,
 }
@@ -1878,10 +1880,14 @@ impl FfiQueryHandle {
     }
 
     pub fn media_text(&self) -> Vec<u16> {
+        self.media_text_in(SerializationMode::Normal)
+    }
+
+    pub(crate) fn media_text_in(&self, mode: SerializationMode) -> Vec<u16> {
         let QueryTree::MediaQuery(query) = &self.tree else {
             unreachable!();
         };
-        serialize_media_query(query)
+        serialize_media_query(query, mode)
     }
 }
 
@@ -1983,7 +1989,17 @@ fn push_utf16(sink: &mut TextSink, value: &[u16]) {
     }
 }
 
-fn serialize_query_feature_value(sink: &mut TextSink, value: &QueryFeatureValue, id: u8, kind: QueryKind) {
+fn serialize_query_feature_value(
+    sink: &mut TextSink,
+    value: &QueryFeatureValue,
+    id: u8,
+    kind: QueryKind,
+    mode: SerializationMode,
+) {
+    if mode.keeps_written_form() {
+        push_utf16(sink, value.text.units());
+        return;
+    }
     let parsed = if kind == QueryKind::Media {
         let metadata = &MEDIA_FEATURES[usize::from(id)];
         if let Some(keyword) = value.keyword
@@ -2029,7 +2045,7 @@ fn feature_comparison_text(comparison: FeatureComparison) -> &'static str {
     }
 }
 
-fn serialize_query_feature(sink: &mut TextSink, feature: &QueryFeature, kind: QueryKind) {
+fn serialize_query_feature(sink: &mut TextSink, feature: &QueryFeature, kind: QueryKind, mode: SerializationMode) {
     let id = feature.id();
     let name = match kind {
         QueryKind::Media => MEDIA_FEATURES[usize::from(id)].name,
@@ -2076,11 +2092,11 @@ fn serialize_query_feature(sink: &mut TextSink, feature: &QueryFeature, kind: Qu
             }
             sink.push_ascii(name);
             sink.push_ascii(": ");
-            serialize_query_feature_value(sink, value, id, kind);
+            serialize_query_feature_value(sink, value, id, kind, mode);
         }
         QueryFeature::Range { left, right, .. } => {
             if let Some((value, comparison)) = left.as_deref() {
-                serialize_query_feature_value(sink, value, id, kind);
+                serialize_query_feature_value(sink, value, id, kind, mode);
                 sink.push_ascii(" ");
                 sink.push_ascii(feature_comparison_text(*comparison));
                 sink.push_ascii(" ");
@@ -2090,7 +2106,7 @@ fn serialize_query_feature(sink: &mut TextSink, feature: &QueryFeature, kind: Qu
                 sink.push_ascii(" ");
                 sink.push_ascii(feature_comparison_text(*comparison));
                 sink.push_ascii(" ");
-                serialize_query_feature_value(sink, value, id, kind);
+                serialize_query_feature_value(sink, value, id, kind, mode);
             }
         }
     }
@@ -2125,11 +2141,11 @@ fn serialize_style_range_value(sink: &mut TextSink, value: &StyleRangeValue) {
     }
 }
 
-fn serialize_expression(sink: &mut TextSink, expression: &Expression, kind: QueryKind) {
+fn serialize_expression(sink: &mut TextSink, expression: &Expression, kind: QueryKind, mode: SerializationMode) {
     match expression {
         Expression::Not(child) => {
             sink.push_ascii("not ");
-            serialize_expression(sink, child, kind);
+            serialize_expression(sink, child, kind, mode);
         }
         Expression::And(children) | Expression::Or(children) => {
             let separator = if matches!(expression, Expression::And(_)) {
@@ -2141,18 +2157,18 @@ fn serialize_expression(sink: &mut TextSink, expression: &Expression, kind: Quer
                 if index != 0 {
                     sink.push_ascii(separator);
                 }
-                serialize_expression(sink, child, kind);
+                serialize_expression(sink, child, kind, mode);
             }
         }
         Expression::InParens(child) => {
             sink.push_ascii("(");
-            serialize_expression(sink, child, kind);
+            serialize_expression(sink, child, kind, mode);
             sink.push_ascii(")");
         }
         Expression::GeneralEnclosed { text, .. } | Expression::GeneralEnclosedValues { text, .. } => {
             push_utf16(sink, text.units());
         }
-        Expression::QueryFeature(feature) => serialize_query_feature(sink, feature, kind),
+        Expression::QueryFeature(feature) => serialize_query_feature(sink, feature, kind, mode),
         Expression::SupportsFeature(feature) => match feature {
             SupportsFeature::Declaration { text, .. } => push_utf16(sink, text.units()),
             SupportsFeature::Selector { text, .. } => {
@@ -2183,12 +2199,12 @@ fn serialize_expression(sink: &mut TextSink, expression: &Expression, kind: Quer
         },
         Expression::StyleFunction(child) => {
             sink.push_ascii("style(");
-            serialize_expression(sink, child, QueryKind::Style);
+            serialize_expression(sink, child, QueryKind::Style, mode);
             sink.push_ascii(")");
         }
         Expression::ScrollStateFunction(child) => {
             sink.push_ascii("scroll-state(");
-            serialize_expression(sink, child, QueryKind::ScrollState);
+            serialize_expression(sink, child, QueryKind::ScrollState, mode);
             sink.push_ascii(")");
         }
         Expression::StyleFeature(feature) => match &**feature {
@@ -2224,7 +2240,7 @@ fn serialize_expression(sink: &mut TextSink, expression: &Expression, kind: Quer
     }
 }
 
-fn serialize_media_query(query: &MediaQuery) -> Vec<u16> {
+fn serialize_media_query(query: &MediaQuery, mode: SerializationMode) -> Vec<u16> {
     let mut sink = TextSink::new();
     // INTEROP: All major browsers preserve the "only" modifier and its media type.
     match query.modifier {
@@ -2237,9 +2253,15 @@ fn serialize_media_query(query: &MediaQuery) -> Vec<u16> {
         .media_type
         .as_ref()
         .is_none_or(|media_type| equals_ascii_case_insensitive(media_type.units(), b"all"));
-    if query.modifier.is_some() || !media_type_is_all || query.condition.is_none() {
+    let has_media_type = match mode.keeps_written_form() {
+        true => query.media_type.is_some(),
+        false => query.modifier.is_some() || !media_type_is_all || query.condition.is_none(),
+    };
+    if has_media_type {
         let media_type = query.media_type.as_ref().map(CssString::units).unwrap_or(&[]);
-        if equals_ascii_case_insensitive(media_type, b"all") {
+        if mode.keeps_written_form() {
+            serialize_an_identifier(&mut sink, &StringUnits::Utf16(media_type));
+        } else if equals_ascii_case_insensitive(media_type, b"all") {
             sink.push_ascii("all");
         } else if equals_ascii_case_insensitive(media_type, b"print") {
             sink.push_ascii("print");
@@ -2264,7 +2286,7 @@ fn serialize_media_query(query: &MediaQuery) -> Vec<u16> {
     }
 
     if let Some(condition) = &query.condition {
-        serialize_expression(&mut sink, condition, QueryKind::Media);
+        serialize_expression(&mut sink, condition, QueryKind::Media, mode);
     }
     sink.into_utf16()
 }
@@ -3202,12 +3224,12 @@ pub unsafe fn evaluate_container_query(
 }
 
 /// The text of a retained query condition.
-pub(crate) fn serialized_query_condition(handle: &FfiQueryHandle) -> ak::Utf16String {
+pub(crate) fn serialized_query_condition(handle: &FfiQueryHandle, mode: SerializationMode) -> ak::Utf16String {
     let QueryTree::Expression { expression, kind } = &handle.tree else {
         unreachable!("the condition of a rule is an expression")
     };
     let mut sink = TextSink::new();
-    serialize_expression(&mut sink, expression, *kind);
+    serialize_expression(&mut sink, expression, *kind, mode);
     sink.into_utf16_string()
 }
 
@@ -3577,7 +3599,7 @@ mod tests {
         let serialize = |source: &[u8]| {
             let expression = parse_single_container_query(source).unwrap();
             let mut sink = TextSink::new();
-            serialize_expression(&mut sink, &expression, QueryKind::Size);
+            serialize_expression(&mut sink, &expression, QueryKind::Size, SerializationMode::Normal);
             String::from_utf16(&sink.into_utf16()).unwrap()
         };
         assert_eq!(
@@ -3640,7 +3662,7 @@ mod tests {
                 .unwrap();
             let value = QueryFeatureValue::new(&components_from_source(source).unwrap());
             let mut sink = TextSink::new();
-            serialize_query_feature_value(&mut sink, &value, id, QueryKind::Media);
+            serialize_query_feature_value(&mut sink, &value, id, QueryKind::Media, SerializationMode::Normal);
             String::from_utf16(&sink.into_utf16()).unwrap()
         };
 

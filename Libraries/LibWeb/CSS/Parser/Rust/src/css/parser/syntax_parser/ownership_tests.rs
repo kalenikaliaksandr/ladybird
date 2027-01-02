@@ -15,7 +15,7 @@ use crate::css::parser::query_parser::supports_query_matches;
 use crate::css::parser::syntax::{SyntaxNode, SyntaxType};
 use crate::css::rule::{NativeRuleList, NativeRuleType};
 use crate::css::selector_parser::StyleNestingParent;
-use crate::css::serialize::serialize_style_value_to_utf16;
+use crate::css::serialize::{SerializationMode, serialize_style_value_to_utf16};
 use crate::css::style_rule::StyleRule;
 use crate::css::style_value::StyleValueBox;
 use crate::css::style_value::{AnchorPayload, AnchorSizePayload, FontSourcePayload, RandomValueSharingPayload};
@@ -868,7 +868,9 @@ fn container_conditions_own_names_and_queries_after_the_sheet_is_dropped() {
     assert!(entries[0].query.is_some());
     let query = entries[2].query.as_deref().unwrap();
     assert_eq!(
-        serialized_query_condition(query).to_utf16().as_ref(),
+        serialized_query_condition(query, SerializationMode::Normal)
+            .to_utf16()
+            .as_ref(),
         utf16("style(--状態: 有効)")
     );
 }

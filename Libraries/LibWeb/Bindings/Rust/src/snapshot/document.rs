@@ -26,7 +26,7 @@ use libweb_rust::dom::page_snapshot::saved_focus::SavedFocus;
 use libweb_rust::dom::page_snapshot::saved_images::SavedListOfAvailableImages;
 use libweb_rust::dom::page_snapshot::saved_scrolling::SavedScrolling;
 use libweb_rust::dom::page_snapshot::saved_selection::SavedSelection;
-use libweb_rust::dom::page_snapshot::saved_style_element::refuse_style_sheets_without_their_text;
+use libweb_rust::dom::page_snapshot::saved_style_element::refuse_style_sheets_that_no_file_has;
 use libweb_rust::html::image_provider::SharedResourceRequestRef;
 use libweb_rust::html::meta::referrer_policy_follows_from_meta_elements;
 
@@ -143,7 +143,7 @@ impl SavedCell for SavedDocument {
         if has_box_at_fallback_position(cx, document.cell()) {
             writer.refuse("a box at a fallback position of position-try-fallbacks");
         }
-        refuse_style_sheets_without_their_text(cx, document.cell(), writer);
+        refuse_style_sheets_that_no_file_has(cx, document.cell(), writer);
         page.document.font_computer().refuse_what_files_lack(writer);
         page.document.history_if_any().refuse_what_files_lack(writer);
         refuse_images_without_request_of_document(&page.document, writer);

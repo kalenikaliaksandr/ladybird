@@ -19,6 +19,7 @@ use libsnapshot_rust::{SnapshotFlags, SnapshotInParts};
 use std::rc::Rc;
 
 use crate::css::media_list::MediaList;
+use crate::css::rule::NativeRuleList;
 use crate::css::style::scope_sheets;
 use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_imports;
@@ -49,7 +50,6 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::page_snapshot::saved_node::SavedElement;
-use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::child_text_content;
 use crate::dom::strings::BorrowedString;
@@ -377,7 +377,8 @@ fn create_the_associated_css_style_sheet(
     //          Left uninitialized.
     // AD-HOC: The spec never tells us when to parse this style sheet, but the most logical place is here.
     let replaced_sheet = replaced_sheet_and_scope.map(|(replaced_sheet, _)| replaced_sheet);
-    let sheet_ref = create_a_css_style_sheet(main_thread, element, core, &child_text, replaced_sheet);
+    let rules = parse_the_rules_of_a_style_sheet(Some(element.document()), child_text.as_units().into(), false);
+    let sheet_ref = create_a_css_style_sheet(main_thread, element, core, rules, replaced_sheet);
     if update_source == UpdateSource::ParserPop {
         let enabled = !sheet_ref.flag(NativeStyleSheetFlag::Disabled);
         core.set(STYLE_SHEET_WAS_CREATED_BY_PARSER, true);
@@ -420,16 +421,15 @@ fn create_the_associated_css_style_sheet(
     keep_render_blocking
 }
 
-/// Gives `element` a CSS style sheet with the rules of `text`, in place of `replaced_sheet`.
+/// Gives `element` a CSS style sheet with `rules`, in place of `replaced_sheet`.
 fn create_a_css_style_sheet(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     core: &StyleCore,
-    text: &ak::Utf16String,
+    rules: Rc<NativeRuleList>,
     replaced_sheet: Option<&NativeStyleSheet>,
 ) -> Rc<NativeStyleSheet> {
     let document = Some(element.document());
-    let rules = parse_the_rules_of_a_style_sheet(document, text.as_units().into(), false);
     let sheet = ScopeSheet::create(document, rules, MediaList::default(), StyleSheetSource::default());
     let sheet_ref = sheet.retained();
     core.associated_css_style_sheet.set(Some(sheet));
@@ -443,12 +443,10 @@ fn create_a_css_style_sheet(
 pub(crate) fn restore_associated_css_style_sheet(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    saved: &SavedStyleSheet,
-) {
+    rules: Rc<NativeRuleList>,
+) -> Rc<NativeStyleSheet> {
     let core = style_core(main_thread, element);
-    let text = child_text_content(main_thread, element);
-    let sheet = create_a_css_style_sheet(main_thread, element, core, &text, None);
-    saved.put_into(main_thread, &sheet);
+    create_a_css_style_sheet(main_thread, element, core, rules, None)
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element:critical-subresources

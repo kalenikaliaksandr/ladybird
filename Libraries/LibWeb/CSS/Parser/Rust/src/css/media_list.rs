@@ -11,7 +11,7 @@ use crate::css::parser::query_parser::{
     FfiQueryHandle, MediaEnvironment, MediaQuery, invalid_media_query, media_query_handle_owned,
     parse_media_query_list, resolve_query_feature,
 };
-use crate::css::serialize::TextSink;
+use crate::css::serialize::{SerializationMode, TextSink};
 use crate::css::static_data::StaticArc;
 use crate::css::thin_slice::ThinSlice;
 use std::cell::RefCell;
@@ -93,7 +93,24 @@ impl MediaList {
 
     /// The serialization of the collection of media queries.
     pub fn media_text(&self) -> ak::Utf16String {
-        serialize_queries(self.owner.borrow().data.queries.iter().map(|query| &**query))
+        serialize_queries(
+            self.owner.borrow().data.queries.iter().map(|query| &**query),
+            SerializationMode::Normal,
+        )
+    }
+
+    /// The media queries with the values as they were written, from which they parse as they are.
+    pub fn text_for_reparse(&self) -> ak::Utf16String {
+        serialize_queries(
+            self.owner.borrow().data.queries.iter().map(|query| &**query),
+            SerializationMode::AsWritten,
+        )
+    }
+
+    pub fn has_the_queries_of(&self, other: &Self) -> bool {
+        let (queries, others) = (self.data(), other.data());
+        let queries = queries.queries.iter().map(|query| &**query);
+        queries.eq(others.queries.iter().map(|query| &**query))
     }
 
     /// The media queries of the collection, as they are now.
@@ -218,11 +235,14 @@ impl MediaList {
 }
 
 /// The serialization of a collection of media queries.
-fn serialize_queries<'a>(queries: impl Iterator<Item = &'a FfiQueryHandle>) -> ak::Utf16String {
+fn serialize_queries<'a>(
+    queries: impl Iterator<Item = &'a FfiQueryHandle>,
+    mode: SerializationMode,
+) -> ak::Utf16String {
     let mut text = TextSink::new();
     text.push_separated(queries, ", ", |text, query| {
         query
-            .media_text()
+            .media_text_in(mode)
             .into_iter()
             .for_each(|unit| text.push_code_unit(unit));
     });
@@ -238,7 +258,7 @@ pub struct MediaQueries(ThinSlice<FfiQueryHandle>);
 impl MediaQueries {
     /// The serialization of the media queries.
     pub fn media_text(&self) -> ak::Utf16String {
-        serialize_queries(self.0.iter())
+        serialize_queries(self.0.iter(), SerializationMode::Normal)
     }
 
     /// Whether the media queries match `environment`, which is the case if there are none or any of them matches,

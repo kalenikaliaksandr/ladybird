@@ -134,9 +134,9 @@ pub struct NativeStyleSheet {
     pub(crate) engine: SheetEngineState,
     #[snapshot(made_again = "tells the sheets of one process from each other")]
     identity: u64,
-    #[snapshot(made_again = "from their text, see refuse_style_sheets_without_their_text()")]
+    #[snapshot(in_part = SavedStyleSheet::rules)]
     rules: Rc<NativeRuleList>,
-    #[snapshot(made_again = "from the media attribute of its element, which only an object of CSSOM can depart from")]
+    #[snapshot(in_part = SavedStyleSheet::media)]
     media: MediaList,
     #[snapshot(in_parts)]
     source: StyleSheetSource,

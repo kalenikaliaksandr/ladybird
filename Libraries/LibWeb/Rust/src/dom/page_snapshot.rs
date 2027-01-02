@@ -17,6 +17,7 @@ pub mod saved_inline_style;
 pub mod saved_link_element;
 pub mod saved_listeners;
 pub mod saved_node;
+pub mod saved_rules;
 pub mod saved_script_element;
 pub mod saved_scrolling;
 pub mod saved_selection;

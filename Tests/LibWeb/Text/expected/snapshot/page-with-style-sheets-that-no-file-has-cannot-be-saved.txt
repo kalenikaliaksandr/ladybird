@@ -1,5 +1,6 @@
 a link that keeps its style sheet while it is disabled
 a CSSStyleSheet object
-a style sheet whose rules script has looked at
+a rule of a style sheet that its text does not make again
+media of a style sheet that their text does not make again
 an @import rule
 a style sheet that loads

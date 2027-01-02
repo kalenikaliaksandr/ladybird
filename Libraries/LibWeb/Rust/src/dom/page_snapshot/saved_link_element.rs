@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! What a file has of a link element and of the style sheet that it loaded. The loaded page parses the rules from their
-//! text again, and fetches nothing.
+//! What a file has of a link element and of the style sheet that it loaded. The loaded page parses the rules from the
+//! text of the sheet again, and fetches nothing.
 
 use ak::Utf16String;
 use libsnapshot_rust::{Refusal, SavedFlags, Snapshot, SnapshotFlags};
@@ -14,7 +14,6 @@ use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
 use crate::css::media_list::MediaList;
 use crate::css::style::scope_sheets::ScopeSheet;
-use crate::css::style::sheet_parsing::parse_the_rules_of_a_style_sheet;
 use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
 use crate::dom::bindings::main_thread_and_node;
 use crate::dom::node::NodeCell;
@@ -22,7 +21,7 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
 use crate::html::link::*;
-use crate::stage::OnMainThread;
+use crate::stage::{MainThread, OnMainThread};
 
 #[derive(Snapshot)]
 pub struct SavedLinkElement {
@@ -49,11 +48,9 @@ pub(crate) enum LinkFlags {
 
 #[derive(Snapshot)]
 pub(crate) struct SavedLoadedStyleSheet {
+    /// It has an empty text if it failed to load.
     #[snapshot("sheet")]
     sheet: SavedStyleSheet,
-    /// Empty for a sheet that failed to load.
-    #[snapshot("text")]
-    text: Utf16String,
     #[snapshot("location")]
     pub(crate) location: Option<String>,
     #[snapshot("base URL")]
@@ -70,7 +67,7 @@ pub(crate) struct SavedLoadedStyleSheet {
 }
 
 impl SavedLinkElement {
-    pub(super) fn of(element: NodeRef) -> Option<Self> {
+    pub(super) fn of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<Self> {
         if element.class_id() != NodeClassId::HTMLLinkElement {
             return None;
         }
@@ -80,7 +77,8 @@ impl SavedLinkElement {
         let style_sheet = core.loaded_style_sheet.get();
         Some(Self {
             flags: SavedFlags::new(core.flags.get()),
-            style_sheet: style_sheet.map(|sheet| SavedLoadedStyleSheet::of(&sheet, is_of_earlier_fetch)),
+            style_sheet: style_sheet
+                .map(|sheet| SavedLoadedStyleSheet::of(main_thread, &sheet, element, is_of_earlier_fetch)),
         })
     }
 
@@ -114,12 +112,11 @@ impl SavedLinkElement {
 }
 
 impl SavedLoadedStyleSheet {
-    fn of(sheet: &NativeStyleSheet, is_of_earlier_fetch: bool) -> Self {
+    fn of(main_thread: &MainThread<'_>, sheet: &NativeStyleSheet, link: NodeRef, is_of_earlier_fetch: bool) -> Self {
         let source = sheet.source();
         let text_of_url = |url: &Url| url.as_str().to_owned();
         Self {
-            sheet: SavedStyleSheet::of_sheet(sheet),
-            text: sheet.native_rules().source_text().unwrap_or_default(),
+            sheet: SavedStyleSheet::of_sheet(main_thread, sheet, link, None),
             location: source.location.as_ref().map(text_of_url),
             base_url: source.base_url.as_ref().map(text_of_url),
             fetched_referrer_policy: source.fetched_referrer_policy.map(|policy| policy.keyword().to_owned()),
@@ -146,7 +143,7 @@ impl SavedLoadedStyleSheet {
             base_url: parse(&self.base_url)?,
             fetched_referrer_policy: self.fetched_referrer_policy.as_ref().map(parse_policy).transpose()?,
         };
-        let rules = parse_the_rules_of_a_style_sheet(Some(document), self.text.as_units().into(), false);
+        let rules = self.sheet.make_rules(document, &Utf16String::default())?;
         Ok(ScopeSheet::create(Some(document), rules, MediaList::default(), source))
     }
 }

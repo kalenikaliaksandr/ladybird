@@ -397,10 +397,10 @@ impl SavedElement {
             inline_style: SavedInlineStyle::of(&mut main_thread, element),
             style_attribute_awaits_check: core
                 .has_state_flag(ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK),
-            link: SavedLinkElement::of(element),
+            link: SavedLinkElement::of(&main_thread, element),
             script: SavedScriptElement::of(element),
             scroll_position: SavedScrollPosition::of(element),
-            style_sheet: SavedStyleSheet::of(element),
+            style_sheet: SavedStyleSheet::of(&main_thread, element),
             svg_timeline: SavedTimeline::of(element),
         })
     }

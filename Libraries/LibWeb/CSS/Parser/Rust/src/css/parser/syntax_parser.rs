@@ -239,6 +239,7 @@ pub struct ParsedPageSelector {
     pseudo_classes: Vec<PagePseudoClass>,
 }
 
+#[derive(PartialEq)]
 pub struct PageSelectorList {
     selectors: Box<[ParsedPageSelector]>,
 }

@@ -65,6 +65,21 @@ fn rule_context_for_rule(rule_type: NativeRuleType) -> RuleContext {
     }
 }
 
+/// The contexts of a rule in rules of `ancestors`, outermost first. None if one of these has no rules in it.
+pub(super) fn rule_contexts_of(ancestors: &[NativeRuleType]) -> Option<Vec<RuleContext>> {
+    let has_rules = |rule_type: &NativeRuleType| {
+        !matches!(
+            rule_type,
+            NativeRuleType::Import
+                | NativeRuleType::LayerStatement
+                | NativeRuleType::Namespace
+                | NativeRuleType::FunctionDeclarations
+        )
+    };
+    let contexts = ancestors.iter().copied().map(rule_context_for_rule);
+    ancestors.iter().all(has_rules).then(|| contexts.collect())
+}
+
 // https://drafts.csswg.org/css-nesting-1/#nested-group-rules
 fn rule_type_is_allowed_in_style_rules(rule_type: NativeRuleType) -> bool {
     matches!(
@@ -725,7 +740,7 @@ impl NativeRule {
     }
 
     pub fn supports_condition_text(&self) -> Utf16String {
-        serialized_query_condition(self.supports_handle())
+        serialized_query_condition(self.supports_handle(), SerializationMode::Normal)
     }
 
     pub fn supports_condition_matches(&self) -> bool {
@@ -738,7 +753,7 @@ impl NativeRule {
         };
         data.supports
             .as_ref()
-            .map(|supports| serialized_query_condition(supports))
+            .map(|supports| serialized_query_condition(supports, SerializationMode::Normal))
     }
 
     /// Whether the supports condition of an `@import` rule matches, if it has one.
@@ -797,10 +812,10 @@ impl NativeRule {
                     .name
                     .as_ref()
                     .map_or_else(|| utf16(&[]), |name| serialize_identifier(&css_utf16(name))),
-                query: condition
-                    .query
-                    .as_ref()
-                    .map_or_else(|| utf16(&[]), |query| serialized_query_condition(query)),
+                query: condition.query.as_ref().map_or_else(
+                    || utf16(&[]),
+                    |query| serialized_query_condition(query, SerializationMode::Normal),
+                ),
             })
             .collect()
     }
