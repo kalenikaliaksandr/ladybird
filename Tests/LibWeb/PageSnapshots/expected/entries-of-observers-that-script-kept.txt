@@ -1,0 +1,4 @@
+afterLoad, IntersectionObserverEntry: [true,"of script",true,true,true,20,10,true,true,1]
+afterLoad, ResizeObserverEntry: [1,true,20,true,true,10,true,true,20,true,true]
+afterLoad, MutationRecord: [[true,"attributes",true,0,[],null,null,"title",null,"a title"],[true,"childList",true,0,["b"],"i",null,null,null,null],[true,"attributes",true,0,[],null,null,"title","a namespace",null]]
+afterLoad, removed nodes: true

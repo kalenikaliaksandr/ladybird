@@ -10,6 +10,7 @@
 use core::ptr::NonNull;
 
 use libjs_rust::api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
@@ -18,32 +19,40 @@ use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
+use crate::snapshot::fields::SavedElement;
 
 // https://w3c.github.io/IntersectionObserver/#intersectionobserverentry
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct IntersectionObserverEntry {
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserverentry-time
     #[gc(untraced)]
+    #[snapshot("time")]
     time: f64,
 
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserverentry-rootbounds
+    #[snapshot("rootBounds")]
     root_bounds: Option<Ref<DOMRectReadOnly>>,
 
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserverentry-boundingclientrect
+    #[snapshot("boundingClientRect")]
     bounding_client_rect: Ref<DOMRectReadOnly>,
 
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserverentry-intersectionrect
+    #[snapshot("intersectionRect")]
     intersection_rect: Ref<DOMRectReadOnly>,
 
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserverentry-isintersecting
     #[gc(untraced)]
+    #[snapshot("isIntersecting")]
     pub(super) is_intersecting: bool,
 
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserverentry-intersectionratio
     #[gc(untraced)]
+    #[snapshot("intersectionRatio")]
     intersection_ratio: f64,
 
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserverentry-target
+    #[snapshot("target", with = SavedElement)]
     pub(super) target: CppCell,
 }
 

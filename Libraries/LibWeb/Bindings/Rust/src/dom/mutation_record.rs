@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
@@ -21,20 +22,29 @@ use crate::bindings::world::BrandedCallContext;
 use crate::dom::node_list::NodeList;
 
 // https://dom.spec.whatwg.org/#mutationrecord
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct MutationRecord {
+    #[snapshot("target")]
     target: CppCell,
+    #[snapshot("addedNodes")]
     added_nodes: Ref<NodeList>,
+    #[snapshot("removedNodes")]
     removed_nodes: Ref<NodeList>,
+    #[snapshot("previousSibling")]
     previous_sibling: Option<CppCell>,
+    #[snapshot("nextSibling")]
     next_sibling: Option<CppCell>,
     #[gc(untraced)]
+    #[snapshot("type")]
     r#type: Utf16FlyString,
     #[gc(untraced)]
+    #[snapshot("attributeName")]
     attribute_name: Option<Utf16FlyString>,
     #[gc(untraced)]
+    #[snapshot("attributeNamespace")]
     attribute_namespace: Option<Utf16FlyString>,
     #[gc(untraced)]
+    #[snapshot("oldValue")]
     old_value: Option<Utf16String>,
 }
 

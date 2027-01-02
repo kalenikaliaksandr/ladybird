@@ -11,7 +11,7 @@ use crate::bindings::world::on_main_thread;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{MarkedVec, Trace, Vm};
-
+use libsnapshot_rust::Snapshot;
 use libweb_rust::dom::observer_geometry::{BoxSize, resize_observer_entry_geometry};
 
 use super::resize_observation::element_node_cell;
@@ -23,18 +23,28 @@ use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
+use crate::snapshot::fields::SavedElement;
+use crate::snapshot::observers::ArrayOfMainWorld;
 
 // https://drafts.csswg.org/resize-observer-1/#resize-observer-entry-interface
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct ResizeObserverEntry {
+    #[snapshot("target", with = SavedElement)]
     target: CppCell,
     // NB: Each list of sizes holds one size.
+    #[snapshot("contentBoxSize")]
     content_box_size: Ref<ResizeObserverSize>,
+    #[snapshot("array of contentBoxSize", with = ArrayOfMainWorld)]
     content_box_size_arrays: WorldArrays,
+    #[snapshot("borderBoxSize")]
     border_box_size: Ref<ResizeObserverSize>,
+    #[snapshot("array of borderBoxSize", with = ArrayOfMainWorld)]
     border_box_size_arrays: WorldArrays,
+    #[snapshot("devicePixelContentBoxSize")]
     device_pixel_content_box_size: Ref<ResizeObserverSize>,
+    #[snapshot("array of devicePixelContentBoxSize", with = ArrayOfMainWorld)]
     device_pixel_content_box_size_arrays: WorldArrays,
+    #[snapshot("contentRect")]
     content_rect: Ref<DOMRectReadOnly>,
 }
 

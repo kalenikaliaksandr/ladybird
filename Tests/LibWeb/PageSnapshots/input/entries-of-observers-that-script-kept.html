@@ -1,0 +1,75 @@
+<!doctype html>
+<div id="box" style="height: 10px; width: 20px" title="a title"><i></i><b></b></div>
+<script>
+    const kept = {};
+
+    function beforeSave() {
+        new IntersectionObserver(([entry]) => {
+            entry.expando = "of script";
+            kept.entry = entry;
+            kept.time = entry.time;
+            kept.boundingClientRect = entry.boundingClientRect;
+        }).observe(box);
+        new ResizeObserver(entries => {
+            kept.entries = entries;
+            kept.sizes = entries[0].borderBoxSize;
+            kept.size = entries[0].contentBoxSize[0];
+        }).observe(box);
+        new MutationObserver(records => {
+            kept.records = records;
+            kept.removedNodes = records[1].removedNodes;
+        }).observe(box, { attributeOldValue: true, childList: true });
+        box.title = "another title";
+        box.querySelector("b").remove();
+        box.setAttributeNS("a namespace", "title", "a third title");
+    }
+
+    function isReadyFor(step) {
+        return step !== "save" || (kept.entry && kept.entries && kept.records);
+    }
+
+    function afterLoad() {
+        const { entry, entries, records } = kept;
+        const describe = node => node && node.localName;
+        return {
+            "IntersectionObserverEntry": [
+                entry instanceof IntersectionObserverEntry,
+                entry.expando,
+                entry.target === box,
+                entry.time === kept.time,
+                entry.boundingClientRect === kept.boundingClientRect,
+                entry.boundingClientRect.width,
+                entry.intersectionRect.height,
+                entry.rootBounds.width > 0,
+                entry.isIntersecting,
+                entry.intersectionRatio,
+            ],
+            "ResizeObserverEntry": [
+                entries.length,
+                entries[0].target === box,
+                entries[0].contentRect.width,
+                entries[0].borderBoxSize === kept.sizes,
+                Object.isFrozen(kept.sizes),
+                kept.sizes[0].blockSize,
+                entries[0].contentBoxSize[0] === kept.size,
+                kept.size instanceof ResizeObserverSize,
+                kept.size.inlineSize,
+                entries[0].devicePixelContentBoxSize === entries[0].devicePixelContentBoxSize,
+                entries[0].devicePixelContentBoxSize[0].blockSize > 0,
+            ],
+            "MutationRecord": records.map(record => [
+                record instanceof MutationRecord,
+                record.type,
+                record.target === box,
+                record.addedNodes.length,
+                [...record.removedNodes].map(describe),
+                describe(record.previousSibling),
+                describe(record.nextSibling),
+                record.attributeName,
+                record.attributeNamespace,
+                record.oldValue,
+            ]),
+            "removed nodes": records[1].removedNodes === kept.removedNodes,
+        };
+    }
+</script>

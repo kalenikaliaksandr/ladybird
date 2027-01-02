@@ -34,6 +34,7 @@ use crate::dom::custom_event::CustomEvent;
 use crate::dom::event::{Event, EventInterface, set_interface_of_event};
 use crate::dom::html_collection::HTMLCollection;
 use crate::dom::mutation_observer::MutationObserver;
+use crate::dom::mutation_record::MutationRecord;
 use crate::dom::node_list::NodeList;
 use crate::dom::range::Range;
 use crate::dom::tree_walker::TreeWalker;
@@ -62,11 +63,14 @@ use crate::html::toggle_event::ToggleEvent;
 use crate::html::visibility_state_entry::VisibilityStateEntry;
 use crate::html::xml_serializer::XMLSerializer;
 use crate::intersection_observer::intersection_observer::IntersectionObserver;
+use crate::intersection_observer::intersection_observer_entry::IntersectionObserverEntry;
 use crate::largest_contentful_paint::largest_contentful_paint::LargestContentfulPaint;
 use crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming;
 use crate::paint_timing::performance_paint_timing::PerformancePaintTiming;
 use crate::request_idle_callback::idle_deadline::IdleDeadline;
 use crate::resize_observer::resize_observer::ResizeObserver;
+use crate::resize_observer::resize_observer_entry::ResizeObserverEntry;
+use crate::resize_observer::resize_observer_size::ResizeObserverSize;
 use crate::resource_timing::performance_resource_timing::PerformanceResourceTiming;
 use crate::server_timing::performance_server_timing::PerformanceServerTiming;
 use crate::trusted_types::trusted_html::TrustedHTML;
@@ -122,9 +126,11 @@ static INTERFACES: &[SavedInterface] = &[
     interface::<HTMLCollection>(),
     interface::<IdleDeadline>(),
     interface::<IntersectionObserver>(),
+    interface::<IntersectionObserverEntry>(),
     interface::<LargestContentfulPaint>(),
     interface::<MediaQueryList>(),
     interface::<MutationObserver>(),
+    interface::<MutationRecord>(),
     interface::<NavigationActivation>(),
     interface::<NavigationHistoryEntry>(),
     interface::<NodeList>(),
@@ -137,6 +143,8 @@ static INTERFACES: &[SavedInterface] = &[
     interface::<PerformanceServerTiming>(),
     interface::<Range>(),
     interface::<ResizeObserver>(),
+    interface::<ResizeObserverEntry>(),
+    interface::<ResizeObserverSize>(),
     interface::<TextDecoder>(),
     interface::<TextEncoder>(),
     interface::<TreeWalker>(),

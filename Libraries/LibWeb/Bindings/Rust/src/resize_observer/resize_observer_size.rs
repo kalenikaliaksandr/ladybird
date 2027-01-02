@@ -8,6 +8,7 @@
 //! ResizeObserverSize, https://drafts.csswg.org/resize-observer-1/#resizeobserversize
 
 use libjs_rust::api::{Trace, Vm};
+use libsnapshot_rust::Snapshot;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
@@ -15,9 +16,10 @@ use crate::bindings::world::BrandedCallContext;
 use libweb_rust::dom::observer_geometry::BoxSize;
 
 // https://drafts.csswg.org/resize-observer-1/#resizeobserversize
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
 pub(crate) struct ResizeObserverSize {
     #[gc(untraced)]
+    #[snapshot("size")]
     size: BoxSize,
 }
 

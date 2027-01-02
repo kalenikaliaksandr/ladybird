@@ -7,6 +7,8 @@
 //! What ResizeObserver reads from the boxes of its targets.
 //! https://drafts.csswg.org/resize-observer-1/
 
+use libsnapshot_rust::Snapshot;
+
 use crate::css::css_enums::writing_mode;
 use crate::dom::cssom_view::{effective_zoom, forced_read, host_of, layout_node, page_scales};
 use crate::dom::node::NodeCell;
@@ -27,9 +29,11 @@ pub enum ObservedBox {
 }
 
 /// The inline and block lengths of a box, as a ResizeObserverSize holds them.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Snapshot)]
 pub struct BoxSize {
+    #[snapshot("inline size")]
     pub inline_size: f64,
+    #[snapshot("block size")]
     pub block_size: f64,
 }
 
